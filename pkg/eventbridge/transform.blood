@@ -1,0 +1,224 @@
+/// EventBridge target payload rendering: Input, InputPath, and InputTransformer.
+namespace floci_eventbridge
+
+priv fn render_target_payload(
+    target: Target,
+    event_json: str,
+    rule_name: str,
+    rule_arn: str,
+    ingestion_time_iso: str,
+) -> str {
+    if target.input is .Some(constant_input) {
+        return constant_input.clone()
+    }
+    if target.input_path is .Some(path) {
+        return apply_input_path(path, event_json)
+    }
+    if target.input_transformer is .Some(tf) {
+        return apply_input_transformer(tf, event_json, rule_name, rule_arn, ingestion_time_iso)
+    }
+    event_json.clone()
+}
+
+priv fn apply_input_path(input_path: str, event_json: str) -> str {
+    if input_path.is_empty() || input_path == r"$" {
+        return event_json.clone()
+    }
+    let .Some(root) = floci_core.parse_json_str(event_json) else { return event_json.clone() }
+    let .Some(node) = extract_json_path(input_path, root) else { return event_json.clone() }
+    if node.is_null() {
+        return event_json.clone()
+    }
+    if node.as_str() is .Some(s) {
+        return s
+    }
+    node.encode()
+}
+
+priv fn apply_input_transformer(
+    tf: InputTransformer,
+    event_json: str,
+    rule_name: str,
+    rule_arn: str,
+    ingestion_time_iso: str,
+) -> str {
+    let tpl = tf.input_template
+    if tpl.is_empty() {
+        return event_json.clone()
+    }
+    let root_opt = floci_core.parse_json_str(event_json)
+    let resolved: Map<str, Option<std.json.Value>> = Map.new()
+    let entries = tf.input_paths_map.entries()
+    for pair in entries {
+        let extracted: Option<std.json.Value> = match root_opt {
+            .Some(root) => extract_json_path(pair.1, root),
+            .None => .None,
+        }
+        let _ = resolved.put(pair.0.clone(), move extracted)
+    }
+
+    let bytes = std.bytes.of_str(tpl)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 64u64)
+    let in_string = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '<' {
+            let close = find_byte_from(bytes, i + 1u64, '>')
+            if close is .Some(end_idx) {
+                let name = tpl[i + 1u64..end_idx].clone()
+                if resolved.lookup_str(name) is .Some(node_opt) {
+                    let rep = format_template_node(node_opt, in_string)
+                    out.push_str(rep)
+                    i = end_idx + 1u64
+                    continue
+                }
+                if resolve_builtin_var(name, event_json, rule_name, rule_arn, ingestion_time_iso, in_string) is .Some(rep) {
+                    out.push_str(rep)
+                    i = end_idx + 1u64
+                    continue
+                }
+            }
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == '"' && !is_escaped(bytes, i) {
+            in_string = !in_string
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => tpl.clone() }
+}
+
+priv fn resolve_builtin_var(
+    name: str,
+    event_json: str,
+    rule_name: str,
+    rule_arn: str,
+    ingestion_time_iso: str,
+    in_string: bool,
+) -> Option<str> {
+    if name == "aws.events.event.json" {
+        return .Some(if in_string { json_escape_inner(event_json) } else { event_json.clone() })
+    }
+    if name == "aws.events.rule-name" {
+        return .Some(if in_string { json_escape_inner(rule_name) } else { json_quote(rule_name) })
+    }
+    if name == "aws.events.rule-arn" {
+        return .Some(if in_string { json_escape_inner(rule_arn) } else { json_quote(rule_arn) })
+    }
+    if name == "aws.events.event.ingestion-time" {
+        return .Some(if in_string { json_escape_inner(ingestion_time_iso) } else { json_quote(ingestion_time_iso) })
+    }
+    .None
+}
+
+priv fn format_template_node(node_opt: Option<std.json.Value>, in_string: bool) -> str {
+    let .Some(node) = node_opt else { return "" }
+    if node.is_null() {
+        return ""
+    }
+    if !in_string {
+        return node.encode()
+    }
+    let raw = if node.as_str() is .Some(s) { s } else { node.encode() }
+    json_escape_inner(raw)
+}
+
+priv fn json_quote(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn json_escape_inner(s: str) -> str {
+    let quoted = json_quote(s)
+    if quoted.len() >= 2u64 {
+        quoted[1u64..quoted.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn find_byte_from(bytes: [u8], start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_escaped(bytes: [u8], idx: u64) -> bool {
+    let count: u64 = 0u64
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        if bytes[j] == '\\' {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    (count & 1u64) == 1u64
+}
+
+/// Extracts a value from `root` using EventBridge JSONPath syntax (`$.detail.orderId`, `$.items[0]`, `$['detail-type']`).
+priv fn extract_json_path(json_path: str, root: std.json.Value) -> Option<std.json.Value> {
+    let p = json_path.trim()
+    if p.is_empty() || p == r"$" {
+        return .Some(root.clone())
+    }
+    let cur = root.clone()
+    let bytes = std.bytes.of_str(p)
+    let i: u64 = 0u64
+    if i < bytes.len() && bytes[i] == '$' {
+        i += 1u64
+    }
+    while i < bytes.len() {
+        if bytes[i] == '.' {
+            i += 1u64
+            let start = i
+            while i < bytes.len() && bytes[i] != '.' && bytes[i] != '[' {
+                i += 1u64
+            }
+            let seg = p[start..i].clone()
+            if seg.is_empty() {
+                continue
+            }
+            let .Some(next_v) = floci_core.json_get(cur, seg) else { return .None }
+            cur = move next_v
+        } else if bytes[i] == '[' {
+            i += 1u64
+            let close = find_byte_from(bytes, i, ']')
+            let .Some(end_idx) = close else { return .None }
+            let inside = p[i..end_idx].trim()
+            i = end_idx + 1u64
+            if inside.len() >= 2u64 && ((inside.starts_with("'") && inside.ends_with("'")) || (inside.starts_with("\"") && inside.ends_with("\""))) {
+                let key = inside[1u64..inside.len() - 1u64].clone()
+                let .Some(next_v) = floci_core.json_get(cur, key) else { return .None }
+                cur = move next_v
+            } else {
+                let arr_idx = std.num.parse_u64(inside) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                let items = value_as_list(cur)
+                if arr_idx >= items.len() {
+                    return .None
+                }
+                cur = items[arr_idx].clone()
+            }
+        } else {
+            let start = i
+            while i < bytes.len() && bytes[i] != '.' && bytes[i] != '[' {
+                i += 1u64
+            }
+            let seg = p[start..i].clone()
+            let .Some(next_v) = floci_core.json_get(cur, seg) else { return .None }
+            cur = move next_v
+        }
+    }
+    .Some(move cur)
+}

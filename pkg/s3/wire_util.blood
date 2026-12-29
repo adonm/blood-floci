@@ -1,0 +1,512 @@
+/// S3 wire-format utilities: routing, aws-chunked decoding, Range parsing, ETags, tags, and XML helpers.
+namespace floci_s3
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for pair in src.entries() {
+        let _ = out.put(pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(0u64) == '"' && trimmed.byte(trimmed.len() - 1u64) == '"' {
+        trimmed[1u64..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn quote_etag(hex: str) -> str {
+    let clean = strip_quotes(hex)
+    "\"$clean\""
+}
+
+priv fn normalize_etag(s: str) -> str {
+    let t = s.trim()
+    let no_weak = if t.starts_with("W/") || t.starts_with("w/") {
+        t[2u64..t.len()].trim()
+    } else {
+        t
+    }
+    strip_quotes(no_weak)
+}
+
+/// Checks whether an `If-Match` or `If-None-Match` header value matches `obj_etag`.
+priv fn etag_header_matches(header_val: str, obj_etag: str) -> bool {
+    let target = normalize_etag(obj_etag)
+    let parts = header_val.split(",")
+    for part in parts {
+        let p = part.trim()
+        if p == "*" {
+            return true
+        }
+        if !p.is_empty() && normalize_etag(p) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes an S3 key as AWS S3 writes it in event records and `encoding-type=url` listings:
+/// unreserved chars and `/` preserved, spaces as `+`, others percent-encoded uppercase.
+priv fn form_encode_s3_key(key: str) -> str {
+    let raw = std.bytes.of_str(key)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || b == '/'
+        if safe {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_in((b >> 4u8).to_u64(), .Upper))
+            out.push_byte(std.enc.hex_digit_in((b & 0x0Fu8).to_u64(), .Upper))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => key.clone() }
+}
+
+priv fn maybe_encode_key(key: str, encoding_type: Option<str>) -> str {
+    if encoding_type is .Some(et) {
+        if floci_core.eq_ascii_ci(et, "url") {
+            return form_encode_s3_key(key)
+        }
+    }
+    key.clone()
+}
+
+/// Parses path-style (`/{bucket}`, `/{bucket}/{key...}`) and virtual-hosted-style routes.
+/// URL-decodes object keys while preserving `/` separators.
+priv fn parse_route(path: str, vhost_bucket: Option<str>) -> (Option<str>, Option<str>) {
+    let trimmed = if path.starts_with("/") { path[1u64..path.len()].clone() } else { path.clone() }
+    if vhost_bucket is .Some(vb) {
+        if !vb.is_empty() {
+            if trimmed.is_empty() {
+                return (.Some(vb.clone()), .None)
+            }
+            return (.Some(vb.clone()), .Some(floci_core.percent_decode_str(trimmed)))
+        }
+    }
+    if trimmed.is_empty() {
+        return (.None, .None)
+    }
+    let slash = trimmed.find("/") catch { NotFound { .. } => trimmed.len() }
+    if slash >= trimmed.len() {
+        return (.Some(floci_core.percent_decode_str(trimmed)), .None)
+    }
+    let bucket_part = trimmed[0u64..slash].clone()
+    let bucket = floci_core.percent_decode_str(bucket_part)
+    let key_raw = trimmed[slash + 1u64..trimmed.len()].clone()
+    if key_raw.is_empty() {
+        (.Some(bucket), .None)
+    } else {
+        (.Some(bucket), .Some(floci_core.percent_decode_str(key_raw)))
+    }
+}
+
+/// Validates S3 bucket naming rules (3-63 chars, lowercase alnum/hyphen/dot, no IPv4, no `..`).
+priv fn validate_bucket_name(name: str) -> bool {
+    let n = name.len()
+    if n < 3u64 || n > 63u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    let last = name.byte(n - 1u64)
+    if !is_bucket_alnum(first) || !is_bucket_alnum(last) {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if is_bucket_alnum(b) || b == '-' {
+            prev_dot = false
+        } else if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            return false
+        }
+    }
+    !looks_like_ipv4(name)
+}
+
+priv fn is_bucket_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn looks_like_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 {
+            return false
+        }
+        let v = std.num.parse_u64(p) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+        if v > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects whether a request carries an AWS `aws-chunked` streaming payload.
+priv fn is_aws_chunked_request(req: floci_core.AwsRequest) -> bool {
+    if req.header("x-amz-content-sha256") is .Some(sha) {
+        if floci_core.starts_with_ascii_ci(sha.trim(), "STREAMING-") {
+            return true
+        }
+    }
+    if req.header("content-encoding") is .Some(enc) {
+        if floci_core.ascii_lower(enc).contains("aws-chunked") {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes an AWS `aws-chunked` streaming body (`<hex>[;chunk-signature=...]\r\n<bytes>\r\n...0[;...]\r\n[trailers]\r\n`).
+/// Returns `.None` if chunk framing is malformed or truncated.
+priv fn decode_aws_chunked(raw: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let seen_zero = false
+    while pos < n {
+        let .Some((line, next_pos)) = read_line_bytes(raw, pos) else { return .None }
+        pos = next_pos
+        let semi = line.find(";") catch { NotFound { .. } => line.len() }
+        let hex_part = line[0u64..semi].trim()
+        if hex_part.is_empty() {
+            return .None
+        }
+        let chunk_size = std.num.parse_u64_radix(hex_part, 16u8) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        if chunk_size == 0u64 {
+            seen_zero = true
+            break
+        }
+        if pos + chunk_size > n {
+            return .None
+        }
+        out.push_bytes(raw[pos..pos + chunk_size])
+        pos += chunk_size
+        // Consume CRLF (or LF) terminating the chunk data
+        if pos < n && raw[pos] == '\r' {
+            pos += 1u64
+            if pos < n && raw[pos] == '\n' {
+                pos += 1u64
+            } else {
+                return .None
+            }
+        } else if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        } else {
+            return .None
+        }
+    }
+    if !seen_zero {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn read_line_bytes(raw: [u8], start: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    let i = start
+    while i < n {
+        if raw[i] == '\r' {
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                let s = std.text.from_utf8_slice(raw[start..i]) catch { std.Malformed { .. } => return .None }
+                return .Some((s, i + 2u64))
+            }
+            return .None
+        }
+        if raw[i] == '\n' {
+            let s = std.text.from_utf8_slice(raw[start..i]) catch { std.Malformed { .. } => return .None }
+            return .Some((s, i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes request payload bytes, transparently unwrapping `aws-chunked` framing when present.
+/// Returns `.None` if `aws-chunked` framing is invalid.
+priv fn decode_request_body(req: floci_core.AwsRequest) -> Option<Vec<u8>> {
+    if is_aws_chunked_request(req) {
+        decode_aws_chunked(req.body)
+    } else {
+        .Some(clone_bytes(req.body))
+    }
+}
+
+/// Result of resolving an RFC 7233 `Range` header against an object of a given byte size.
+@derive(Copy)
+priv enum ByteRangeResolution {
+    Whole,
+    Part { first: u64, last: u64 },
+    NotSatisfiable,
+}
+
+/// Parses an RFC 7233 `Range: bytes=...` header (`start-end`, `start-`, `-suffix`).
+priv fn resolve_byte_range(header: str, size: u64) -> ByteRangeResolution {
+    let trimmed = header.trim()
+    if !floci_core.starts_with_ascii_ci(trimmed, "bytes=") {
+        return .Whole
+    }
+    let spec = trimmed[6u64..trimmed.len()].trim()
+    // Multiple comma-separated ranges fall back to whole object per S3 single-range behavior.
+    if spec.contains(",") {
+        return .Whole
+    }
+    let dash = spec.find("-") catch { NotFound { .. } => return .Whole }
+    let left = spec[0u64..dash].trim()
+    let right = spec[dash + 1u64..spec.len()].trim()
+    if left.is_empty() && right.is_empty() {
+        return .Whole
+    }
+    if left.is_empty() {
+        let suffix = std.num.parse_u64(right) catch { std.Malformed { .. } => return .Whole, std.Overflow { .. } => return .Whole }
+        if suffix == 0u64 || size == 0u64 {
+            return .NotSatisfiable
+        }
+        let first = if suffix >= size { 0u64 } else { size - suffix }
+        return .Part { first, last: size - 1u64 }
+    }
+    let first = std.num.parse_u64(left) catch { std.Malformed { .. } => return .Whole, std.Overflow { .. } => return .Whole }
+    if size == 0u64 || first >= size {
+        return .NotSatisfiable
+    }
+    if right.is_empty() {
+        return .Part { first, last: size - 1u64 }
+    }
+    let end_req = std.num.parse_u64(right) catch { std.Malformed { .. } => return .Whole, std.Overflow { .. } => return .Whole }
+    if end_req < first {
+        return .Whole
+    }
+    let last = if end_req >= size { size - 1u64 } else { end_req }
+    .Part { first, last }
+}
+
+/// Parses `x-amz-copy-source-range: bytes=first-last` for `UploadPartCopy`.
+priv fn parse_copy_source_range(header: str, size: u64) -> Option<(u64, u64)> {
+    let trimmed = header.trim()
+    if !floci_core.starts_with_ascii_ci(trimmed, "bytes=") {
+        return .None
+    }
+    let spec = trimmed[6u64..trimmed.len()].trim()
+    let dash = spec.find("-") catch { NotFound { .. } => return .None }
+    let left = spec[0u64..dash].trim()
+    let right = spec[dash + 1u64..spec.len()].trim()
+    if left.is_empty() || right.is_empty() {
+        return .None
+    }
+    let first = std.num.parse_u64(left) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let last = std.num.parse_u64(right) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if size == 0u64 || first > last || last >= size {
+        return .None
+    }
+    .Some((first, last))
+}
+
+/// Parses `x-amz-copy-source` (`/bucket/key[?versionId=...]`) into `(bucket, key, version_id)`.
+priv fn parse_copy_source(raw: str) -> Option<(str, str, Option<str>)> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let q_idx = s.find("?") catch { NotFound { .. } => s.len() }
+    let path_part = s[0u64..q_idx]
+    let ver_opt: Option<str> = if q_idx < s.len() {
+        let q_str = s[q_idx + 1u64..s.len()].clone()
+        let qp = floci_core.QueryParams.parse(q_str)
+        qp.get("versionId")
+    } else {
+        .None
+    }
+    let no_lead = if path_part.starts_with("/") { path_part[1u64..path_part.len()].clone() } else { path_part.clone() }
+    let slash = no_lead.find("/") catch { NotFound { .. } => return .None }
+    if slash == 0u64 || slash + 1u64 >= no_lead.len() {
+        return .None
+    }
+    let b_part = no_lead[0u64..slash].clone()
+    let k_part = no_lead[slash + 1u64..no_lead.len()].clone()
+    let src_bucket = floci_core.percent_decode_str(b_part)
+    let src_key = floci_core.percent_decode_str(k_part)
+    .Some((src_bucket, src_key, ver_opt))
+}
+
+/// Parses `x-amz-tagging` header (`k1=v1&k2=v2`) into a tag map.
+priv fn parse_tagging_header(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let qp = floci_core.QueryParams.parse_form(raw)
+    for item in qp.items {
+        if !item.key.is_empty() {
+            let _ = out.put(item.key.clone(), item.value.clone())
+        }
+    }
+    out
+}
+
+/// Extracts `x-amz-meta-*` request headers into lowercase metadata key -> value map.
+priv fn extract_user_metadata(req: floci_core.AwsRequest) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let hdrs = req.headers_with_prefix("x-amz-meta-")
+    for h in hdrs {
+        let low = floci_core.ascii_lower(h.name)
+        if low.len() > 11u64 {
+            let meta_key = low[11u64..low.len()].clone()
+            let _ = out.put(meta_key, h.value.clone())
+        }
+    }
+    out
+}
+
+/// Parses S3 `<Tagging><TagSet><Tag><Key>...</Key><Value>...</Value></Tag>...</TagSet></Tagging>` XML.
+priv fn parse_tags_xml(body: [u8]) -> Option<Map<str, str>> {
+    let .Some(root) = floci_core.parse_xml(body) else { return .None }
+    let out: Map<str, str> = Map.new()
+    let tag_set = match root.child("TagSet") {
+        .Some(ts) => ts,
+        .None => return .Some(out),
+    }
+    for tag_node in tag_set.children_named("Tag") {
+        let k = tag_node.child_text("Key") ?? ""
+        let v = tag_node.child_text("Value") ?? ""
+        if k.is_empty() {
+            return .None
+        }
+        let _ = out.put(k, v)
+    }
+    .Some(out)
+}
+
+/// Serializes S3 `<Tagging>` XML with sorted tag keys.
+priv fn build_tags_xml(tags: Map<str, str>) -> str {
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("Tagging", S3_XMLNS)
+    w.open("TagSet")
+    let pairs = tags.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in pairs {
+        w.open("Tag")
+        w.elem("Key", pair.0)
+        w.elem("Value", pair.1)
+        w.close("Tag")
+    }
+    w.close("TagSet")
+    w.close("Tagging")
+    w.finish()
+}
+
+/// Deterministic 64-hex-char canonical user ID derived from an AWS account ID.
+priv fn canonical_owner_id(account_id: str) -> str {
+    floci_core.sha256_hex(std.bytes.of_str("floci-owner:$account_id"))
+}
+
+/// Builds a default full-control `<AccessControlPolicy>` XML for `account_id`.
+priv fn default_acl_xml(account_id: str) -> str {
+    let cid = canonical_owner_id(account_id)
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("AccessControlPolicy", S3_XMLNS)
+    w.open("Owner")
+    w.elem("ID", cid)
+    w.elem("DisplayName", DEFAULT_OWNER_DISPLAY_NAME)
+    w.close("Owner")
+    w.open("AccessControlList")
+    w.open("Grant")
+    w.open_attrs("Grantee", [
+        ("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+        ("xsi:type", "CanonicalUser"),
+    ])
+    w.elem("ID", cid)
+    w.elem("DisplayName", DEFAULT_OWNER_DISPLAY_NAME)
+    w.close("Grantee")
+    w.elem("Permission", "FULL_CONTROL")
+    w.close("Grant")
+    w.close("AccessControlList")
+    w.close("AccessControlPolicy")
+    w.finish()
+}
+
+/// Builds a 200 OK S3 XML response with standard `x-amz-request-id` and `x-amz-id-2` headers.
+priv fn s3_xml_ok(xml: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsResponse.bytes(200u16, "application/xml", std.bytes.of_str(xml))
+        .with_header("x-amz-request-id", request_id)
+        .with_header("x-amz-id-2", HOST_ID)
+}
+
+/// Builds an empty S3 response with the given status and standard S3 request ID headers.
+priv fn s3_empty(status: u16, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsResponse.empty(status)
+        .with_header("x-amz-request-id", request_id)
+        .with_header("x-amz-id-2", HOST_ID)
+}
+
+/// Builds an S3 REST-XML error response (or empty body when `is_head` is true).
+priv fn s3_err(status: u16, code: str, message: str, resource: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.s3_error(status, code, message, resource, request_id)
+}
+
+priv fn s3_no_such_bucket(bucket: str, request_id: str, is_head: bool) -> floci_core.AwsResponse {
+    if is_head {
+        s3_empty(404u16, request_id)
+    } else {
+        s3_err(404u16, "NoSuchBucket", "The specified bucket does not exist", "/$bucket", request_id)
+    }
+}
+
+priv fn dispatch_resp(move response: floci_core.AwsResponse) -> S3DispatchResult {
+    S3DispatchResult { response, events: [] }
+}
+
+priv fn dispatch_with_events(move response: floci_core.AwsResponse, move events: Vec<S3NotificationEvent>) -> S3DispatchResult {
+    S3DispatchResult { response, events }
+}
+
+priv struct ObjectWriteHeaders {
+    pub content_type: str,
+    pub content_encoding: Option<str>,
+    pub cache_control: Option<str>,
+    pub content_disposition: Option<str>,
+    pub metadata: Map<str, str>,
+    pub tags: Map<str, str>,
+}
+
+priv fn extract_object_write_headers(req: floci_core.AwsRequest) -> ObjectWriteHeaders {
+    let tags = match req.header("x-amz-tagging") {
+        .Some(raw_tags) => parse_tagging_header(raw_tags),
+        .None => Map.new(),
+    }
+    ObjectWriteHeaders {
+        content_type: req.header("content-type") ?? "application/octet-stream",
+        content_encoding: strip_aws_chunked_encoding(req.header("content-encoding")),
+        cache_control: req.header("cache-control"),
+        content_disposition: req.header("content-disposition"),
+        metadata: extract_user_metadata(req),
+        tags,
+    }
+}
+
+priv fn write_xml_principal(mut w: floci_core.XmlWriter, tag: str, owner_cid: str) {
+    w.open(tag)
+    w.elem("ID", owner_cid)
+    w.elem("DisplayName", DEFAULT_OWNER_DISPLAY_NAME)
+    w.close(tag)
+}

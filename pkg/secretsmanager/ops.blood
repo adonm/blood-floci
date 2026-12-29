@@ -1,0 +1,1620 @@
+/// AWS Secrets Manager (`secretsmanager.*`, JSON 1.1) operations and internal SSM bridge helper.
+namespace floci_secretsmanager
+
+priv const SM_CONTENT_TYPE: str = "application/x-amz-json-1.1"
+priv const STAGE_CURRENT: str = "AWSCURRENT"
+priv const STAGE_PREVIOUS: str = "AWSPREVIOUS"
+priv const STAGE_PENDING: str = "AWSPENDING"
+priv const DAY_SECS: i64 = 86_400i64
+
+priv fn sm_ok(body: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsResponse.json_amz11(200u16, body).with_request_id(request_id)
+}
+
+priv fn sm_err(err: floci_core.AwsError, request_id: str) -> floci_core.AwsResponse {
+    err.to_json_response(SM_CONTENT_TYPE, request_id)
+}
+
+priv fn resolve_secret_storage_key(
+    s: SecretsManagerState,
+    account_id: str,
+    aws_region: str,
+    secret_id: str,
+) -> Option<str> {
+    if secret_id.is_empty() {
+        return .None
+    }
+    if secret_id.starts_with("arn:") {
+        if s.arn_index.lookup_str(secret_id) is .Some(sk) {
+            return .Some(sk)
+        }
+        // Support partial ARN without the 6-character random suffix:
+        // arn:<part>:secretsmanager:<region>:<acct>:secret:<name>
+        if floci_core.Arn.parse(secret_id) is .Some(arn) {
+            if arn.service == "secretsmanager" && arn.resource.starts_with("secret:") {
+                let want_name = "${arn.resource[7u64..arn.resource.len()]}"
+                let candidate = secret_storage_id(arn.account_id, arn.aws_region, want_name)
+                if s.secrets.contains_str(candidate) {
+                    return .Some(candidate)
+                }
+            }
+        }
+        return .None
+    }
+    let key = secret_storage_id(account_id, aws_region, secret_id)
+    if s.secrets.contains_str(key) {
+        .Some(key)
+    } else {
+        .None
+    }
+}
+
+priv fn find_secret_or_err(
+    s: SecretsManagerState,
+    account_id: str,
+    aws_region: str,
+    secret_id: str,
+) -> Result<(str, SecretRecord), floci_core.AwsError> {
+    let .Some(sk) = resolve_secret_storage_key(s, account_id, aws_region, secret_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Secrets Manager can't find the specified secret.",
+        ))
+    }
+    let .Some(rec) = s.secrets.lookup_str(sk) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Secrets Manager can't find the specified secret.",
+        ))
+    }
+    .Ok((sk, rec))
+}
+
+priv fn ensure_not_deleted(rec: SecretRecord) -> Result<(), floci_core.AwsError> {
+    if rec.deleted_date is .Some(_) {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidRequestException",
+            "You can't perform this operation on the secret because it was marked for deletion.",
+        ))
+    }
+    .Ok(())
+}
+
+/// Internal helper for SSM `/aws/reference/secretsmanager/*` cross-service secret reads.
+pub fn SecretsManagerState.get_secret_string_internal(
+    s: SecretsManagerState,
+    account_id: str,
+    aws_region: str,
+    secret_id: str,
+) -> Option<str> {
+    let .Some(sk) = resolve_secret_storage_key(s, account_id, aws_region, secret_id) else {
+        return .None
+    }
+    let .Some(rec) = s.secrets.lookup_str(sk) else { return .None }
+    if rec.deleted_date is .Some(_) {
+        return .None
+    }
+    for v in rec.versions {
+        if v.version_stages.contains(STAGE_CURRENT) {
+            return v.secret_string.clone()
+        }
+    }
+    .None
+}
+
+priv fn validate_client_token(token_opt: Option<str>, mut rng: floci_core.Rng64) -> Result<str, floci_core.AwsError> {
+    let .Some(tok) = token_opt else { return .Ok(rng.next_uuid()) }
+    if tok.len() < 32u64 || tok.len() > 64u64 {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "ClientRequestToken must be between 32 and 64 characters long.",
+        ))
+    }
+    .Ok(tok.clone())
+}
+
+priv fn remove_stage_from_all(mut versions: Vec<SecretVersion>, stage: str) -> Option<u64> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..versions.len() {
+        if versions[i].version_stages.contains(stage) {
+            found_idx = .Some(i)
+            let kept: Vec<str> = []
+            for st in versions[i].version_stages {
+                if st != stage {
+                    kept.push(st.clone())
+                }
+            }
+            versions[i].version_stages = kept
+        }
+    }
+    found_idx
+}
+
+/// Inserts a new version and applies AWS staging transitions (`AWSCURRENT` -> `AWSPREVIOUS`).
+priv fn attach_new_version(
+    mut rec: SecretRecord,
+    version_id: str,
+    secret_string: Option<str>,
+    secret_binary: Option<str>,
+    stages: Vec<str>,
+    now_secs: i64,
+) -> Result<SecretVersion, floci_core.AwsError> {
+    // Check idempotency / duplicate ClientRequestToken
+    for existing in rec.versions {
+        if existing.version_id == version_id {
+            if existing.secret_string == secret_string && existing.secret_binary == secret_binary {
+                return .Ok(existing.clone())
+            }
+            return .Err(floci_core.AwsError.bad_request(
+                "ResourceExistsException",
+                "You can't use ClientRequestToken $version_id because that value is already in use for a version of secret ${rec.arn}.",
+            ))
+        }
+    }
+
+    let eff_stages: Vec<str> = if stages.is_empty() { [STAGE_CURRENT] } else { stages.clone() }
+    for st in eff_stages {
+        if st == STAGE_CURRENT {
+            if remove_stage_from_all(mut rec.versions, STAGE_CURRENT) is .Some(old_idx) {
+                let _ = remove_stage_from_all(mut rec.versions, STAGE_PREVIOUS)
+                if !rec.versions[old_idx].version_stages.contains(STAGE_PREVIOUS) {
+                    rec.versions[old_idx].version_stages.push(STAGE_PREVIOUS.clone())
+                }
+            }
+        } else {
+            let _ = remove_stage_from_all(mut rec.versions, st)
+        }
+    }
+
+    let new_ver = SecretVersion {
+        version_id: version_id.clone(),
+        secret_string: secret_string.clone(),
+        secret_binary: secret_binary.clone(),
+        version_stages: eff_stages,
+        created_date: now_secs,
+        last_accessed_date: .None,
+    }
+    rec.versions.push(new_ver.clone())
+    rec.last_changed_date = now_secs
+    .Ok(move new_ver)
+}
+
+priv fn write_version_stages_map(mut w: std.json.Writer, rec: SecretRecord) {
+    w.begin_object()
+    for v in rec.versions {
+        if !v.version_stages.is_empty() {
+            w.key(v.version_id)
+            floci_core.write_str_list(mut w, v.version_stages)
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_rotation_rules(mut w: std.json.Writer, rr: RotationRules) {
+    w.begin_object()
+    if rr.automatically_after_days is .Some(d) {
+        w.field_i64("AutomaticallyAfterDays", d)
+    }
+    if rr.duration is .Some(du) {
+        w.field_str("Duration", du)
+    }
+    if rr.schedule_expression is .Some(se) {
+        w.field_str("ScheduleExpression", se)
+    }
+    w.end_object()
+}
+
+priv fn write_secret_tags(mut w: std.json.Writer, tags: Map<str, str>) {
+    let pairs = tags.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    w.begin_array()
+    for pair in pairs {
+        w.begin_object()
+        w.field_str("Key", pair.0)
+        w.field_str("Value", pair.1)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_secret_summary(mut w: std.json.Writer, rec: SecretRecord, versions_field: str) {
+    w.begin_object()
+    w.field_str("ARN", rec.arn)
+    w.field_str("Name", rec.name)
+    if rec.description is .Some(d) { w.field_str("Description", d) }
+    if rec.kms_key_id is .Some(k) { w.field_str("KmsKeyId", k) }
+    if rec.rotation_enabled {
+        w.field_bool("RotationEnabled", true)
+    }
+    if rec.rotation_lambda_arn is .Some(l) { w.field_str("RotationLambdaARN", l) }
+    if rec.rotation_rules is .Some(rr) {
+        w.key("RotationRules")
+        write_rotation_rules(mut w, rr)
+    }
+    if rec.last_rotated_date is .Some(t) { w.field_i64("LastRotatedDate", t) }
+    if rec.next_rotation_date is .Some(t) { w.field_i64("NextRotationDate", t) }
+    w.field_i64("CreatedDate", rec.created_date)
+    w.field_i64("LastChangedDate", rec.last_changed_date)
+    if rec.last_accessed_date is .Some(t) { w.field_i64("LastAccessedDate", t) }
+    if rec.deleted_date is .Some(t) { w.field_i64("DeletedDate", t) }
+    if !rec.tags.is_empty() {
+        w.key("Tags")
+        write_secret_tags(mut w, rec.tags)
+    }
+    w.key(versions_field)
+    write_version_stages_map(mut w, rec)
+    w.end_object()
+}
+
+priv fn parse_secret_filters(body: std.json.Value) -> Result<Vec<SecretFilter>, floci_core.AwsError> {
+    let out: Vec<SecretFilter> = []
+    for item in floci_core.json_list(body, "Filters") {
+        let key = floci_core.json_str_or(item, "Key", "")
+        let valid_key = key == "name"
+            || key == "description"
+            || key == "tag-key"
+            || key == "tag-value"
+            || key == "all"
+            || key == "primary-region"
+            || key == "owning-service"
+        if !valid_key {
+            return .Err(floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "Invalid filter key: $key",
+            ))
+        }
+        let values = floci_core.json_str_list(item, "Values")
+        out.push(SecretFilter { key, values })
+    }
+    .Ok(move out)
+}
+
+priv fn matches_secret_target(rec: SecretRecord, key: str, target: str) -> bool {
+    if key == "name" {
+        rec.name.starts_with(target)
+    } else if key == "description" {
+        match rec.description {
+            .Some(d) => floci_core.starts_with_ascii_ci(d, target),
+            .None => false,
+        }
+    } else if key == "tag-key" {
+        for k in rec.tags.keys() {
+            if k.starts_with(target) {
+                return true
+            }
+        }
+        false
+    } else if key == "tag-value" {
+        for pair in rec.tags.entries() {
+            if pair.1.starts_with(target) {
+                return true
+            }
+        }
+        false
+    } else if key == "primary-region" {
+        rec.aws_region.starts_with(target)
+    } else if key == "all" {
+        if target.is_empty() {
+            return true
+        }
+        if floci_core.starts_with_ascii_ci(rec.name, target) || floci_core.ascii_lower(rec.name).contains(floci_core.ascii_lower(target)) {
+            return true
+        }
+        if rec.description is .Some(d) {
+            if floci_core.ascii_lower(d).contains(floci_core.ascii_lower(target)) {
+                return true
+            }
+        }
+        for pair in rec.tags.entries() {
+            if pair.0.starts_with(target) || pair.1.starts_with(target) {
+                return true
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn matches_secret_filters(rec: SecretRecord, filters: Vec<SecretFilter>) -> bool {
+    for f in filters {
+        if f.values.is_empty() {
+            continue
+        }
+        let any_ok = for raw_val in f.values {
+            let negate = raw_val.starts_with("!")
+            let target = if negate { "${raw_val[1u64..raw_val.len()]}" } else { raw_val.clone() }
+            let hit = matches_secret_target(rec, f.key, target)
+            if (negate && !hit) || (!negate && hit) {
+                break true
+            }
+        } else { false }
+        if !any_ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_sm_offset(token_opt: Option<str>) -> Result<u64, floci_core.AwsError> {
+    let .Some(tok) = token_opt else { return .Ok(0u64) }
+    if tok.is_empty() {
+        return .Ok(0u64)
+    }
+    let idx = std.text.parse_u64(tok) catch {
+        std.Malformed => return .Err(floci_core.AwsError.bad_request("InvalidNextTokenException", "Invalid NextToken.")),
+        std.Overflow => return .Err(floci_core.AwsError.bad_request("InvalidNextTokenException", "Invalid NextToken.")),
+    }
+    .Ok(idx)
+}
+
+priv fn handle_create_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let name = floci_core.json_str_or(body, "Name", "")
+    if name.is_empty() {
+        return sm_err(floci_core.AwsError.bad_request("InvalidParameterException", "Name is required."), caller.request_id)
+    }
+    let secret_string = floci_core.json_str(body, "SecretString")
+    let secret_binary = floci_core.json_str(body, "SecretBinary")
+    if secret_string is .Some(_) && secret_binary is .Some(_) {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "You can't specify both SecretString and SecretBinary."),
+            caller.request_id,
+        )
+    }
+    let storage_id = secret_storage_id(caller.account_id, caller.aws_region, name)
+    if s.secrets.contains_str(storage_id) {
+        return sm_err(
+            floci_core.AwsError.bad_request("ResourceExistsException", "A secret with the name $name already exists."),
+            caller.request_id,
+        )
+    }
+
+    let suffix = s.rng.next_alnum(6u64)
+    let arn = floci_core.build_arn(
+        caller.partition,
+        "secretsmanager",
+        caller.aws_region,
+        caller.account_id,
+        "secret:$name-$suffix",
+    )
+    let now = caller.now_epoch_secs()
+
+    let tags: Map<str, str> = Map.new()
+    for t in floci_core.json_list(body, "Tags") {
+        let tk = floci_core.json_str_or(t, "Key", "")
+        let tv = floci_core.json_str_or(t, "Value", "")
+        if !tk.is_empty() {
+            let _ = tags.put(move tk, move tv)
+        }
+    }
+
+    let versions: Vec<SecretVersion> = []
+    let created_version_id: Option<str> = .None
+    if secret_string is .Some(_) || secret_binary is .Some(_) {
+        let ver_id = match validate_client_token(floci_core.json_str(body, "ClientRequestToken"), mut s.rng) {
+            .Ok(v) => v,
+            .Err(e) => return sm_err(e, caller.request_id),
+        }
+        created_version_id = .Some(ver_id.clone())
+        versions.push(SecretVersion {
+            version_id: move ver_id,
+            secret_string,
+            secret_binary,
+            version_stages: [STAGE_CURRENT],
+            created_date: now,
+            last_accessed_date: .None,
+        })
+    }
+
+    let rec = SecretRecord {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        name: name.clone(),
+        arn: arn.clone(),
+        description: floci_core.json_str(body, "Description"),
+        kms_key_id: floci_core.json_str(body, "KmsKeyId"),
+        created_date: now,
+        last_changed_date: now,
+        last_accessed_date: .None,
+        deleted_date: .None,
+        scheduled_deletion_date: .None,
+        tags,
+        versions,
+        resource_policy: .None,
+        rotation_enabled: false,
+        rotation_lambda_arn: .None,
+        rotation_rules: .None,
+        last_rotated_date: .None,
+        next_rotation_date: .None,
+    }
+    let _ = s.secrets.put(storage_id.clone(), move rec)
+    let _ = s.arn_index.put(arn.clone(), move storage_id)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    if created_version_id is .Some(vid) {
+        w.field_str("VersionId", vid)
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_secret_value(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let ver_id_opt = floci_core.json_str(body, "VersionId")
+    let stage_opt = floci_core.json_str(body, "VersionStage")
+
+    let matched_idx: Option<u64> = .None
+    if ver_id_opt is .Some(want_vid) {
+        for i in 0u64..rec.versions.len() {
+            if rec.versions[i].version_id == want_vid {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = matched_idx else {
+            return sm_err(
+                floci_core.AwsError.bad_request("ResourceNotFoundException", "Secrets Manager can't find the specified secret version."),
+                caller.request_id,
+            )
+        }
+        if stage_opt is .Some(want_stage) {
+            if !rec.versions[idx].version_stages.contains(want_stage) {
+                return sm_err(
+                    floci_core.AwsError.bad_request(
+                        "InvalidRequestException",
+                        "You provided a VersionStage that is not associated to the provided VersionId.",
+                    ),
+                    caller.request_id,
+                )
+            }
+        }
+    } else {
+        let want_stage = stage_opt ?? STAGE_CURRENT
+        for i in 0u64..rec.versions.len() {
+            if rec.versions[i].version_stages.contains(want_stage) {
+                matched_idx = .Some(i)
+                break
+            }
+        }
+        if matched_idx is .None {
+            return sm_err(
+                floci_core.AwsError.bad_request(
+                    "ResourceNotFoundException",
+                    "Secrets Manager can't find the specified secret value for staging label: $want_stage",
+                ),
+                caller.request_id,
+            )
+        }
+    }
+
+    let .Some(idx) = matched_idx else {
+        return sm_err(floci_core.AwsError.internal("Version lookup failed"), caller.request_id)
+    }
+    let now = caller.now_epoch_secs()
+    rec.last_accessed_date = .Some(now)
+    rec.versions[idx].last_accessed_date = .Some(now)
+    let ver = rec.versions[idx].clone()
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.field_str("VersionId", ver.version_id)
+    if ver.secret_string is .Some(ss) { w.field_str("SecretString", ss) }
+    if ver.secret_binary is .Some(sb) { w.field_str("SecretBinary", sb) }
+    w.key("VersionStages")
+    floci_core.write_str_list(mut w, ver.version_stages)
+    w.field_i64("CreatedDate", ver.created_date)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_put_secret_value(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let secret_string = floci_core.json_str(body, "SecretString")
+    let secret_binary = floci_core.json_str(body, "SecretBinary")
+    if secret_string is .None && secret_binary is .None {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "You must specify either SecretString or SecretBinary."),
+            caller.request_id,
+        )
+    }
+    if secret_string is .Some(_) && secret_binary is .Some(_) {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "You can't specify both SecretString and SecretBinary."),
+            caller.request_id,
+        )
+    }
+
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let ver_id = match validate_client_token(floci_core.json_str(body, "ClientRequestToken"), mut s.rng) {
+        .Ok(v) => v,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let stages = floci_core.json_str_list(body, "VersionStages")
+    let ver = match attach_new_version(mut rec, ver_id, secret_string, secret_binary, stages, caller.now_epoch_secs()) {
+        .Ok(v) => v,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.field_str("VersionId", ver.version_id)
+    w.key("VersionStages")
+    floci_core.write_str_list(mut w, ver.version_stages)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_update_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let secret_string = floci_core.json_str(body, "SecretString")
+    let secret_binary = floci_core.json_str(body, "SecretBinary")
+    if secret_string is .Some(_) && secret_binary is .Some(_) {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "You can't specify both SecretString and SecretBinary."),
+            caller.request_id,
+        )
+    }
+
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    if floci_core.json_str(body, "Description") is .Some(d) {
+        rec.description = .Some(d)
+    }
+    if floci_core.json_str(body, "KmsKeyId") is .Some(k) {
+        rec.kms_key_id = .Some(k)
+    }
+
+    let now = caller.now_epoch_secs()
+    let new_vid: Option<str> = .None
+    if secret_string is .Some(_) || secret_binary is .Some(_) {
+        let ver_id = match validate_client_token(floci_core.json_str(body, "ClientRequestToken"), mut s.rng) {
+            .Ok(v) => v,
+            .Err(e) => return sm_err(e, caller.request_id),
+        }
+        let ver = match attach_new_version(mut rec, ver_id, secret_string, secret_binary, [STAGE_CURRENT], now) {
+            .Ok(v) => v,
+            .Err(e) => return sm_err(e, caller.request_id),
+        }
+        new_vid = .Some(ver.version_id)
+    } else {
+        rec.last_changed_date = now
+    }
+
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    if new_vid is .Some(vid) {
+        w.field_str("VersionId", vid)
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_update_secret_version_stage(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let version_stage = floci_core.json_str_or(body, "VersionStage", "")
+    let move_to = floci_core.json_str(body, "MoveToVersionId")
+    let remove_from = floci_core.json_str(body, "RemoveFromVersionId")
+
+    if version_stage.is_empty() || version_stage.len() > 256u64 {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "Invalid VersionStage."),
+            caller.request_id,
+        )
+    }
+
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let cur_holder_idx: Option<u64> = .None
+    for i in 0u64..rec.versions.len() {
+        if rec.versions[i].version_stages.contains(version_stage) {
+            cur_holder_idx = .Some(i)
+            break
+        }
+    }
+
+    if cur_holder_idx is .Some(cidx) {
+        let cur_vid = rec.versions[cidx].version_id.clone()
+        let .Some(rf) = remove_from else {
+            return sm_err(
+                floci_core.AwsError.bad_request(
+                    "InvalidParameterException",
+                    "RemoveFromVersionId is required because staging label $version_stage is currently attached to version $cur_vid.",
+                ),
+                caller.request_id,
+            )
+        }
+        if rf != cur_vid {
+            return sm_err(
+                floci_core.AwsError.bad_request(
+                    "InvalidParameterException",
+                    "RemoveFromVersionId must match the version that currently has staging label $version_stage.",
+                ),
+                caller.request_id,
+            )
+        }
+        let kept: Vec<str> = []
+        for st in rec.versions[cidx].version_stages {
+            if st != version_stage {
+                kept.push(st.clone())
+            }
+        }
+        rec.versions[cidx].version_stages = kept
+    } else if remove_from is .Some(rf) {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "Version $rf does not have staging label $version_stage.",
+            ),
+            caller.request_id,
+        )
+    }
+
+    if move_to is .Some(mt) {
+        let target_idx: Option<u64> = .None
+        for i in 0u64..rec.versions.len() {
+            if rec.versions[i].version_id == mt {
+                target_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(tidx) = target_idx else {
+            return sm_err(
+                floci_core.AwsError.bad_request("ResourceNotFoundException", "Version $mt not found."),
+                caller.request_id,
+            )
+        }
+        if !rec.versions[tidx].version_stages.contains(version_stage) {
+            rec.versions[tidx].version_stages.push(version_stage.clone())
+        }
+        if version_stage == STAGE_CURRENT {
+            if cur_holder_idx is .Some(cidx) {
+                if cidx != tidx {
+                    let _ = remove_stage_from_all(mut rec.versions, STAGE_PREVIOUS)
+                    if !rec.versions[cidx].version_stages.contains(STAGE_PREVIOUS) {
+                        rec.versions[cidx].version_stages.push(STAGE_PREVIOUS.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    rec.last_changed_date = caller.now_epoch_secs()
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_delete_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let force_delete = floci_core.json_bool(body, "ForceDeleteWithoutRecovery") ?? false
+    let recovery_opt = floci_core.json_i64(body, "RecoveryWindowInDays")
+
+    if force_delete && recovery_opt is .Some(_) {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "You can't use ForceDeleteWithoutRecovery in conjunction with RecoveryWindowInDays.",
+            ),
+            caller.request_id,
+        )
+    }
+
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    let now = caller.now_epoch_secs()
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+
+    if force_delete {
+        let _ = s.secrets.remove(storage_key)
+        let _ = s.arn_index.remove(arn)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("ARN", arn)
+        w.field_str("Name", name)
+        w.field_i64("DeletionDate", now)
+        w.end_object()
+        return sm_ok(w.finish(), caller.request_id)
+    }
+
+    let window = recovery_opt ?? 30i64
+    if window < 7i64 || window > 30i64 {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "The RecoveryWindowInDays value must be between 7 and 30 days, inclusive.",
+            ),
+            caller.request_id,
+        )
+    }
+    let sched_del = now + window * DAY_SECS
+    rec.deleted_date = .Some(now)
+    rec.scheduled_deletion_date = .Some(sched_del)
+    rec.last_changed_date = now
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.field_i64("DeletionDate", sched_del)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_restore_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    rec.deleted_date = .None
+    rec.scheduled_deletion_date = .None
+    rec.last_changed_date = caller.now_epoch_secs()
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_describe_secret(
+    s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let w = std.json.Writer.new()
+    write_secret_summary(mut w, found.1, "VersionIdsToStages")
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_list_secrets(
+    s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let include_deleted = floci_core.json_bool(body, "IncludePlannedDeletion") ?? false
+    let sort_order = floci_core.json_str_or(body, "SortOrder", "asc")
+    if sort_order != "asc" && sort_order != "desc" {
+        return sm_err(floci_core.AwsError.validation("SortOrder must be 'asc' or 'desc'."), caller.request_id)
+    }
+    let offset = match parse_sm_offset(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 100i64 {
+                return sm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 100."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 100u64,
+    }
+    let filters = match parse_secret_filters(body) {
+        .Ok(f) => f,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let matched: Vec<SecretRecord> = []
+    for pair in s.secrets.entries() {
+        let rec = pair.1
+        if rec.account_id != caller.account_id || rec.aws_region != caller.aws_region {
+            continue
+        }
+        if !include_deleted && rec.deleted_date is .Some(_) {
+            continue
+        }
+        if !matches_secret_filters(rec, filters) {
+            continue
+        }
+        matched.push(rec.clone())
+    }
+    if sort_order == "desc" {
+        matched.sort_by({ a, b => b.name.cmp(a.name) })
+    } else {
+        matched.sort_by({ a, b => a.name.cmp(b.name) })
+    }
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + max_results > matched.len() { matched.len() } else { start + max_results }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("SecretList")
+    w.begin_array()
+    for i in start..end {
+        write_secret_summary(mut w, matched[i], "SecretVersionsToStages")
+    }
+    w.end_array()
+    if end < matched.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_list_secret_version_ids(
+    s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let include_dep = floci_core.json_bool(body, "IncludeDeprecated") ?? false
+    let offset = match parse_sm_offset(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 100i64 {
+                return sm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 100."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 100u64,
+    }
+
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let rec = found.1
+    let kept: Vec<SecretVersion> = []
+    for v in rec.versions {
+        if include_dep || !v.version_stages.is_empty() {
+            kept.push(v.clone())
+        }
+    }
+
+    let start = if offset > kept.len() { kept.len() } else { offset }
+    let end = if start + max_results > kept.len() { kept.len() } else { start + max_results }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", rec.arn)
+    w.field_str("Name", rec.name)
+    w.key("Versions")
+    w.begin_array()
+    for i in start..end {
+        let v = kept[i]
+        w.begin_object()
+        w.field_str("VersionId", v.version_id)
+        w.key("VersionStages")
+        floci_core.write_str_list(mut w, v.version_stages)
+        w.field_i64("CreatedDate", v.created_date)
+        if v.last_accessed_date is .Some(t) {
+            w.field_i64("LastAccessedDate", t)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if end < kept.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn filter_excluded_bytes(src: [u8], excluded: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..src.len() {
+        let b = src[i]
+        let blocked = for j in 0u64..excluded.len() {
+            if excluded[j] == b {
+                break true
+            }
+        } else { false }
+        if !blocked {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn handle_get_random_password(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let pw_len_i64 = floci_core.json_i64(body, "PasswordLength") ?? 32i64
+    if pw_len_i64 < 1i64 || pw_len_i64 > 4096i64 {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "PasswordLength must be between 1 and 4096."),
+            caller.request_id,
+        )
+    }
+    let pw_len = pw_len_i64.to_u64()
+    let exclude_chars = floci_core.json_str_or(body, "ExcludeCharacters", "")
+    if exclude_chars.len() > 4096u64 {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "ExcludeCharacters must be at most 4096 characters."),
+            caller.request_id,
+        )
+    }
+    let exclude_lower = floci_core.json_bool(body, "ExcludeLowercase") ?? false
+    let exclude_upper = floci_core.json_bool(body, "ExcludeUppercase") ?? false
+    let exclude_nums = floci_core.json_bool(body, "ExcludeNumbers") ?? false
+    let exclude_punct = floci_core.json_bool(body, "ExcludePunctuation") ?? false
+    let include_space = floci_core.json_bool(body, "IncludeSpace") ?? false
+    let require_each = floci_core.json_bool(body, "RequireEachIncludedType") ?? true
+
+    let excl_bytes = std.bytes.of_str(exclude_chars)
+    let groups: Vec<Vec<u8>> = []
+    if !exclude_lower {
+        let g = filter_excluded_bytes(b"abcdefghijklmnopqrstuvwxyz", excl_bytes)
+        if !g.is_empty() { groups.push(move g) }
+    }
+    if !exclude_upper {
+        let g = filter_excluded_bytes(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", excl_bytes)
+        if !g.is_empty() { groups.push(move g) }
+    }
+    if !exclude_nums {
+        let g = filter_excluded_bytes(b"0123456789", excl_bytes)
+        if !g.is_empty() { groups.push(move g) }
+    }
+    if !exclude_punct {
+        let g = filter_excluded_bytes(b"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", excl_bytes)
+        if !g.is_empty() { groups.push(move g) }
+    }
+    if include_space {
+        let g = filter_excluded_bytes(b" ", excl_bytes)
+        if !g.is_empty() { groups.push(move g) }
+    }
+
+    let charset: Vec<u8> = []
+    for g in groups {
+        for b in g {
+            charset.push(b)
+        }
+    }
+    if charset.is_empty() {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "The password charset is empty after applying exclusions.",
+            ),
+            caller.request_id,
+        )
+    }
+    if require_each && pw_len < groups.len() {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "PasswordLength is too short to satisfy RequireEachIncludedType.",
+            ),
+            caller.request_id,
+        )
+    }
+
+    let out_bytes: Vec<u8> = []
+    if require_each {
+        for g in groups {
+            let pick = s.rng.next_u64() % g.len()
+            out_bytes.push(g[pick])
+        }
+    }
+    while out_bytes.len() < pw_len {
+        let pick = s.rng.next_u64() % charset.len()
+        out_bytes.push(charset[pick])
+    }
+
+    // Fisher-Yates shuffle so guaranteed-type characters are uniformly distributed
+    if pw_len > 1u64 {
+        let i = pw_len - 1u64
+        while i > 0u64 {
+            let j = s.rng.next_u64() % (i + 1u64)
+            let tmp = out_bytes[i]
+            out_bytes[i] = out_bytes[j]
+            out_bytes[j] = tmp
+            i -= 1u64
+        }
+    }
+
+    let pw = std.text.from_utf8(out_bytes) catch {
+        std.Malformed => return sm_err(floci_core.AwsError.internal("Failed to generate UTF-8 password."), caller.request_id)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("RandomPassword", pw)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_tag_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let tags_list = floci_core.json_list(body, "Tags")
+    if tags_list.is_empty() {
+        return sm_err(floci_core.AwsError.bad_request("InvalidParameterException", "Tags is required."), caller.request_id)
+    }
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    for t in tags_list {
+        let tk = floci_core.json_str_or(t, "Key", "")
+        let tv = floci_core.json_str_or(t, "Value", "")
+        if !tk.is_empty() {
+            let _ = rec.tags.put(move tk, move tv)
+        }
+    }
+    let _ = s.secrets.put(move storage_key, move rec)
+    sm_ok("{}", caller.request_id)
+}
+
+priv fn handle_untag_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let tag_keys = floci_core.json_str_list(body, "TagKeys")
+    if tag_keys.is_empty() {
+        return sm_err(floci_core.AwsError.bad_request("InvalidParameterException", "TagKeys is required."), caller.request_id)
+    }
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    for tk in tag_keys {
+        let _ = rec.tags.remove(tk)
+    }
+    let _ = s.secrets.put(move storage_key, move rec)
+    sm_ok("{}", caller.request_id)
+}
+
+priv fn handle_get_resource_policy(
+    s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let rec = found.1
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", rec.arn)
+    w.field_str("Name", rec.name)
+    if rec.resource_policy is .Some(pol) {
+        w.field_str("ResourcePolicy", pol)
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_put_resource_policy(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let .Some(policy) = floci_core.json_str(body, "ResourcePolicy") else {
+        return sm_err(floci_core.AwsError.bad_request("InvalidParameterException", "ResourcePolicy is required."), caller.request_id)
+    }
+    let .Some(parsed) = floci_core.parse_json_str(policy) else {
+        return sm_err(
+            floci_core.AwsError.bad_request("MalformedPolicyDocumentException", "ResourcePolicy is not valid JSON."),
+            caller.request_id,
+        )
+    }
+    if !parsed.is_object() {
+        return sm_err(
+            floci_core.AwsError.bad_request("MalformedPolicyDocumentException", "ResourcePolicy must be a JSON object."),
+            caller.request_id,
+        )
+    }
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    rec.resource_policy = .Some(policy)
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_delete_resource_policy(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    rec.resource_policy = .None
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_rotate_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    let ver_id = match validate_client_token(floci_core.json_str(body, "ClientRequestToken"), mut s.rng) {
+        .Ok(v) => v,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    if floci_core.json_str(body, "RotationLambdaARN") is .Some(lam) {
+        rec.rotation_lambda_arn = .Some(lam)
+    }
+
+    let now = caller.now_epoch_secs()
+    let after_days: i64 = 30i64
+    if floci_core.json_get(body, "RotationRules") is .Some(rr_node) {
+        if rr_node.is_object() {
+            let days_opt = floci_core.json_i64(rr_node, "AutomaticallyAfterDays")
+            if days_opt is .Some(d) {
+                if d < 1i64 || d > 1000i64 {
+                    return sm_err(
+                        floci_core.AwsError.bad_request(
+                            "InvalidParameterException",
+                            "AutomaticallyAfterDays must be between 1 and 1000.",
+                        ),
+                        caller.request_id,
+                    )
+                }
+                after_days = d
+            }
+            rec.rotation_rules = .Some(RotationRules {
+                automatically_after_days: days_opt,
+                duration: floci_core.json_str(rr_node, "Duration"),
+                schedule_expression: floci_core.json_str(rr_node, "ScheduleExpression"),
+            })
+        }
+    }
+
+    rec.rotation_enabled = true
+    rec.last_rotated_date = .Some(now)
+    rec.next_rotation_date = .Some(now + after_days * DAY_SECS)
+    rec.last_changed_date = now
+
+    let rotate_now = floci_core.json_bool(body, "RotateImmediately") ?? true
+    if rotate_now {
+        // Attach AWSPENDING version (copying current payload if available) so rotation state is observable
+        let cur_str: Option<str> = .None
+        let cur_bin: Option<str> = .None
+        for v in rec.versions {
+            if v.version_stages.contains(STAGE_CURRENT) {
+                cur_str = v.secret_string.clone()
+                cur_bin = v.secret_binary.clone()
+                break
+            }
+        }
+        let _ = remove_stage_from_all(mut rec.versions, STAGE_PENDING)
+        rec.versions.push(SecretVersion {
+            version_id: ver_id.clone(),
+            secret_string: cur_str,
+            secret_binary: cur_bin,
+            version_stages: [STAGE_PENDING],
+            created_date: now,
+            last_accessed_date: .None,
+        })
+    }
+
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    w.field_str("VersionId", ver_id)
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_cancel_rotate_secret(
+    mut s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let secret_id = floci_core.json_str_or(body, "SecretId", "")
+    let found = match find_secret_or_err(s, caller.account_id, caller.aws_region, secret_id) {
+        .Ok(p) => p,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let storage_key = found.0
+    let rec = found.1
+    match ensure_not_deleted(rec) {
+        .Ok(_) => (),
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+
+    rec.rotation_enabled = false
+    let pending_vid: Option<str> = match remove_stage_from_all(mut rec.versions, STAGE_PENDING) {
+        .Some(idx) => .Some(rec.versions[idx].version_id.clone()),
+        .None => .None,
+    }
+    rec.last_changed_date = caller.now_epoch_secs()
+    let arn = rec.arn.clone()
+    let name = rec.name.clone()
+    let _ = s.secrets.put(move storage_key, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ARN", arn)
+    w.field_str("Name", name)
+    if pending_vid is .Some(vid) {
+        w.field_str("VersionId", vid)
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+priv struct BatchSecretHit {
+    priv arn: str,
+    priv name: str,
+    priv ver: SecretVersion,
+}
+
+priv struct BatchSecretErr {
+    priv secret_id: str,
+    priv error_code: str,
+    priv message: str,
+}
+
+priv fn handle_batch_get_secret_value(
+    s: SecretsManagerState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let id_list = floci_core.json_str_list(body, "SecretIdList")
+    let has_ids = !id_list.is_empty()
+    let has_filters = !floci_core.json_list(body, "Filters").is_empty()
+
+    if has_ids && has_filters {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "You can't specify both SecretIdList and Filters.",
+            ),
+            caller.request_id,
+        )
+    }
+    if !has_ids && !has_filters {
+        return sm_err(
+            floci_core.AwsError.bad_request(
+                "InvalidParameterException",
+                "You must specify either SecretIdList or Filters.",
+            ),
+            caller.request_id,
+        )
+    }
+    if id_list.len() > 20u64 {
+        return sm_err(
+            floci_core.AwsError.bad_request("InvalidParameterException", "SecretIdList can contain at most 20 items."),
+            caller.request_id,
+        )
+    }
+    let offset = match parse_sm_offset(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return sm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 20i64 {
+                return sm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 20."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 20u64,
+    }
+
+    let hits: Vec<BatchSecretHit> = []
+    let errs: Vec<BatchSecretErr> = []
+    let next_token: Option<str> = .None
+
+    if has_ids {
+        for sid in id_list {
+            match find_secret_or_err(s, caller.account_id, caller.aws_region, sid) {
+                .Err(e) => {
+                    errs.push(BatchSecretErr {
+                        secret_id: sid.clone(),
+                        error_code: e.code,
+                        message: e.message,
+                    })
+                },
+                .Ok(found) => {
+                    let rec = found.1
+                    if rec.deleted_date is .Some(_) {
+                        errs.push(BatchSecretErr {
+                            secret_id: sid.clone(),
+                            error_code: "InvalidRequestException",
+                            message: "You can't perform this operation on the secret because it was marked for deletion.",
+                        })
+                    } else {
+                        let cur: Option<SecretVersion> = .None
+                        for v in rec.versions {
+                            if v.version_stages.contains(STAGE_CURRENT) {
+                                cur = .Some(v.clone())
+                                break
+                            }
+                        }
+                        match cur {
+                            .Some(v) => hits.push(BatchSecretHit { arn: rec.arn, name: rec.name, ver: v }),
+                            .None => errs.push(BatchSecretErr {
+                                secret_id: sid.clone(),
+                                error_code: "ResourceNotFoundException",
+                                message: "Secrets Manager can't find the specified secret value for staging label: AWSCURRENT",
+                            }),
+                        }
+                    }
+                },
+            }
+        }
+    } else {
+        let filters = match parse_secret_filters(body) {
+            .Ok(f) => f,
+            .Err(e) => return sm_err(e, caller.request_id),
+        }
+        let all_hits: Vec<BatchSecretHit> = []
+        for pair in s.secrets.entries() {
+            let rec = pair.1
+            if rec.account_id != caller.account_id || rec.aws_region != caller.aws_region {
+                continue
+            }
+            if rec.deleted_date is .Some(_) {
+                continue
+            }
+            if !matches_secret_filters(rec, filters) {
+                continue
+            }
+            for v in rec.versions {
+                if v.version_stages.contains(STAGE_CURRENT) {
+                    all_hits.push(BatchSecretHit { arn: rec.arn.clone(), name: rec.name.clone(), ver: v.clone() })
+                    break
+                }
+            }
+        }
+        all_hits.sort_by({ a, b => a.name.cmp(b.name) })
+        let start = if offset > all_hits.len() { all_hits.len() } else { offset }
+        let end = if start + max_results > all_hits.len() { all_hits.len() } else { start + max_results }
+        for i in start..end {
+            hits.push(all_hits[i].clone())
+        }
+        if end < all_hits.len() {
+            next_token = .Some("$end")
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("SecretValues")
+    w.begin_array()
+    for h in hits {
+        w.begin_object()
+        w.field_str("ARN", h.arn)
+        w.field_str("Name", h.name)
+        w.field_str("VersionId", h.ver.version_id)
+        if h.ver.secret_string is .Some(ss) { w.field_str("SecretString", ss) }
+        if h.ver.secret_binary is .Some(sb) { w.field_str("SecretBinary", sb) }
+        w.key("VersionStages")
+        floci_core.write_str_list(mut w, h.ver.version_stages)
+        w.field_i64("CreatedDate", h.ver.created_date)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("Errors")
+    w.begin_array()
+    for e in errs {
+        w.begin_object()
+        w.field_str("SecretId", e.secret_id)
+        w.field_str("ErrorCode", e.error_code)
+        w.field_str("Message", e.message)
+        w.end_object()
+    }
+    w.end_array()
+    if next_token is .Some(nt) {
+        w.field_str("NextToken", nt)
+    }
+    w.end_object()
+    sm_ok(w.finish(), caller.request_id)
+}
+
+/// Dispatches an AWS Secrets Manager (`secretsmanager.*`, JSON 1.1) operation.
+pub fn SecretsManagerState.handle(
+    mut s: SecretsManagerState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let caller = req.caller
+
+    if operation == "CreateSecret" { handle_create_secret(mut s, body, caller) }
+    else if operation == "GetSecretValue" { handle_get_secret_value(mut s, body, caller) }
+    else if operation == "PutSecretValue" { handle_put_secret_value(mut s, body, caller) }
+    else if operation == "UpdateSecret" { handle_update_secret(mut s, body, caller) }
+    else if operation == "UpdateSecretVersionStage" { handle_update_secret_version_stage(mut s, body, caller) }
+    else if operation == "DeleteSecret" { handle_delete_secret(mut s, body, caller) }
+    else if operation == "RestoreSecret" { handle_restore_secret(mut s, body, caller) }
+    else if operation == "DescribeSecret" { handle_describe_secret(s, body, caller) }
+    else if operation == "ListSecrets" { handle_list_secrets(s, body, caller) }
+    else if operation == "ListSecretVersionIds" { handle_list_secret_version_ids(s, body, caller) }
+    else if operation == "GetRandomPassword" { handle_get_random_password(mut s, body, caller) }
+    else if operation == "TagResource" { handle_tag_secret(mut s, body, caller) }
+    else if operation == "UntagResource" { handle_untag_secret(mut s, body, caller) }
+    else if operation == "GetResourcePolicy" { handle_get_resource_policy(s, body, caller) }
+    else if operation == "PutResourcePolicy" { handle_put_resource_policy(mut s, body, caller) }
+    else if operation == "DeleteResourcePolicy" { handle_delete_resource_policy(mut s, body, caller) }
+    else if operation == "RotateSecret" { handle_rotate_secret(mut s, body, caller) }
+    else if operation == "CancelRotateSecret" { handle_cancel_rotate_secret(mut s, body, caller) }
+    else if operation == "BatchGetSecretValue" { handle_batch_get_secret_value(s, body, caller) }
+    else {
+        sm_err(
+            floci_core.AwsError.bad_request("UnsupportedOperationException", "Operation $operation is not supported."),
+            caller.request_id,
+        )
+    }
+}

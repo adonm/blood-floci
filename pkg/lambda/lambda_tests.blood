@@ -1,0 +1,752 @@
+/// Comprehensive unit and end-to-end tests for `floci_lambda`.
+namespace floci_lambda
+
+priv fn make_test_zip(files: Vec<(str, str)>) -> Vec<u8> {
+    let arch = zip.Archive.new()
+    for pair in files {
+        let _ = try arch.put(pair.0, std.bytes.of_str(pair.1), .Deflated)
+    }
+    arch.to_bytes()
+}
+
+priv fn make_req(method: floci_core.AwsMethod, path: str, body_str: str = "") -> floci_core.AwsRequest {
+    let req = floci_core.AwsRequest.new(method, path)
+    if !body_str.is_empty() {
+        req = req.with_body_str(body_str)
+    }
+    req
+}
+
+priv fn make_create_fn_body(
+    name: str,
+    runtime: str,
+    handler: str,
+    zip_bytes: [u8],
+    env_pairs: Vec<(str, str)>,
+    layers: Vec<str>,
+    publish: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("FunctionName", name)
+    w.field_str("Runtime", runtime)
+    w.field_str("Role", "arn:aws:iam::000000000000:role/lambda-role")
+    w.field_str("Handler", handler)
+    w.field_str("Description", "test lambda $name")
+    w.field_i64("Timeout", 15i64)
+    w.field_i64("MemorySize", 256i64)
+    w.field_bool("Publish", publish)
+    w.key("Code")
+    w.begin_object()
+    w.field_str("ZipFile", std.enc.base64_str(zip_bytes, .Standard))
+    w.end_object()
+    if !env_pairs.is_empty() {
+        w.key("Environment")
+        w.begin_object()
+        w.key("Variables")
+        w.begin_object()
+        for ep in env_pairs {
+            w.field_str(ep.0, ep.1)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    if !layers.is_empty() {
+        w.key("Layers")
+        floci_core.write_str_list(mut w, layers)
+    }
+    w.key("Tags")
+    w.begin_object()
+    w.field_str("env", "test")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "function CRUD, ARN/partial-ARN lookup, pagination, and S3 code fetch" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(42u64, .Mock)
+        let z1 = make_test_zip([("app.py", "def main(e, c): return {'v': 1}\n")])
+        let body = make_create_fn_body("alpha-fn", "python3.12", "app.main", z1, [("K1", "V1")], [], false)
+
+        // CreateFunction -> 201
+        let r_create = s.handle(make_req(.Post, "/2015-03-31/functions", body))
+        assert r_create.response.status == 201u16
+        assert r_create.s3_code_fetch is .None
+        let created = floci_core.parse_json(r_create.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(created, "FunctionName", "") == "alpha-fn"
+        assert floci_core.json_str_or(created, "FunctionArn", "") == "arn:aws:lambda:us-east-1:000000000000:function:alpha-fn"
+        assert floci_core.json_str_or(created, "State", "") == "Active"
+        assert floci_core.json_str_or(created, "LastUpdateStatus", "") == "Successful"
+        assert floci_core.json_str_or(created, "CodeSha256", "") == sha256_base64(z1)
+        assert floci_core.json_i64(created, "CodeSize") == .Some(z1.len().to_i64())
+
+        // Duplicate CreateFunction -> 409
+        let r_dup = s.handle(make_req(.Post, "/2015-03-31/functions", body))
+        assert r_dup.response.status == 409u16
+
+        // GetFunction by plain name, full ARN, encoded ARN, and partial ARN
+        let r_get1 = s.handle(make_req(.Get, "/2015-03-31/functions/alpha-fn"))
+        assert r_get1.response.status == 200u16
+        let g1 = floci_core.parse_json(r_get1.response.body) ?? std.json.object().finish()
+        assert floci_core.json_get(g1, "Configuration") is .Some(_)
+        assert floci_core.json_get(g1, "Code") is .Some(_)
+        let g1_tags = floci_core.json_str_map(g1, "Tags")
+        assert g1_tags.lookup_str("env") == .Some("test")
+
+        let r_get_arn = s.handle(make_req(.Get, "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A000000000000%3Afunction%3Aalpha-fn"))
+        assert r_get_arn.response.status == 200u16
+        let r_get_partial = s.handle(make_req(.Get, "/2015-03-31/functions/000000000000:function:alpha-fn/configuration"))
+        assert r_get_partial.response.status == 200u16
+
+        // UpdateFunctionConfiguration
+        let r_upd_cfg = s.handle(make_req(.Put, "/2015-03-31/functions/alpha-fn/configuration", """
+            {"Description":"updated desc","Timeout":30,"MemorySize":512,"Environment":{"Variables":{"K2":"V2"}}}
+            """))
+        assert r_upd_cfg.response.status == 200u16
+        let ucfg = floci_core.parse_json(r_upd_cfg.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(ucfg, "Description", "") == "updated desc"
+        assert floci_core.json_i64(ucfg, "Timeout") == .Some(30i64)
+        assert floci_core.json_i64(ucfg, "MemorySize") == .Some(512i64)
+
+        // UpdateFunctionCode with Publish: true
+        let z2 = make_test_zip([("app.py", "def main(e, c): return {'v': 2}\n")])
+        let z2_b64 = std.enc.base64_str(z2, .Standard)
+        let r_upd_code = s.handle(make_req(.Put, "/2015-03-31/functions/alpha-fn/code", """
+            {"ZipFile":"$z2_b64","Publish":true}
+            """))
+        assert r_upd_code.response.status == 200u16
+        let ucode = floci_core.parse_json(r_upd_code.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(ucode, "Version", "") == "1"
+        assert floci_core.json_str_or(ucode, "CodeSha256", "") == sha256_base64(z2)
+
+        // CreateFunction with S3Bucket + S3Key triggers s3_code_fetch, then handle_with_s3_code completes it
+        let s3_req = make_req(.Post, "/2015-03-31/functions", """
+            {"FunctionName":"beta-s3","Runtime":"python3.12","Role":"arn:aws:iam::000000000000:role/r","Handler":"app.main","Code":{"S3Bucket":"code-bucket","S3Key":"builds/beta.zip"}}
+            """)
+        let r_fetch = s.handle(s3_req)
+        assert r_fetch.s3_code_fetch == .Some(("code-bucket", "builds/beta.zip"))
+        let r_s3_done = s.handle_with_s3_code(s3_req, .Some(z1.clone()))
+        assert r_s3_done.response.status == 201u16
+        assert r_s3_done.s3_code_fetch is .None
+        let beta_j = floci_core.parse_json(r_s3_done.response.body) ?? std.json.object().finish()
+        assert floci_core.json_i64(beta_j, "CodeSize") == .Some(z1.len().to_i64())
+
+        // ListFunctions pagination (MaxItems=1)
+        let r_list1 = s.handle(make_req(.Get, "/2015-03-31/functions").with_query("MaxItems=1"))
+        assert r_list1.response.status == 200u16
+        let l1 = floci_core.parse_json(r_list1.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(l1, "Functions").len() == 1u64
+        let marker = floci_core.json_str_or(l1, "NextMarker", "")
+        assert !marker.is_empty()
+        let r_list2 = s.handle(make_req(.Get, "/2015-03-31/functions").with_query("MaxItems=1&Marker=$marker"))
+        let l2 = floci_core.parse_json(r_list2.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(l2, "Functions").len() == 1u64
+        assert floci_core.json_str(l2, "NextMarker") is .None
+
+        // DeleteFunction -> 204, then GetFunction -> 404
+        let r_del = s.handle(make_req(.Delete, "/2015-03-31/functions/beta-s3"))
+        assert r_del.response.status == 204u16
+        let r_missing = s.handle(make_req(.Get, "/2015-03-31/functions/beta-s3"))
+        assert r_missing.response.status == 404u16
+    }
+}
+
+test "versions, aliases, permissions, concurrency, URLs, event invoke config, tags, account settings" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(7u64, .Mock)
+        let z = make_test_zip([("app.py", "def main(e, c): return {'ok': True}\n")])
+        let _ = s.handle(make_req(.Post, "/2015-03-31/functions", make_create_fn_body("svc", "python3.12", "app.main", z, [], [], false)))
+
+        // PublishVersion v1 & v2
+        let rv1 = s.handle(make_req(.Post, "/2015-03-31/functions/svc/versions", """
+            {"Description":"release 1"}
+            """))
+        assert rv1.response.status == 201u16
+        let v1j = floci_core.parse_json(rv1.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(v1j, "Version", "") == "1"
+
+        let rv2 = s.handle(make_req(.Post, "/2015-03-31/functions/svc/versions", """
+            {"Description":"release 2"}
+            """))
+        assert rv2.response.status == 201u16
+        let r_vers = s.handle(make_req(.Get, "/2015-03-31/functions/svc/versions"))
+        let vers_j = floci_core.parse_json(r_vers.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(vers_j, "Versions").len() == 3u64
+
+        // Aliases CRUD
+        let r_al_c = s.handle(make_req(.Post, "/2015-03-31/functions/svc/aliases", """
+            {"Name":"prod","FunctionVersion":"1","Description":"prod traffic"}
+            """))
+        assert r_al_c.response.status == 201u16
+        let r_al_g = s.handle(make_req(.Get, "/2015-03-31/functions/svc/aliases/prod"))
+        assert r_al_g.response.status == 200u16
+        let r_al_u = s.handle(make_req(.Put, "/2015-03-31/functions/svc/aliases/prod", """
+            {"FunctionVersion":"2","RoutingConfig":{"AdditionalVersionWeights":{"1":0.25}}}
+            """))
+        assert r_al_u.response.status == 200u16
+        let r_al_l = s.handle(make_req(.Get, "/2015-03-31/functions/svc/aliases").with_query("FunctionVersion=2"))
+        let al_lj = floci_core.parse_json(r_al_l.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(al_lj, "Aliases").len() == 1u64
+
+        // GetFunction using alias qualifier
+        let r_get_al = s.handle(make_req(.Get, "/2015-03-31/functions/svc:prod"))
+        assert r_get_al.response.status == 200u16
+        let gal_j = floci_core.parse_json(r_get_al.response.body) ?? std.json.object().finish()
+        let gal_cfg = floci_core.json_get(gal_j, "Configuration") ?? std.json.object().finish()
+        assert floci_core.json_str_or(gal_cfg, "Version", "") == "2"
+
+        // Permissions / Policy CRUD
+        assert s.handle(make_req(.Get, "/2015-03-31/functions/svc/policy")).response.status == 404u16
+        let r_addp = s.handle(make_req(.Post, "/2015-03-31/functions/svc/policy", """
+            {"StatementId":"s3-invoke","Action":"lambda:InvokeFunction","Principal":"s3.amazonaws.com","SourceArn":"arn:aws:s3:::my-bucket","SourceAccount":"000000000000"}
+            """))
+        assert r_addp.response.status == 201u16
+        let r_getp = s.handle(make_req(.Get, "/2015-03-31/functions/svc/policy"))
+        assert r_getp.response.status == 200u16
+        let gp_j = floci_core.parse_json(r_getp.response.body) ?? std.json.object().finish()
+        let pol_str = floci_core.json_str_or(gp_j, "Policy", "")
+        assert pol_str.contains("s3-invoke") && pol_str.contains("2012-10-17")
+        assert s.handle(make_req(.Delete, "/2015-03-31/functions/svc/policy/s3-invoke")).response.status == 204u16
+        assert s.handle(make_req(.Get, "/2015-03-31/functions/svc/policy")).response.status == 404u16
+
+        // Concurrency (Put / Get on both 2017 & 2019 paths / Throttle at 0 / Delete)
+        let r_pc = s.handle(make_req(.Put, "/2017-10-31/functions/svc/concurrency", """
+            {"ReservedConcurrentExecutions":0}
+            """))
+        assert r_pc.response.status == 200u16
+        let r_gc1 = s.handle(make_req(.Get, "/2017-10-31/functions/svc/concurrency"))
+        let r_gc2 = s.handle(make_req(.Get, "/2019-09-30/functions/svc/concurrency"))
+        assert r_gc1.response.status == 200u16 && r_gc2.response.status == 200u16
+        assert s.handle(make_req(.Post, "/2015-03-31/functions/svc/invocations", "{}")).response.status == 429u16
+        assert s.handle(make_req(.Delete, "/2017-10-31/functions/svc/concurrency")).response.status == 204u16
+
+        // Function URLs CRUD
+        let r_url_c = s.handle(make_req(.Post, "/2021-10-31/functions/svc/url", """
+            {"AuthType":"NONE","Cors":{"AllowOrigins":["*"],"AllowMethods":["GET","POST"],"AllowCredentials":true,"MaxAge":3600}}
+            """))
+        assert r_url_c.response.status == 201u16
+        let url_j = floci_core.parse_json(r_url_c.response.body) ?? std.json.object().finish()
+        let fn_url = floci_core.json_str_or(url_j, "FunctionUrl", "")
+        assert fn_url.starts_with("http://") && fn_url.ends_with(".lambda-url.us-east-1.localhost.localstack.cloud:4566/")
+        assert s.handle(make_req(.Get, "/2021-10-31/functions/svc/url")).response.status == 200u16
+        let r_url_u = s.handle(make_req(.Put, "/2021-10-31/functions/svc/url", """
+            {"AuthType":"AWS_IAM","InvokeMode":"RESPONSE_STREAM"}
+            """))
+        assert r_url_u.response.status == 200u16
+        let r_urls = s.handle(make_req(.Get, "/2021-10-31/functions/svc/urls"))
+        let urls_j = floci_core.parse_json(r_urls.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(urls_j, "FunctionUrlConfigs").len() == 1u64
+        assert s.handle(make_req(.Delete, "/2021-10-31/functions/svc/url")).response.status == 204u16
+
+        // Event Invoke Config + Async destination routing on Event invoke
+        let r_eic = s.handle(make_req(.Put, "/2019-09-25/functions/svc/event-invoke-config", """
+            {"MaximumRetryAttempts":1,"MaximumEventAgeInSeconds":300,"DestinationConfig":{"OnSuccess":{"Destination":"arn:aws:sqs:us-east-1:000000000000:ok-q"},"OnFailure":{"Destination":"arn:aws:sqs:us-east-1:000000000000:fail-q"}}}
+            """))
+        assert r_eic.response.status == 200u16
+        assert s.handle(make_req(.Get, "/2019-09-25/functions/svc/event-invoke-config")).response.status == 200u16
+
+        let async_req = make_req(.Post, "/2015-03-31/functions/svc/invocations", """
+            {"hello":"async"}
+            """).with_header("X-Amz-Invocation-Type", "Event")
+        let r_async = s.handle(async_req)
+        assert r_async.response.status == 202u16
+        assert r_async.async_dest is .Some(_)
+        if r_async.async_dest is .Some(dest) {
+            assert dest.is_success
+            assert dest.target_arn == "arn:aws:sqs:us-east-1:000000000000:ok-q"
+            assert dest.payload_json.contains("requestContext") && dest.payload_json.contains("responsePayload")
+        }
+        // DryRun returns 204 with no logs
+        let dry_req = make_req(.Post, "/2015-03-31/functions/svc/invocations", "{}")
+            .with_header("X-Amz-Invocation-Type", "DryRun")
+        let r_dry = s.handle(dry_req)
+        assert r_dry.response.status == 204u16
+        assert r_dry.logs is .None
+        assert s.handle(make_req(.Delete, "/2019-09-25/functions/svc/event-invoke-config")).response.status == 204u16
+
+        // Tags CRUD
+        let arn_path = "/2017-03-31/tags/arn%3Aaws%3Alambda%3Aus-east-1%3A000000000000%3Afunction%3Asvc"
+        assert s.handle(make_req(.Post, arn_path, """
+            {"Tags":{"team":"platform","tier":"1"}}
+            """)).response.status == 204u16
+        let r_tags = s.handle(make_req(.Get, arn_path))
+        let tags_m = floci_core.json_str_map(floci_core.parse_json(r_tags.response.body) ?? std.json.object().finish(), "Tags")
+        assert tags_m.lookup_str("team") == .Some("platform")
+        assert s.handle(make_req(.Delete, arn_path).with_query("tagKeys=team")).response.status == 204u16
+        let r_tags2 = s.handle(make_req(.Get, arn_path))
+        let tags_m2 = floci_core.json_str_map(floci_core.parse_json(r_tags2.response.body) ?? std.json.object().finish(), "Tags")
+        assert tags_m2.lookup_str("team") is .None
+        assert tags_m2.lookup_str("tier") == .Some("1")
+
+        // Account Settings
+        let r_acct = s.handle(make_req(.Get, "/2016-08-19/account-settings"))
+        assert r_acct.response.status == 200u16
+        let acct_j = floci_core.parse_json(r_acct.response.body) ?? std.json.object().finish()
+        let usage = floci_core.json_get(acct_j, "AccountUsage") ?? std.json.object().finish()
+        assert floci_core.json_i64(usage, "FunctionCount") == .Some(1i64)
+
+        // Delete alias & single version
+        assert s.handle(make_req(.Delete, "/2015-03-31/functions/svc/aliases/prod")).response.status == 204u16
+        assert s.handle(make_req(.Delete, "/2015-03-31/functions/svc").with_query("Qualifier=1")).response.status == 204u16
+    }
+}
+
+test "layers CRUD and event source mappings CRUD + export/import round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(99u64, .Mock)
+        let fn_zip = make_test_zip([("app.py", "def h(e, c): return e\n")])
+        let _ = s.handle(make_req(.Post, "/2015-03-31/functions", make_create_fn_body("worker", "python3.12", "app.h", fn_zip, [], [], false)))
+
+        // Layers CRUD
+        let lzip = make_test_zip([("python/helper.py", "VALUE = 42\n")])
+        let lzip_b64 = std.enc.base64_str(lzip, .Standard)
+        let r_lp1 = s.handle(make_req(.Post, "/2018-10-31/layers/shared-utils/versions", """
+            {"Description":"v1","LicenseInfo":"MIT","CompatibleRuntimes":["python3.12","python3.13"],"Content":{"ZipFile":"$lzip_b64"}}
+            """))
+        assert r_lp1.response.status == 201u16
+        let lp1_j = floci_core.parse_json(r_lp1.response.body) ?? std.json.object().finish()
+        assert floci_core.json_u64(lp1_j, "Version") == .Some(1u64)
+
+        let r_lp2 = s.handle(make_req(.Post, "/2018-10-31/layers/shared-utils/versions", """
+            {"Description":"v2","CompatibleRuntimes":["python3.12"],"Content":{"ZipFile":"$lzip_b64"}}
+            """))
+        assert r_lp2.response.status == 201u16
+        assert s.handle(make_req(.Get, "/2018-10-31/layers/shared-utils/versions/1")).response.status == 200u16
+
+        let r_lvs = s.handle(make_req(.Get, "/2018-10-31/layers/shared-utils/versions"))
+        let lvs_j = floci_core.parse_json(r_lvs.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(lvs_j, "LayerVersions").len() == 2u64
+
+        let r_ll = s.handle(make_req(.Get, "/2018-10-31/layers"))
+        let ll_j = floci_core.parse_json(r_ll.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(ll_j, "Layers").len() == 1u64
+
+        assert s.handle(make_req(.Delete, "/2018-10-31/layers/shared-utils/versions/1")).response.status == 204u16
+        assert s.handle(make_req(.Get, "/2018-10-31/layers/shared-utils/versions/1")).response.status == 404u16
+
+        // Event Source Mappings CRUD
+        let r_e1 = s.handle(make_req(.Post, "/2015-03-31/event-source-mappings", """
+            {"FunctionName":"worker","EventSourceArn":"arn:aws:sqs:us-east-1:000000000000:jobs","Enabled":true,"BatchSize":5}
+            """))
+        assert r_e1.response.status == 202u16
+        let e1_j = floci_core.parse_json(r_e1.response.body) ?? std.json.object().finish()
+        let uuid1 = floci_core.json_str_or(e1_j, "UUID", "")
+        assert !uuid1.is_empty()
+
+        let r_e2 = s.handle(make_req(.Post, "/2015-03-31/event-source-mappings", """
+            {"FunctionName":"worker","EventSourceArn":"arn:aws:sqs:us-east-1:000000000000:paused","Enabled":false,"BatchSize":1}
+            """))
+        assert r_e2.response.status == 202u16
+
+        // Only enabled ESM returned by list_enabled_esms
+        let enabled_esms = s.list_enabled_esms()
+        assert enabled_esms.len() == 1u64
+        assert enabled_esms[0u64].uuid == uuid1
+
+        assert s.handle(make_req(.Get, "/2015-03-31/event-source-mappings/$uuid1")).response.status == 200u16
+        let r_eu = s.handle(make_req(.Put, "/2015-03-31/event-source-mappings/$uuid1", """
+            {"Enabled":false,"BatchSize":20}
+            """))
+        assert r_eu.response.status == 202u16
+        assert s.list_enabled_esms().is_empty()
+
+        let r_el = s.handle(make_req(.Get, "/2015-03-31/event-source-mappings").with_query("FunctionName=worker"))
+        let el_j = floci_core.parse_json(r_el.response.body) ?? std.json.object().finish()
+        assert floci_core.json_list(el_j, "EventSourceMappings").len() == 2u64
+
+        // Export & import round-trip
+        let snap = s.export_json()
+        let s2 = LambdaState.new(1u64, .Mock)
+        s2.import_json(snap)
+        assert s2.handle(make_req(.Get, "/2015-03-31/functions/worker")).response.status == 200u16
+        assert s2.handle(make_req(.Get, "/2018-10-31/layers/shared-utils/versions/2")).response.status == 200u16
+        assert s2.handle(make_req(.Get, "/2015-03-31/event-source-mappings/$uuid1")).response.status == 200u16
+
+        let r_ed = s.handle(make_req(.Delete, "/2015-03-31/event-source-mappings/$uuid1"))
+        assert r_ed.response.status == 202u16
+        let ed_j = floci_core.parse_json(r_ed.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(ed_j, "State", "") == "Deleting"
+    }
+}
+
+test "real end-to-end Python 3 Lambda execution with ZIP, Layer, LogType Tail, and error handling" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(123u64, .Process)
+
+        // Publish a real Python layer containing python/my_math.py
+        let layer_zip = make_test_zip([("python/my_math.py", "def triple(n):\n    return n * 3\n")])
+        let layer_b64 = std.enc.base64_str(layer_zip, .Standard)
+        let r_layer = s.handle(make_req(.Post, "/2018-10-31/layers/math-layer/versions", """
+            {"CompatibleRuntimes":["python3.12"],"Content":{"ZipFile":"$layer_b64"}}
+            """))
+        assert r_layer.response.status == 201u16
+        let layer_j = floci_core.parse_json(r_layer.response.body) ?? std.json.object().finish()
+        let layer_arn = floci_core.json_str_or(layer_j, "LayerVersionArn", "")
+
+        // Create real Python function importing my_math from the layer
+        let py_code = r#"
+import os
+import my_math
+
+def handler(event, context):
+    print("py-log: invoking", context.function_name, "value=", event.get("x"))
+    if event.get("boom"):
+        raise ValueError("boom from python handler")
+    return {
+        "tripled": my_math.triple(event["x"]),
+        "greeting": os.environ.get("GREETING"),
+        "fn_env": os.environ.get("AWS_LAMBDA_FUNCTION_NAME"),
+        "fn_ctx": context.function_name,
+        "has_req_id": len(context.aws_request_id) > 10,
+        "remaining_positive": context.get_remaining_time_in_millis() > 0,
+    }
+"#
+        let fn_zip = make_test_zip([("app.py", py_code)])
+        let create_body = make_create_fn_body(
+            "py-real", "python3.12", "app.handler", fn_zip,
+            [("GREETING", "hello-blood")], [layer_arn], false,
+        )
+        assert s.handle(make_req(.Post, "/2015-03-31/functions", create_body)).response.status == 201u16
+
+        // Invoke with X-Amz-Log-Type: Tail
+        let inv_req = make_req(.Post, "/2015-03-31/functions/py-real/invocations", """
+            {"x":14}
+            """).with_header("X-Amz-Log-Type", "Tail")
+        let r_inv = s.handle(inv_req)
+        assert r_inv.response.status == 200u16
+        assert r_inv.response.header("X-Amz-Function-Error") is .None
+        assert r_inv.response.header("X-Amz-Executed-Version") == .Some(r"$LATEST")
+
+        let out_j = floci_core.parse_json(r_inv.response.body) ?? std.json.object().finish()
+        assert floci_core.json_i64(out_j, "tripled") == .Some(42i64)
+        assert floci_core.json_str_or(out_j, "greeting", "") == "hello-blood"
+        assert floci_core.json_str_or(out_j, "fn_env", "") == "py-real"
+        assert floci_core.json_str_or(out_j, "fn_ctx", "") == "py-real"
+        assert floci_core.json_bool(out_j, "has_req_id") == .Some(true)
+        assert floci_core.json_bool(out_j, "remaining_positive") == .Some(true)
+
+        // Verify base64 X-Amz-Log-Result and CloudWatch log lines
+        let log_b64 = r_inv.response.header("X-Amz-Log-Result") ?? ""
+        assert !log_b64.is_empty()
+        let log_bytes = decode_base64_clean(log_b64) ?? []
+        let log_text = std.text.from_utf8_slice(log_bytes) catch { _ => "" }
+        assert log_text.contains("START RequestId:")
+        assert log_text.contains("py-log: invoking py-real value= 14")
+        assert log_text.contains("REPORT RequestId:")
+
+        assert r_inv.logs is .Some(_)
+        if r_inv.logs is .Some(cw) {
+            assert cw.log_group == "/aws/lambda/py-real"
+            assert cw.lines.len() >= 4u64
+        }
+
+        // Invoke triggering an unhandled Python exception
+        let err_req = make_req(.Post, "/2015-03-31/functions/py-real/invocations", """
+            {"boom":true}
+            """)
+        let r_err = s.handle(err_req)
+        assert r_err.response.status == 200u16
+        assert r_err.response.header("X-Amz-Function-Error") == .Some("Unhandled")
+        let err_j = floci_core.parse_json(r_err.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(err_j, "errorType", "") == "ValueError"
+        assert floci_core.json_str_or(err_j, "errorMessage", "") == "boom from python handler"
+    }
+}
+
+test "real end-to-end Node.js async Lambda execution and error handling" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(456u64, .Process)
+        let js_code = r#"
+exports.handler = async (event, context) => {
+  console.log("node-log: name=" + context.functionName + " tag=" + process.env.NODE_TAG);
+  if (event.fail) {
+    throw new TypeError("node async failure");
+  }
+  const doubled = await Promise.resolve((event.n || 0) * 2);
+  return {
+    doubled,
+    tag: process.env.NODE_TAG,
+    fnName: context.functionName,
+    region: process.env.AWS_REGION,
+  };
+};
+"#
+        let fn_zip = make_test_zip([("index.js", js_code)])
+        let body = make_create_fn_body(
+            "node-real", "nodejs20.x", "index.handler", fn_zip,
+            [("NODE_TAG", "async-ok")], [], false,
+        )
+        assert s.handle(make_req(.Post, "/2015-03-31/functions", body)).response.status == 201u16
+
+        let r_ok = s.handle(
+            make_req(.Post, "/2015-03-31/functions/node-real/invocations", """
+                {"n":21}
+                """).with_header("X-Amz-Log-Type", "Tail")
+        )
+        assert r_ok.response.status == 200u16
+        assert r_ok.response.header("X-Amz-Function-Error") is .None
+        let ok_j = floci_core.parse_json(r_ok.response.body) ?? std.json.object().finish()
+        assert floci_core.json_i64(ok_j, "doubled") == .Some(42i64)
+        assert floci_core.json_str_or(ok_j, "tag", "") == "async-ok"
+        assert floci_core.json_str_or(ok_j, "fnName", "") == "node-real"
+        assert floci_core.json_str_or(ok_j, "region", "") == "us-east-1"
+
+        let tail_b64 = r_ok.response.header("X-Amz-Log-Result") ?? ""
+        let tail_txt = std.text.from_utf8_slice(decode_base64_clean(tail_b64) ?? []) catch { _ => "" }
+        assert tail_txt.contains("node-log: name=node-real tag=async-ok")
+
+        // Unhandled Node.js exception -> X-Amz-Function-Error: Unhandled
+        let r_fail = s.handle(make_req(.Post, "/2015-03-31/functions/node-real/invocations", """
+            {"fail":true}
+            """))
+        assert r_fail.response.status == 200u16
+        assert r_fail.response.header("X-Amz-Function-Error") == .Some("Unhandled")
+        let fj = floci_core.parse_json(r_fail.response.body) ?? std.json.object().finish()
+        assert floci_core.json_str_or(fj, "errorType", "") == "TypeError"
+        assert floci_core.json_str_or(fj, "errorMessage", "") == "node async failure"
+    }
+}
+
+test "real end-to-end provided.al2023 bootstrap execution via invoke_internal" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(789u64, .Process)
+        let boot_script = r#"#!/bin/sh
+echo "bootstrap-stderr-line" >&2
+BODY=$(cat)
+printf '{"runtime":"provided","fn":"%s","input":%s}' "$AWS_LAMBDA_FUNCTION_NAME" "$BODY"
+"#
+        let fn_zip = make_test_zip([("bootstrap", boot_script)])
+        let body = make_create_fn_body("custom-boot", "provided.al2023", "bootstrap", fn_zip, [], [], false)
+        assert s.handle(make_req(.Post, "/2015-03-31/functions", body)).response.status == 201u16
+
+        let outcome = s.invoke_internal(
+            "000000000000",
+            "us-east-1",
+            "custom-boot",
+            std.bytes.of_str("""
+                {"ping":true}
+                """),
+            "RequestResponse",
+            "http://localhost:4566",
+            1_767_052_800_000i64,
+        )
+        assert outcome.status_code == 200u16
+        assert outcome.function_error is .None
+        let j = floci_core.parse_json(outcome.payload) ?? std.json.object().finish()
+        assert floci_core.json_str_or(j, "runtime", "") == "provided"
+        assert floci_core.json_str_or(j, "fn", "") == "custom-boot"
+        assert outcome.log_tail.contains("bootstrap-stderr-line")
+    }
+}
+
+test "Docker Engine HTTP/1.1 client wire framing, chunked decoding, multiplex logs, and endpoint parsing" {
+    provide { std.sys.Net.Live } {
+        // 1. Build HTTP/1.1 request with body
+        let spec = DockerContainerSpec {
+            image: "public.ecr.aws/lambda/python:3.12",
+            cmd: ["app.handler"],
+            env: ["AWS_REGION=us-east-1"],
+            binds: ["/tmp/task:/var/task:ro"],
+            working_dir: "/var/task",
+            memory_bytes: 134_217_728i64,
+        }
+        let create_json = build_create_container_body(spec)
+        let req_bytes = build_http_request("POST", "/v1.43/containers/create", "docker", std.bytes.of_str(create_json), "application/json")
+        let req_text = std.text.from_utf8_slice(req_bytes)?
+        assert req_text.starts_with("POST /v1.43/containers/create HTTP/1.1\r\nHost: docker\r\n")
+        assert req_text.contains("Content-Type: application/json\r\n")
+        assert req_text.contains("Content-Length: ")
+        assert req_text.contains("\"Image\":\"public.ecr.aws/lambda/python:3.12\"")
+
+        // 2. Parse Content-Length HTTP/1.1 response
+        let resp_cl = parse_http_response(std.bytes.of_str(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"Id\":\"abc123def456\",\"W\":0}"
+        ))?
+        assert resp_cl.status == 201u16
+        assert parse_create_container_id(resp_cl.body)? == "abc123def456"
+
+        // 3. Parse Transfer-Encoding: chunked HTTP/1.1 response
+        let resp_ch = parse_http_response(std.bytes.of_str(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"StatusCode\":0,\r\n1c\r\n\"Error\":{\"Message\":\"clean\"}}\r\n0\r\n\r\n"
+        ))?
+        assert resp_ch.status == 200u16
+        let wr = parse_wait_response(resp_ch.body)?
+        assert wr.status_code == 0i64
+        assert wr.error_message == .Some("clean")
+
+        // 4. Malformed HTTP response -> DockerError.Protocol
+        let bad_res = try parse_http_response(std.bytes.of_str("NOT-HTTP"))
+        assert bad_res is .Err(.Protocol(_))
+
+        // 5. Demultiplex Docker 8-byte stdout/stderr framed stream
+        let framed: Vec<u8> = [
+            1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 'o', 'u', 't',
+            2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 'e', 'r', 'r',
+        ]
+        let (out_s, err_s) = strip_docker_stream_headers(framed)
+        assert out_s == "out" && err_s == "err"
+        let (plain_s, plain_e) = strip_docker_stream_headers(std.bytes.of_str("plain-tty-log"))
+        assert plain_s == "plain-tty-log" && plain_e == ""
+
+        // 6. Endpoint parsing (TCP + Unix + invalid)
+        let tcp_addr = parse_tcp_endpoint("tcp://127.0.0.1:2375")?
+        assert tcp_addr.port() == 2375u16
+        let lh_addr = parse_tcp_endpoint("http://localhost:2376")?
+        assert lh_addr.port() == 2376u16
+        assert (try parse_tcp_endpoint("tcp://127.0.0.1")) is .Err(.InvalidEndpoint(_))
+        assert normalize_unix_socket_path("unix:///var/run/docker.sock")? == "/var/run/docker.sock"
+        assert (try normalize_unix_socket_path("")) is .Err(.InvalidEndpoint(_))
+
+        // 7. DockerClient ping against nonexistent socket cleanly returns false (and request fails DockerError.Io)
+        let client = DockerClient.new("/tmp/opencode/nonexistent-docker-test.sock")
+        assert !client.ping()
+        assert (try client.request("GET", "/_ping", [], "")) is .Err(.Io(_))
+        // Ensure DockerError.Http variant is exercised in formatting
+        let http_err = DockerError.Http(500u16, "daemon error")
+        assert "$http_err".contains("500")
+    }
+}
+test "Node.js callback handler and async OnFailure destination routing on real Python exception" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let s = LambdaState.new(2026u64, .Process)
+
+        // Node.js callback-style handler
+        let cb_js = r#"
+exports.cb = (event, context, callback) => {
+  setTimeout(() => callback(null, { cbValue: (event.v || 0) + 10, req: context.awsRequestId }), 1);
+};
+"#
+        let cb_zip = make_test_zip([("cb.js", cb_js)])
+        let cb_body = make_create_fn_body("node-cb", "nodejs20.x", "cb.cb", cb_zip, [], [], false)
+        assert s.handle(make_req(.Post, "/2015-03-31/functions", cb_body)).response.status == 201u16
+        let r_cb = s.handle(make_req(.Post, "/2015-03-31/functions/node-cb/invocations", """
+            {"v":32}
+            """))
+        assert r_cb.response.status == 200u16
+        assert r_cb.response.header("X-Amz-Function-Error") is .None
+        let cb_j = floci_core.parse_json(r_cb.response.body) ?? std.json.object().finish()
+        assert floci_core.json_i64(cb_j, "cbValue") == .Some(42i64)
+
+        // Python failing function with EventInvokeConfig OnFailure destination
+        let py_fail = "def run(event, ctx):\n    raise RuntimeError('async-kaboom')\n"
+        let fail_zip = make_test_zip([("fail.py", py_fail)])
+        assert s.handle(make_req(
+            .Post, "/2015-03-31/functions",
+            make_create_fn_body("py-async-fail", "python3.12", "fail.run", fail_zip, [], [], false),
+        )).response.status == 201u16
+        assert s.handle(make_req(.Put, "/2019-09-25/functions/py-async-fail/event-invoke-config", """
+            {"DestinationConfig":{"OnFailure":{"Destination":"arn:aws:sns:us-east-1:000000000000:err-topic"}}}
+            """)).response.status == 200u16
+
+        let r_ev = s.handle(
+            make_req(.Post, "/2015-03-31/functions/py-async-fail/invocations", """
+                {"job":9}
+                """).with_header("X-Amz-Invocation-Type", "Event")
+        )
+        assert r_ev.response.status == 202u16
+        assert r_ev.async_dest is .Some(_)
+        if r_ev.async_dest is .Some(dest) {
+            assert !dest.is_success
+            assert dest.target_arn == "arn:aws:sns:us-east-1:000000000000:err-topic"
+            assert dest.payload_json.contains("RetriesExhausted")
+            assert dest.payload_json.contains("async-kaboom")
+        }
+    }
+}
+
+test "DockerClient full HTTP/1.1 lifecycle over real AF_UNIX domain socket" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let pid = std.sys.Process.pid()
+        let sock_path = "/tmp/opencode/floci-docker-mock-${pid}.sock"
+        let ready_path = "/tmp/opencode/floci-docker-mock-${pid}.ready"
+        let _ = try std.sys.Fs.remove(sock_path)
+        let _ = try std.sys.Fs.remove(ready_path)
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+            let _ = try std.sys.Fs.remove(ready_path)
+        }
+
+        let mock_py = r#"
+import os, socket, struct, sys
+
+sock_path, ready_path = sys.argv[1], sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+srv.settimeout(5.0)
+with open(ready_path, "w") as f:
+    f.write("ready")
+
+for _ in range(6):
+    conn, _ = srv.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    line = data.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+    if " /_ping " in line:
+        resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+    elif "POST " in line and "/containers/create" in line:
+        body = b'{"Id":"deadbeef1234"}'
+        resp = f"HTTP/1.1 201 Created\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    elif "/start " in line:
+        resp = b"HTTP/1.1 204 No Content\r\n\r\n"
+    elif "/wait " in line:
+        body = b'{"StatusCode":0}'
+        resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    elif "/logs?" in line:
+        out = b'{"docker":"ok"}'
+        err = b'container-stderr\n'
+        payload = struct.pack(">BxxxI", 1, len(out)) + out + struct.pack(">BxxxI", 2, len(err)) + err
+        resp = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
+    elif line.startswith("DELETE "):
+        resp = b"HTTP/1.1 204 No Content\r\n\r\n"
+    else:
+        resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    conn.sendall(resp)
+    conn.close()
+srv.close()
+"#
+        let cmd = std.sys.command("python3")
+        cmd.args.push("-c")
+        cmd.args.push(mock_py)
+        cmd.args.push(sock_path.clone())
+        cmd.args.push(ready_path.clone())
+        cmd.timeout_ns = 10_000_000_000u64
+
+        let srv_child = std.sys.spawn_stdin(cmd)?
+        defer { let _ = try std.sys.PipeChild.close(move srv_child) }
+        let waited: u64 = 0u64
+        while waited < 200u64 {
+            if (std.sys.Fs.exists(ready_path) catch { _ => false }) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            waited += 1u64
+        }
+
+        let client = DockerClient.new(sock_path)
+        assert client.ping()
+        let spec = DockerContainerSpec {
+            image: "public.ecr.aws/lambda/python:3.12",
+            cmd: ["app.handler"],
+            env: ["AWS_REGION=us-east-1"],
+            binds: [],
+            working_dir: "/var/task",
+            memory_bytes: 134_217_728i64,
+        }
+        let cid = client.create_container(spec, "test-lambda")?
+        assert cid == "deadbeef1234"
+        client.start_container(cid)?
+        let wait_res = client.wait_container(cid)?
+        assert wait_res.status_code == 0i64
+        let (c_out, c_err) = client.container_logs(cid)?
+        assert c_out == "{\"docker\":\"ok\"}"
+        assert c_err.contains("container-stderr")
+        client.remove_container(cid, true)?
+
+    }
+}

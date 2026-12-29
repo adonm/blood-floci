@@ -1,0 +1,527 @@
+/// DynamoDB table lifecycle, secondary index updates, TTL, tags, continuous backups,
+/// and endpoint/limit metadata handlers.
+namespace floci_dynamodb
+
+priv fn find_table_by_arn(s: DynamoDbState, resource_arn: str) -> Option<(str, TableData)> {
+    let entries = s.tables.entries()
+    for pair in entries {
+        if pair.1.table_arn == resource_arn {
+            return .Some((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    .None
+}
+
+priv fn merge_attr_defs(mut defs: Vec<AttrDef>, incoming: Vec<AttrDef>) {
+    for ad in incoming {
+        let updated = for i in 0..defs.len() {
+            if defs[i].attribute_name == ad.attribute_name {
+                defs[i] = ad.clone()
+                break true
+            }
+        } else { false }
+        if !updated {
+            defs.push(ad.clone())
+        }
+    }
+}
+
+priv fn parse_tags_array(v: std.json.Value, field: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let items = floci_core.json_list(v, field)
+    for item in items {
+        let k = floci_core.json_str_or(item, "Key", "")
+        let val = floci_core.json_str_or(item, "Value", "")
+        if !k.is_empty() {
+            let _ = out.put(k, val)
+        }
+    }
+    out
+}
+
+priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "TableName", "")
+    if raw_name.len() < 3u64 || raw_name.len() > 255u64 {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "TableName must be between 3 and 255 characters long",
+        ))
+    }
+    let (table_name, account_id, aws_region) = resolve_table_target(raw_name, req.caller)
+    let mk = table_map_key(account_id, aws_region, table_name)
+    if s.tables.contains_str(mk) {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceInUseException",
+            "Table already exists: $table_name",
+        ))
+    }
+
+    let key_schema = parse_key_schema(body, "KeySchema")
+    if find_key_schema_attr(key_schema, "HASH") is .None {
+        return amz10_err(req, floci_core.AwsError.validation("KeySchema must contain a HASH key"))
+    }
+    let attr_defs = parse_attr_defs(body, "AttributeDefinitions")
+    let billing_mode = floci_core.json_str_or(body, "BillingMode", "PROVISIONED")
+    let throughput = parse_throughput(body, billing_mode)
+    let partition = floci_core.partition_for_region(aws_region)
+    let table_arn = floci_core.build_arn(partition, "dynamodb", aws_region, account_id, "table/$table_name")
+    let table_id = s.rng.next_uuid()
+
+    let gsis: Vec<GsiDef> = []
+    for gv in floci_core.json_list(body, "GlobalSecondaryIndexes") {
+        let iname = floci_core.json_str_or(gv, "IndexName", "")
+        if iname.is_empty() {
+            return amz10_err(req, floci_core.AwsError.validation("GlobalSecondaryIndex IndexName is required"))
+        }
+        gsis.push(GsiDef {
+            index_name: iname.clone(),
+            index_arn: "$table_arn/index/$iname",
+            key_schema: parse_key_schema(gv, "KeySchema"),
+            projection: parse_projection(gv),
+            provisioned_throughput: parse_throughput(gv, billing_mode),
+        })
+    }
+
+    let lsis: Vec<LsiDef> = []
+    for lv in floci_core.json_list(body, "LocalSecondaryIndexes") {
+        let iname = floci_core.json_str_or(lv, "IndexName", "")
+        if iname.is_empty() {
+            return amz10_err(req, floci_core.AwsError.validation("LocalSecondaryIndex IndexName is required"))
+        }
+        lsis.push(LsiDef {
+            index_name: iname.clone(),
+            index_arn: "$table_arn/index/$iname",
+            key_schema: parse_key_schema(lv, "KeySchema"),
+            projection: parse_projection(lv),
+        })
+    }
+
+    let tags = parse_tags_array(body, "Tags")
+    let table = TableData {
+        name: table_name,
+        table_id,
+        table_arn,
+        aws_region,
+        account_id,
+        creation_epoch_ms: req.caller.now_epoch_ms,
+        billing_mode,
+        key_schema,
+        attribute_definitions: attr_defs,
+        provisioned_throughput: throughput,
+        gsis,
+        lsis,
+        stream_spec: StreamSpec { enabled: false, view_type: "NEW_AND_OLD_IMAGES" },
+        latest_stream_arn: .None,
+        latest_stream_label: .None,
+        ttl: TtlConfig { enabled: false, attribute_name: "" },
+        pitr: PitrConfig { enabled: false, recovery_period_days: 35i64, earliest_epoch_ms: req.caller.now_epoch_ms },
+        tags,
+        items: Map.new(),
+    }
+
+    if floci_core.json_get(body, "StreamSpecification") is .Some(ss) {
+        if floci_core.json_bool(ss, "StreamEnabled") ?? false {
+            let vt = floci_core.json_str_or(ss, "StreamViewType", "NEW_AND_OLD_IMAGES")
+            enable_table_stream(mut s, mut table, vt, req.caller.now_epoch_ms)
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableDescription")
+    write_table_description(mut w, table)
+    w.end_object()
+
+    let _ = s.tables.put(mk, move table)
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_table(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (_, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Table")
+    write_table_description(mut w, table)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_delete_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (mk, _) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let .Some(table) = s.tables.remove(mk) else {
+        return amz10_err(req, floci_core.AwsError.internal("Table vanished"))
+    }
+    disable_table_stream(mut s, mut table)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableDescription")
+    write_table_description(mut w, table)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_list_tables(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let start_name = floci_core.json_str(body, "ExclusiveStartTableName")
+    let limit_u64 = match floci_core.json_i64(body, "Limit") {
+        .Some(lim) => {
+            if lim < 1i64 || lim > 100i64 {
+                return amz10_err(req, floci_core.AwsError.validation("Limit must be between 1 and 100"))
+            }
+            lim.to_u64()
+        },
+        .None => 100u64,
+    }
+
+    let names: Vec<str> = []
+    let entries = s.tables.entries()
+    for pair in entries {
+        if pair.1.account_id == req.caller.account_id && pair.1.aws_region == req.caller.aws_region {
+            names.push(pair.1.name.clone())
+        }
+    }
+    names.sort()
+
+    let idx: u64 = 0u64
+    if start_name is .Some(sn) {
+        while idx < names.len() && !(names[idx].cmp(sn) is .Greater) {
+            idx += 1u64
+        }
+    }
+
+    let page: Vec<str> = []
+    while idx < names.len() && page.len() < limit_u64 {
+        page.push(names[idx].clone())
+        idx += 1u64
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableNames")
+    floci_core.write_str_list(mut w, page)
+    if idx < names.len() && !page.is_empty() {
+        w.field_str("LastEvaluatedTableName", page[page.len() - 1u64])
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (mk, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+
+    let new_defs = parse_attr_defs(body, "AttributeDefinitions")
+    if !new_defs.is_empty() {
+        merge_attr_defs(mut table.attribute_definitions, new_defs)
+    }
+
+    if floci_core.json_str(body, "BillingMode") is .Some(bm) {
+        table.billing_mode = bm.clone()
+        if bm == "PAY_PER_REQUEST" {
+            table.provisioned_throughput.read_capacity_units = 0i64
+            table.provisioned_throughput.write_capacity_units = 0i64
+        }
+    }
+
+    if floci_core.json_get(body, "ProvisionedThroughput") is .Some(pt) {
+        let new_rcu = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.provisioned_throughput.read_capacity_units
+        let new_wcu = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.provisioned_throughput.write_capacity_units
+        if new_rcu < table.provisioned_throughput.read_capacity_units
+            || new_wcu < table.provisioned_throughput.write_capacity_units {
+            table.provisioned_throughput.number_of_decreases_today += 1i64
+        }
+        table.provisioned_throughput.read_capacity_units = new_rcu
+        table.provisioned_throughput.write_capacity_units = new_wcu
+    }
+
+    for upd in floci_core.json_list(body, "GlobalSecondaryIndexUpdates") {
+        if floci_core.json_get(upd, "Create") is .Some(c) {
+            let iname = floci_core.json_str_or(c, "IndexName", "")
+            for existing in table.gsis {
+                if existing.index_name == iname {
+                    return amz10_err(req, floci_core.AwsError.bad_request(
+                        "ResourceInUseException",
+                        "Global Secondary Index already exists: $iname",
+                    ))
+                }
+            }
+            table.gsis.push(GsiDef {
+                index_name: iname.clone(),
+                index_arn: "${table.table_arn}/index/$iname",
+                key_schema: parse_key_schema(c, "KeySchema"),
+                projection: parse_projection(c),
+                provisioned_throughput: parse_throughput(c, table.billing_mode),
+            })
+        } else if floci_core.json_get(upd, "Update") is .Some(u) {
+            let iname = floci_core.json_str_or(u, "IndexName", "")
+            let found = for i in 0..table.gsis.len() {
+                if table.gsis[i].index_name == iname {
+                    if floci_core.json_get(u, "ProvisionedThroughput") is .Some(pt) {
+                        let nr = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.gsis[i].provisioned_throughput.read_capacity_units
+                        let nw = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.gsis[i].provisioned_throughput.write_capacity_units
+                        table.gsis[i].provisioned_throughput.read_capacity_units = nr
+                        table.gsis[i].provisioned_throughput.write_capacity_units = nw
+                    }
+                    break true
+                }
+            } else { false }
+            if !found {
+                return amz10_err(req, floci_core.AwsError.bad_request(
+                    "ResourceNotFoundException",
+                    "Requested resource not found: Index: $iname not found",
+                ))
+            }
+        } else if floci_core.json_get(upd, "Delete") is .Some(d) {
+            let iname = floci_core.json_str_or(d, "IndexName", "")
+            let kept: Vec<GsiDef> = []
+            let removed = false
+            for g in table.gsis {
+                if g.index_name == iname {
+                    removed = true
+                } else {
+                    kept.push(g.clone())
+                }
+            }
+            if !removed {
+                return amz10_err(req, floci_core.AwsError.bad_request(
+                    "ResourceNotFoundException",
+                    "Requested resource not found: Index: $iname not found",
+                ))
+            }
+            table.gsis = kept
+        }
+    }
+
+    if floci_core.json_get(body, "StreamSpecification") is .Some(ss) {
+        let want_enabled = floci_core.json_bool(ss, "StreamEnabled") ?? false
+        if want_enabled {
+            if table.stream_spec.enabled {
+                return amz10_err(req, floci_core.AwsError.validation(
+                    "Table already has an enabled stream",
+                ))
+            }
+            let vt = floci_core.json_str_or(ss, "StreamViewType", "NEW_AND_OLD_IMAGES")
+            enable_table_stream(mut s, mut table, vt, req.caller.now_epoch_ms)
+        } else if table.stream_spec.enabled {
+            disable_table_stream(mut s, mut table)
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableDescription")
+    write_table_description(mut w, table)
+    w.end_object()
+
+    let _ = s.tables.put(mk, move table)
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_update_ttl(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (mk, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let .Some(spec) = floci_core.json_get(body, "TimeToLiveSpecification") else {
+        return amz10_err(req, floci_core.AwsError.validation("TimeToLiveSpecification is required"))
+    }
+    let attr_name = floci_core.json_str_or(spec, "AttributeName", "")
+    let enabled = floci_core.json_bool(spec, "Enabled") ?? false
+    if attr_name.is_empty() {
+        return amz10_err(req, floci_core.AwsError.validation("TimeToLiveSpecification.AttributeName is required"))
+    }
+    table.ttl = TtlConfig { enabled, attribute_name: attr_name.clone() }
+    let _ = s.tables.put(mk, move table)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TimeToLiveSpecification")
+    w.begin_object()
+    w.field_str("AttributeName", attr_name)
+    w.field_bool("Enabled", enabled)
+    w.end_object()
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_ttl(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (_, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TimeToLiveDescription")
+    w.begin_object()
+    if table.ttl.enabled {
+        w.field_str("TimeToLiveStatus", "ENABLED")
+        w.field_str("AttributeName", table.ttl.attribute_name)
+    } else {
+        w.field_str("TimeToLiveStatus", "DISABLED")
+    }
+    w.end_object()
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_tag_resource(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let .Some((mk, table)) = find_table_by_arn(s, arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Requested resource not found: $arn",
+        ))
+    }
+    let incoming = parse_tags_array(body, "Tags")
+    for pair in incoming.entries() {
+        let _ = table.tags.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = s.tables.put(mk, move table)
+    amz10_ok(req, "{}")
+}
+
+priv fn handle_untag_resource(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let .Some((mk, table)) = find_table_by_arn(s, arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Requested resource not found: $arn",
+        ))
+    }
+    for key in floci_core.json_str_list(body, "TagKeys") {
+        let _ = table.tags.remove(key)
+    }
+    let _ = s.tables.put(mk, move table)
+    amz10_ok(req, "{}")
+}
+
+priv fn handle_list_tags(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let .Some((_, table)) = find_table_by_arn(s, arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Requested resource not found: $arn",
+        ))
+    }
+    let entries = table.tags.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Tags")
+    w.begin_array()
+    for pair in entries {
+        w.begin_object()
+        w.field_str("Key", pair.0)
+        w.field_str("Value", pair.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn write_continuous_backups_desc(mut w: std.json.Writer, table: TableData, now_ms: i64) {
+    w.begin_object()
+    w.field_str("ContinuousBackupsStatus", "ENABLED")
+    w.key("PointInTimeRecoveryDescription")
+    w.begin_object()
+    if table.pitr.enabled {
+        w.field_str("PointInTimeRecoveryStatus", "ENABLED")
+        w.field_f64("EarliestRestorableDateTime", table.pitr.earliest_epoch_ms.to_f64() / 1000.0)
+        w.field_f64("LatestRestorableDateTime", now_ms.to_f64() / 1000.0)
+        w.field_i64("RecoveryPeriodInDays", table.pitr.recovery_period_days)
+    } else {
+        w.field_str("PointInTimeRecoveryStatus", "DISABLED")
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn handle_describe_continuous_backups(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (_, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ContinuousBackupsDescription")
+    write_continuous_backups_desc(mut w, table, req.caller.now_epoch_ms)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_update_continuous_backups(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let (mk, table) = match lookup_table_req(s, req, body) {
+        .Ok(pair) => pair,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let .Some(spec) = floci_core.json_get(body, "PointInTimeRecoverySpecification") else {
+        return amz10_err(req, floci_core.AwsError.validation("PointInTimeRecoverySpecification is required"))
+    }
+    let enabled = floci_core.json_bool(spec, "PointInTimeRecoveryEnabled") ?? false
+    let days = floci_core.json_i64(spec, "RecoveryPeriodInDays") ?? table.pitr.recovery_period_days
+    if days < 1i64 || days > 35i64 {
+        return amz10_err(req, floci_core.AwsError.validation("RecoveryPeriodInDays must be between 1 and 35"))
+    }
+    let earliest = if enabled && !table.pitr.enabled {
+        req.caller.now_epoch_ms
+    } else {
+        table.pitr.earliest_epoch_ms
+    }
+    table.pitr = PitrConfig {
+        enabled,
+        recovery_period_days: days,
+        earliest_epoch_ms: earliest,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ContinuousBackupsDescription")
+    write_continuous_backups_desc(mut w, table, req.caller.now_epoch_ms)
+    w.end_object()
+    let _ = s.tables.put(mk, move table)
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_endpoints(req: floci_core.AwsRequest) -> floci_core.AwsResponse {
+    let base = req.caller.base_url
+    let addr = if base.starts_with("http://") {
+        base[7u64..base.len()].clone()
+    } else if base.starts_with("https://") {
+        base[8u64..base.len()].clone()
+    } else if !req.host.is_empty() {
+        req.host.clone()
+    } else {
+        "localhost:4566"
+    }
+    let slash = addr.find("/") catch { NotFound => addr.len() }
+    let authority = addr[0u64..slash].clone()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Endpoints")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("Address", authority)
+    w.field_i64("CachePeriodInMinutes", 1440i64)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_limits(req: floci_core.AwsRequest) -> floci_core.AwsResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("AccountMaxReadCapacityUnits", 80000i64)
+    w.field_i64("AccountMaxWriteCapacityUnits", 80000i64)
+    w.field_i64("TableMaxReadCapacityUnits", 40000i64)
+    w.field_i64("TableMaxWriteCapacityUnits", 40000i64)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}

@@ -1,0 +1,199 @@
+/// Live HTTP/1.1 and TLS 1.3 gateway server built on Blood's `pkg/http` and `pkg/tls`.
+namespace floci_gateway
+
+/// Parses an IPv4 dotted-quad string (or `localhost` / `0.0.0.0`) into host-order `u32`.
+pub fn parse_bind_ipv4(host: str) -> u32 {
+    let h = host.trim()
+    if h == "0.0.0.0" || h == "*" || h.is_empty() {
+        return http.ANY_ADDR
+    }
+    if floci_core.eq_ascii_ci(h, "localhost") || h == "127.0.0.1" {
+        return http.LOOPBACK
+    }
+    let parts = h.split(".")
+    if parts.len() != 4u64 {
+        return http.ANY_ADDR
+    }
+    let a_opt: Option<u8> = try std.num.parse_u8(parts[0])
+    let b_opt: Option<u8> = try std.num.parse_u8(parts[1])
+    let c_opt: Option<u8> = try std.num.parse_u8(parts[2])
+    let d_opt: Option<u8> = try std.num.parse_u8(parts[3])
+    let .Some(a_u8) = a_opt else { return http.ANY_ADDR }
+    let .Some(b_u8) = b_opt else { return http.ANY_ADDR }
+    let .Some(c_u8) = c_opt else { return http.ANY_ADDR }
+    let .Some(d_u8) = d_opt else { return http.ANY_ADDR }
+    let a: u32 = a_u8.to_u32()
+    let b: u32 = b_u8.to_u32()
+    let c: u32 = c_u8.to_u32()
+    let d: u32 = d_u8.to_u32()
+    (a << 24u32) | (b << 16u32) | (c << 8u32) | d
+}
+
+/// Rung 2 `http.Exchange` layer forwarding every HTTP request (any path, any method, up to 64 MiB)
+/// into `FlociGateway`.
+priv layer GatewayExchange(gw_lock: std.sync.Mutex<FlociGateway>): http.Exchange
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let aws_req = http_to_aws_request(req, floci_core.CallerContext.default())
+        let aws_resp = gw_lock.with({ mut g => g.handle_aws_request(move aws_req, now_ms) })
+        http.Outcome.Reply(aws_to_http_response(move aws_resp))
+    }
+}
+
+/// Builds the default `http.ServerConfig` for blood-floci (64 MiB max body for S3 & Lambda ZIPs).
+pub fn build_server_config(cfg: floci_core.EmulatorConfig) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: parse_bind_ipv4(cfg.host),
+        port: cfg.port,
+        config: http.Config {
+            max_body: 67_108_864u64,
+            max_head: 65_536u64,
+            max_headers: 256u64,
+            idle_ms: 120_000u64,
+            write_ms: 60_000u64,
+        },
+        max_conns: 1024u64,
+        drain_ms: 2000u64,
+    }
+}
+
+/// Runs a `BoundServer` backed by `gw_lock` until signalled or shut down via `ServerHandle`.
+pub fn serve_bound(
+    move server: http.BoundServer,
+    gw_lock: std.sync.Mutex<FlociGateway>,
+    tls_enabled: bool,
+    ca: FlociCaBundle,
+    watch_signals: bool,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+} fails { GatewayError } {
+    provide {
+        GatewayExchange(gw_lock),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        if tls_enabled {
+            let tls_srv = build_tls_server(ca) catch {
+                e => {
+                    server.close()
+                    fail GatewayError.Tls("$e")
+                },
+            }
+            if watch_signals {
+                let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                    e => {
+                        tls_srv.close()
+                        server.close()
+                        fail GatewayError.Server("signals: $e")
+                    },
+                }
+                defer { std.sys.Signals.close(move signals) ?? () }
+                server.run_tls_on_signals(move tls_srv, signals) catch {
+                    std.sys.IoError { .. } => fail GatewayError.Server("I/O error in TLS server loop"),
+                    http.RouteConflict.Duplicate { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.AmbiguousParam { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.AmbiguousAffix { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.DuplicateRouteId { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.InvalidPattern { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.BacktrackLimitExceeded { .. } => fail GatewayError.Server("route conflict"),
+                }
+            } else {
+                server.run_tls(move tls_srv) catch {
+                    std.sys.IoError { .. } => fail GatewayError.Server("I/O error in TLS server loop"),
+                    http.RouteConflict.Duplicate { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.AmbiguousParam { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.AmbiguousAffix { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.DuplicateRouteId { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.InvalidPattern { .. } => fail GatewayError.Server("route conflict"),
+                    http.RouteConflict.BacktrackLimitExceeded { .. } => fail GatewayError.Server("route conflict"),
+                }
+            }
+        } else if watch_signals {
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                e => {
+                    server.close()
+                    fail GatewayError.Server("signals: $e")
+                },
+            }
+            defer { std.sys.Signals.close(move signals) ?? () }
+            server.run_on_signals(signals) catch {
+                std.sys.IoError { .. } => fail GatewayError.Server("I/O error in HTTP server loop"),
+                http.RouteConflict.Duplicate { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.AmbiguousParam { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.AmbiguousAffix { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.DuplicateRouteId { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.InvalidPattern { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.BacktrackLimitExceeded { .. } => fail GatewayError.Server("route conflict"),
+            }
+        } else {
+            server.run() catch {
+                std.sys.IoError { .. } => fail GatewayError.Server("I/O error in HTTP server loop"),
+                http.RouteConflict.Duplicate { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.AmbiguousParam { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.AmbiguousAffix { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.DuplicateRouteId { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.InvalidPattern { .. } => fail GatewayError.Server("route conflict"),
+                http.RouteConflict.BacktrackLimitExceeded { .. } => fail GatewayError.Server("route conflict"),
+            }
+        }
+    }
+}
+
+/// Opens `FlociGateway`, binds the TCP listener, prints the banner, and serves until SIGINT/SIGTERM.
+pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let gw = FlociGateway.open(cfg, now_ms) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-floci: failed to initialize gateway: $e")
+            return 1u8
+        },
+    }
+    let ca = gw.ca.clone()
+    let gw_lock = std.sync.Mutex.new<FlociGateway>(move gw)
+    defer {
+        let inner = std.sync.Mutex.into_inner<FlociGateway>(move gw_lock)
+        inner.close()
+    }
+
+    let srv_cfg = build_server_config(cfg)
+    let (server, handle) = http.BoundServer.bind(move srv_cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-floci: failed to bind ${cfg.host}:${cfg.port}: $e")
+            return 1u8
+        },
+    }
+    defer handle.release()
+
+    let eff_cfg = cfg.clone()
+    eff_cfg.port = handle.port()
+    let banner = startup_banner(eff_cfg)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(banner))
+
+    serve_bound(move server, gw_lock, eff_cfg.tls_enabled, ca, true) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-floci: server error: $e")
+            return 1u8
+        },
+    }
+    0u8
+}

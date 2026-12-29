@@ -1,0 +1,935 @@
+/// S3 object CRUD, conditional headers, Range requests, CopyObject, batch DeleteObjects, tagging, and ACLs.
+namespace floci_s3
+
+priv struct StoredObjectSummary {
+    pub etag: str,
+    pub version_id: Option<str>,
+    pub sha256_b64: str,
+    pub crc32_b64: str,
+}
+
+priv struct DeleteOneOutcome {
+    pub version_id: Option<str>,
+    pub delete_marker: bool,
+    pub delete_marker_version_id: Option<str>,
+}
+
+/// Inserts a new `ObjectVersion` into `b` respecting versioning (`""`, `"Enabled"`, `"Suspended"`).
+priv fn store_object_version(
+    mut s: S3State,
+    mut b: BucketData,
+    key: str,
+    move data: Vec<u8>,
+    content_type: str,
+    content_encoding: Option<str>,
+    cache_control: Option<str>,
+    content_disposition: Option<str>,
+    move metadata: Map<str, str>,
+    move tags: Map<str, str>,
+    precomputed_etag: Option<str>,
+    now_ms: i64,
+) -> StoredObjectSummary {
+    let etag = match precomputed_etag {
+        .Some(et) => quote_etag(et),
+        .None => quote_etag(floci_core.md5_hex(data)),
+    }
+    let sha256_b64 = floci_core.sha256_base64(data)
+    let crc32_b64 = floci_core.crc32_base64(data)
+    let is_enabled = b.versioning_status == "Enabled"
+    let is_suspended = b.versioning_status == "Suspended"
+    let version_id = if is_enabled { next_version_id(mut s) } else { "null" }
+    let header_vid: Option<str> = if is_enabled { .Some(version_id.clone()) } else { .None }
+
+    let obj = ObjectVersion {
+        key: key.clone(),
+        version_id: version_id.clone(),
+        is_delete_marker: false,
+        is_latest: true,
+        data,
+        content_type: if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() },
+        content_encoding: content_encoding.clone(),
+        cache_control: cache_control.clone(),
+        content_disposition: content_disposition.clone(),
+        etag: etag.clone(),
+        checksum_sha256: sha256_b64.clone(),
+        checksum_crc32: crc32_b64.clone(),
+        last_modified_ms: now_ms,
+        metadata,
+        tags,
+        acl_xml: .None,
+    }
+
+    if is_enabled {
+        let versions = b.objects.remove(key.clone()) ?? []
+        for i in 0..versions.len() {
+            versions[i].is_latest = false
+        }
+        versions.push(move obj)
+        let _ = b.objects.put(key.clone(), move versions)
+    } else if is_suspended {
+        let prev = b.objects.remove(key.clone()) ?? []
+        let rev: Vec<ObjectVersion> = []
+        while !prev.is_empty() {
+            let v = prev.pop() catch { NotFound { .. } => break }
+            if v.version_id != "null" {
+                v.is_latest = false
+                rev.push(move v)
+            }
+        }
+        let kept: Vec<ObjectVersion> = []
+        while !rev.is_empty() {
+            let v = rev.pop() catch { NotFound { .. } => break }
+            kept.push(move v)
+        }
+        kept.push(move obj)
+        let _ = b.objects.put(key.clone(), move kept)
+    } else {
+        let versions: Vec<ObjectVersion> = []
+        versions.push(move obj)
+        let _ = b.objects.put(key.clone(), move versions)
+    }
+
+    StoredObjectSummary {
+        etag,
+        version_id: header_vid,
+        sha256_b64,
+        crc32_b64,
+    }
+}
+
+/// Evaluates write preconditions (`If-None-Match` and `If-Match`) against a bucket's current live object.
+priv fn check_write_preconditions(
+    b: BucketData,
+    key: str,
+    req: floci_core.AwsRequest,
+) -> Option<floci_core.AwsResponse> {
+    let req_id = req.caller.request_id
+    let live_etag: Option<str> = match b.objects.get_view_str(key) {
+        .Some(versions) => match find_latest_version_idx(versions) {
+            .Some(idx) => if versions[idx].is_delete_marker { .None } else { .Some(versions[idx].etag.clone()) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if req.header("if-none-match") is .Some(inm) {
+        if live_etag is .Some(et) {
+            if inm.trim() == "*" || etag_header_matches(inm, et) {
+                return .Some(s3_err(
+                    412u16,
+                    "PreconditionFailed",
+                    "At least one of the pre-conditions you specified did not hold",
+                    "/${b.name}/$key",
+                    req_id,
+                ))
+            }
+        }
+    }
+    if req.header("if-match") is .Some(im) {
+        match live_etag {
+            .Some(et) => {
+                if !etag_header_matches(im, et) {
+                    return .Some(s3_err(
+                        412u16,
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold",
+                        "/${b.name}/$key",
+                        req_id,
+                    ))
+                }
+            },
+            .None => {
+                return .Some(s3_err(
+                    412u16,
+                    "PreconditionFailed",
+                    "At least one of the pre-conditions you specified did not hold",
+                    "/${b.name}/$key",
+                    req_id,
+                ))
+            },
+        }
+    }
+    .None
+}
+
+/// Validates optional `Content-MD5`, `x-amz-checksum-sha256`, and `x-amz-checksum-crc32` headers on upload.
+priv fn validate_upload_digests(
+    data: [u8],
+    req: floci_core.AwsRequest,
+    resource: str,
+) -> Option<floci_core.AwsResponse> {
+    let req_id = req.caller.request_id
+    if req.header("content-md5") is .Some(expected_md5) {
+        let actual_md5 = floci_core.md5_base64(data)
+        if expected_md5.trim() != actual_md5 {
+            return .Some(s3_err(
+                400u16,
+                "BadDigest",
+                "The Content-MD5 you specified did not match what we received.",
+                resource,
+                req_id,
+            ))
+        }
+    }
+    if req.header("x-amz-checksum-sha256") is .Some(expected_sha) {
+        if expected_sha.trim() != floci_core.sha256_base64(data) {
+            return .Some(s3_err(
+                400u16,
+                "BadDigest",
+                "The SHA256 checksum you specified did not match what we received.",
+                resource,
+                req_id,
+            ))
+        }
+    }
+    if req.header("x-amz-checksum-crc32") is .Some(expected_crc) {
+        if expected_crc.trim() != floci_core.crc32_base64(data) {
+            return .Some(s3_err(
+                400u16,
+                "BadDigest",
+                "The CRC32 checksum you specified did not match what we received.",
+                resource,
+                req_id,
+            ))
+        }
+    }
+    .None
+}
+
+/// `PUT /{bucket}/{key}` -> `PutObject`
+priv fn handle_put_object(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let resource = "/$bucket_name/$key"
+    let .Some(body_bytes) = decode_request_body(req) else {
+        return dispatch_resp(s3_err(
+            400u16,
+            "IncompleteBody",
+            "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+            resource,
+            req_id,
+        ))
+    }
+    if validate_upload_digests(body_bytes, req, resource) is .Some(err_resp) {
+        return dispatch_resp(move err_resp)
+    }
+
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    if check_write_preconditions(b, key, req) is .Some(err_resp) {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(move err_resp)
+    }
+
+    let size = body_bytes.len()
+    let hdrs = extract_object_write_headers(req)
+
+    let stored = store_object_version(
+        mut s,
+        mut b,
+        key,
+        move body_bytes,
+        hdrs.content_type,
+        hdrs.content_encoding,
+        hdrs.cache_control,
+        hdrs.content_disposition,
+        move hdrs.metadata,
+        move hdrs.tags,
+        .None,
+        req.caller.now_epoch_ms,
+    )
+    let events = build_notification_events(
+        b,
+        "s3:ObjectCreated:Put",
+        key,
+        size,
+        stored.etag,
+        stored.version_id,
+        req.caller.now_epoch_ms,
+    )
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+
+    let resp = s3_empty(200u16, req_id)
+        .with_header("ETag", stored.etag)
+        .with_header("x-amz-checksum-sha256", stored.sha256_b64)
+        .with_header("x-amz-checksum-crc32", stored.crc32_b64)
+    if stored.version_id is .Some(vid) {
+        resp = resp.with_header("x-amz-version-id", vid)
+    }
+    dispatch_with_events(move resp, move events)
+}
+
+/// Removes `"aws-chunked"` token from `Content-Encoding` if present.
+priv fn strip_aws_chunked_encoding(ce_opt: Option<str>) -> Option<str> {
+    let .Some(ce) = ce_opt else { return .None }
+    let kept: Vec<str> = []
+    for tok in ce.split(",") {
+        let t = tok.trim()
+        if !t.is_empty() && !floci_core.eq_ascii_ci(t, "aws-chunked") {
+            kept.push(t)
+        }
+    }
+    if kept.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(kept, ", "))
+    }
+}
+
+/// `PUT /{bucket}/{key}` with `x-amz-copy-source` -> `CopyObject`
+priv fn handle_copy_object(
+    mut s: S3State,
+    dst_bucket: str,
+    dst_key: str,
+    copy_source_raw: str,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some((src_bucket, src_key, src_ver_opt)) = parse_copy_source(copy_source_raw) else {
+        return dispatch_resp(s3_err(
+            400u16,
+            "InvalidArgument",
+            "Invalid x-amz-copy-source header.",
+            "/$dst_bucket/$dst_key",
+            req_id,
+        ))
+    }
+
+    // Read and clone source object before mutating destination bucket (supports self-copy).
+    let src_data: Vec<u8> = []
+    let src_ct = "application/octet-stream"
+    let src_ce: Option<str> = .None
+    let src_cc: Option<str> = .None
+    let src_cd: Option<str> = .None
+    let src_meta: Map<str, str> = Map.new()
+    let src_tags: Map<str, str> = Map.new()
+    let src_etag = ""
+    let src_actual_vid: Option<str> = .None
+
+    match s.buckets.get_view_str(src_bucket) {
+        .None => return dispatch_resp(s3_no_such_bucket(src_bucket, req_id, false)),
+        .Some(sb) => {
+            let .Some(versions) = sb.objects.get_view_str(src_key) else {
+                return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$src_bucket/$src_key", req_id))
+            }
+            let idx_opt = match src_ver_opt {
+                .Some(vid) => find_version_idx_by_id(versions, vid),
+                .None => find_latest_version_idx(versions),
+            }
+            let .Some(idx) = idx_opt else {
+                let code = if src_ver_opt is .Some(_) { "NoSuchVersion" } else { "NoSuchKey" }
+                return dispatch_resp(s3_err(404u16, code, "The specified key or version does not exist.", "/$src_bucket/$src_key", req_id))
+            }
+            let sv = versions[idx]
+            if sv.is_delete_marker {
+                return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$src_bucket/$src_key", req_id))
+            }
+            src_data = clone_bytes(sv.data)
+            src_ct = sv.content_type.clone()
+            src_ce = sv.content_encoding.clone()
+            src_cc = sv.cache_control.clone()
+            src_cd = sv.content_disposition.clone()
+            src_meta = clone_str_map(sv.metadata)
+            src_tags = clone_str_map(sv.tags)
+            src_etag = sv.etag.clone()
+            if sv.version_id != "null" {
+                src_actual_vid = .Some(sv.version_id.clone())
+            }
+        },
+    }
+
+    if req.header("x-amz-copy-source-if-match") is .Some(cs_im) {
+        if !etag_header_matches(cs_im, src_etag) {
+            return dispatch_resp(s3_err(412u16, "PreconditionFailed", "Copy source condition failed.", "/$dst_bucket/$dst_key", req_id))
+        }
+    }
+    if req.header("x-amz-copy-source-if-none-match") is .Some(cs_inm) {
+        if etag_header_matches(cs_inm, src_etag) {
+            return dispatch_resp(s3_err(412u16, "PreconditionFailed", "Copy source condition failed.", "/$dst_bucket/$dst_key", req_id))
+        }
+    }
+
+    let .Some(db) = s.buckets.remove(dst_bucket.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(dst_bucket, req_id, false))
+    }
+    if check_write_preconditions(db, dst_key, req) is .Some(err_resp) {
+        let _ = s.buckets.put(dst_bucket.clone(), move db)
+        return dispatch_resp(move err_resp)
+    }
+
+    let meta_dir = req.header("x-amz-metadata-directive") ?? "COPY"
+    let replace_meta = floci_core.eq_ascii_ci(meta_dir.trim(), "REPLACE")
+    let final_ct = if replace_meta { req.header("content-type") ?? "application/octet-stream" } else { src_ct }
+    let final_ce = if replace_meta { req.header("content-encoding") } else { src_ce }
+    let final_cc = if replace_meta { req.header("cache-control") } else { src_cc }
+    let final_cd = if replace_meta { req.header("content-disposition") } else { src_cd }
+    let final_meta = if replace_meta { extract_user_metadata(req) } else { src_meta }
+
+    let tag_dir = req.header("x-amz-tagging-directive") ?? "COPY"
+    let replace_tags = floci_core.eq_ascii_ci(tag_dir.trim(), "REPLACE")
+    let final_tags = if replace_tags {
+        match req.header("x-amz-tagging") {
+            .Some(raw_tags) => parse_tagging_header(raw_tags),
+            .None => Map.new(),
+        }
+    } else {
+        src_tags
+    }
+
+    let size = src_data.len()
+    let stored = store_object_version(
+        mut s,
+        mut db,
+        dst_key,
+        move src_data,
+        final_ct,
+        final_ce,
+        final_cc,
+        final_cd,
+        move final_meta,
+        move final_tags,
+        .None,
+        req.caller.now_epoch_ms,
+    )
+    let events = build_notification_events(
+        db,
+        "s3:ObjectCreated:Copy",
+        dst_key,
+        size,
+        stored.etag,
+        stored.version_id,
+        req.caller.now_epoch_ms,
+    )
+    let _ = s.buckets.put(dst_bucket.clone(), move db)
+
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("CopyObjectResult", S3_XMLNS)
+    w.elem("LastModified", floci_core.format_iso8601_millis(req.caller.now_epoch_ms))
+    w.elem("ETag", stored.etag)
+    w.close("CopyObjectResult")
+
+    let resp = s3_xml_ok(w.finish(), req_id)
+    if stored.version_id is .Some(vid) {
+        resp = resp.with_header("x-amz-version-id", vid)
+    }
+    if src_actual_vid is .Some(svid) {
+        resp = resp.with_header("x-amz-copy-source-version-id", svid)
+    }
+    dispatch_with_events(move resp, move events)
+}
+
+/// `GET /{bucket}/{key}` and `HEAD /{bucket}/{key}` -> `GetObject` / `HeadObject`
+priv fn handle_get_or_head_object(
+    s: S3State,
+    bucket_name: str,
+    key: str,
+    is_head: bool,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let resource = "/$bucket_name/$key"
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, is_head))
+    }
+    let qp = req.query_params()
+    let req_ver = qp.get("versionId")
+    let .Some(versions) = b.objects.get_view_str(key) else {
+        return dispatch_resp(if is_head {
+            s3_empty(404u16, req_id)
+        } else {
+            s3_err(404u16, "NoSuchKey", "The specified key does not exist.", resource, req_id)
+        })
+    }
+    let idx_opt = match req_ver {
+        .Some(vid) => find_version_idx_by_id(versions, vid),
+        .None => find_latest_version_idx(versions),
+    }
+    let .Some(idx) = idx_opt else {
+        let code = if req_ver is .Some(_) { "NoSuchVersion" } else { "NoSuchKey" }
+        return dispatch_resp(if is_head {
+            s3_empty(404u16, req_id)
+        } else {
+            s3_err(404u16, code, "The specified key or version does not exist.", resource, req_id)
+        })
+    }
+    let obj = versions[idx]
+    if obj.is_delete_marker {
+        let status: u16 = if req_ver is .Some(_) { 405u16 } else { 404u16 }
+        let code = if req_ver is .Some(_) { "MethodNotAllowed" } else { "NoSuchKey" }
+        let msg = if req_ver is .Some(_) {
+            "The specified method is not allowed against this resource."
+        } else {
+            "The specified key does not exist."
+        }
+        let resp = if is_head { s3_empty(status, req_id) } else { s3_err(status, code, msg, resource, req_id) }
+        resp = resp.with_header("x-amz-delete-marker", "true")
+        if obj.version_id != "null" {
+            resp = resp.with_header("x-amz-version-id", obj.version_id)
+        }
+        return dispatch_resp(move resp)
+    }
+
+    // Conditional reads: If-Match (412) and If-None-Match (304)
+    if req.header("if-match") is .Some(im) {
+        if !etag_header_matches(im, obj.etag) {
+            return dispatch_resp(if is_head {
+                s3_empty(412u16, req_id)
+            } else {
+                s3_err(412u16, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", resource, req_id)
+            })
+        }
+    }
+    if req.header("if-none-match") is .Some(inm) {
+        if etag_header_matches(inm, obj.etag) {
+            let resp = s3_empty(304u16, req_id)
+                .with_header("ETag", obj.etag)
+                .with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms))
+            return dispatch_resp(move resp)
+        }
+    }
+
+    let total_len = obj.data.len()
+    let status: u16 = 200u16
+    let content_range: Option<str> = .None
+    let out_len = total_len
+    let body_out: Vec<u8> = []
+
+    if req.header("range") is .Some(range_hdr) {
+        match resolve_byte_range(range_hdr, total_len) {
+            .NotSatisfiable => {
+                let err_resp = if is_head {
+                    s3_empty(416u16, req_id)
+                } else {
+                    s3_err(416u16, "InvalidRange", "The requested range is not satisfiable", resource, req_id)
+                }
+                return dispatch_resp(err_resp.with_header("Content-Range", "bytes */$total_len"))
+            },
+            .Part { first, last } => {
+                status = 206u16
+                out_len = last - first + 1u64
+                content_range = .Some("bytes $first-$last/$total_len")
+                if !is_head {
+                    body_out = clone_bytes(obj.data[first..last + 1u64])
+                }
+            },
+            .Whole => {
+                if !is_head {
+                    body_out = clone_bytes(obj.data)
+                }
+            },
+        }
+    } else if !is_head {
+        body_out = clone_bytes(obj.data)
+    }
+
+    let eff_ct = qp.get("response-content-type") ?? obj.content_type.clone()
+    let eff_cd: Option<str> = match qp.get("response-content-disposition") {
+        .Some(v) => .Some(v),
+        .None => obj.content_disposition.clone(),
+    }
+    let eff_cc: Option<str> = match qp.get("response-cache-control") {
+        .Some(v) => .Some(v),
+        .None => obj.cache_control.clone(),
+    }
+    let eff_ce: Option<str> = match qp.get("response-content-encoding") {
+        .Some(v) => .Some(v),
+        .None => obj.content_encoding.clone(),
+    }
+
+    let resp = floci_core.AwsResponse.bytes(status, eff_ct, move body_out)
+        .with_header("Content-Length", "$out_len")
+        .with_header("ETag", obj.etag)
+        .with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms))
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("x-amz-request-id", req_id)
+        .with_header("x-amz-id-2", HOST_ID)
+        .with_header("x-amz-checksum-sha256", obj.checksum_sha256)
+        .with_header("x-amz-checksum-crc32", obj.checksum_crc32)
+
+    if content_range is .Some(cr) {
+        resp = resp.with_header("Content-Range", cr)
+    }
+    if eff_ce is .Some(ce) {
+        resp = resp.with_header("Content-Encoding", ce)
+    }
+    if eff_cc is .Some(cc) {
+        resp = resp.with_header("Cache-Control", cc)
+    }
+    if eff_cd is .Some(cd) {
+        resp = resp.with_header("Content-Disposition", cd)
+    }
+    if obj.version_id != "null" {
+        resp = resp.with_header("x-amz-version-id", obj.version_id)
+    }
+    if !obj.tags.is_empty() {
+        resp = resp.with_header("x-amz-tagging-count", "${obj.tags.len()}")
+    }
+    let meta_pairs = obj.metadata.entries()
+    meta_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in meta_pairs {
+        resp = resp.with_header("x-amz-meta-${pair.0}", pair.1)
+    }
+
+    dispatch_resp(move resp)
+}
+
+/// Core single-object delete mutation shared by `DeleteObject` and `DeleteObjects`.
+priv fn delete_object_in_bucket(
+    mut s: S3State,
+    mut b: BucketData,
+    key: str,
+    version_id_opt: Option<str>,
+    now_ms: i64,
+    mut events_out: Vec<S3NotificationEvent>,
+) -> DeleteOneOutcome {
+    if version_id_opt is .Some(req_vid) {
+        let .Some(versions) = b.objects.remove(key.clone()) else {
+            return DeleteOneOutcome {
+                version_id: .Some(req_vid.clone()),
+                delete_marker: false,
+                delete_marker_version_id: .None,
+            }
+        }
+        let rev: Vec<ObjectVersion> = []
+        let removed_dm = false
+        let removed_size: u64 = 0u64
+        let removed_etag = ""
+        let removed_any = false
+        while !versions.is_empty() {
+            let v = versions.pop() catch { NotFound { .. } => break }
+            if !removed_any && v.version_id == req_vid {
+                removed_any = true
+                removed_dm = v.is_delete_marker
+                removed_size = v.data.len()
+                removed_etag = v.etag.clone()
+            } else {
+                v.is_latest = false
+                rev.push(move v)
+            }
+        }
+        let kept: Vec<ObjectVersion> = []
+        while !rev.is_empty() {
+            let v = rev.pop() catch { NotFound { .. } => break }
+            kept.push(move v)
+        }
+        if !kept.is_empty() {
+            let last_idx = kept.len() - 1u64
+            kept[last_idx].is_latest = true
+            let _ = b.objects.put(key.clone(), move kept)
+        }
+        if removed_any && !removed_dm {
+            let evs = build_notification_events(
+                b,
+                "s3:ObjectRemoved:Delete",
+                key,
+                removed_size,
+                removed_etag,
+                if req_vid != "null" { .Some(req_vid.clone()) } else { .None },
+                now_ms,
+            )
+            for ev in evs {
+                events_out.push(ev.clone())
+            }
+        }
+        return DeleteOneOutcome {
+            version_id: .Some(req_vid.clone()),
+            delete_marker: removed_dm,
+            delete_marker_version_id: if removed_dm { .Some(req_vid.clone()) } else { .None },
+        }
+    }
+
+    // No versionId specified
+    if b.versioning_status == "Enabled" || b.versioning_status == "Suspended" {
+        let dm_vid = if b.versioning_status == "Enabled" { next_version_id(mut s) } else { "null" }
+        let dm = ObjectVersion {
+            key: key.clone(),
+            version_id: dm_vid.clone(),
+            is_delete_marker: true,
+            is_latest: true,
+            data: [],
+            content_type: "application/octet-stream",
+            content_encoding: .None,
+            cache_control: .None,
+            content_disposition: .None,
+            etag: "",
+            checksum_sha256: "",
+            checksum_crc32: "",
+            last_modified_ms: now_ms,
+            metadata: Map.new(),
+            tags: Map.new(),
+            acl_xml: .None,
+        }
+        let prev = b.objects.remove(key.clone()) ?? []
+        let rev: Vec<ObjectVersion> = []
+        while !prev.is_empty() {
+            let v = prev.pop() catch { NotFound { .. } => break }
+            if b.versioning_status == "Suspended" && v.version_id == "null" {
+                continue
+            }
+            v.is_latest = false
+            rev.push(move v)
+        }
+        let kept: Vec<ObjectVersion> = []
+        while !rev.is_empty() {
+            let v = rev.pop() catch { NotFound { .. } => break }
+            kept.push(move v)
+        }
+        kept.push(move dm)
+        let _ = b.objects.put(key.clone(), move kept)
+
+        let evs = build_notification_events(
+            b,
+            "s3:ObjectRemoved:DeleteMarkerCreated",
+            key,
+            0u64,
+            "",
+            if dm_vid != "null" { .Some(dm_vid.clone()) } else { .None },
+            now_ms,
+        )
+        for ev in evs {
+            events_out.push(ev.clone())
+        }
+        return DeleteOneOutcome {
+            version_id: .None,
+            delete_marker: true,
+            delete_marker_version_id: .Some(dm_vid),
+        }
+    }
+
+    // Unversioned bucket: permanently remove key and emit s3:ObjectRemoved:Delete
+    let removed_size: u64 = 0u64
+    let removed_etag = ""
+    if b.objects.remove(key.clone()) is .Some(prev) {
+        if find_latest_version_idx(prev) is .Some(idx) {
+            removed_size = prev[idx].data.len()
+            removed_etag = prev[idx].etag.clone()
+        }
+    }
+    let evs = build_notification_events(
+        b,
+        "s3:ObjectRemoved:Delete",
+        key,
+        removed_size,
+        removed_etag,
+        .None,
+        now_ms,
+    )
+    for ev in evs {
+        events_out.push(ev.clone())
+    }
+    DeleteOneOutcome {
+        version_id: .None,
+        delete_marker: false,
+        delete_marker_version_id: .None,
+    }
+}
+
+/// `DELETE /{bucket}/{key}` -> `DeleteObject`
+priv fn handle_delete_object(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let qp = req.query_params()
+    let ver_opt = qp.get("versionId")
+    let events: Vec<S3NotificationEvent> = []
+    let outcome = delete_object_in_bucket(mut s, mut b, key, ver_opt, req.caller.now_epoch_ms, mut events)
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+
+    let resp = s3_empty(204u16, req_id)
+    if outcome.delete_marker {
+        resp = resp.with_header("x-amz-delete-marker", "true")
+    }
+    if outcome.delete_marker_version_id is .Some(dm_vid) {
+        resp = resp.with_header("x-amz-version-id", dm_vid)
+    } else if outcome.version_id is .Some(vid) {
+        resp = resp.with_header("x-amz-version-id", vid)
+    }
+    dispatch_with_events(move resp, move events)
+}
+
+/// `POST /{bucket}?delete` -> `DeleteObjects` (batch XML delete)
+priv fn handle_delete_objects(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(root) = floci_core.parse_xml(req.body) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid DeleteObjects XML.", "/$bucket_name", req_id))
+    }
+    let quiet = match root.child_text("Quiet") {
+        .Some(q) => floci_core.eq_ascii_ci(q.trim(), "true"),
+        .None => false,
+    }
+
+    let events: Vec<S3NotificationEvent> = []
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("DeleteResult", S3_XMLNS)
+    for obj_node in root.children_named("Object") {
+        let k = obj_node.child_text("Key") ?? ""
+        if k.is_empty() {
+            continue
+        }
+        let vid_opt: Option<str> = match obj_node.child_text("VersionId") {
+            .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim()) },
+            .None => .None,
+        }
+        let outcome = delete_object_in_bucket(mut s, mut b, k, vid_opt, req.caller.now_epoch_ms, mut events)
+        if !quiet {
+            w.open("Deleted")
+            w.elem("Key", k)
+            if outcome.version_id is .Some(vid) {
+                w.elem("VersionId", vid)
+            }
+            if outcome.delete_marker {
+                w.elem_bool("DeleteMarker", true)
+                if outcome.delete_marker_version_id is .Some(dm_vid) {
+                    w.elem("DeleteMarkerVersionId", dm_vid)
+                }
+            }
+            w.close("Deleted")
+        }
+    }
+    w.close("DeleteResult")
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_with_events(s3_xml_ok(w.finish(), req_id), move events)
+}
+
+@derive(Copy)
+priv enum ObjectReadAttr {
+    Tagging,
+    Acl,
+}
+
+priv enum ObjectMutateAttr {
+    SetTags { tags: Map<str, str> },
+    ClearTags,
+    SetAcl { acl_xml: Option<str> },
+}
+
+priv fn read_object_attr(
+    s: S3State,
+    bucket_name: str,
+    key: str,
+    attr: ObjectReadAttr,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let ver_opt = req.query_params().get("versionId")
+    let .Some(versions) = b.objects.get_view_str(key) else {
+        return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$bucket_name/$key", req_id))
+    }
+    let idx_opt = match ver_opt {
+        .Some(vid) => find_version_idx_by_id(versions, vid),
+        .None => find_latest_version_idx(versions),
+    }
+    let .Some(idx) = idx_opt else {
+        return dispatch_resp(s3_err(404u16, "NoSuchVersion", "The specified version does not exist.", "/$bucket_name/$key", req_id))
+    }
+    let obj = versions[idx]
+    if obj.is_delete_marker {
+        return dispatch_resp(s3_err(405u16, "MethodNotAllowed", "Target version is a delete marker.", "/$bucket_name/$key", req_id))
+    }
+    let xml = match attr {
+        .Tagging => build_tags_xml(obj.tags),
+        .Acl => match obj.acl_xml {
+            .Some(raw) => raw.clone(),
+            .None => default_acl_xml(b.account_id),
+        },
+    }
+    let resp = s3_xml_ok(xml, req_id)
+    if obj.version_id != "null" {
+        resp = resp.with_header("x-amz-version-id", obj.version_id)
+    }
+    dispatch_resp(move resp)
+}
+
+priv fn mutate_object_attr(
+    mut s: S3State,
+    bucket_name: str,
+    key: str,
+    move op: ObjectMutateAttr,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let ver_opt = req.query_params().get("versionId")
+    let .Some(versions) = b.objects.remove(key.clone()) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$bucket_name/$key", req_id))
+    }
+    let idx_opt = match ver_opt {
+        .Some(vid) => find_version_idx_by_id(versions, vid),
+        .None => find_latest_version_idx(versions),
+    }
+    let .Some(idx) = idx_opt else {
+        let _ = b.objects.put(key.clone(), move versions)
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(404u16, "NoSuchVersion", "The specified version does not exist.", "/$bucket_name/$key", req_id))
+    }
+    if versions[idx].is_delete_marker {
+        let _ = b.objects.put(key.clone(), move versions)
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(405u16, "MethodNotAllowed", "Target version is a delete marker.", "/$bucket_name/$key", req_id))
+    }
+    let status: u16 = match op {
+        .SetTags { tags } => {
+            versions[idx].tags = move tags
+            200u16
+        },
+        .ClearTags => {
+            versions[idx].tags.clear()
+            204u16
+        },
+        .SetAcl { acl_xml } => {
+            if acl_xml is .Some(raw) {
+                versions[idx].acl_xml = .Some(raw)
+            } else if req.header("x-amz-acl") is .Some(_) {
+                versions[idx].acl_xml = .Some(default_acl_xml(b.account_id))
+            }
+            200u16
+        },
+    }
+    let vid = versions[idx].version_id.clone()
+    let _ = b.objects.put(key.clone(), move versions)
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    let resp = s3_empty(status, req_id)
+    if vid != "null" {
+        resp = resp.with_header("x-amz-version-id", vid)
+    }
+    dispatch_resp(move resp)
+}
+
+/// `GET /{bucket}/{key}?tagging` -> `GetObjectTagging`
+priv fn handle_get_object_tagging(s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    read_object_attr(s, bucket_name, key, .Tagging, req)
+}
+
+/// `PUT /{bucket}/{key}?tagging` -> `PutObjectTagging`
+priv fn handle_put_object_tagging(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let .Some(new_tags) = parse_tags_xml(req.body) else {
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid tagging XML.", "/$bucket_name/$key", req.caller.request_id))
+    }
+    mutate_object_attr(mut s, bucket_name, key, .SetTags { tags: new_tags }, req)
+}
+
+/// `DELETE /{bucket}/{key}?tagging` -> `DeleteObjectTagging`
+priv fn handle_delete_object_tagging(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    mutate_object_attr(mut s, bucket_name, key, .ClearTags, req)
+}
+
+/// `GET /{bucket}/{key}?acl` -> `GetObjectAcl`
+priv fn handle_get_object_acl(s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    read_object_attr(s, bucket_name, key, .Acl, req)
+}
+
+/// `PUT /{bucket}/{key}?acl` -> `PutObjectAcl`
+priv fn handle_put_object_acl(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let acl_opt: Option<str> = if !req.body.is_empty() { .Some(req.body_str()) } else { .None }
+    mutate_object_attr(mut s, bucket_name, key, .SetAcl { acl_xml: acl_opt }, req)
+}

@@ -1,0 +1,481 @@
+/// S3 bucket lifecycle and subresource configuration handlers.
+namespace floci_s3
+
+@derive(Copy)
+priv enum BucketXmlSlot {
+    Lifecycle,
+    Encryption,
+    PublicAccessBlock,
+    OwnershipControls,
+}
+
+/// `GET /` -> `ListBuckets`
+priv fn handle_list_buckets(s: S3State, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let acct = req.caller.account_id
+    let qp = req.query_params()
+    let prefix = qp.get("prefix")
+    let region_filter = qp.get("bucket-region")
+
+    let names = s.buckets.keys()
+    names.sort()
+
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("ListAllMyBucketsResult", S3_XMLNS)
+    w.open("Owner")
+    w.elem("ID", canonical_owner_id(acct))
+    w.elem("DisplayName", DEFAULT_OWNER_DISPLAY_NAME)
+    w.close("Owner")
+    w.open("Buckets")
+    for name in names {
+        let .Some(b) = s.buckets.get_view_str(name) else { continue }
+        if b.account_id != acct {
+            continue
+        }
+        if prefix is .Some(pfx) {
+            if !b.name.starts_with(pfx) {
+                continue
+            }
+        }
+        if region_filter is .Some(rf) {
+            if b.aws_region != rf {
+                continue
+            }
+        }
+        w.open("Bucket")
+        w.elem("Name", b.name)
+        w.elem("CreationDate", floci_core.format_iso8601_millis(b.created_ms))
+        w.elem("BucketRegion", b.aws_region)
+        w.close("Bucket")
+    }
+    w.close("Buckets")
+    if prefix is .Some(pfx) {
+        w.elem("Prefix", pfx)
+    }
+    w.close("ListAllMyBucketsResult")
+    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+}
+
+/// `PUT /{bucket}` -> `CreateBucket`
+priv fn handle_create_bucket(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    if !validate_bucket_name(bucket_name) {
+        return dispatch_resp(s3_err(
+            400u16,
+            "InvalidBucketName",
+            "The specified bucket is not valid.",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+
+    let loc_constraint: Option<str> = .None
+    if !req.body.is_empty() {
+        let .Some(root) = floci_core.parse_xml(req.body) else {
+            return dispatch_resp(s3_err(
+                400u16,
+                "MalformedXML",
+                "The XML you provided was not well-formed.",
+                "/$bucket_name",
+                req_id,
+            ))
+        }
+        if root.child_text("LocationConstraint") is .Some(lc) {
+            let trimmed = lc.trim()
+            if !trimmed.is_empty() {
+                loc_constraint = .Some(trimmed)
+            }
+        }
+    }
+
+    let target_region = match loc_constraint {
+        .Some(lc) => if lc == "EU" { "eu-west-1" } else { lc.clone() },
+        .None => req.caller.aws_region.clone(),
+    }
+
+    if s.buckets.get_view_str(bucket_name) is .Some(existing) {
+        if existing.account_id != req.caller.account_id {
+            return dispatch_resp(s3_err(
+                409u16,
+                "BucketAlreadyExists",
+                "The requested bucket name is not available.",
+                "/$bucket_name",
+                req_id,
+            ))
+        }
+        if existing.aws_region == "us-east-1" && target_region == "us-east-1" && loc_constraint is .None {
+            return dispatch_resp(s3_empty(200u16, req_id).with_header("Location", "/$bucket_name"))
+        }
+        return dispatch_resp(s3_err(
+            409u16,
+            "BucketAlreadyOwnedByYou",
+            "Your previous request to create the named bucket succeeded and you already own it.",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+
+    let b = new_bucket_data(
+        bucket_name,
+        req.caller.account_id,
+        target_region,
+        loc_constraint,
+        req.caller.now_epoch_ms,
+    )
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id).with_header("Location", "/$bucket_name"))
+}
+
+/// `HEAD /{bucket}` -> `HeadBucket`
+priv fn handle_head_bucket(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, true))
+    }
+    dispatch_resp(s3_empty(200u16, req_id).with_header("x-amz-bucket-region", b.aws_region))
+}
+
+/// `DELETE /{bucket}` -> `DeleteBucket`
+priv fn handle_delete_bucket(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    if bucket_has_any_entries(b) {
+        return dispatch_resp(s3_err(
+            409u16,
+            "BucketNotEmpty",
+            "The bucket you tried to delete is not empty",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+    let _ = s.buckets.remove(bucket_name.clone())
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `GET /{bucket}?location` -> `GetBucketLocation`
+priv fn handle_get_bucket_location(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let loc = match b.location_constraint {
+        .Some(lc) => lc.clone(),
+        .None => b.aws_region.clone(),
+    }
+    let w = floci_core.XmlWriter.with_decl()
+    if loc.is_empty() || loc == "us-east-1" {
+        w.raw("<LocationConstraint xmlns=\"$S3_XMLNS\"/>")
+    } else {
+        w.open_ns("LocationConstraint", S3_XMLNS)
+        w.text(loc)
+        w.close("LocationConstraint")
+    }
+    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+}
+
+/// `GET /{bucket}?versioning` -> `GetBucketVersioning`
+priv fn handle_get_bucket_versioning(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("VersioningConfiguration", S3_XMLNS)
+    if !b.versioning_status.is_empty() {
+        w.elem("Status", b.versioning_status)
+    }
+    w.close("VersioningConfiguration")
+    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+}
+
+/// `PUT /{bucket}?versioning` -> `PutBucketVersioning`
+priv fn handle_put_bucket_versioning(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(root) = floci_core.parse_xml(req.body) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid versioning XML.", "/$bucket_name", req_id))
+    }
+    let status = (root.child_text("Status") ?? "").trim()
+    if status != "Enabled" && status != "Suspended" {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid versioning status.", "/$bucket_name", req_id))
+    }
+    b.versioning_status = status
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id))
+}
+
+/// `GET /{bucket}?cors` -> `GetBucketCors`
+priv fn handle_get_bucket_cors(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(xml) = b.cors_xml else {
+        return dispatch_resp(s3_err(
+            404u16,
+            "NoSuchCORSConfiguration",
+            "The CORS configuration does not exist",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+    dispatch_resp(s3_xml_ok(xml, req_id))
+}
+
+/// `PUT /{bucket}?cors` -> `PutBucketCors`
+priv fn handle_put_bucket_cors(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(rules) = parse_cors_xml(req.body) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid CORS configuration XML.", "/$bucket_name", req_id))
+    }
+    b.cors_xml = .Some(req.body_str())
+    b.cors_rules = move rules
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id))
+}
+
+/// `DELETE /{bucket}?cors` -> `DeleteBucketCors`
+priv fn handle_delete_bucket_cors(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    b.cors_xml = .None
+    b.cors_rules = []
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `GET /{bucket}?policy` -> `GetBucketPolicy`
+priv fn handle_get_bucket_policy(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(policy) = b.policy else {
+        return dispatch_resp(s3_err(
+            404u16,
+            "NoSuchBucketPolicy",
+            "The bucket policy does not exist",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+    let resp = floci_core.AwsResponse.bytes(200u16, "application/json", std.bytes.of_str(policy))
+        .with_header("x-amz-request-id", req_id)
+        .with_header("x-amz-id-2", HOST_ID)
+    dispatch_resp(move resp)
+}
+
+/// `PUT /{bucket}?policy` -> `PutBucketPolicy`
+priv fn handle_put_bucket_policy(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let policy_str = req.body_str()
+    if floci_core.parse_json_str(policy_str) is .None {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedPolicy", "Policy has invalid JSON.", "/$bucket_name", req_id))
+    }
+    b.policy = .Some(policy_str)
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `DELETE /{bucket}?policy` -> `DeleteBucketPolicy`
+priv fn handle_delete_bucket_policy(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    b.policy = .None
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `GET /{bucket}?tagging` -> `GetBucketTagging`
+priv fn handle_get_bucket_tagging(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    if b.tags.is_empty() {
+        return dispatch_resp(s3_err(404u16, "NoSuchTagSet", "The TagSet does not exist", "/$bucket_name", req_id))
+    }
+    dispatch_resp(s3_xml_ok(build_tags_xml(b.tags), req_id))
+}
+
+/// `PUT /{bucket}?tagging` -> `PutBucketTagging`
+priv fn handle_put_bucket_tagging(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(tags) = parse_tags_xml(req.body) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid tagging XML.", "/$bucket_name", req_id))
+    }
+    b.tags = move tags
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `DELETE /{bucket}?tagging` -> `DeleteBucketTagging`
+priv fn handle_delete_bucket_tagging(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    b.tags.clear()
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}
+
+/// `GET /{bucket}?notification` -> `GetBucketNotificationConfiguration`
+priv fn handle_get_bucket_notification(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    dispatch_resp(s3_xml_ok(build_notification_xml(b.notifications), req_id))
+}
+
+/// `PUT /{bucket}?notification` -> `PutBucketNotificationConfiguration`
+priv fn handle_put_bucket_notification(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let .Some(cfg) = parse_notification_xml(req.body) else {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid notification XML.", "/$bucket_name", req_id))
+    }
+    b.notifications = move cfg
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id))
+}
+
+/// `GET /{bucket}?acl` -> `GetBucketAcl`
+priv fn handle_get_bucket_acl(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let xml = match b.acl_xml {
+        .Some(raw) => raw.clone(),
+        .None => default_acl_xml(b.account_id),
+    }
+    dispatch_resp(s3_xml_ok(xml, req_id))
+}
+
+/// `PUT /{bucket}?acl` -> `PutBucketAcl`
+priv fn handle_put_bucket_acl(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    if !req.body.is_empty() {
+        b.acl_xml = .Some(req.body_str())
+    } else if req.header("x-amz-acl") is .Some(_) {
+        b.acl_xml = .Some(default_acl_xml(b.account_id))
+    }
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id))
+}
+
+/// Generic `GET` for bucket XML configuration subresources (lifecycle, encryption, publicAccessBlock, ownershipControls).
+priv fn handle_get_bucket_xml_subresource(
+    s: S3State,
+    bucket_name: str,
+    slot: BucketXmlSlot,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let (val_opt, err_code, err_msg) = match slot {
+        .Lifecycle => (
+            b.lifecycle_xml.clone(),
+            "NoSuchLifecycleConfiguration",
+            "The lifecycle configuration does not exist",
+        ),
+        .Encryption => (
+            b.encryption_xml.clone(),
+            "ServerSideEncryptionConfigurationNotFoundError",
+            "The server side encryption configuration was not found",
+        ),
+        .PublicAccessBlock => (
+            b.public_access_block_xml.clone(),
+            "NoSuchPublicAccessBlockConfiguration",
+            "The public access block configuration was not found",
+        ),
+        .OwnershipControls => (
+            b.ownership_controls_xml.clone(),
+            "OwnershipControlsNotFoundError",
+            "The bucket ownership controls were not found",
+        ),
+    }
+    let .Some(xml) = val_opt else {
+        return dispatch_resp(s3_err(404u16, err_code, err_msg, "/$bucket_name", req_id))
+    }
+    dispatch_resp(s3_xml_ok(xml, req_id))
+}
+
+/// Generic `PUT` for bucket XML configuration subresources.
+priv fn handle_put_bucket_xml_subresource(
+    mut s: S3State,
+    bucket_name: str,
+    slot: BucketXmlSlot,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    if floci_core.parse_xml(req.body) is .None {
+        let _ = s.buckets.put(bucket_name.clone(), move b)
+        return dispatch_resp(s3_err(400u16, "MalformedXML", "The XML you provided was not well-formed.", "/$bucket_name", req_id))
+    }
+    let xml_str = req.body_str()
+    match slot {
+        .Lifecycle => b.lifecycle_xml = .Some(xml_str),
+        .Encryption => b.encryption_xml = .Some(xml_str),
+        .PublicAccessBlock => b.public_access_block_xml = .Some(xml_str),
+        .OwnershipControls => b.ownership_controls_xml = .Some(xml_str),
+    }
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(200u16, req_id))
+}
+
+/// Generic `DELETE` for bucket XML configuration subresources.
+priv fn handle_delete_bucket_xml_subresource(
+    mut s: S3State,
+    bucket_name: str,
+    slot: BucketXmlSlot,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    match slot {
+        .Lifecycle => b.lifecycle_xml = .None,
+        .Encryption => b.encryption_xml = .None,
+        .PublicAccessBlock => b.public_access_block_xml = .None,
+        .OwnershipControls => b.ownership_controls_xml = .None,
+    }
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_empty(204u16, req_id))
+}

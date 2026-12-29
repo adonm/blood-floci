@@ -1,0 +1,859 @@
+/// Unit tests for AWS IAM, STS, Policy Evaluator, Policy Simulation, Gateway Hooks, and Persistence.
+namespace floci_iam
+
+priv fn query_req(form_body: str, move caller: floci_core.CallerContext) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body_str(form_body)
+        .with_caller(move caller)
+}
+
+priv fn iam_call(mut s: IamState, form_body: str) -> floci_core.AwsResponse {
+    s.handle_iam(query_req(form_body, floci_core.CallerContext.default()))
+}
+
+priv fn sts_call(mut s: IamState, form_body: str, move caller: floci_core.CallerContext) -> floci_core.AwsResponse {
+    s.handle_sts(query_req(form_body, move caller))
+}
+
+priv fn parse_resp_xml(resp: floci_core.AwsResponse) -> floci_core.XmlNode {
+    let .Some(doc) = floci_core.parse_xml(resp.body) else {
+        assert false
+        return floci_core.XmlNode { tag: "", attrs: [], text: "", children: [] }
+    }
+    doc
+}
+
+priv fn url_enc(s: str) -> str {
+    floci_core.percent_encode_uri(s, true)
+}
+
+priv fn root_trust_policy(acct: str) -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::$acct:root\"},\"Action\":\"sts:AssumeRole\"}]}"
+}
+
+priv fn external_id_trust_policy(acct: str, ext_id: str) -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::$acct:root\"},\"Action\":\"sts:AssumeRole\",\"Condition\":{\"StringEquals\":{\"sts:ExternalId\":\"$ext_id\"}}}]}"
+}
+
+// =============================================================================
+// STS Tests
+// =============================================================================
+
+test "sts get_caller_identity resolves root, 12-digit account, and iam user akid" {
+    let s = IamState.new(42u64)
+
+    // Default root
+    let r1 = sts_call(mut s, "Action=GetCallerIdentity&Version=2011-06-15", floci_core.CallerContext.default())
+    assert r1.status == 200u16
+    assert r1.body_str().contains(STS_XMLNS)
+    let doc1 = parse_resp_xml(r1)
+    let .Some(res1) = doc1.child("GetCallerIdentityResult") else { assert false; return }
+    assert res1.child_text("Account") == .Some("000000000000")
+    assert res1.child_text("UserId") == .Some("000000000000")
+    assert res1.child_text("Arn") == .Some("arn:aws:iam::000000000000:root")
+
+    // 12-digit numeric AKID resolves to that account root
+    let c12 = floci_core.CallerContext.default()
+    c12.access_key_id = "123456789012"
+    let r2 = sts_call(mut s, "Action=GetCallerIdentity", move c12)
+    assert r2.status == 200u16
+    let .Some(res2) = parse_resp_xml(r2).child("GetCallerIdentityResult") else { assert false; return }
+    assert res2.child_text("Account") == .Some("123456789012")
+    assert res2.child_text("Arn") == .Some("arn:aws:iam::123456789012:root")
+
+    // Create IAM user + access key -> GetCallerIdentity resolves to user ARN & AIDA ID
+    let cu = iam_call(mut s, "Action=CreateUser&UserName=alice&Path=/eng/")
+    assert cu.status == 200u16
+    let .Some(u_res) = parse_resp_xml(cu).child("CreateUserResult") else { assert false; return }
+    let .Some(u_node) = u_res.child("User") else { assert false; return }
+    let .Some(user_id) = u_node.child_text("UserId") else { assert false; return }
+    assert user_id.starts_with("AIDA")
+
+    let ck = iam_call(mut s, "Action=CreateAccessKey&UserName=alice")
+    assert ck.status == 200u16
+    let .Some(k_res) = parse_resp_xml(ck).child("CreateAccessKeyResult") else { assert false; return }
+    let .Some(k_node) = k_res.child("AccessKey") else { assert false; return }
+    let .Some(akid) = k_node.child_text("AccessKeyId") else { assert false; return }
+    assert akid.starts_with("AKIA")
+
+    let c_user = floci_core.CallerContext.default()
+    c_user.access_key_id = akid.clone()
+    let r3 = sts_call(mut s, "Action=GetCallerIdentity", move c_user)
+    assert r3.status == 200u16
+    let .Some(res3) = parse_resp_xml(r3).child("GetCallerIdentityResult") else { assert false; return }
+    assert res3.child_text("UserId") == .Some(user_id)
+    assert res3.child_text("Arn") == .Some("arn:aws:iam::000000000000:user/eng/alice")
+
+    // GetAccessKeyInfo resolves AKIA to account
+    let ki = sts_call(mut s, "Action=GetAccessKeyInfo&AccessKeyId=$akid", floci_core.CallerContext.default())
+    assert ki.status == 200u16
+    let .Some(ki_res) = parse_resp_xml(ki).child("GetAccessKeyInfoResult") else { assert false; return }
+    assert ki_res.child_text("Account") == .Some("000000000000")
+
+    // Unknown AKID -> ValidationError
+    let ki_bad = sts_call(mut s, "Action=GetAccessKeyInfo&AccessKeyId=AKIADOESNOTEXIST0000", floci_core.CallerContext.default())
+    assert ki_bad.status == 400u16
+}
+
+test "sts assume_role validates trust policy, duration, mints asia session, and resolves caller" {
+    let s = IamState.new(7u64)
+    let trust = url_enc(external_id_trust_policy("000000000000", "secret-42"))
+    let cr = iam_call(mut s, "Action=CreateRole&RoleName=deploy-role&MaxSessionDuration=7200&AssumeRolePolicyDocument=$trust")
+    assert cr.status == 200u16
+    let .Some(cr_res) = parse_resp_xml(cr).child("CreateRoleResult") else { assert false; return }
+    let .Some(r_node) = cr_res.child("Role") else { assert false; return }
+    let .Some(role_arn) = r_node.child_text("Arn") else { assert false; return }
+    let .Some(role_id) = r_node.child_text("RoleId") else { assert false; return }
+    assert role_id.starts_with("AROA")
+
+    // Missing role -> 403 AccessDenied
+    let miss = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc("arn:aws:iam::000000000000:role/nope")}&RoleSessionName=s1", floci_core.CallerContext.default())
+    assert miss.status == 403u16
+
+    // Wrong ExternalId -> 403 AccessDenied
+    let bad_ext = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc(role_arn)}&RoleSessionName=s1&ExternalId=wrong", floci_core.CallerContext.default())
+    assert bad_ext.status == 403u16
+
+    // Duration below 900 or above role MaxSessionDuration -> 400 ValidationError
+    let dur_lo = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc(role_arn)}&RoleSessionName=s1&ExternalId=secret-42&DurationSeconds=600", floci_core.CallerContext.default())
+    assert dur_lo.status == 400u16
+    let dur_hi = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc(role_arn)}&RoleSessionName=s1&ExternalId=secret-42&DurationSeconds=10000", floci_core.CallerContext.default())
+    assert dur_hi.status == 400u16
+
+    // Valid AssumeRole with inline policy, managed PolicyArns, session tags, and SourceIdentity
+    let sess_pol = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}")
+    let body = "Action=AssumeRole&RoleArn=${url_enc(role_arn)}&RoleSessionName=ci-run&ExternalId=secret-42&DurationSeconds=3600&Policy=$sess_pol&PolicyArns.member.1.arn=${url_enc("arn:aws:iam::aws:policy/AmazonS3FullAccess")}&Tags.member.1.Key=env&Tags.member.1.Value=prod&SourceIdentity=github-ci"
+    let ar = sts_call(mut s, body, floci_core.CallerContext.default())
+    assert ar.status == 200u16
+    let .Some(ar_res) = parse_resp_xml(ar).child("AssumeRoleResult") else { assert false; return }
+    let .Some(creds) = ar_res.child("Credentials") else { assert false; return }
+    let .Some(asia_akid) = creds.child_text("AccessKeyId") else { assert false; return }
+    let .Some(secret) = creds.child_text("SecretAccessKey") else { assert false; return }
+    let .Some(token) = creds.child_text("SessionToken") else { assert false; return }
+    assert asia_akid.starts_with("ASIA")
+    assert asia_akid.len() == 20u64
+    assert secret.len() == 40u64
+    assert token.len() == 200u64
+    assert ar_res.child_text("SourceIdentity") == .Some("github-ci")
+
+    let .Some(aru) = ar_res.child("AssumedRoleUser") else { assert false; return }
+    assert aru.child_text("Arn") == .Some("arn:aws:sts::000000000000:assumed-role/deploy-role/ci-run")
+    assert aru.child_text("AssumedRoleId") == .Some("$role_id:ci-run")
+
+    // Subsequent GetCallerIdentity with ASIA + X-Amz-Security-Token resolves to assumed role!
+    let c_sess = floci_core.CallerContext.default()
+    c_sess.access_key_id = asia_akid.clone()
+    let req_id = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("X-Amz-Security-Token", token)
+        .with_body_str("Action=GetCallerIdentity")
+        .with_caller(move c_sess)
+    let id_resp = s.handle_sts(req_id)
+    assert id_resp.status == 200u16
+    let .Some(id_res) = parse_resp_xml(id_resp).child("GetCallerIdentityResult") else { assert false; return }
+    assert id_res.child_text("Arn") == .Some("arn:aws:sts::000000000000:assumed-role/deploy-role/ci-run")
+    assert id_res.child_text("UserId") == .Some("$role_id:ci-run")
+    assert id_res.child_text("Account") == .Some("000000000000")
+
+    // GetAccessKeyInfo works on ASIA too
+    let ki = sts_call(mut s, "Action=GetAccessKeyInfo&AccessKeyId=$asia_akid", floci_core.CallerContext.default())
+    assert ki.status == 200u16
+}
+
+test "sts web identity, saml, session token, federation token, decode message, assume root" {
+    let s = IamState.new(99u64)
+    let trust = url_enc(root_trust_policy("000000000000"))
+    assert iam_call(mut s, "Action=CreateRole&RoleName=fed-role&AssumeRolePolicyDocument=$trust").status == 200u16
+    let role_arn = "arn:aws:iam::000000000000:role/fed-role"
+
+    // AssumeRoleWithWebIdentity with real JWT payload
+    let hdr_b64 = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"RS256\"}"), .UrlNoPad)
+    let pay_b64 = std.enc.base64_str(
+        std.bytes.of_str("{\"sub\":\"repo:acme/app:main\",\"iss\":\"https://token.actions.githubusercontent.com\",\"aud\":\"sts.amazonaws.com\"}"),
+        .UrlNoPad,
+    )
+    let jwt = "$hdr_b64.$pay_b64.fakesig"
+    let wi = sts_call(
+        mut s,
+        "Action=AssumeRoleWithWebIdentity&RoleArn=${url_enc(role_arn)}&RoleSessionName=gh-job&WebIdentityToken=${url_enc(jwt)}",
+        floci_core.CallerContext.default(),
+    )
+    assert wi.status == 200u16
+    let .Some(wi_res) = parse_resp_xml(wi).child("AssumeRoleWithWebIdentityResult") else { assert false; return }
+    assert wi_res.child_text("SubjectFromWebIdentityToken") == .Some("repo:acme/app:main")
+    assert wi_res.child_text("Provider") == .Some("https://token.actions.githubusercontent.com")
+    assert wi_res.child_text("Audience") == .Some("sts.amazonaws.com")
+
+    // AssumeRoleWithSAML with base64 SAML assertion XML
+    let saml_xml = "<Response><Assertion><Issuer>https://idp.acme.test</Issuer><Subject><NameID>carol@acme.test</NameID></Subject></Assertion></Response>"
+    let saml_b64 = std.enc.base64_str(std.bytes.of_str(saml_xml), .Standard)
+    let saml = sts_call(
+        mut s,
+        "Action=AssumeRoleWithSAML&RoleArn=${url_enc(role_arn)}&PrincipalArn=${url_enc("arn:aws:iam::000000000000:saml-provider/CorpIdP")}&SAMLAssertion=${url_enc(saml_b64)}",
+        floci_core.CallerContext.default(),
+    )
+    assert saml.status == 200u16
+    let .Some(sr) = parse_resp_xml(saml).child("AssumeRoleWithSAMLResult") else { assert false; return }
+    assert sr.child_text("Issuer") == .Some("https://idp.acme.test")
+    assert sr.child_text("Subject") == .Some("carol@acme.test")
+
+    // GetSessionToken + rejecting chained GetSessionToken on ASIA creds
+    let gst = sts_call(mut s, "Action=GetSessionToken&DurationSeconds=3600", floci_core.CallerContext.default())
+    assert gst.status == 200u16
+    let .Some(gst_res) = parse_resp_xml(gst).child("GetSessionTokenResult") else { assert false; return }
+    let .Some(gst_creds) = gst_res.child("Credentials") else { assert false; return }
+    let .Some(sess_akid) = gst_creds.child_text("AccessKeyId") else { assert false; return }
+    let .Some(sess_tok) = gst_creds.child_text("SessionToken") else { assert false; return }
+    assert sess_akid.starts_with("ASIA")
+
+    let c_temp = floci_core.CallerContext.default()
+    c_temp.access_key_id = sess_akid
+    c_temp.session_token = .Some(sess_tok)
+    assert sts_call(mut s, "Action=GetSessionToken", move c_temp).status == 403u16
+
+    // GetFederationToken
+    let gft = sts_call(mut s, "Action=GetFederationToken&Name=dev-bob&DurationSeconds=1800", floci_core.CallerContext.default())
+    assert gft.status == 200u16
+    let .Some(gft_res) = parse_resp_xml(gft).child("GetFederationTokenResult") else { assert false; return }
+    let .Some(fed_u) = gft_res.child("FederatedUser") else { assert false; return }
+    assert fed_u.child_text("FederatedUserId") == .Some("000000000000:dev-bob")
+    assert fed_u.child_text("Arn") == .Some("arn:aws:sts::000000000000:federated-user/dev-bob")
+
+    // DecodeAuthorizationMessage returns EncodedMessage verbatim
+    let enc_msg = "opaque-authz-payload-12345"
+    let dec = sts_call(mut s, "Action=DecodeAuthorizationMessage&EncodedMessage=$enc_msg", floci_core.CallerContext.default())
+    assert dec.status == 200u16
+    let .Some(dec_res) = parse_resp_xml(dec).child("DecodeAuthorizationMessageResult") else { assert false; return }
+    assert dec_res.child_text("DecodedMessage") == .Some(enc_msg)
+
+    // AssumeRoot with pre-seeded root-task policy
+    let ar_root = sts_call(
+        mut s,
+        "Action=AssumeRoot&TargetPrincipal=111122223333&TaskPolicyArn.arn=${url_enc("arn:aws:iam::aws:policy/root-task/IAMAuditRootUserCredentials")}&DurationSeconds=600",
+        floci_core.CallerContext.default(),
+    )
+    assert ar_root.status == 200u16
+    let .Some(ar_root_res) = parse_resp_xml(ar_root).child("AssumeRootResult") else { assert false; return }
+    let .Some(rc) = ar_root_res.child("Credentials") else { assert false; return }
+    let .Some(r_akid) = rc.child_text("AccessKeyId") else { assert false; return }
+    let .Some(r_tok) = rc.child_text("SessionToken") else { assert false; return }
+    let root_caller = s.resolve_caller(r_akid, .Some(r_tok), "000000000000", "us-east-1")
+    assert root_caller.arn == "arn:aws:iam::111122223333:root"
+    assert s.authorize_request(root_caller, "iam:GetAccountSummary", "*", .None) == .Allowed
+    assert s.authorize_request(root_caller, "s3:DeleteBucket", "arn:aws:s3:::prod", .None) == .ImplicitDeny
+}
+
+// =============================================================================
+// IAM CRUD Tests
+// =============================================================================
+
+test "iam users, access keys, login profiles, tags, and permissions boundaries" {
+    let s = IamState.new(10u64)
+
+    // CreateUser + duplicate check + GetUser + ListUsers
+    let cu = iam_call(mut s, "Action=CreateUser&UserName=dev1&Path=/team/&Tags.member.1.Key=dept&Tags.member.1.Value=platform")
+    assert cu.status == 200u16
+    assert cu.body_str().contains(IAM_XMLNS)
+    assert iam_call(mut s, "Action=CreateUser&UserName=dev1").status == 409u16
+
+    // TagUser, ListUserTags, UntagUser
+    assert iam_call(mut s, "Action=TagUser&UserName=dev1&Tags.member.1.Key=tier&Tags.member.1.Value=gold").status == 200u16
+    let lt = iam_call(mut s, "Action=ListUserTags&UserName=dev1")
+    assert lt.status == 200u16
+    assert lt.body_str().contains("<Key>dept</Key>")
+    assert lt.body_str().contains("<Key>tier</Key>")
+    assert iam_call(mut s, "Action=UntagUser&UserName=dev1&TagKeys.member.1=dept").status == 200u16
+    assert !iam_call(mut s, "Action=ListUserTags&UserName=dev1").body_str().contains("<Key>dept</Key>")
+
+    // Permissions Boundary
+    let b_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+    assert iam_call(mut s, "Action=PutUserPermissionsBoundary&UserName=dev1&PermissionsBoundary=${url_enc(b_arn)}").status == 200u16
+    let gu = iam_call(mut s, "Action=GetUser&UserName=dev1")
+    assert gu.body_str().contains("<PermissionsBoundaryArn>$b_arn</PermissionsBoundaryArn>")
+    assert iam_call(mut s, "Action=DeleteUserPermissionsBoundary&UserName=dev1").status == 200u16
+    assert !iam_call(mut s, "Action=GetUser&UserName=dev1").body_str().contains("PermissionsBoundaryArn")
+
+    // Access keys (max 2)
+    let k1 = iam_call(mut s, "Action=CreateAccessKey&UserName=dev1")
+    let k2 = iam_call(mut s, "Action=CreateAccessKey&UserName=dev1")
+    assert k1.status == 200u16 && k2.status == 200u16
+    assert iam_call(mut s, "Action=CreateAccessKey&UserName=dev1").status == 409u16
+    let .Some(ak1) = parse_resp_xml(k1).child("CreateAccessKeyResult").and_then({ move n => n.child("AccessKey") }).and_then({ move n => n.child_text("AccessKeyId") }) else { assert false; return }
+    let .Some(ak2) = parse_resp_xml(k2).child("CreateAccessKeyResult").and_then({ move n => n.child("AccessKey") }).and_then({ move n => n.child_text("AccessKeyId") }) else { assert false; return }
+    assert iam_call(mut s, "Action=UpdateAccessKey&UserName=dev1&AccessKeyId=$ak1&Status=Inactive").status == 200u16
+    let lak = iam_call(mut s, "Action=ListAccessKeys&UserName=dev1")
+    assert lak.body_str().contains("<Status>Inactive</Status>")
+    assert !lak.body_str().contains("SecretAccessKey")
+    let lu = iam_call(mut s, "Action=GetAccessKeyLastUsed&AccessKeyId=$ak1")
+    assert lu.status == 200u16
+    assert lu.body_str().contains("<UserName>dev1</UserName>")
+    assert lu.body_str().contains("<ServiceName>N/A</ServiceName>")
+
+    // LoginProfile CRUD
+    assert iam_call(mut s, "Action=CreateLoginProfile&UserName=dev1&Password=P@ssword1&PasswordResetRequired=false").status == 200u16
+    let glp = iam_call(mut s, "Action=GetLoginProfile&UserName=dev1")
+    assert glp.status == 200u16
+    assert glp.body_str().contains("<PasswordResetRequired>false</PasswordResetRequired>")
+    assert iam_call(mut s, "Action=UpdateLoginProfile&UserName=dev1&PasswordResetRequired=true").status == 200u16
+    assert iam_call(mut s, "Action=GetLoginProfile&UserName=dev1").body_str().contains("<PasswordResetRequired>true</PasswordResetRequired>")
+
+    // UpdateUser rename updates keys & login profile
+    assert iam_call(mut s, "Action=UpdateUser&UserName=dev1&NewUserName=dev2&NewPath=/ops/").status == 200u16
+    assert iam_call(mut s, "Action=GetUser&UserName=dev2").body_str().contains("arn:aws:iam::000000000000:user/ops/dev2")
+    assert iam_call(mut s, "Action=ListUsers&PathPrefix=/ops/").body_str().contains("<UserName>dev2</UserName>")
+
+    // DeleteUser conflict while keys/login profile exist, then succeeds after cleanup
+    assert iam_call(mut s, "Action=DeleteUser&UserName=dev2").status == 409u16
+    assert iam_call(mut s, "Action=DeleteLoginProfile&UserName=dev2").status == 200u16
+    assert iam_call(mut s, "Action=DeleteAccessKey&UserName=dev2&AccessKeyId=$ak1").status == 200u16
+    assert iam_call(mut s, "Action=DeleteAccessKey&UserName=dev2&AccessKeyId=$ak2").status == 200u16
+    assert iam_call(mut s, "Action=DeleteUser&UserName=dev2").status == 200u16
+}
+
+test "iam groups, roles, service-linked roles, instance profiles, oidc, aliases, summary, password policy" {
+    let s = IamState.new(11u64)
+
+    // Groups & memberships
+    assert iam_call(mut s, "Action=CreateUser&UserName=u1").status == 200u16
+    let cg = iam_call(mut s, "Action=CreateGroup&GroupName=admins&Path=/sec/")
+    assert cg.status == 200u16
+    assert cg.body_str().contains("AGPA")
+    assert iam_call(mut s, "Action=AddUserToGroup&GroupName=admins&UserName=u1").status == 200u16
+    assert iam_call(mut s, "Action=GetGroup&GroupName=admins").body_str().contains("<UserName>u1</UserName>")
+    assert iam_call(mut s, "Action=ListGroupsForUser&UserName=u1").body_str().contains("<GroupName>admins</GroupName>")
+    assert iam_call(mut s, "Action=UpdateGroup&GroupName=admins&NewGroupName=superadmins").status == 200u16
+    assert iam_call(mut s, "Action=ListGroups").body_str().contains("<GroupName>superadmins</GroupName>")
+    assert iam_call(mut s, "Action=DeleteGroup&GroupName=superadmins").status == 409u16
+    assert iam_call(mut s, "Action=RemoveUserFromGroup&GroupName=superadmins&UserName=u1").status == 200u16
+    assert iam_call(mut s, "Action=DeleteGroup&GroupName=superadmins").status == 200u16
+
+    // Roles + UpdateRole + UpdateRoleDescription + UpdateAssumeRolePolicy + Tags + Boundary
+    let trust = url_enc(root_trust_policy("000000000000"))
+    let cr = iam_call(mut s, "Action=CreateRole&RoleName=worker&AssumeRolePolicyDocument=$trust&Description=init")
+    assert cr.status == 200u16
+    assert iam_call(mut s, "Action=UpdateRole&RoleName=worker&MaxSessionDuration=7200").status == 200u16
+    let urd = iam_call(mut s, "Action=UpdateRoleDescription&RoleName=worker&Description=updated")
+    assert urd.status == 200u16 && urd.body_str().contains("<Description>updated</Description>")
+    assert iam_call(mut s, "Action=UpdateAssumeRolePolicy&RoleName=worker&PolicyDocument=$trust").status == 200u16
+    assert iam_call(mut s, "Action=TagRole&RoleName=worker&Tags.member.1.Key=app&Tags.member.1.Value=api").status == 200u16
+    assert iam_call(mut s, "Action=ListRoleTags&RoleName=worker").body_str().contains("<Value>api</Value>")
+    assert iam_call(mut s, "Action=UntagRole&RoleName=worker&TagKeys.member.1=app").status == 200u16
+    assert iam_call(mut s, "Action=PutRolePermissionsBoundary&RoleName=worker&PermissionsBoundary=${url_enc("arn:aws:iam::aws:policy/ReadOnlyAccess")}").status == 200u16
+    assert iam_call(mut s, "Action=DeleteRolePermissionsBoundary&RoleName=worker").status == 200u16
+    assert iam_call(mut s, "Action=ListRoles").body_str().contains("<RoleName>worker</RoleName>")
+
+    // Service-Linked Roles
+    let slr = iam_call(mut s, "Action=CreateServiceLinkedRole&AWSServiceName=autoscaling.amazonaws.com&CustomSuffix=blue")
+    assert slr.status == 200u16
+    assert slr.body_str().contains("<RoleName>AWSServiceRoleForAutoScaling_blue</RoleName>")
+    assert slr.body_str().contains("<Path>/aws-service-role/autoscaling.amazonaws.com/</Path>")
+    let dslr = iam_call(mut s, "Action=DeleteServiceLinkedRole&RoleName=AWSServiceRoleForAutoScaling_blue")
+    assert dslr.status == 200u16
+    let .Some(tid) = parse_resp_xml(dslr).child("DeleteServiceLinkedRoleResult").and_then({ move n => n.child_text("DeletionTaskId") }) else { assert false; return }
+    let st = iam_call(mut s, "Action=GetServiceLinkedRoleDeletionStatus&DeletionTaskId=${url_enc(tid)}")
+    assert st.status == 200u16 && st.body_str().contains("<Status>SUCCEEDED</Status>")
+
+    // Instance Profiles
+    let cip = iam_call(mut s, "Action=CreateInstanceProfile&InstanceProfileName=ec2-prof")
+    assert cip.status == 200u16 && cip.body_str().contains("AIPA")
+    assert iam_call(mut s, "Action=AddRoleToInstanceProfile&InstanceProfileName=ec2-prof&RoleName=worker").status == 200u16
+    assert iam_call(mut s, "Action=GetInstanceProfile&InstanceProfileName=ec2-prof").body_str().contains("<RoleName>worker</RoleName>")
+    assert iam_call(mut s, "Action=ListInstanceProfiles").body_str().contains("<InstanceProfileName>ec2-prof</InstanceProfileName>")
+    assert iam_call(mut s, "Action=ListInstanceProfilesForRole&RoleName=worker").body_str().contains("<InstanceProfileName>ec2-prof</InstanceProfileName>")
+    assert iam_call(mut s, "Action=DeleteInstanceProfile&InstanceProfileName=ec2-prof").status == 409u16
+    assert iam_call(mut s, "Action=RemoveRoleFromInstanceProfile&InstanceProfileName=ec2-prof&RoleName=worker").status == 200u16
+    assert iam_call(mut s, "Action=DeleteInstanceProfile&InstanceProfileName=ec2-prof").status == 200u16
+    assert iam_call(mut s, "Action=DeleteRole&RoleName=worker").status == 200u16
+
+    // OIDC Providers
+    let oidc = iam_call(mut s, "Action=CreateOpenIDConnectProvider&Url=${url_enc("https://token.actions.githubusercontent.com")}&ClientIDList.member.1=sts.amazonaws.com&ThumbprintList.member.1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert oidc.status == 200u16
+    let oidc_arn = "arn:aws:iam::000000000000:oidc-provider/token.actions.githubusercontent.com"
+    assert iam_call(mut s, "Action=AddClientIDToOpenIDConnectProvider&OpenIDConnectProviderArn=${url_enc(oidc_arn)}&ClientID=custom-aud").status == 200u16
+    assert iam_call(mut s, "Action=UpdateOpenIDConnectProviderThumbprint&OpenIDConnectProviderArn=${url_enc(oidc_arn)}&ThumbprintList.member.1=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").status == 200u16
+    let goidc = iam_call(mut s, "Action=GetOpenIDConnectProvider&OpenIDConnectProviderArn=${url_enc(oidc_arn)}")
+    assert goidc.status == 200u16
+    assert goidc.body_str().contains("custom-aud")
+    assert goidc.body_str().contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert iam_call(mut s, "Action=RemoveClientIDFromOpenIDConnectProvider&OpenIDConnectProviderArn=${url_enc(oidc_arn)}&ClientID=custom-aud").status == 200u16
+    assert iam_call(mut s, "Action=ListOpenIDConnectProviders").body_str().contains(oidc_arn)
+    assert iam_call(mut s, "Action=DeleteOpenIDConnectProvider&OpenIDConnectProviderArn=${url_enc(oidc_arn)}").status == 200u16
+
+    // Account Alias, Password Policy, Account Summary
+    assert iam_call(mut s, "Action=CreateAccountAlias&AccountAlias=acme-prod").status == 200u16
+    assert iam_call(mut s, "Action=ListAccountAliases").body_str().contains("<member>acme-prod</member>")
+    assert iam_call(mut s, "Action=DeleteAccountAlias&AccountAlias=acme-prod").status == 200u16
+
+    assert iam_call(mut s, "Action=GetAccountPasswordPolicy").status == 404u16
+    assert iam_call(mut s, "Action=UpdateAccountPasswordPolicy&MinimumPasswordLength=12&RequireSymbols=true&MaxPasswordAge=90").status == 200u16
+    let gpp = iam_call(mut s, "Action=GetAccountPasswordPolicy")
+    assert gpp.status == 200u16
+    assert gpp.body_str().contains("<MinimumPasswordLength>12</MinimumPasswordLength>")
+    assert gpp.body_str().contains("<ExpirePasswords>true</ExpirePasswords>")
+    assert iam_call(mut s, "Action=DeleteAccountPasswordPolicy").status == 200u16
+
+    let sum = iam_call(mut s, "Action=GetAccountSummary")
+    assert sum.status == 200u16
+    assert sum.body_str().contains("<key>Users</key><value>1</value>")
+}
+
+test "iam managed policies, pre-seeded aws policies, versions, attachments, inline policies" {
+    let s = IamState.new(12u64)
+
+    // All 8 required pre-seeded AWS managed policies exist
+    let expected_aws = [
+        "arn:aws:iam::aws:policy/AdministratorAccess",
+        "arn:aws:iam::aws:policy/ReadOnlyAccess",
+        "arn:aws:iam::aws:policy/PowerUserAccess",
+        "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+        "arn:aws:iam::aws:policy/AmazonS3FullAccess",
+        "arn:aws:iam::aws:policy/AmazonSQSFullAccess",
+        "arn:aws:iam::aws:policy/AmazonSNSFullAccess",
+        "arn:aws:iam::aws:policy/AmazonDynamoDBFullAccess",
+    ]
+    for arn in expected_aws {
+        assert iam_call(mut s, "Action=GetPolicy&PolicyArn=${url_enc(arn)}").status == 200u16
+    }
+
+    // Create customer managed policy + versions + tags
+    let d1 = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}")
+    let d2 = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"*\"}]}")
+    let cp = iam_call(mut s, "Action=CreatePolicy&PolicyName=MyS3Policy&PolicyDocument=$d1&Description=v1desc")
+    assert cp.status == 200u16 && cp.body_str().contains("ANPA")
+    let pol_arn = "arn:aws:iam::000000000000:policy/MyS3Policy"
+
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(pol_arn)}&PolicyDocument=$d2&SetAsDefault=true").status == 200u16
+    let gpv = iam_call(mut s, "Action=GetPolicyVersion&PolicyArn=${url_enc(pol_arn)}&VersionId=v2")
+    assert gpv.status == 200u16 && gpv.body_str().contains("<IsDefaultVersion>true</IsDefaultVersion>")
+    assert iam_call(mut s, "Action=ListPolicyVersions&PolicyArn=${url_enc(pol_arn)}").body_str().contains("<VersionId>v2</VersionId>")
+    assert iam_call(mut s, "Action=DeletePolicyVersion&PolicyArn=${url_enc(pol_arn)}&VersionId=v2").status == 409u16
+    assert iam_call(mut s, "Action=SetDefaultPolicyVersion&PolicyArn=${url_enc(pol_arn)}&VersionId=v1").status == 200u16
+    assert iam_call(mut s, "Action=DeletePolicyVersion&PolicyArn=${url_enc(pol_arn)}&VersionId=v2").status == 200u16
+
+    assert iam_call(mut s, "Action=TagPolicy&PolicyArn=${url_enc(pol_arn)}&Tags.member.1.Key=k&Tags.member.1.Value=v").status == 200u16
+    assert iam_call(mut s, "Action=ListPolicyTags&PolicyArn=${url_enc(pol_arn)}").body_str().contains("<Key>k</Key>")
+    assert iam_call(mut s, "Action=UntagPolicy&PolicyArn=${url_enc(pol_arn)}&TagKeys.member.1=k").status == 200u16
+
+    // Attach to user, group, role + ListEntitiesForPolicy
+    assert iam_call(mut s, "Action=CreateUser&UserName=puser").status == 200u16
+    assert iam_call(mut s, "Action=CreateGroup&GroupName=pgroup").status == 200u16
+    let trust = url_enc(root_trust_policy("000000000000"))
+    assert iam_call(mut s, "Action=CreateRole&RoleName=prole&AssumeRolePolicyDocument=$trust").status == 200u16
+
+    assert iam_call(mut s, "Action=AttachUserPolicy&UserName=puser&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+    assert iam_call(mut s, "Action=AttachGroupPolicy&GroupName=pgroup&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+    assert iam_call(mut s, "Action=AttachRolePolicy&RoleName=prole&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+
+    assert iam_call(mut s, "Action=ListAttachedUserPolicies&UserName=puser").body_str().contains(pol_arn)
+    assert iam_call(mut s, "Action=ListAttachedGroupPolicies&GroupName=pgroup").body_str().contains(pol_arn)
+    assert iam_call(mut s, "Action=ListAttachedRolePolicies&RoleName=prole").body_str().contains(pol_arn)
+
+    let ent = iam_call(mut s, "Action=ListEntitiesForPolicy&PolicyArn=${url_enc(pol_arn)}")
+    assert ent.status == 200u16
+    assert ent.body_str().contains("<UserName>puser</UserName>")
+    assert ent.body_str().contains("<GroupName>pgroup</GroupName>")
+    assert ent.body_str().contains("<RoleName>prole</RoleName>")
+    assert iam_call(mut s, "Action=DeletePolicy&PolicyArn=${url_enc(pol_arn)}").status == 409u16
+
+    // Inline policies on User, Group, Role
+    assert iam_call(mut s, "Action=PutUserPolicy&UserName=puser&PolicyName=uinline&PolicyDocument=$d1").status == 200u16
+    assert iam_call(mut s, "Action=GetUserPolicy&UserName=puser&PolicyName=uinline").body_str().contains("s3:GetObject")
+    assert iam_call(mut s, "Action=ListUserPolicies&UserName=puser").body_str().contains("<member>uinline</member>")
+    assert iam_call(mut s, "Action=DeleteUserPolicy&UserName=puser&PolicyName=uinline").status == 200u16
+
+    assert iam_call(mut s, "Action=PutGroupPolicy&GroupName=pgroup&PolicyName=ginline&PolicyDocument=$d1").status == 200u16
+    assert iam_call(mut s, "Action=GetGroupPolicy&GroupName=pgroup&PolicyName=ginline").body_str().contains("s3:GetObject")
+    assert iam_call(mut s, "Action=ListGroupPolicies&GroupName=pgroup").body_str().contains("<member>ginline</member>")
+    assert iam_call(mut s, "Action=DeleteGroupPolicy&GroupName=pgroup&PolicyName=ginline").status == 200u16
+
+    assert iam_call(mut s, "Action=PutRolePolicy&RoleName=prole&PolicyName=rinline&PolicyDocument=$d1").status == 200u16
+    assert iam_call(mut s, "Action=GetRolePolicy&RoleName=prole&PolicyName=rinline").body_str().contains("s3:GetObject")
+    assert iam_call(mut s, "Action=ListRolePolicies&RoleName=prole").body_str().contains("<member>rinline</member>")
+    assert iam_call(mut s, "Action=DeleteRolePolicy&RoleName=prole&PolicyName=rinline").status == 200u16
+
+    // Detach and DeletePolicy
+    assert iam_call(mut s, "Action=DetachUserPolicy&UserName=puser&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+    assert iam_call(mut s, "Action=DetachGroupPolicy&GroupName=pgroup&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+    assert iam_call(mut s, "Action=DetachRolePolicy&RoleName=prole&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+    assert iam_call(mut s, "Action=DeletePolicy&PolicyArn=${url_enc(pol_arn)}").status == 200u16
+}
+
+// =============================================================================
+// Policy Evaluation Engine & Simulation Tests
+// =============================================================================
+
+test "policy_eval explicit deny > allow, boundary intersection, session intersection, resource policy" {
+    let allow_s3 = "{\"Version\":\"2012-10-17\",\"Statement\":{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"*\"}}"
+    let deny_del = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Deny\",\"Action\":\"s3:Delete*\",\"Resource\":\"arn:aws:s3:::prod/*\"}]}"
+    let bnd_read = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:Get*\",\"s3:List*\"],\"Resource\":\"*\"}]}"
+    let sess_get = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}"
+
+    let ctx_get = EvalContext {
+        action: "S3:getObject",
+        resource: "arn:aws:s3:::prod/file.txt",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: Map.new(),
+    }
+    let ctx_put = EvalContext {
+        action: "s3:PutObject",
+        resource: "arn:aws:s3:::prod/file.txt",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: Map.new(),
+    }
+    let ctx_del = EvalContext {
+        action: "s3:DeleteObject",
+        resource: "arn:aws:s3:::prod/file.txt",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: Map.new(),
+    }
+
+    // Explicit Deny beats Allow (case-insensitive action match)
+    assert evaluate_policies([allow_s3.clone(), deny_del.clone()], .None, .None, .None, ctx_get) == .Allowed
+    assert evaluate_policies([allow_s3.clone(), deny_del.clone()], .None, .None, .None, ctx_del) == .ExplicitDeny
+    assert evaluate_policies([], .None, .None, .None, ctx_get) == .ImplicitDeny
+
+    // Permissions Boundary intersection
+    assert evaluate_policies([allow_s3.clone()], .Some(bnd_read.clone()), .None, .None, ctx_get) == .Allowed
+    assert evaluate_policies([allow_s3.clone()], .Some(bnd_read.clone()), .None, .None, ctx_put) == .ImplicitDeny
+
+    // Session policy intersection
+    let ctx_list = EvalContext {
+        action: "s3:ListBucket",
+        resource: "arn:aws:s3:::prod",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: Map.new(),
+    }
+    assert evaluate_policies([allow_s3.clone()], .Some(bnd_read.clone()), .Some(sess_get.clone()), .None, ctx_get) == .Allowed
+    assert evaluate_policies([allow_s3.clone()], .Some(bnd_read.clone()), .Some(sess_get.clone()), .None, ctx_list) == .ImplicitDeny
+
+    // Resource policy same-account allow vs explicit deny
+    let res_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:user/alice\"},\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::prod/*\"}]}"
+    assert evaluate_policies([], .None, .None, .Some(res_pol), ctx_get) == .Allowed
+
+    // NotAction + NotResource
+    let not_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"NotAction\":\"iam:*\",\"NotResource\":\"arn:aws:s3:::secret/*\"}]}"
+    assert evaluate_policies([not_pol.clone()], .None, .None, .None, ctx_get) == .Allowed
+    let ctx_secret = EvalContext {
+        action: "s3:GetObject",
+        resource: "arn:aws:s3:::secret/key.pem",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: Map.new(),
+    }
+    assert evaluate_policies([not_pol], .None, .None, .None, ctx_secret) == .ImplicitDeny
+}
+
+test "policy_eval condition operators, modifiers, and policy variable interpolation" {
+    // Policy variable interpolation: ${aws:username}, ${aws:PrincipalAccount}, ${aws:userid}
+    let p_var = r"${aws:PrincipalAccount}/${aws:username}/*"
+    let u_var = r"${aws:userid}"
+    let var_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"arn:aws:s3:::home-$p_var\",\"Condition\":{\"StringEquals\":{\"custom:uid\":\"$u_var\"}}}]}"
+    let c1: Map<str, str> = Map.new()
+    let _ = c1.put("aws:userid", "AIDA123456")
+    let _ = c1.put("custom:uid", "AIDA123456")
+    let ctx_ok = EvalContext {
+        action: "s3:GetObject",
+        resource: "arn:aws:s3:::home-123456789012/alice/notes.md",
+        principal_arn: "arn:aws:iam::123456789012:user/alice",
+        account_id: "123456789012",
+        conditions: c1.clone(),
+    }
+    let ctx_other = EvalContext {
+        action: "s3:GetObject",
+        resource: "arn:aws:s3:::home-123456789012/bob/notes.md",
+        principal_arn: "arn:aws:iam::123456789012:user/alice",
+        account_id: "123456789012",
+        conditions: c1,
+    }
+    assert evaluate_policies([var_pol.clone()], .None, .None, .None, ctx_ok) == .Allowed
+    assert evaluate_policies([var_pol], .None, .None, .None, ctx_other) == .ImplicitDeny
+
+    // String, Numeric, Bool, Arn, Null, IfExists, ForAnyValue, ForAllValues
+    let cond_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringEqualsIgnoreCase\":{\"env\":\"PROD\"},\"StringNotEquals\":{\"tier\":\"blocked\"},\"StringLike\":{\"prefix\":\"app-*\"},\"NumericGreaterThan\":{\"port\":\"1024\"},\"NumericLessThan\":{\"port\":\"9000\"},\"NumericEquals\":{\"ver\":\"2\"},\"Bool\":{\"aws:SecureTransport\":\"true\"},\"ArnLike\":{\"aws:SourceArn\":\"arn:aws:s3:::my-bucket/*\"},\"Null\":{\"missingKey\":\"true\"},\"StringEqualsIfExists\":{\"optKey\":\"yes\"},\"ForAnyValue:StringEquals\":{\"tags\":[\"blue\",\"green\"]},\"ForAllValues:StringLike\":{\"scopes\":[\"read:*\"]}}}]}"
+    let conds: Map<str, str> = Map.new()
+    let _ = conds.put("env", "prod")
+    let _ = conds.put("tier", "gold")
+    let _ = conds.put("prefix", "app-web")
+    let _ = conds.put("port", "4566")
+    let _ = conds.put("ver", "2")
+    let _ = conds.put("aws:SecureTransport", "true")
+    let _ = conds.put("aws:SourceArn", "arn:aws:s3:::my-bucket/obj")
+    let _ = conds.put("tags", "red,green")
+    let _ = conds.put("scopes", "read:a,read:b")
+
+    let ctx_pass = EvalContext {
+        action: "s3:GetObject",
+        resource: "*",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: conds.clone(),
+    }
+    assert evaluate_policies([cond_pol.clone()], .None, .None, .None, ctx_pass) == .Allowed
+
+    // IfExists fails if key IS present with wrong value
+    let conds_bad_opt = conds.clone()
+    let _ = conds_bad_opt.put("optKey", "no")
+    let ctx_fail1 = EvalContext {
+        action: "s3:GetObject",
+        resource: "*",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: conds_bad_opt,
+    }
+    assert evaluate_policies([cond_pol.clone()], .None, .None, .None, ctx_fail1) == .ImplicitDeny
+
+    // ForAllValues fails if any value fails pattern
+    let conds_bad_all = conds.clone()
+    let _ = conds_bad_all.put("scopes", "read:a,write:b")
+    let ctx_fail2 = EvalContext {
+        action: "s3:GetObject",
+        resource: "*",
+        principal_arn: "arn:aws:iam::000000000000:user/alice",
+        account_id: "000000000000",
+        conditions: conds_bad_all,
+    }
+    assert evaluate_policies([cond_pol], .None, .None, .None, ctx_fail2) == .ImplicitDeny
+}
+
+test "iam simulate_principal_policy and simulate_custom_policy" {
+    let s = IamState.new(15u64)
+    assert iam_call(mut s, "Action=CreateUser&UserName=simuser").status == 200u16
+    assert iam_call(mut s, "Action=AttachUserPolicy&UserName=simuser&PolicyArn=${url_enc("arn:aws:iam::aws:policy/AmazonS3FullAccess")}").status == 200u16
+    assert iam_call(mut s, "Action=PutUserPermissionsBoundary&UserName=simuser&PermissionsBoundary=${url_enc("arn:aws:iam::aws:policy/ReadOnlyAccess")}").status == 200u16
+
+    let sim_p = iam_call(
+        mut s,
+        "Action=SimulatePrincipalPolicy&PolicySourceArn=${url_enc("arn:aws:iam::000000000000:user/simuser")}&ActionNames.member.1=s3:GetObject&ActionNames.member.2=s3:PutObject",
+    )
+    assert sim_p.status == 200u16
+    let sim_body = sim_p.body_str()
+    assert sim_body.contains("<EvalActionName>s3:GetObject</EvalActionName><EvalResourceName>*</EvalResourceName><EvalDecision>allowed</EvalDecision>")
+    assert sim_body.contains("<EvalActionName>s3:PutObject</EvalActionName><EvalResourceName>*</EvalResourceName><EvalDecision>implicitDeny</EvalDecision>")
+    assert sim_body.contains("<AllowedByPermissionsBoundary>true</AllowedByPermissionsBoundary>")
+    assert sim_body.contains("<AllowedByPermissionsBoundary>false</AllowedByPermissionsBoundary>")
+
+    // SimulateCustomPolicy with ContextEntries and explicit deny
+    let p_in = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"dynamodb:GetItem\",\"Resource\":\"*\",\"Condition\":{\"StringEquals\":{\"env\":\"prod\"}}},{\"Effect\":\"Deny\",\"Action\":\"dynamodb:DeleteTable\",\"Resource\":\"*\"}]}")
+    let sim_c = iam_call(
+        mut s,
+        "Action=SimulateCustomPolicy&PolicyInputList.member.1=$p_in&ActionNames.member.1=dynamodb:GetItem&ActionNames.member.2=dynamodb:DeleteTable&ContextEntries.member.1.ContextKeyName=env&ContextEntries.member.1.ContextKeyValues.member.1=prod&ContextEntries.member.1.ContextKeyType=string",
+    )
+    assert sim_c.status == 200u16
+    assert sim_c.body_str().contains("<EvalActionName>dynamodb:GetItem</EvalActionName><EvalResourceName>*</EvalResourceName><EvalDecision>allowed</EvalDecision>")
+    assert sim_c.body_str().contains("<EvalActionName>dynamodb:DeleteTable</EvalActionName><EvalResourceName>*</EvalResourceName><EvalDecision>explicitDeny</EvalDecision>")
+}
+
+test "gateway authorize_request and export_json/import_json persistence roundtrip" {
+    let s = IamState.new(2026u64)
+
+    // Create user in group + boundary + access key
+    assert iam_call(mut s, "Action=CreateUser&UserName=alice").status == 200u16
+    assert iam_call(mut s, "Action=CreateGroup&GroupName=devs").status == 200u16
+    assert iam_call(mut s, "Action=AddUserToGroup&GroupName=devs&UserName=alice").status == 200u16
+    assert iam_call(mut s, "Action=AttachGroupPolicy&GroupName=devs&PolicyArn=${url_enc("arn:aws:iam::aws:policy/AmazonS3FullAccess")}").status == 200u16
+    assert iam_call(mut s, "Action=PutUserPermissionsBoundary&UserName=alice&PermissionsBoundary=${url_enc("arn:aws:iam::aws:policy/ReadOnlyAccess")}").status == 200u16
+    let ck = iam_call(mut s, "Action=CreateAccessKey&UserName=alice")
+    let .Some(akid) = parse_resp_xml(ck).child("CreateAccessKeyResult").and_then({ move n => n.child("AccessKey") }).and_then({ move n => n.child_text("AccessKeyId") }) else { assert false; return }
+
+    // Create role with AdministratorAccess & assume with session policy restricting to sqs:SendMessage
+    let trust = url_enc(root_trust_policy("000000000000"))
+    assert iam_call(mut s, "Action=CreateRole&RoleName=admin-role&AssumeRolePolicyDocument=$trust").status == 200u16
+    assert iam_call(mut s, "Action=AttachRolePolicy&RoleName=admin-role&PolicyArn=${url_enc("arn:aws:iam::aws:policy/AdministratorAccess")}").status == 200u16
+    let sess_pol = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"sqs:SendMessage\",\"Resource\":\"*\",\"Condition\":{\"StringEquals\":{\"aws:PrincipalTag/env\":\"staging\"}}}]}")
+    let ar = sts_call(
+        mut s,
+        "Action=AssumeRole&RoleArn=${url_enc("arn:aws:iam::000000000000:role/admin-role")}&RoleSessionName=job1&Policy=$sess_pol&Tags.member.1.Key=env&Tags.member.1.Value=staging",
+        floci_core.CallerContext.default(),
+    )
+    assert ar.status == 200u16
+    let .Some(creds) = parse_resp_xml(ar).child("AssumeRoleResult").and_then({ move n => n.child("Credentials") }) else { assert false; return }
+    let .Some(asia) = creds.child_text("AccessKeyId") else { assert false; return }
+    let .Some(tok) = creds.child_text("SessionToken") else { assert false; return }
+
+    assert iam_call(mut s, "Action=CreateAccountAlias&AccountAlias=floci-test").status == 200u16
+    assert iam_call(mut s, "Action=UpdateAccountPasswordPolicy&MinimumPasswordLength=10&RequireNumbers=true").status == 200u16
+
+    // Export -> Import into fresh IamState
+    let snapshot = s.export_json()
+    let restored = IamState.new(1u64)
+    restored.import_json(snapshot)
+
+    // Verify user resolution and authorization after restore
+    let alice_caller = restored.resolve_caller(akid, .None, "000000000000", "us-west-2")
+    assert alice_caller.arn == "arn:aws:iam::000000000000:user/alice"
+    assert restored.authorize_request(alice_caller, "s3:GetObject", "arn:aws:s3:::b/k", .None) == .Allowed
+    assert restored.authorize_request(alice_caller, "s3:DeleteObject", "arn:aws:s3:::b/k", .None) == .ImplicitDeny
+
+    // Verify ASIA assumed-role session resolution, session policy intersection, and session tags after restore
+    let role_caller = restored.resolve_caller(asia, .Some(tok), "000000000000", "us-west-2")
+    assert role_caller.arn == "arn:aws:sts::000000000000:assumed-role/admin-role/job1"
+    assert restored.authorize_request(role_caller, "sqs:SendMessage", "arn:aws:sqs:us-west-2:000000000000:q1", .None) == .Allowed
+    assert restored.authorize_request(role_caller, "s3:DeleteBucket", "arn:aws:s3:::b", .None) == .ImplicitDeny
+
+    // Verify alias & password policy survived restore
+    assert iam_call(mut restored, "Action=ListAccountAliases").body_str().contains("<member>floci-test</member>")
+    assert iam_call(mut restored, "Action=GetAccountPasswordPolicy").body_str().contains("<MinimumPasswordLength>10</MinimumPasswordLength>")
+
+    // Verify clear() removes mutable resources while keeping AWS managed policies
+    restored.clear()
+    assert iam_call(mut restored, "Action=GetUser&UserName=alice").status == 404u16
+    assert iam_call(mut restored, "Action=GetPolicy&PolicyArn=${url_enc("arn:aws:iam::aws:policy/AdministratorAccess")}").status == 200u16
+}
+test "iam pagination, policy scopes/filters, 5-version limit, and implicit caller user" {
+    let s = IamState.new(301u64)
+
+    // Create 4 users and paginate ListUsers with MaxItems=2
+    assert iam_call(mut s, "Action=CreateUser&UserName=u_a").status == 200u16
+    assert iam_call(mut s, "Action=CreateUser&UserName=u_b").status == 200u16
+    assert iam_call(mut s, "Action=CreateUser&UserName=u_c").status == 200u16
+    assert iam_call(mut s, "Action=CreateUser&UserName=u_d").status == 200u16
+
+    let p1 = iam_call(mut s, "Action=ListUsers&MaxItems=2")
+    assert p1.status == 200u16
+    let .Some(r1) = parse_resp_xml(p1).child("ListUsersResult") else { assert false; return }
+    assert r1.child_text("IsTruncated") == .Some("true")
+    let .Some(marker) = r1.child_text("Marker") else { assert false; return }
+    assert p1.body_str().contains("<UserName>u_a</UserName>")
+    assert p1.body_str().contains("<UserName>u_b</UserName>")
+    assert !p1.body_str().contains("<UserName>u_c</UserName>")
+
+    let p2 = iam_call(mut s, "Action=ListUsers&MaxItems=2&Marker=$marker")
+    assert p2.status == 200u16
+    let .Some(r2) = parse_resp_xml(p2).child("ListUsersResult") else { assert false; return }
+    assert r2.child_text("IsTruncated") == .Some("false")
+    assert p2.body_str().contains("<UserName>u_c</UserName>")
+    assert p2.body_str().contains("<UserName>u_d</UserName>")
+
+    // Implicit UserName from caller AKIA for GetUser, ListAccessKeys, LoginProfile
+    let ck = iam_call(mut s, "Action=CreateAccessKey&UserName=u_a")
+    let .Some(akid) = parse_resp_xml(ck).child("CreateAccessKeyResult").and_then({ move n => n.child("AccessKey") }).and_then({ move n => n.child_text("AccessKeyId") }) else { assert false; return }
+    let c_u = floci_core.CallerContext.default()
+    c_u.access_key_id = akid.clone()
+    let gu_self = s.handle_iam(query_req("Action=GetUser", c_u.clone()))
+    assert gu_self.status == 200u16 && gu_self.body_str().contains("<UserName>u_a</UserName>")
+    assert s.handle_iam(query_req("Action=CreateLoginProfile&Password=Init123!", c_u.clone())).status == 200u16
+    assert s.handle_iam(query_req("Action=GetLoginProfile", c_u.clone())).status == 200u16
+    assert s.handle_iam(query_req("Action=ListAccessKeys", c_u.clone())).body_str().contains(akid)
+    assert s.handle_iam(query_req("Action=DeleteLoginProfile", move c_u)).status == 200u16
+
+    // Policy 5-version quota (v1..v5 ok, 6th -> 409 LimitExceeded; delete v2 -> v6 ok)
+    let doc = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListAllMyBuckets\",\"Resource\":\"*\"}]}")
+    assert iam_call(mut s, "Action=CreatePolicy&PolicyName=VerPol&PolicyDocument=$doc").status == 200u16
+    let varn = "arn:aws:iam::000000000000:policy/VerPol"
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc").status == 200u16
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc").status == 200u16
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc").status == 200u16
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc").status == 200u16
+    assert iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc").status == 409u16
+    assert iam_call(mut s, "Action=DeletePolicyVersion&PolicyArn=${url_enc(varn)}&VersionId=v2").status == 200u16
+    let v6 = iam_call(mut s, "Action=CreatePolicyVersion&PolicyArn=${url_enc(varn)}&PolicyDocument=$doc")
+    assert v6.status == 200u16 && v6.body_str().contains("<VersionId>v6</VersionId>")
+
+    // ListPolicies Scope=Local vs Scope=AWS & OnlyAttached & PolicyUsageFilter
+    assert iam_call(mut s, "Action=PutUserPermissionsBoundary&UserName=u_a&PermissionsBoundary=${url_enc(varn)}").status == 200u16
+    let lp_local = iam_call(mut s, "Action=ListPolicies&Scope=Local&OnlyAttached=true&PolicyUsageFilter=PermissionsBoundary")
+    assert lp_local.status == 200u16
+    assert lp_local.body_str().contains("<PolicyName>VerPol</PolicyName>")
+    assert !lp_local.body_str().contains("<PolicyName>AdministratorAccess</PolicyName>")
+    let lp_aws = iam_call(mut s, "Action=ListPolicies&Scope=AWS")
+    assert lp_aws.body_str().contains("<PolicyName>AdministratorAccess</PolicyName>")
+    assert !lp_aws.body_str().contains("<PolicyName>VerPol</PolicyName>")
+
+    // ListEntitiesForPolicy with PolicyUsageFilter=PermissionsBoundary
+    let lep_bnd = iam_call(mut s, "Action=ListEntitiesForPolicy&PolicyArn=${url_enc(varn)}&EntityFilter=User&PolicyUsageFilter=PermissionsBoundary")
+    assert lep_bnd.status == 200u16 && lep_bnd.body_str().contains("<UserName>u_a</UserName>")
+}
+
+test "policy_eval cross-account resource policy, arn component matching, dates, set edge cases, var defaults" {
+    // Cross-account resource policy requires BOTH identity AND resource allow
+    let id_allow = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}"
+    let res_allow = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::111111111111:user/bob\"},\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:us-east-1:222222222222:bucket/data\"}]}"
+    let xctx = EvalContext {
+        action: "s3:GetObject",
+        resource: "arn:aws:s3:us-east-1:222222222222:bucket/data",
+        principal_arn: "arn:aws:iam::111111111111:user/bob",
+        account_id: "111111111111",
+        conditions: Map.new(),
+    }
+    assert evaluate_policies([], .None, .None, .Some(res_allow.clone()), xctx) == .ImplicitDeny
+    assert evaluate_policies([id_allow], .None, .None, .Some(res_allow), xctx) == .Allowed
+
+    // ArnEquals does NOT allow wildcard across colon boundaries in prefix segments
+    let arn_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"ArnEquals\":{\"aws:SourceArn\":\"arn:aws:s3:*:111111111111:bucket/*\"}}}]}"
+    let cm_ok: Map<str, str> = Map.new()
+    let _ = cm_ok.put("aws:SourceArn", "arn:aws:s3:us-east-1:111111111111:bucket/a:b/c")
+    let ctx_arn_ok = EvalContext { action: "s3:GetObject", resource: "*", principal_arn: "", account_id: "111111111111", conditions: cm_ok }
+    assert evaluate_policies([arn_pol.clone()], .None, .None, .None, ctx_arn_ok) == .Allowed
+
+    let cm_bad: Map<str, str> = Map.new()
+    let _ = cm_bad.put("aws:SourceArn", "arn:aws:sqs:us-east-1:111111111111:bucket/a")
+    let ctx_arn_bad = EvalContext { action: "s3:GetObject", resource: "*", principal_arn: "", account_id: "111111111111", conditions: cm_bad }
+    assert evaluate_policies([arn_pol], .None, .None, .None, ctx_arn_bad) == .ImplicitDeny
+
+    // Dates, Null: false, StringNotLike, ForAnyValue missing -> false, ForAllValues missing -> true, ForAnyValue:*IfExists -> true
+    let dt_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"DateGreaterThan\":{\"aws:CurrentTime\":\"2026-01-01T00:00:00Z\"},\"DateLessThan\":{\"aws:CurrentTime\":\"2027-01-01T00:00:00Z\"},\"Null\":{\"aws:CurrentTime\":\"false\"},\"StringNotLike\":{\"path\":[\"/admin/*\",\"/root/*\"]},\"ForAllValues:StringEquals\":{\"missingAll\":[\"x\"]},\"ForAnyValue:StringEqualsIfExists\":{\"missingAny\":[\"y\"]}}}]}"
+    let dm: Map<str, str> = Map.new()
+    let _ = dm.put("aws:CurrentTime", "2026-06-15T12:00:00Z")
+    let _ = dm.put("path", "/public/index.html")
+    let ctx_dt = EvalContext { action: "s3:GetObject", resource: "*", principal_arn: "", account_id: "000000000000", conditions: dm }
+    assert evaluate_policies([dt_pol], .None, .None, .None, ctx_dt) == .Allowed
+
+    // ForAnyValue without IfExists must fail on missing key
+    let any_pol = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"ForAnyValue:StringEquals\":{\"missingKey\":[\"a\"]}}}]}"
+    let ctx_empty = EvalContext { action: "s3:GetObject", resource: "*", principal_arn: "", account_id: "000000000000", conditions: Map.new() }
+    assert evaluate_policies([any_pol], .None, .None, .None, ctx_empty) == .ImplicitDeny
+
+    // Policy variable default value + escaped literal ${*}
+    let def_var = r"${custom:team, 'core'}"
+    let lit_star = r"${*}"
+    let vp = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::b/$def_var/file-$lit_star\"}]}"
+    let ctx_lit_ok = EvalContext { action: "s3:GetObject", resource: "arn:aws:s3:::b/core/file-*", principal_arn: "", account_id: "000000000000", conditions: Map.new() }
+    let ctx_lit_bad = EvalContext { action: "s3:GetObject", resource: "arn:aws:s3:::b/core/file-anything", principal_arn: "", account_id: "000000000000", conditions: Map.new() }
+    assert evaluate_policies([vp.clone()], .None, .None, .None, ctx_lit_ok) == .Allowed
+    assert evaluate_policies([vp], .None, .None, .None, ctx_lit_bad) == .ImplicitDeny
+}
+
+test "sts role chaining, trust tag condition, federation authorization, and invalid action/policy errors" {
+    let s = IamState.new(555u64)
+
+    // Role A trusted by root; Role B trusted ONLY by Role A ARN with aws:RequestTag/env=prod
+    let trust_a = url_enc(root_trust_policy("000000000000"))
+    let trust_b = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:role/role-a\"},\"Action\":\"sts:AssumeRole\",\"Condition\":{\"StringEquals\":{\"aws:RequestTag/env\":\"prod\"}}}]}")
+    assert iam_call(mut s, "Action=CreateRole&RoleName=role-a&AssumeRolePolicyDocument=$trust_a").status == 200u16
+    assert iam_call(mut s, "Action=CreateRole&RoleName=role-b&AssumeRolePolicyDocument=$trust_b").status == 200u16
+
+    let ar_a = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc("arn:aws:iam::000000000000:role/role-a")}&RoleSessionName=hop1", floci_core.CallerContext.default())
+    assert ar_a.status == 200u16
+    let .Some(ca) = parse_resp_xml(ar_a).child("AssumeRoleResult").and_then({ move n => n.child("Credentials") }) else { assert false; return }
+    let .Some(asia_a) = ca.child_text("AccessKeyId") else { assert false; return }
+    let .Some(tok_a) = ca.child_text("SessionToken") else { assert false; return }
+
+    // Calling AssumeRole for role-b from role-a without tag -> 403; with tag env=prod -> 200!
+    let caller_a = floci_core.CallerContext.default()
+    caller_a.access_key_id = asia_a.clone()
+    caller_a.session_token = .Some(tok_a.clone())
+    assert sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc("arn:aws:iam::000000000000:role/role-b")}&RoleSessionName=hop2", caller_a.clone()).status == 403u16
+    let ar_b = sts_call(mut s, "Action=AssumeRole&RoleArn=${url_enc("arn:aws:iam::000000000000:role/role-b")}&RoleSessionName=hop2&Tags.member.1.Key=env&Tags.member.1.Value=prod", move caller_a)
+    assert ar_b.status == 200u16
+
+    // GetFederationToken authorization respects inline session policy
+    let fed_pol = url_enc("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"sqs:ReceiveMessage\",\"Resource\":\"*\"}]}")
+    let gft = sts_call(mut s, "Action=GetFederationToken&Name=fed1&Policy=$fed_pol", floci_core.CallerContext.default())
+    assert gft.status == 200u16
+    let .Some(fc) = parse_resp_xml(gft).child("GetFederationTokenResult").and_then({ move n => n.child("Credentials") }) else { assert false; return }
+    let .Some(f_akid) = fc.child_text("AccessKeyId") else { assert false; return }
+    let .Some(f_tok) = fc.child_text("SessionToken") else { assert false; return }
+    let fed_caller = s.resolve_caller(f_akid, .Some(f_tok), "000000000000", "us-east-1")
+    assert s.authorize_request(fed_caller, "sqs:ReceiveMessage", "*", .None) == .Allowed
+    assert s.authorize_request(fed_caller, "sqs:DeleteQueue", "*", .None) == .ImplicitDeny
+
+    // InvalidAction & MalformedPolicyDocument checks
+    assert sts_call(mut s, "Action=NoSuchStsAction", floci_core.CallerContext.default()).status == 400u16
+    assert iam_call(mut s, "Action=NoSuchIamAction").status == 400u16
+    assert iam_call(mut s, "Action=CreatePolicy&PolicyName=BadPol&PolicyDocument=not-json").status == 400u16
+    assert iam_call(mut s, "Action=CreateRole&RoleName=BadRole&AssumeRolePolicyDocument=${url_enc("{}")}").status == 400u16
+}

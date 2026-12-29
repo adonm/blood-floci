@@ -1,0 +1,1809 @@
+/// AWS KMS (`TrentService.*`, JSON 1.1) operations and internal encryption helpers.
+namespace floci_kms
+
+priv const KMS_CONTENT_TYPE: str = "application/x-amz-json-1.1"
+priv const SECONDS_PER_DAY: i64 = 86_400i64
+
+priv fn ok_json(body: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsResponse.json_amz11(200u16, body).with_request_id(request_id)
+}
+
+priv fn ok_empty(request_id: str) -> floci_core.AwsResponse {
+    ok_json("{}", request_id)
+}
+
+priv fn err_resp(err: floci_core.AwsError, request_id: str) -> floci_core.AwsResponse {
+    err.to_json_response(KMS_CONTENT_TYPE, request_id)
+}
+
+priv fn decode_b64(raw: str, field_name: str) -> Result<Vec<u8>, floci_core.AwsError> {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(raw), .Standard) catch {
+        std.Malformed => {
+            return .Err(floci_core.AwsError.validation("Invalid base64 encoding for $field_name"))
+        }
+    }
+    .Ok(move decoded)
+}
+
+priv fn parse_marker(marker_opt: Option<str>) -> Result<u64, floci_core.AwsError> {
+    let .Some(m) = marker_opt else { return .Ok(0u64) }
+    if m.is_empty() {
+        return .Ok(0u64)
+    }
+    let idx = std.text.parse_u64(m) catch {
+        std.Malformed => {
+            return .Err(floci_core.AwsError.bad_request(
+                "InvalidMarkerException",
+                "The request was rejected because the marker is not valid.",
+            ))
+        },
+        std.Overflow => {
+            return .Err(floci_core.AwsError.bad_request(
+                "InvalidMarkerException",
+                "The request was rejected because the marker is not valid.",
+            ))
+        },
+    }
+    .Ok(idx)
+}
+
+priv fn parse_limit(v: std.json.Value, default_limit: u64) -> Result<u64, floci_core.AwsError> {
+    let .Some(lim) = floci_core.json_i64(v, "Limit") else { return .Ok(default_limit) }
+    if lim < 1i64 || lim > 1000i64 {
+        return .Err(floci_core.AwsError.validation("Limit must be between 1 and 1000."))
+    }
+    .Ok(lim.to_u64())
+}
+
+priv fn check_key_usable_for_crypto(key: KmsKey) -> Result<(), floci_core.AwsError> {
+    if key.key_state == "PendingDeletion" {
+        return .Err(floci_core.AwsError.bad_request(
+            "KMSInvalidStateException",
+            "${key.arn} is pending deletion.",
+        ))
+    }
+    if !key.enabled || key.key_state == "Disabled" {
+        return .Err(floci_core.AwsError.bad_request(
+            "DisabledException",
+            "${key.arn} is disabled.",
+        ))
+    }
+    .Ok(())
+}
+
+/// Resolves a KMS key identifier (UUID, Key ARN, `alias/...`, or Alias ARN) to its stored `KmsKey`.
+priv fn resolve_key(
+    s: KmsState,
+    account_id: str,
+    aws_region: str,
+    identifier: str,
+) -> Result<KmsKey, floci_core.AwsError> {
+    if identifier.is_empty() {
+        return .Err(floci_core.AwsError.validation("KeyId is required."))
+    }
+
+    let target_account = account_id.clone()
+    let target_region = aws_region.clone()
+    let lookup_id = identifier.clone()
+
+    if identifier.starts_with("arn:") {
+        let .Some(arn) = floci_core.Arn.parse(identifier) else {
+            return .Err(floci_core.AwsError.bad_request("NotFoundException", "Invalid ARN: $identifier"))
+        }
+        if arn.service != "kms" {
+            return .Err(floci_core.AwsError.bad_request("NotFoundException", "Invalid KMS ARN: $identifier"))
+        }
+        target_account = arn.account_id.clone()
+        target_region = arn.aws_region.clone()
+        if arn.resource.starts_with("key/") {
+            lookup_id = "${arn.resource[4u64..arn.resource.len()]}"
+        } else if arn.resource.starts_with("alias/") {
+            let alias_key = kms_alias_storage_id(target_account, target_region, arn.resource)
+            let .Some(alias_rec) = s.aliases.lookup_str(alias_key) else {
+                return .Err(floci_core.AwsError.bad_request(
+                    "NotFoundException",
+                    "Alias $identifier is not found.",
+                ))
+            }
+            lookup_id = alias_rec.target_key_id.clone()
+        } else {
+            return .Err(floci_core.AwsError.bad_request("NotFoundException", "Key $identifier does not exist"))
+        }
+    } else if identifier.starts_with("alias/") {
+        let alias_key = kms_alias_storage_id(target_account, target_region, identifier)
+        let .Some(alias_rec) = s.aliases.lookup_str(alias_key) else {
+            return .Err(floci_core.AwsError.bad_request(
+                "NotFoundException",
+                "Alias $identifier is not found.",
+            ))
+        }
+        lookup_id = alias_rec.target_key_id.clone()
+    }
+
+    let storage_id = kms_key_storage_id(target_account, lookup_id)
+    let .Some(key) = s.keys.lookup_str(storage_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "NotFoundException",
+            "Key '$identifier' does not exist",
+        ))
+    }
+    if key.aws_region != target_region {
+        return .Err(floci_core.AwsError.bad_request(
+            "NotFoundException",
+            "Key '$identifier' does not exist in region $target_region",
+        ))
+    }
+    .Ok(move key)
+}
+
+/// Auto-creates an AWS-managed symmetric key for reserved `alias/aws/*` aliases when invoked internally.
+priv fn ensure_aws_managed_key(
+    mut s: KmsState,
+    account_id: str,
+    aws_region: str,
+    alias_name: str,
+    now_secs: i64,
+) -> KmsKey {
+    let alias_key = kms_alias_storage_id(account_id, aws_region, alias_name)
+    if s.aliases.lookup_str(alias_key) is .Some(existing_alias) {
+        let kstore = kms_key_storage_id(account_id, existing_alias.target_key_id)
+        if s.keys.lookup_str(kstore) is .Some(existing_key) {
+            return existing_key
+        }
+    }
+    let partition = floci_core.partition_for_region(aws_region)
+    let key_id = s.rng.next_uuid()
+    let arn = floci_core.build_arn(partition, "kms", aws_region, account_id, "key/$key_id")
+    let mat = s.rng.next_bytes(32u64)
+    let key = KmsKey {
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        partition: partition.clone(),
+        key_id: key_id.clone(),
+        arn,
+        description: "Default key that protects $alias_name data when no other key is defined",
+        enabled: true,
+        key_state: "Enabled",
+        origin: "AWS_KMS",
+        key_manager: "AWS",
+        key_usage: "ENCRYPT_DECRYPT",
+        key_spec: "SYMMETRIC_DEFAULT",
+        creation_date: now_secs,
+        deletion_date: 0i64,
+        pending_window_in_days: 0i64,
+        policy: default_key_policy(account_id, partition),
+        rotation_enabled: true,
+        rotation_period_in_days: 365i64,
+        next_rotation_date: now_secs + 365i64 * SECONDS_PER_DAY,
+        tags: Map.new(),
+        key_material: move mat,
+        public_key_der: [],
+    }
+    let alias_arn = floci_core.build_arn(partition, "kms", aws_region, account_id, alias_name)
+    let alias_rec = KmsAlias {
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        alias_name: alias_name.clone(),
+        alias_arn,
+        target_key_id: key_id.clone(),
+        creation_date: now_secs,
+        last_updated_date: now_secs,
+    }
+    let _ = s.keys.put(kms_key_storage_id(account_id, key_id), key.clone())
+    let _ = s.aliases.put(move alias_key, move alias_rec)
+    key
+}
+
+/// Internal helper for SSM / Secrets Manager encryption using AES-256-GCM `"BKMS"` envelopes.
+pub fn KmsState.encrypt_bytes(
+    mut s: KmsState,
+    account_id: str,
+    aws_region: str,
+    key_id: str,
+    plaintext: [u8],
+    aad: str,
+) -> Result<Vec<u8>, floci_core.AwsError> {
+    let key = match resolve_key(s, account_id, aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(err) => {
+            if key_id.starts_with("alias/aws/") {
+                ensure_aws_managed_key(mut s, account_id, aws_region, key_id, 1_767_052_800i64)
+            } else {
+                return .Err(err)
+            }
+        },
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if key.key_usage != "ENCRYPT_DECRYPT" {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidKeyUsageException",
+            "Key ${key.key_id} is not valid for ENCRYPT_DECRYPT.",
+        ))
+    }
+    let nonce = s.rng.next_bytes(12u64)
+    seal_bkms_envelope(key.key_id, key.key_material, nonce, plaintext, aad)
+}
+
+/// Internal helper for SSM / Secrets Manager decryption of `"BKMS"` AES-256-GCM envelopes.
+pub fn KmsState.decrypt_bytes(
+    s: KmsState,
+    account_id: str,
+    ciphertext: [u8],
+    aad: str,
+) -> Result<Vec<u8>, floci_core.AwsError> {
+    let env = match parse_bkms_envelope(ciphertext) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let storage_id = kms_key_storage_id(account_id, env.key_id)
+    let .Some(key) = s.keys.lookup_str(storage_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidCiphertextException",
+            "The ciphertext refers to a customer master key that does not exist.",
+        ))
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    open_bkms_envelope(env, key.key_material, aad)
+}
+
+priv fn write_key_metadata(mut w: std.json.Writer, key: KmsKey) {
+    w.begin_object()
+    w.field_str("AWSAccountId", key.account_id)
+    w.field_str("KeyId", key.key_id)
+    w.field_str("Arn", key.arn)
+    w.field_i64("CreationDate", key.creation_date)
+    w.field_bool("Enabled", key.enabled)
+    w.field_str("Description", key.description)
+    w.field_str("KeyUsage", key.key_usage)
+    w.field_str("KeyState", key.key_state)
+    w.field_str("Origin", key.origin)
+    w.field_str("KeyManager", key.key_manager)
+    w.field_str("CustomerMasterKeySpec", key.key_spec)
+    w.field_str("KeySpec", key.key_spec)
+    w.field_bool("MultiRegion", false)
+    if key.key_usage == "ENCRYPT_DECRYPT" {
+        let enc_algs = supported_encryption_algorithms(key.key_spec)
+        if !enc_algs.is_empty() {
+            w.key("EncryptionAlgorithms")
+            floci_core.write_str_list(mut w, enc_algs)
+        }
+    } else if key.key_usage == "SIGN_VERIFY" {
+        let sig_algs = supported_signing_algorithms(key.key_spec)
+        if !sig_algs.is_empty() {
+            w.key("SigningAlgorithms")
+            floci_core.write_str_list(mut w, sig_algs)
+        }
+    } else if key.key_usage == "GENERATE_VERIFY_MAC" {
+        let mac_algs = supported_mac_algorithms(key.key_spec)
+        if !mac_algs.is_empty() {
+            w.key("MacAlgorithms")
+            floci_core.write_str_list(mut w, mac_algs)
+        }
+    }
+    if key.deletion_date > 0i64 {
+        w.field_i64("DeletionDate", key.deletion_date)
+    }
+    if key.pending_window_in_days > 0i64 {
+        w.field_i64("PendingDeletionWindowInDays", key.pending_window_in_days)
+    }
+    w.end_object()
+}
+
+priv fn default_encryption_alg(key: KmsKey, requested: Option<str>) -> Result<str, floci_core.AwsError> {
+    let supported = supported_encryption_algorithms(key.key_spec)
+    let alg = match requested {
+        .Some(a) => if a.is_empty() { supported[0u64].clone() } else { a.clone() },
+        .None => if supported.is_empty() { "SYMMETRIC_DEFAULT" } else { supported[0u64].clone() },
+    }
+    if !supported.is_empty() && !supported.contains(alg) {
+        return .Err(floci_core.AwsError.validation("Invalid EncryptionAlgorithm '$alg' for key spec ${key.key_spec}."))
+    }
+    .Ok(move alg)
+}
+
+priv fn handle_create_key(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_spec = match floci_core.json_str(body, "KeySpec") {
+        .Some(sp) => sp,
+        .None => floci_core.json_str_or(body, "CustomerMasterKeySpec", "SYMMETRIC_DEFAULT"),
+    }
+    let .Some(key_spec) = normalize_key_spec(raw_spec) else {
+        return err_resp(floci_core.AwsError.validation("Unsupported KeySpec: $raw_spec"), caller.request_id)
+    }
+    let key_usage = match floci_core.json_str(body, "KeyUsage") {
+        .Some(u) => if u.is_empty() { default_key_usage_for_spec(key_spec) } else { u },
+        .None => default_key_usage_for_spec(key_spec),
+    }
+    if !is_usage_compatible(key_spec, key_usage) {
+        return err_resp(
+            floci_core.AwsError.validation("KeyUsage $key_usage is not compatible with KeySpec $key_spec."),
+            caller.request_id,
+        )
+    }
+
+    let description = floci_core.json_str_or(body, "Description", "")
+    let origin = floci_core.json_str_or(body, "Origin", "AWS_KMS")
+    let policy = match floci_core.json_str(body, "Policy") {
+        .Some(p) => if p.is_empty() { default_key_policy(caller.account_id, caller.partition) } else { p },
+        .None => default_key_policy(caller.account_id, caller.partition),
+    }
+
+    let tags: Map<str, str> = Map.new()
+    for tag_item in floci_core.json_list(body, "Tags") {
+        let tk = floci_core.json_str_or(tag_item, "TagKey", "")
+        let tv = floci_core.json_str_or(tag_item, "TagValue", "")
+        if !tk.is_empty() {
+            let _ = tags.put(move tk, move tv)
+        }
+    }
+
+    let key_id = s.rng.next_uuid()
+    let arn = floci_core.build_arn(caller.partition, "kms", caller.aws_region, caller.account_id, "key/$key_id")
+    let mat_len = key_material_len_for_spec(key_spec)
+    let key_material = s.rng.next_bytes(mat_len)
+    let public_key_der: Vec<u8> = match key_family(key_spec) {
+        .Ed25519 => ed25519_spki_der_from_seed(key_material),
+        .Ecc => ed25519_spki_der_from_seed(key_material),
+        .Rsa => ed25519_spki_der_from_seed(key_material),
+        _ => [],
+    }
+
+    let key = KmsKey {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        partition: caller.partition.clone(),
+        key_id: key_id.clone(),
+        arn,
+        description,
+        enabled: true,
+        key_state: "Enabled",
+        origin,
+        key_manager: "CUSTOMER",
+        key_usage,
+        key_spec,
+        creation_date: caller.now_epoch_secs(),
+        deletion_date: 0i64,
+        pending_window_in_days: 0i64,
+        policy,
+        rotation_enabled: false,
+        rotation_period_in_days: 0i64,
+        next_rotation_date: 0i64,
+        tags,
+        key_material,
+        public_key_der,
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("KeyMetadata")
+    write_key_metadata(mut w, key)
+    w.end_object()
+
+    let storage_id = kms_key_storage_id(caller.account_id, key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_describe_key(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("KeyMetadata")
+    write_key_metadata(mut w, key)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_list_keys(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let offset = match parse_marker(floci_core.json_str(body, "Marker")) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let limit = match parse_limit(body, 100u64) {
+        .Ok(l) => l,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let matched: Vec<KmsKey> = []
+    for pair in s.keys.entries() {
+        let k = pair.1
+        if k.account_id == caller.account_id && k.aws_region == caller.aws_region {
+            matched.push(k.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.key_id.cmp(b.key_id) })
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + limit > matched.len() { matched.len() } else { start + limit }
+    let truncated = end < matched.len()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Keys")
+    w.begin_array()
+    for i in start..end {
+        w.begin_object()
+        w.field_str("KeyId", matched[i].key_id)
+        w.field_str("KeyArn", matched[i].arn)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("Truncated", truncated)
+    if truncated {
+        w.field_str("NextMarker", "$end")
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_set_key_enabled(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    enable: bool,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_state == "PendingDeletion" {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidStateException", "${key.arn} is pending deletion."),
+            caller.request_id,
+        )
+    }
+    key.enabled = enable
+    key.key_state = if enable { "Enabled" } else { "Disabled" }
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_schedule_key_deletion(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let days = floci_core.json_i64(body, "PendingWindowInDays") ?? 30i64
+    if days < 7i64 || days > 30i64 {
+        return err_resp(
+            floci_core.AwsError.validation("PendingWindowInDays must be between 7 and 30."),
+            caller.request_id,
+        )
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_state == "PendingDeletion" {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidStateException", "${key.arn} is already pending deletion."),
+            caller.request_id,
+        )
+    }
+    let deletion_date = caller.now_epoch_secs() + days * SECONDS_PER_DAY
+    key.enabled = false
+    key.key_state = "PendingDeletion"
+    key.deletion_date = deletion_date
+    key.pending_window_in_days = days
+    key.rotation_enabled = false
+    let arn = key.arn.clone()
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", arn)
+    w.field_i64("DeletionDate", deletion_date)
+    w.field_str("KeyState", "PendingDeletion")
+    w.field_i64("PendingWindowInDays", days)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_cancel_key_deletion(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_state != "PendingDeletion" {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidStateException", "${key.arn} is not pending deletion."),
+            caller.request_id,
+        )
+    }
+    key.enabled = false
+    key.key_state = "Disabled"
+    key.deletion_date = 0i64
+    key.pending_window_in_days = 0i64
+    let arn = key.arn.clone()
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", arn)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_update_key_description(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let description = floci_core.json_str_or(body, "Description", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_state == "PendingDeletion" {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidStateException", "${key.arn} is pending deletion."),
+            caller.request_id,
+        )
+    }
+    key.description = description
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_set_key_rotation(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    enable: bool,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_spec != "SYMMETRIC_DEFAULT" {
+        return err_resp(
+            floci_core.AwsError.bad_request(
+                "UnsupportedOperationException",
+                "Key rotation is only supported for symmetric encryption keys.",
+            ),
+            caller.request_id,
+        )
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if enable {
+        let period = floci_core.json_i64(body, "RotationPeriodInDays") ?? 365i64
+        if period < 90i64 || period > 2560i64 {
+            return err_resp(
+                floci_core.AwsError.validation("RotationPeriodInDays must be between 90 and 2560."),
+                caller.request_id,
+            )
+        }
+        key.rotation_enabled = true
+        key.rotation_period_in_days = period
+        key.next_rotation_date = caller.now_epoch_secs() + period * SECONDS_PER_DAY
+    } else {
+        key.rotation_enabled = false
+        key.rotation_period_in_days = 0i64
+        key.next_rotation_date = 0i64
+    }
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_get_key_rotation_status(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_spec != "SYMMETRIC_DEFAULT" {
+        return err_resp(
+            floci_core.AwsError.bad_request(
+                "UnsupportedOperationException",
+                "Key rotation is only supported for symmetric encryption keys.",
+            ),
+            caller.request_id,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_bool("KeyRotationEnabled", key.rotation_enabled)
+    if key.rotation_enabled {
+        w.field_i64("RotationPeriodInDays", key.rotation_period_in_days)
+        w.field_i64("NextRotationDate", key.next_rotation_date)
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_encrypt(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let .Some(pt_b64) = floci_core.json_str(body, "Plaintext") else {
+        return err_resp(floci_core.AwsError.validation("Plaintext is required."), caller.request_id)
+    }
+    let plaintext = match decode_b64(pt_b64, "Plaintext") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if plaintext.len() > 4096u64 {
+        return err_resp(floci_core.AwsError.validation("Plaintext must not exceed 4096 bytes."), caller.request_id)
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_usage != "ENCRYPT_DECRYPT" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Key is not valid for ENCRYPT_DECRYPT."),
+            caller.request_id,
+        )
+    }
+    let alg = match default_encryption_alg(key, floci_core.json_str(body, "EncryptionAlgorithm")) {
+        .Ok(a) => a,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let ctx = floci_core.json_str_map(body, "EncryptionContext")
+    let aad = canonical_encryption_context(ctx)
+    let nonce = s.rng.next_bytes(12u64)
+    let ciphertext = match seal_bkms_envelope(key.key_id, key.key_material, nonce, plaintext, aad) {
+        .Ok(ct) => ct,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("CiphertextBlob", std.enc.base64_str(ciphertext, .Standard))
+    w.field_str("KeyId", key.arn)
+    w.field_str("EncryptionAlgorithm", alg)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv struct DecryptOutcome {
+    priv plaintext: Vec<u8>,
+    priv key_arn: str,
+    priv algorithm: str,
+}
+
+priv fn decrypt_ciphertext_internal(
+    s: KmsState,
+    caller: floci_core.CallerContext,
+    ct_b64: str,
+    req_key_id: Option<str>,
+    ctx: Map<str, str>,
+    req_alg: Option<str>,
+) -> Result<DecryptOutcome, floci_core.AwsError> {
+    let ciphertext = match decode_b64(ct_b64, "CiphertextBlob") {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let env = match parse_bkms_envelope(ciphertext) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    if req_key_id is .Some(expected_ref) {
+        if !expected_ref.is_empty() {
+            let expected_key = match resolve_key(s, caller.account_id, caller.aws_region, expected_ref) {
+                .Ok(k) => k,
+                .Err(_) => {
+                    return .Err(floci_core.AwsError.bad_request(
+                        "InvalidCiphertextException",
+                        "The ciphertext cannot be decrypted under the specified key.",
+                    ))
+                },
+            }
+            if expected_key.key_id != env.key_id {
+                return .Err(floci_core.AwsError.bad_request(
+                    "InvalidCiphertextException",
+                    "The ciphertext was not encrypted under the specified key.",
+                ))
+            }
+        }
+    }
+    let storage_id = kms_key_storage_id(caller.account_id, env.key_id)
+    let .Some(key) = s.keys.lookup_str(storage_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidCiphertextException",
+            "The ciphertext refers to a customer master key that does not exist.",
+        ))
+    }
+    if key.aws_region != caller.aws_region {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidCiphertextException",
+            "The ciphertext refers to a key in a different region.",
+        ))
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let alg = match default_encryption_alg(key, req_alg) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    let aad = canonical_encryption_context(ctx)
+    let plaintext = match open_bkms_envelope(env, key.key_material, aad) {
+        .Ok(pt) => pt,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DecryptOutcome { plaintext, key_arn: key.arn.clone(), algorithm: alg })
+}
+
+priv fn handle_decrypt(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let .Some(ct_b64) = floci_core.json_str(body, "CiphertextBlob") else {
+        return err_resp(floci_core.AwsError.validation("CiphertextBlob is required."), caller.request_id)
+    }
+    let ctx = floci_core.json_str_map(body, "EncryptionContext")
+    let out = match decrypt_ciphertext_internal(
+        s,
+        caller,
+        ct_b64,
+        floci_core.json_str(body, "KeyId"),
+        ctx,
+        floci_core.json_str(body, "EncryptionAlgorithm"),
+    ) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Plaintext", std.enc.base64_str(out.plaintext, .Standard))
+    w.field_str("KeyId", out.key_arn)
+    w.field_str("EncryptionAlgorithm", out.algorithm)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_re_encrypt(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let .Some(ct_b64) = floci_core.json_str(body, "CiphertextBlob") else {
+        return err_resp(floci_core.AwsError.validation("CiphertextBlob is required."), caller.request_id)
+    }
+    let dest_key_id = floci_core.json_str_or(body, "DestinationKeyId", "")
+    let src_ctx = floci_core.json_str_map(body, "SourceEncryptionContext")
+    let dst_ctx = floci_core.json_str_map(body, "DestinationEncryptionContext")
+
+    let src = match decrypt_ciphertext_internal(
+        s,
+        caller,
+        ct_b64,
+        floci_core.json_str(body, "SourceKeyId"),
+        src_ctx,
+        floci_core.json_str(body, "SourceEncryptionAlgorithm"),
+    ) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+
+    let dest_key = match resolve_key(s, caller.account_id, caller.aws_region, dest_key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(dest_key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if dest_key.key_usage != "ENCRYPT_DECRYPT" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Destination key is not valid for ENCRYPT_DECRYPT."),
+            caller.request_id,
+        )
+    }
+    let dst_alg = match default_encryption_alg(dest_key, floci_core.json_str(body, "DestinationEncryptionAlgorithm")) {
+        .Ok(a) => a,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let dst_aad = canonical_encryption_context(dst_ctx)
+    let nonce = s.rng.next_bytes(12u64)
+    let new_ct = match seal_bkms_envelope(dest_key.key_id, dest_key.key_material, nonce, src.plaintext, dst_aad) {
+        .Ok(ct) => ct,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("CiphertextBlob", std.enc.base64_str(new_ct, .Standard))
+    w.field_str("KeyId", dest_key.arn)
+    w.field_str("SourceKeyId", src.key_arn)
+    w.field_str("SourceEncryptionAlgorithm", src.algorithm)
+    w.field_str("DestinationEncryptionAlgorithm", dst_alg)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_generate_data_key(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    include_plaintext: bool,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let spec_opt = floci_core.json_str(body, "KeySpec")
+    let num_opt = floci_core.json_i64(body, "NumberOfBytes")
+
+    let byte_len: u64 = if spec_opt is .Some(sp) {
+        if num_opt is .Some(_) {
+            return err_resp(
+                floci_core.AwsError.validation("Cannot specify both KeySpec and NumberOfBytes."),
+                caller.request_id,
+            )
+        }
+        if sp == "AES_256" { 32u64 }
+        else if sp == "AES_128" { 16u64 }
+        else {
+            return err_resp(floci_core.AwsError.validation("Unsupported data key spec: $sp"), caller.request_id)
+        }
+    } else if num_opt is .Some(n) {
+        if n < 1i64 || n > 1024i64 {
+            return err_resp(floci_core.AwsError.validation("NumberOfBytes must be between 1 and 1024."), caller.request_id)
+        }
+        n.to_u64()
+    } else {
+        return err_resp(
+            floci_core.AwsError.validation("Either KeySpec or NumberOfBytes must be specified."),
+            caller.request_id,
+        )
+    }
+
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_spec != "SYMMETRIC_DEFAULT" || key.key_usage != "ENCRYPT_DECRYPT" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "GenerateDataKey requires a symmetric ENCRYPT_DECRYPT key."),
+            caller.request_id,
+        )
+    }
+
+    let ctx = floci_core.json_str_map(body, "EncryptionContext")
+    let aad = canonical_encryption_context(ctx)
+    let plaintext = s.rng.next_bytes(byte_len)
+    let nonce = s.rng.next_bytes(12u64)
+    let ciphertext = match seal_bkms_envelope(key.key_id, key.key_material, nonce, plaintext, aad) {
+        .Ok(ct) => ct,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("CiphertextBlob", std.enc.base64_str(ciphertext, .Standard))
+    if include_plaintext {
+        w.field_str("Plaintext", std.enc.base64_str(plaintext, .Standard))
+    }
+    w.field_str("KeyId", key.arn)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_generate_random(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let .Some(n) = floci_core.json_i64(body, "NumberOfBytes") else {
+        return err_resp(floci_core.AwsError.validation("NumberOfBytes is required."), caller.request_id)
+    }
+    if n < 1i64 || n > 1024i64 {
+        return err_resp(floci_core.AwsError.validation("NumberOfBytes must be between 1 and 1024."), caller.request_id)
+    }
+    let bytes = s.rng.next_bytes(n.to_u64())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Plaintext", std.enc.base64_str(bytes, .Standard))
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_generate_mac(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let alg = floci_core.json_str_or(body, "MacAlgorithm", "")
+    let .Some(msg_b64) = floci_core.json_str(body, "Message") else {
+        return err_resp(floci_core.AwsError.validation("Message is required."), caller.request_id)
+    }
+    let msg = match decode_b64(msg_b64, "Message") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_usage != "GENERATE_VERIFY_MAC" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Key is not valid for GENERATE_VERIFY_MAC."),
+            caller.request_id,
+        )
+    }
+    let supported = supported_mac_algorithms(key.key_spec)
+    if !supported.contains(alg) {
+        return err_resp(
+            floci_core.AwsError.validation("MacAlgorithm '$alg' is not compatible with KeySpec ${key.key_spec}."),
+            caller.request_id,
+        )
+    }
+    let mac = match compute_hmac(alg, key.key_material, msg) {
+        .Ok(m) => m,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_str("Mac", std.enc.base64_str(mac, .Standard))
+    w.field_str("MacAlgorithm", alg)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_verify_mac(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let alg = floci_core.json_str_or(body, "MacAlgorithm", "")
+    let .Some(msg_b64) = floci_core.json_str(body, "Message") else {
+        return err_resp(floci_core.AwsError.validation("Message is required."), caller.request_id)
+    }
+    let .Some(mac_b64) = floci_core.json_str(body, "Mac") else {
+        return err_resp(floci_core.AwsError.validation("Mac is required."), caller.request_id)
+    }
+    let msg = match decode_b64(msg_b64, "Message") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let mac = match decode_b64(mac_b64, "Mac") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_usage != "GENERATE_VERIFY_MAC" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Key is not valid for GENERATE_VERIFY_MAC."),
+            caller.request_id,
+        )
+    }
+    let supported = supported_mac_algorithms(key.key_spec)
+    if !supported.contains(alg) {
+        return err_resp(
+            floci_core.AwsError.validation("MacAlgorithm '$alg' is not compatible with KeySpec ${key.key_spec}."),
+            caller.request_id,
+        )
+    }
+    let valid = match verify_hmac(alg, key.key_material, msg, mac) {
+        .Ok(v) => v,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if !valid {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidMacException", "The request was rejected because the HMAC verification failed."),
+            caller.request_id,
+        )
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_str("MacAlgorithm", alg)
+    w.field_bool("MacValid", true)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_sign(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let alg = floci_core.json_str_or(body, "SigningAlgorithm", "")
+    let msg_type = floci_core.json_str_or(body, "MessageType", "RAW")
+    if msg_type != "RAW" && msg_type != "DIGEST" {
+        return err_resp(floci_core.AwsError.validation("Unsupported MessageType: $msg_type"), caller.request_id)
+    }
+    let .Some(msg_b64) = floci_core.json_str(body, "Message") else {
+        return err_resp(floci_core.AwsError.validation("Message is required."), caller.request_id)
+    }
+    let msg = match decode_b64(msg_b64, "Message") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_usage != "SIGN_VERIFY" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Key is not valid for SIGN_VERIFY."),
+            caller.request_id,
+        )
+    }
+    let supported = supported_signing_algorithms(key.key_spec)
+    if !supported.contains(alg) {
+        return err_resp(
+            floci_core.AwsError.validation("SigningAlgorithm '$alg' is not compatible with KeySpec ${key.key_spec}."),
+            caller.request_id,
+        )
+    }
+    let sig = sign_asymmetric(key.key_spec, key.key_material, alg, msg_type, msg)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_str("Signature", std.enc.base64_str(sig, .Standard))
+    w.field_str("SigningAlgorithm", alg)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_verify(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let alg = floci_core.json_str_or(body, "SigningAlgorithm", "")
+    let msg_type = floci_core.json_str_or(body, "MessageType", "RAW")
+    if msg_type != "RAW" && msg_type != "DIGEST" {
+        return err_resp(floci_core.AwsError.validation("Unsupported MessageType: $msg_type"), caller.request_id)
+    }
+    let .Some(msg_b64) = floci_core.json_str(body, "Message") else {
+        return err_resp(floci_core.AwsError.validation("Message is required."), caller.request_id)
+    }
+    let .Some(sig_b64) = floci_core.json_str(body, "Signature") else {
+        return err_resp(floci_core.AwsError.validation("Signature is required."), caller.request_id)
+    }
+    let msg = match decode_b64(msg_b64, "Message") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let sig = match decode_b64(sig_b64, "Signature") {
+        .Ok(b) => b,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    match check_key_usable_for_crypto(key) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.key_usage != "SIGN_VERIFY" {
+        return err_resp(
+            floci_core.AwsError.bad_request("InvalidKeyUsageException", "Key is not valid for SIGN_VERIFY."),
+            caller.request_id,
+        )
+    }
+    let supported = supported_signing_algorithms(key.key_spec)
+    if !supported.contains(alg) {
+        return err_resp(
+            floci_core.AwsError.validation("SigningAlgorithm '$alg' is not compatible with KeySpec ${key.key_spec}."),
+            caller.request_id,
+        )
+    }
+    if !verify_asymmetric(key.key_spec, key.public_key_der, alg, msg_type, msg, sig) {
+        return err_resp(
+            floci_core.AwsError.bad_request("KMSInvalidSignatureException", "The request was rejected because the signature verification failed."),
+            caller.request_id,
+        )
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_bool("SignatureValid", true)
+    w.field_str("SigningAlgorithm", alg)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_public_key(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if key.public_key_der.is_empty() {
+        return err_resp(
+            floci_core.AwsError.bad_request(
+                "UnsupportedOperationException",
+                "GetPublicKey is not supported for symmetric or HMAC keys.",
+            ),
+            caller.request_id,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("KeyId", key.arn)
+    w.field_str("PublicKey", std.enc.base64_str(key.public_key_der, .Standard))
+    w.field_str("CustomerMasterKeySpec", key.key_spec)
+    w.field_str("KeySpec", key.key_spec)
+    w.field_str("KeyUsage", key.key_usage)
+    if key.key_usage == "SIGN_VERIFY" {
+        w.key("SigningAlgorithms")
+        floci_core.write_str_list(mut w, supported_signing_algorithms(key.key_spec))
+    } else if key.key_usage == "ENCRYPT_DECRYPT" {
+        w.key("EncryptionAlgorithms")
+        floci_core.write_str_list(mut w, supported_encryption_algorithms(key.key_spec))
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn validate_alias_name(alias_name: str) -> Result<(), floci_core.AwsError> {
+    if !alias_name.starts_with("alias/") || alias_name.len() <= 6u64 {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidAliasNameException",
+            "Alias must start with the prefix \"alias/\".",
+        ))
+    }
+    if alias_name.starts_with("alias/aws/") {
+        return .Err(floci_core.AwsError.bad_request(
+            "NotAuthorizedException",
+            "Aliases starting with \"alias/aws/\" are reserved.",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn handle_create_alias(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let alias_name = floci_core.json_str_or(body, "AliasName", "")
+    let target_key_id = floci_core.json_str_or(body, "TargetKeyId", "")
+    match validate_alias_name(alias_name) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, target_key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let alias_key = kms_alias_storage_id(caller.account_id, caller.aws_region, alias_name)
+    if s.aliases.contains_str(alias_key) {
+        return err_resp(
+            floci_core.AwsError.bad_request("AlreadyExistsException", "An alias with the name $alias_name already exists"),
+            caller.request_id,
+        )
+    }
+    let now = caller.now_epoch_secs()
+    let alias_arn = floci_core.build_arn(caller.partition, "kms", caller.aws_region, caller.account_id, alias_name)
+    let rec = KmsAlias {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        alias_name,
+        alias_arn,
+        target_key_id: key.key_id.clone(),
+        creation_date: now,
+        last_updated_date: now,
+    }
+    let _ = s.aliases.put(move alias_key, move rec)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_update_alias(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let alias_name = floci_core.json_str_or(body, "AliasName", "")
+    let target_key_id = floci_core.json_str_or(body, "TargetKeyId", "")
+    match validate_alias_name(alias_name) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, target_key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let alias_key = kms_alias_storage_id(caller.account_id, caller.aws_region, alias_name)
+    let .Some(existing) = s.aliases.lookup_str(alias_key) else {
+        return err_resp(
+            floci_core.AwsError.bad_request("NotFoundException", "Alias $alias_name is not found."),
+            caller.request_id,
+        )
+    }
+    existing.target_key_id = key.key_id.clone()
+    existing.last_updated_date = caller.now_epoch_secs()
+    let _ = s.aliases.put(move alias_key, move existing)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_delete_alias(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let alias_name = floci_core.json_str_or(body, "AliasName", "")
+    match validate_alias_name(alias_name) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let alias_key = kms_alias_storage_id(caller.account_id, caller.aws_region, alias_name)
+    if s.aliases.remove(alias_key) is .None {
+        return err_resp(
+            floci_core.AwsError.bad_request("NotFoundException", "Alias $alias_name is not found."),
+            caller.request_id,
+        )
+    }
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_list_aliases(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let offset = match parse_marker(floci_core.json_str(body, "Marker")) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let limit = match parse_limit(body, 100u64) {
+        .Ok(l) => l,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let filter_key_id: Option<str> = if floci_core.json_str(body, "KeyId") is .Some(kid) {
+        if kid.is_empty() {
+            .None
+        } else {
+            let resolved = match resolve_key(s, caller.account_id, caller.aws_region, kid) {
+                .Ok(k) => k,
+                .Err(e) => return err_resp(e, caller.request_id),
+            }
+            .Some(resolved.key_id)
+        }
+    } else {
+        .None
+    }
+
+    let matched: Vec<KmsAlias> = []
+    for pair in s.aliases.entries() {
+        let a = pair.1
+        if a.account_id == caller.account_id && a.aws_region == caller.aws_region {
+            let keep = match filter_key_id {
+                .Some(fk) => a.target_key_id == fk,
+                .None => true,
+            }
+            if keep {
+                matched.push(a.clone())
+            }
+        }
+    }
+    matched.sort_by({ a, b => a.alias_name.cmp(b.alias_name) })
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + limit > matched.len() { matched.len() } else { start + limit }
+    let truncated = end < matched.len()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Aliases")
+    w.begin_array()
+    for i in start..end {
+        w.begin_object()
+        w.field_str("AliasName", matched[i].alias_name)
+        w.field_str("AliasArn", matched[i].alias_arn)
+        w.field_str("TargetKeyId", matched[i].target_key_id)
+        w.field_i64("CreationDate", matched[i].creation_date)
+        w.field_i64("LastUpdatedDate", matched[i].last_updated_date)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("Truncated", truncated)
+    if truncated {
+        w.field_str("NextMarker", "$end")
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_key_policy(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let policy_name = floci_core.json_str_or(body, "PolicyName", "default")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    if policy_name != "default" {
+        return err_resp(floci_core.AwsError.bad_request("NotFoundException", "No such policy exists"), caller.request_id)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Policy", key.policy)
+    w.field_str("PolicyName", "default")
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_put_key_policy(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let policy_name = floci_core.json_str_or(body, "PolicyName", "default")
+    let .Some(policy) = floci_core.json_str(body, "Policy") else {
+        return err_resp(floci_core.AwsError.validation("Policy is required."), caller.request_id)
+    }
+    if policy_name != "default" {
+        return err_resp(
+            floci_core.AwsError.bad_request("UnsupportedOperationException", "Only policy name 'default' is supported."),
+            caller.request_id,
+        )
+    }
+    let .Some(parsed) = floci_core.parse_json_str(policy) else {
+        return err_resp(
+            floci_core.AwsError.bad_request("MalformedPolicyDocumentException", "Policy document is not valid JSON."),
+            caller.request_id,
+        )
+    }
+    if !parsed.is_object() {
+        return err_resp(
+            floci_core.AwsError.bad_request("MalformedPolicyDocumentException", "Policy document must be a JSON object."),
+            caller.request_id,
+        )
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    key.policy = policy
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_list_key_policies(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("PolicyNames")
+    floci_core.write_str_list(mut w, ["default"])
+    w.field_bool("Truncated", false)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_tag_resource(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    for t in floci_core.json_list(body, "Tags") {
+        let tk = floci_core.json_str_or(t, "TagKey", "")
+        let tv = floci_core.json_str_or(t, "TagValue", "")
+        if !tk.is_empty() {
+            let _ = key.tags.put(move tk, move tv)
+        }
+    }
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_untag_resource(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    for tk in floci_core.json_str_list(body, "TagKeys") {
+        let _ = key.tags.remove(tk)
+    }
+    let storage_id = kms_key_storage_id(key.account_id, key.key_id)
+    let _ = s.keys.put(move storage_id, move key)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_list_resource_tags(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let offset = match parse_marker(floci_core.json_str(body, "Marker")) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let limit = match parse_limit(body, 50u64) {
+        .Ok(l) => l,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let pairs = key.tags.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    let start = if offset > pairs.len() { pairs.len() } else { offset }
+    let end = if start + limit > pairs.len() { pairs.len() } else { start + limit }
+    let truncated = end < pairs.len()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Tags")
+    w.begin_array()
+    for i in start..end {
+        w.begin_object()
+        w.field_str("TagKey", pairs[i].0)
+        w.field_str("TagValue", pairs[i].1)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("Truncated", truncated)
+    if truncated {
+        w.field_str("NextMarker", "$end")
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_create_grant(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let grantee = floci_core.json_str_or(body, "GranteePrincipal", "")
+    let ops = floci_core.json_str_list(body, "Operations")
+    if grantee.is_empty() {
+        return err_resp(floci_core.AwsError.validation("GranteePrincipal is required."), caller.request_id)
+    }
+    if ops.is_empty() {
+        return err_resp(floci_core.AwsError.validation("Operations is required."), caller.request_id)
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let constraints_json: Option<str> = match floci_core.json_get(body, "Constraints") {
+        .Some(c) => {
+            if c.is_null() {
+                .None
+            } else if !c.is_object() {
+                return err_resp(floci_core.AwsError.validation("Constraints must be an object."), caller.request_id)
+            } else {
+                .Some(c.encode())
+            }
+        },
+        .None => .None,
+    }
+
+    let grant_id = s.rng.next_hex(64u64)
+    let token_bytes = s.rng.next_bytes(48u64)
+    let grant_token = std.enc.base64_str(token_bytes, .Standard)
+    let storage_id = kms_grant_storage_id(caller.account_id, grant_id)
+
+    let grant = KmsGrant {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        key_id: key.key_id.clone(),
+        key_arn: key.arn.clone(),
+        grant_id: grant_id.clone(),
+        grant_token: grant_token.clone(),
+        grantee_principal: grantee,
+        retiring_principal: floci_core.json_str(body, "RetiringPrincipal"),
+        name: floci_core.json_str(body, "Name"),
+        operations: ops,
+        constraints_json,
+        creation_date: caller.now_epoch_secs(),
+    }
+    let _ = s.grants.put(storage_id.clone(), move grant)
+    let _ = s.grant_tokens.put(grant_token.clone(), move storage_id)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("GrantId", grant_id)
+    w.field_str("GrantToken", grant_token)
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_list_grants(
+    s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let offset = match parse_marker(floci_core.json_str(body, "Marker")) {
+        .Ok(o) => o,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let limit = match parse_limit(body, 50u64) {
+        .Ok(l) => l,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let filter_grant_id = floci_core.json_str(body, "GrantId")
+    let filter_grantee = floci_core.json_str(body, "GranteePrincipal")
+
+    let matched: Vec<KmsGrant> = []
+    for pair in s.grants.entries() {
+        let g = pair.1
+        if g.account_id != caller.account_id || g.key_id != key.key_id {
+            continue
+        }
+        if filter_grant_id is .Some(fg) {
+            if g.grant_id != fg { continue }
+        }
+        if filter_grantee is .Some(fp) {
+            if g.grantee_principal != fp { continue }
+        }
+        matched.push(g.clone())
+    }
+    matched.sort_by({ a, b => a.grant_id.cmp(b.grant_id) })
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + limit > matched.len() { matched.len() } else { start + limit }
+    let truncated = end < matched.len()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Grants")
+    w.begin_array()
+    for i in start..end {
+        let g = matched[i]
+        w.begin_object()
+        w.field_str("KeyId", g.key_arn)
+        w.field_str("GrantId", g.grant_id)
+        if g.name is .Some(n) {
+            w.field_str("Name", n)
+        }
+        w.field_i64("CreationDate", g.creation_date)
+        w.field_str("GranteePrincipal", g.grantee_principal)
+        if g.retiring_principal is .Some(rp) {
+            w.field_str("RetiringPrincipal", rp)
+        }
+        w.field_str("IssuingAccount", "arn:${caller.partition}:iam::${g.account_id}:root")
+        w.key("Operations")
+        floci_core.write_str_list(mut w, g.operations)
+        if g.constraints_json is .Some(cj) {
+            w.key("Constraints")
+            w.raw(cj) catch { std.json.Bad => w.null() }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("Truncated", truncated)
+    if truncated {
+        w.field_str("NextMarker", "$end")
+    }
+    w.end_object()
+    ok_json(w.finish(), caller.request_id)
+}
+
+priv fn handle_revoke_grant(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    let grant_id = floci_core.json_str_or(body, "GrantId", "")
+    if grant_id.is_empty() {
+        return err_resp(floci_core.AwsError.validation("GrantId is required."), caller.request_id)
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, key_id) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let storage_id = kms_grant_storage_id(caller.account_id, grant_id)
+    let .Some(g) = s.grants.lookup_str(storage_id) else {
+        return err_resp(floci_core.AwsError.bad_request("NotFoundException", "Grant not found: $grant_id"), caller.request_id)
+    }
+    if g.key_id != key.key_id {
+        return err_resp(floci_core.AwsError.bad_request("NotFoundException", "Grant not found for the given key"), caller.request_id)
+    }
+    let _ = s.grants.remove(storage_id)
+    let _ = s.grant_tokens.remove(g.grant_token)
+    ok_empty(caller.request_id)
+}
+
+priv fn handle_retire_grant(
+    mut s: KmsState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let token_opt = floci_core.json_str(body, "GrantToken")
+    let key_id_opt = floci_core.json_str(body, "KeyId")
+    let grant_id_opt = floci_core.json_str(body, "GrantId")
+
+    if token_opt is .Some(tok) {
+        if !tok.is_empty() {
+            let .Some(storage_id) = s.grant_tokens.remove(tok) else {
+                return err_resp(
+                    floci_core.AwsError.bad_request("NotFoundException", "Grant not found for the given grant token"),
+                    caller.request_id,
+                )
+            }
+            let _ = s.grants.remove(storage_id)
+            return ok_empty(caller.request_id)
+        }
+    }
+
+    let .Some(kid) = key_id_opt else {
+        return err_resp(
+            floci_core.AwsError.validation("Either GrantToken or both KeyId and GrantId must be provided."),
+            caller.request_id,
+        )
+    }
+    let .Some(gid) = grant_id_opt else {
+        return err_resp(
+            floci_core.AwsError.validation("Either GrantToken or both KeyId and GrantId must be provided."),
+            caller.request_id,
+        )
+    }
+    let key = match resolve_key(s, caller.account_id, caller.aws_region, kid) {
+        .Ok(k) => k,
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
+    let storage_id = kms_grant_storage_id(caller.account_id, gid)
+    let .Some(g) = s.grants.lookup_str(storage_id) else {
+        return err_resp(floci_core.AwsError.bad_request("NotFoundException", "Grant not found: $gid"), caller.request_id)
+    }
+    if g.key_id != key.key_id {
+        return err_resp(floci_core.AwsError.bad_request("NotFoundException", "Grant not found for the given key"), caller.request_id)
+    }
+    let _ = s.grants.remove(storage_id)
+    let _ = s.grant_tokens.remove(g.grant_token)
+    ok_empty(caller.request_id)
+}
+
+/// Dispatches an AWS KMS (`TrentService.*`, JSON 1.1) operation.
+pub fn KmsState.handle(
+    mut s: KmsState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let caller = req.caller
+
+    if operation == "CreateKey" { handle_create_key(mut s, body, caller) }
+    else if operation == "DescribeKey" { handle_describe_key(s, body, caller) }
+    else if operation == "ListKeys" { handle_list_keys(s, body, caller) }
+    else if operation == "EnableKey" { handle_set_key_enabled(mut s, body, caller, true) }
+    else if operation == "DisableKey" { handle_set_key_enabled(mut s, body, caller, false) }
+    else if operation == "ScheduleKeyDeletion" { handle_schedule_key_deletion(mut s, body, caller) }
+    else if operation == "CancelKeyDeletion" { handle_cancel_key_deletion(mut s, body, caller) }
+    else if operation == "UpdateKeyDescription" { handle_update_key_description(mut s, body, caller) }
+    else if operation == "EnableKeyRotation" { handle_set_key_rotation(mut s, body, caller, true) }
+    else if operation == "DisableKeyRotation" { handle_set_key_rotation(mut s, body, caller, false) }
+    else if operation == "GetKeyRotationStatus" { handle_get_key_rotation_status(s, body, caller) }
+    else if operation == "Encrypt" { handle_encrypt(mut s, body, caller) }
+    else if operation == "Decrypt" { handle_decrypt(s, body, caller) }
+    else if operation == "ReEncrypt" { handle_re_encrypt(mut s, body, caller) }
+    else if operation == "GenerateDataKey" { handle_generate_data_key(mut s, body, caller, true) }
+    else if operation == "GenerateDataKeyWithoutPlaintext" { handle_generate_data_key(mut s, body, caller, false) }
+    else if operation == "GenerateRandom" { handle_generate_random(mut s, body, caller) }
+    else if operation == "GenerateMac" { handle_generate_mac(s, body, caller) }
+    else if operation == "VerifyMac" { handle_verify_mac(s, body, caller) }
+    else if operation == "Sign" { handle_sign(s, body, caller) }
+    else if operation == "Verify" { handle_verify(s, body, caller) }
+    else if operation == "GetPublicKey" { handle_get_public_key(s, body, caller) }
+    else if operation == "CreateAlias" { handle_create_alias(mut s, body, caller) }
+    else if operation == "UpdateAlias" { handle_update_alias(mut s, body, caller) }
+    else if operation == "DeleteAlias" { handle_delete_alias(mut s, body, caller) }
+    else if operation == "ListAliases" { handle_list_aliases(s, body, caller) }
+    else if operation == "GetKeyPolicy" { handle_get_key_policy(s, body, caller) }
+    else if operation == "PutKeyPolicy" { handle_put_key_policy(mut s, body, caller) }
+    else if operation == "ListKeyPolicies" { handle_list_key_policies(s, body, caller) }
+    else if operation == "TagResource" { handle_tag_resource(mut s, body, caller) }
+    else if operation == "UntagResource" { handle_untag_resource(mut s, body, caller) }
+    else if operation == "ListResourceTags" { handle_list_resource_tags(s, body, caller) }
+    else if operation == "CreateGrant" { handle_create_grant(mut s, body, caller) }
+    else if operation == "ListGrants" { handle_list_grants(s, body, caller) }
+    else if operation == "RevokeGrant" { handle_revoke_grant(mut s, body, caller) }
+    else if operation == "RetireGrant" { handle_retire_grant(mut s, body, caller) }
+    else {
+        err_resp(
+            floci_core.AwsError.bad_request("UnsupportedOperationException", "Operation $operation is not supported."),
+            caller.request_id,
+        )
+    }
+}

@@ -1,0 +1,792 @@
+/// Unified cross-service AWS emulator gateway for blood-floci.
+///
+/// Routes every incoming AWS HTTP request across all 11 Tier 1 services, resolves IAM/STS caller
+/// identities, enforces optional IAM policy evaluation, wires cross-service side effects
+/// (S3 notifications, SNS fan-out, EventBridge targets, SQS->Lambda ESM, Lambda->CloudWatch Logs,
+/// Lambda S3 code fetch, SSM->SecretsManager references, CloudWatch Logs subscriptions), and
+/// persists state to Blood's pure-Blood `kv.KvDb` LSM engine.
+namespace floci_gateway
+
+@derive(Eq, Show)
+pub enum GatewayError {
+    Storage(str),
+    Tls(str),
+    Server(str),
+}
+
+/// Complete live emulator holding all 11 Tier 1 service states, local CA, and optional KV store.
+pub linear struct FlociGateway {
+    pub cfg: floci_core.EmulatorConfig,
+    pub ca: FlociCaBundle,
+    priv store: floci_storage.StateStore,
+    pub iam: floci_iam.IamState,
+    pub s3: floci_s3.S3State,
+    pub sqs: floci_sqs.SqsState,
+    pub sns: floci_sns.SnsState,
+    pub dynamodb: floci_dynamodb.DynamoDbState,
+    pub ssm: floci_ssm.SsmState,
+    pub secretsmanager: floci_secretsmanager.SecretsManagerState,
+    pub kms: floci_kms.KmsState,
+    pub cloudwatch: floci_cloudwatch.CloudWatchState,
+    pub eventbridge: floci_eventbridge.EventBridgeState,
+    pub lambda: floci_lambda.LambdaState,
+    priv rng: floci_core.Rng64,
+}
+
+priv fn load_or_generate_ca(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociCaBundle needs { std.sys.Fs } fails { GatewayError } {
+    if !cfg.tls_cert_path.is_empty() && !cfg.tls_key_path.is_empty() {
+        let cert_pem = std.sys.Fs.read_text(cfg.tls_cert_path) catch {
+            _ => fail GatewayError.Tls("failed to read cert ${cfg.tls_cert_path}")
+        }
+        let key_pem = std.sys.Fs.read_text(cfg.tls_key_path) catch {
+            _ => fail GatewayError.Tls("failed to read key ${cfg.tls_key_path}")
+        }
+        return FlociCaBundle {
+            ca_pem: cert_pem.clone(),
+            leaf_chain_pem: cert_pem,
+            leaf_key_pem: key_pem,
+        }
+    }
+    generate_local_ca(0xF10C1_CA_2026u64, now_ms) catch { e => fail GatewayError.Tls("$e") }
+}
+
+/// Opens a new `FlociGateway`, restoring persisted state from `StateStore` when persistence is enabled.
+pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGateway needs { std.sys.Fs } fails { GatewayError } {
+    let store = floci_storage.StateStore.open(cfg.storage_mode, cfg.persistent_path) catch {
+        e => fail GatewayError.Storage("$e")
+    }
+    let ca_res: Result<FlociCaBundle, GatewayError> = try load_or_generate_ca(cfg, now_ms)
+    let ca = match ca_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            store.close()
+            fail e
+        },
+    }
+    let gw = FlociGateway {
+        cfg: cfg.clone(),
+        ca,
+        store,
+        iam: floci_iam.IamState.new(101u64),
+        s3: floci_s3.S3State.new(102u64),
+        sqs: floci_sqs.SqsState.new(103u64),
+        sns: floci_sns.SnsState.new(104u64),
+        dynamodb: floci_dynamodb.DynamoDbState.new(105u64),
+        ssm: floci_ssm.SsmState.new(106u64),
+        secretsmanager: floci_secretsmanager.SecretsManagerState.new(107u64),
+        kms: floci_kms.KmsState.new(108u64),
+        cloudwatch: floci_cloudwatch.CloudWatchState.new(109u64),
+        eventbridge: floci_eventbridge.EventBridgeState.new(110u64),
+        lambda: floci_lambda.LambdaState.new(111u64, cfg.lambda_executor_mode, cfg.docker_socket),
+        rng: floci_core.Rng64.new(0xF10C1_0001u64),
+    }
+    if gw.store.is_persistent() {
+        gw.restore_all()
+    }
+    gw
+}
+
+/// Persists all service snapshots (when persistent), flushes, and cleanly closes `StateStore`.
+pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs } {
+    if g.store.is_persistent() {
+        g.persist_all()
+        let _ = try g.store.flush()
+    }
+    let FlociGateway { store, .. } = move g
+    store.close()
+}
+
+priv fn load_snap_str(mut store: floci_storage.StateStore, key: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<Option<str>, floci_storage.StorageError> = try store.get_str(key)
+    match res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+priv fn FlociGateway.restore_all(mut g: FlociGateway) needs { std.sys.Fs } {
+    if load_snap_str(mut g.store, "_snap/iam") is .Some(d) { g.iam.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/s3") is .Some(d) { g.s3.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/sqs") is .Some(d) { g.sqs.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/sns") is .Some(d) { g.sns.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/dynamodb") is .Some(d) { g.dynamodb.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/ssm") is .Some(d) { g.ssm.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/secretsmanager") is .Some(d) { g.secretsmanager.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/kms") is .Some(d) { g.kms.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/cloudwatch") is .Some(d) { g.cloudwatch.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/eventbridge") is .Some(d) { g.eventbridge.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/lambda") is .Some(d) { g.lambda.import_json(d) }
+}
+
+/// Persists snapshots of all 11 services to `StateStore` (no-op in `.Memory` mode).
+pub fn FlociGateway.persist_all(mut g: FlociGateway) needs { std.sys.Fs } {
+    if !g.store.is_persistent() {
+        return
+    }
+    let _ = try g.store.put_str("_snap/iam", g.iam.export_json())
+    let _ = try g.store.put_str("_snap/s3", g.s3.export_json())
+    let _ = try g.store.put_str("_snap/sqs", g.sqs.export_json())
+    let _ = try g.store.put_str("_snap/sns", g.sns.export_json())
+    let _ = try g.store.put_str("_snap/dynamodb", g.dynamodb.export_json())
+    let _ = try g.store.put_str("_snap/ssm", g.ssm.export_json())
+    let _ = try g.store.put_str("_snap/secretsmanager", g.secretsmanager.export_json())
+    let _ = try g.store.put_str("_snap/kms", g.kms.export_json())
+    let _ = try g.store.put_str("_snap/cloudwatch", g.cloudwatch.export_json())
+    let _ = try g.store.put_str("_snap/eventbridge", g.eventbridge.export_json())
+    let _ = try g.store.put_str("_snap/lambda", g.lambda.export_json())
+}
+
+priv fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { std.sys.Fs } {
+    if !g.store.is_persistent() {
+        return
+    }
+    if service == "iam" || service == "sts" {
+        let _ = try g.store.put_str("_snap/iam", g.iam.export_json())
+    } else if service == "s3" {
+        let _ = try g.store.put_str("_snap/s3", g.s3.export_json())
+    } else if service == "sqs" {
+        let _ = try g.store.put_str("_snap/sqs", g.sqs.export_json())
+    } else if service == "sns" {
+        let _ = try g.store.put_str("_snap/sns", g.sns.export_json())
+    } else if service == "dynamodb" || service == "dynamodbstreams" {
+        let _ = try g.store.put_str("_snap/dynamodb", g.dynamodb.export_json())
+    } else if service == "ssm" {
+        let _ = try g.store.put_str("_snap/ssm", g.ssm.export_json())
+    } else if service == "secretsmanager" {
+        let _ = try g.store.put_str("_snap/secretsmanager", g.secretsmanager.export_json())
+    } else if service == "kms" {
+        let _ = try g.store.put_str("_snap/kms", g.kms.export_json())
+    } else if service == "cloudwatch" || service == "logs" {
+        let _ = try g.store.put_str("_snap/cloudwatch", g.cloudwatch.export_json())
+    } else if service == "events" {
+        let _ = try g.store.put_str("_snap/eventbridge", g.eventbridge.export_json())
+    } else if service == "lambda" {
+        let _ = try g.store.put_str("_snap/lambda", g.lambda.export_json())
+    }
+}
+
+/// Clears all 11 service states and wipes persistent storage.
+pub fn FlociGateway.reset_state(mut g: FlociGateway) needs { std.sys.Fs } {
+    g.iam.clear()
+    g.s3.clear()
+    g.sqs.clear()
+    g.sns.clear()
+    g.dynamodb.clear()
+    g.ssm.clear()
+    g.secretsmanager.clear()
+    g.kms.clear()
+    g.cloudwatch.clear()
+    g.eventbridge.clear()
+    g.lambda.clear()
+    let _ = try g.store.clear_all()
+}
+
+priv fn format_protocol_error(
+    claim: floci_core.ProtocolClaim,
+    err: floci_core.AwsError,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let req_id = req.caller.request_id
+    match claim.protocol {
+        .AwsJson10 => err.to_json_response("application/x-amz-json-1.0", req_id),
+        .AwsJson11 => err.to_json_response("application/x-amz-json-1.1", req_id),
+        .RpcV2Cbor | .AwsCborTarget => err.to_cbor_response(req_id),
+        .RpcV2Json => err.to_json_response("application/json", req_id),
+        .AwsQuery => {
+            let xmlns = if claim.service == "iam" { floci_iam.IAM_XMLNS }
+                else if claim.service == "sts" { floci_iam.STS_XMLNS }
+                else if claim.service == "sns" { "http://sns.amazonaws.com/doc/2010-03-31/" }
+                else if claim.service == "sqs" { "http://queue.amazonaws.com/doc/2012-11-05/" }
+                else { "http://monitoring.amazonaws.com/doc/2010-08-01/" }
+            err.to_query_xml_response(xmlns, req_id)
+        },
+        .Rest => if claim.service == "s3" {
+            err.to_s3_xml_response(req.path, req_id)
+        } else {
+            err.to_rest_json_response(req_id)
+        },
+        .ControlPlane => err.to_rest_json_response(req_id),
+    }
+}
+
+priv fn FlociGateway.resolve_request_caller(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_core.CallerContext {
+    let sig = floci_core.extract_sigv4(req)
+    let akid = match sig {
+        .Some(info) => if !info.access_key_id.is_empty() { info.access_key_id.clone() } else { "test" },
+        .None => req.caller.access_key_id.clone(),
+    }
+    let eff_region = match sig {
+        .Some(info) => if !info.aws_region.is_empty() { info.aws_region.clone() } else { g.cfg.default_region.clone() },
+        .None => if !req.caller.aws_region.is_empty() { req.caller.aws_region.clone() } else { g.cfg.default_region.clone() },
+    }
+    let sig_svc = match sig {
+        .Some(info) => info.service.clone(),
+        .None => req.caller.signing_service.clone(),
+    }
+    let token_opt: Option<str> = if req.header("x-amz-security-token") is .Some(t) {
+        .Some(t)
+    } else if req.query_params().get("X-Amz-Security-Token") is .Some(t) {
+        .Some(t)
+    } else {
+        req.caller.session_token.clone()
+    }
+    let caller = g.iam.resolve_caller(akid, token_opt, g.cfg.default_account_id, eff_region)
+    caller.now_epoch_ms = now_ms
+    caller.request_id = g.rng.next_uuid()
+    caller.signing_service = sig_svc
+    caller.base_url = g.cfg.effective_base_url()
+    caller
+}
+
+priv fn FlociGateway.ingest_lambda_logs(mut g: FlociGateway, account_id: str, aws_region: str, log_out: floci_lambda.LambdaLogOutput) {
+    for line in log_out.lines {
+        g.cloudwatch.ingest_log_line(
+            account_id,
+            aws_region,
+            log_out.log_group,
+            log_out.log_stream,
+            log_out.timestamp_ms,
+            line,
+        )
+    }
+}
+
+priv fn FlociGateway.dispatch_async_dest(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    dest: floci_lambda.LambdaAsyncDest,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let arn = dest.target_arn
+    if arn.contains(":sqs:") {
+        let empty: Map<str, str> = Map.new()
+        let _ = g.sqs.enqueue_by_arn(arn, dest.payload_json, empty, now_ms)
+        g.persist_service("sqs")
+    } else if arn.contains(":sns:") {
+        let empty: Map<str, str> = Map.new()
+        let dels = g.sns.publish_internal(arn, dest.payload_json, .None, empty, now_ms)
+        g.dispatch_sns_deliveries(account_id, aws_region, dels, now_ms)
+    } else if arn.contains(":events:") {
+        let _ = g.eventbridge.put_event_internal(
+            account_id,
+            aws_region,
+            "default",
+            "lambda",
+            "Lambda Function Invocation Result",
+            dest.payload_json,
+            [],
+            now_ms,
+        )
+    } else if arn.contains(":lambda:") {
+        let outcome = g.lambda.invoke_internal(
+            account_id,
+            aws_region,
+            arn,
+            std.bytes.of_str(dest.payload_json),
+            "Event",
+            g.cfg.effective_base_url(),
+            now_ms,
+        )
+        if outcome.logs is .Some(l) {
+            g.ingest_lambda_logs(account_id, aws_region, l)
+        }
+    }
+}
+
+priv fn FlociGateway.invoke_lambda_and_side_effects(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    function_ref: str,
+    payload_str: str,
+    invocation_type: str,
+    now_ms: i64,
+) -> floci_lambda.LambdaInvokeOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let outcome = g.lambda.invoke_internal(
+        account_id,
+        aws_region,
+        function_ref,
+        std.bytes.of_str(payload_str),
+        invocation_type,
+        g.cfg.effective_base_url(),
+        now_ms,
+    )
+    if outcome.logs is .Some(l) {
+        g.ingest_lambda_logs(account_id, aws_region, l)
+        g.persist_service("cloudwatch")
+    }
+    if outcome.async_dest is .Some(d) {
+        g.dispatch_async_dest(account_id, aws_region, d, now_ms)
+    }
+    outcome
+}
+
+priv fn build_sns_lambda_event_json(d: floci_sns.SnsDelivery, now_ms: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Records")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("EventSource", "aws:sns")
+    w.field_str("EventVersion", "1.0")
+    w.field_str("EventSubscriptionArn", d.subscription_arn)
+    w.key("Sns")
+    w.begin_object()
+    w.field_str("Type", "Notification")
+    w.field_str("Message", d.payload)
+    if d.subject is .Some(sub) {
+        w.field_str("Subject", sub)
+    }
+    w.field_str("Timestamp", floci_core.format_iso8601_millis(now_ms))
+    w.key("MessageAttributes")
+    w.begin_object()
+    for pair in d.message_attributes.entries() {
+        w.key(pair.0)
+        w.begin_object()
+        w.field_str("Type", "String")
+        w.field_str("Value", pair.1)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn FlociGateway.dispatch_sns_deliveries(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    deliveries: Vec<floci_sns.SnsDelivery>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let touched_sqs = false
+    for d in deliveries {
+        if d.protocol == "sqs" {
+            let _ = g.sqs.enqueue_by_arn(d.endpoint, d.payload, d.message_attributes, now_ms)
+            touched_sqs = true
+        } else if d.protocol == "lambda" {
+            let ev_json = build_sns_lambda_event_json(d, now_ms)
+            let _ = g.invoke_lambda_and_side_effects(account_id, aws_region, d.endpoint, ev_json, "Event", now_ms)
+        }
+    }
+    if touched_sqs {
+        g.persist_service("sqs")
+        g.pump_sqs_esms(now_ms)
+    }
+}
+
+priv fn extract_log_group_from_arn(arn: str) -> str {
+    let marker = ":log-group:"
+    let pos_opt: Option<u64> = try arn.find(marker)
+    let .Some(pos) = pos_opt else { return arn.clone() }
+    let rest = arn[pos + marker.len()..arn.len()].clone()
+    let colon_opt: Option<u64> = try rest.find(":")
+    let .Some(colon) = colon_opt else { return rest }
+    rest[0..colon].clone()
+}
+
+priv fn FlociGateway.dispatch_eb_deliveries(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    deliveries: Vec<floci_eventbridge.EventDelivery>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let touched_sqs = false
+    for d in deliveries {
+        let arn = d.target_arn
+        if arn.contains(":sqs:") {
+            let attrs: Map<str, str> = Map.new()
+            let _ = g.sqs.enqueue_by_arn(arn, d.payload_json, attrs, now_ms)
+            touched_sqs = true
+        } else if arn.contains(":sns:") {
+            let attrs: Map<str, str> = Map.new()
+            let sns_dels = g.sns.publish_internal(arn, d.payload_json, .None, attrs, now_ms)
+            g.dispatch_sns_deliveries(account_id, aws_region, sns_dels, now_ms)
+        } else if arn.contains(":lambda:") {
+            let _ = g.invoke_lambda_and_side_effects(account_id, aws_region, arn, d.payload_json, "Event", now_ms)
+        } else if arn.contains(":logs:") {
+            let lg = extract_log_group_from_arn(arn)
+            g.cloudwatch.ingest_log_line(account_id, aws_region, lg, "eventbridge", now_ms, d.payload_json)
+            g.persist_service("cloudwatch")
+        }
+    }
+    if touched_sqs {
+        g.persist_service("sqs")
+        g.pump_sqs_esms(now_ms)
+    }
+}
+
+priv fn FlociGateway.dispatch_s3_events(
+    mut g: FlociGateway,
+    events: Vec<floci_s3.S3NotificationEvent>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let touched_sqs = false
+    for ev in events {
+        let record_json = ev.to_s3_record_json()
+        if ev.target_kind == "sqs" {
+            let empty: Map<str, str> = Map.new()
+            let _ = g.sqs.enqueue_by_arn(ev.target_arn, record_json, empty, now_ms)
+            touched_sqs = true
+        } else if ev.target_kind == "sns" {
+            let empty: Map<str, str> = Map.new()
+            let dels = g.sns.publish_internal(ev.target_arn, record_json, .Some("Amazon S3 Notification"), empty, now_ms)
+            g.dispatch_sns_deliveries(ev.account_id, ev.aws_region, dels, now_ms)
+        } else if ev.target_kind == "lambda" {
+            let _ = g.invoke_lambda_and_side_effects(ev.account_id, ev.aws_region, ev.target_arn, record_json, "Event", now_ms)
+        } else if ev.target_kind == "eventbridge" {
+            let detail_type = if ev.event_name.starts_with("s3:ObjectCreated") {
+                "Object Created"
+            } else {
+                "Object Deleted"
+            }
+            let detail = std.json.Writer.new()
+            detail.begin_object()
+            detail.field_str("version", "0")
+            detail.key("bucket")
+            detail.begin_object()
+            detail.field_str("name", ev.bucket)
+            detail.end_object()
+            detail.key("object")
+            detail.begin_object()
+            detail.field_str("key", ev.key)
+            detail.field_u64("size", ev.size)
+            detail.field_str("etag", ev.etag)
+            detail.end_object()
+            detail.field_str("reason", ev.event_name)
+            detail.end_object()
+            let resources: Vec<str> = ["arn:aws:s3:::${ev.bucket}"]
+            let eb_dels = g.eventbridge.put_event_internal(
+                ev.account_id,
+                ev.aws_region,
+                "default",
+                "aws.s3",
+                detail_type,
+                detail.finish(),
+                resources,
+                now_ms,
+            )
+            g.dispatch_eb_deliveries(ev.account_id, ev.aws_region, eb_dels, now_ms)
+        }
+    }
+    if touched_sqs {
+        g.persist_service("sqs")
+        g.pump_sqs_esms(now_ms)
+    }
+}
+
+priv fn build_sqs_lambda_event_json(msgs: Vec<floci_sqs.SqsPolledMessage>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Records")
+    w.begin_array()
+    for m in msgs {
+        w.begin_object()
+        w.field_str("messageId", m.message_id)
+        w.field_str("receiptHandle", m.receipt_handle)
+        w.field_str("body", m.body)
+        w.field_str("md5OfBody", m.md5_of_body)
+        w.key("attributes")
+        floci_core.write_str_map(mut w, m.attributes)
+        w.key("messageAttributes")
+        w.begin_object()
+        for pair in m.message_attributes.entries() {
+            w.key(pair.0)
+            w.begin_object()
+            w.field_str("dataType", pair.1.data_type)
+            if pair.1.string_value is .Some(sv) {
+                w.field_str("stringValue", sv)
+            }
+            w.end_object()
+        }
+        w.end_object()
+        w.field_str("eventSource", "aws:sqs")
+        w.field_str("eventSourceARN", m.queue_arn)
+        w.field_str("awsRegion", m.aws_region)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_failed_batch_ids(payload: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(root) = floci_core.parse_json(payload) else { return out }
+    let items = floci_core.json_list(root, "batchItemFailures")
+    for item in items {
+        if floci_core.json_str(item, "itemIdentifier") is .Some(id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Polls all enabled SQS Lambda Event Source Mappings and invokes target Lambda functions.
+pub fn FlociGateway.pump_sqs_esms(
+    mut g: FlociGateway,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let esms = g.lambda.list_enabled_esms()
+    for esm in esms {
+        if !esm.event_source_arn.contains(":sqs:") {
+            continue
+        }
+        let max_msgs: u64 = if esm.batch_size > 0i64 { esm.batch_size.to_u64() } else { 10u64 }
+        let msgs = g.sqs.poll_by_arn(esm.event_source_arn, max_msgs, now_ms)
+        if msgs.is_empty() {
+            continue
+        }
+        let ev_json = build_sqs_lambda_event_json(msgs)
+        let outcome = g.invoke_lambda_and_side_effects(
+            esm.account_id,
+            esm.aws_region,
+            esm.function_arn,
+            ev_json,
+            "RequestResponse",
+            now_ms,
+        )
+        if outcome.function_error is .None {
+            let failed_ids = parse_failed_batch_ids(outcome.payload)
+            for m in msgs {
+                let is_failed = false
+                for fid in failed_ids {
+                    if fid == m.message_id {
+                        is_failed = true
+                        break
+                    }
+                }
+                if !is_failed {
+                    let _ = g.sqs.delete_by_arn(esm.event_source_arn, m.receipt_handle)
+                }
+            }
+            g.persist_service("sqs")
+        }
+    }
+}
+
+priv fn FlociGateway.try_ssm_secretsmanager_ref(
+    g: FlociGateway,
+    req: floci_core.AwsRequest,
+) -> Option<floci_core.AwsResponse> {
+    let root = floci_core.parse_json_or_empty(req.body)
+    let name = floci_core.json_str(root, "Name") ?? ""
+    let prefix = "/aws/reference/secretsmanager/"
+    if !name.starts_with(prefix) {
+        return .None
+    }
+    let secret_id = name[prefix.len()..name.len()]
+    let secret_opt = g.secretsmanager.get_secret_string_internal(req.caller.account_id, req.caller.aws_region, secret_id)
+    if secret_opt is .Some(val) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Parameter")
+        w.begin_object()
+        w.field_str("Name", name)
+        w.field_str("Type", "SecureString")
+        w.field_str("Value", val)
+        w.field_u64("Version", 1u64)
+        w.field_str("ARN", floci_core.build_arn(req.caller.partition, "ssm", req.caller.aws_region, req.caller.account_id, "parameter$name"))
+        w.field_str("DataType", "text")
+        w.end_object()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()))
+    }
+    .Some(
+        floci_core.AwsError.not_found("ParameterNotFound", "Parameter $name not found.")
+            .to_json_response("application/x-amz-json-1.1", req.caller.request_id)
+    )
+}
+
+priv fn ensure_request_id_header(mut resp: floci_core.AwsResponse, req_id: str) {
+    if resp.header("x-amzn-requestid") is .None && resp.header("x-amz-request-id") is .None {
+        resp.headers.push(floci_core.Header { name: "x-amzn-requestid", value: req_id.clone() })
+    }
+}
+
+/// Dispatches one transport-independent AWS or control-plane request through the full emulator stack.
+pub fn FlociGateway.handle_aws_request(
+    mut g: FlociGateway,
+    move raw_req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    // 1. Control-plane endpoints (/health, /_floci/*, /_localstack/*)
+    if floci_core.is_control_plane_path(raw_req.path) {
+        let cp = handle_control_plane(raw_req, g.cfg, g.ca)
+        if cp.did_reset {
+            g.reset_state()
+        }
+        return cp.response
+    }
+
+    // 2. Resolve caller identity (root / IAM AKIA / STS ASIA session token)
+    let caller = g.resolve_request_caller(raw_req, now_ms)
+    let req_id = caller.request_id.clone()
+    let req = raw_req.with_caller(move caller)
+
+    // 3. Classify wire protocol and target AWS service
+    let claim = floci_core.claim_protocol(req)
+
+    // 4. Check service enabled toggle
+    if !g.cfg.is_service_enabled(claim.service) {
+        let err = floci_core.AwsError.new("ServiceNotEnabled", "Service '${claim.service}' is disabled in configuration.", 501u16)
+        return format_protocol_error(claim, err, req)
+    }
+
+    // 5. Optional IAM Policy Enforcement
+    let is_root = req.caller.arn.ends_with(":root")
+    let bypass_iam = !g.cfg.iam_enforcement_enabled
+        || is_root
+        || (claim.service == "sts" && claim.operation == "GetCallerIdentity")
+    if !bypass_iam {
+        let target = resolve_iam_target(req, claim)
+        let res_policy: Option<str> = if target.s3_bucket is .Some(b) {
+            g.s3.get_bucket_policy_internal(req.caller.account_id, b)
+        } else if target.sqs_queue_arn is .Some(qarn) {
+            g.sqs.get_queue_policy_by_arn(qarn)
+        } else {
+            .None
+        }
+        let dec = g.iam.authorize_request(req.caller, target.action, target.resource_arn, res_policy)
+        if !(dec is .Allowed) {
+            let reason = if dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
+            let msg = "User: ${req.caller.arn} is not authorized to perform: ${target.action} on resource: ${target.resource_arn} because $reason"
+            return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+        }
+    }
+
+    // 6. Dispatch to the owning Tier 1 service and execute cross-service side effects
+    let resp = if claim.service == "sts" {
+        let r = g.iam.handle_sts(req)
+        g.persist_service("sts")
+        r
+    } else if claim.service == "iam" {
+        let r = g.iam.handle_iam(req)
+        g.persist_service("iam")
+        r
+    } else if claim.service == "s3" {
+        let res = g.s3.handle(req, claim.s3_vhost_bucket)
+        if !(req.method is .Get) && !(req.method is .Head) && !(req.method is .Options) {
+            g.persist_service("s3")
+        }
+        if !res.events.is_empty() {
+            g.dispatch_s3_events(res.events, now_ms)
+        }
+        res.response
+    } else if claim.service == "sqs" {
+        let r = match claim.protocol {
+            .AwsQuery => g.sqs.handle_query(claim.operation, req),
+            _ => g.sqs.handle_json(claim.operation, req),
+        }
+        g.persist_service("sqs")
+        if claim.operation == "SendMessage" || claim.operation == "SendMessageBatch" {
+            g.pump_sqs_esms(now_ms)
+        }
+        r
+    } else if claim.service == "sns" {
+        let res = g.sns.handle(req)
+        g.persist_service("sns")
+        if !res.deliveries.is_empty() {
+            g.dispatch_sns_deliveries(req.caller.account_id, req.caller.aws_region, res.deliveries, now_ms)
+        }
+        res.response
+    } else if claim.service == "dynamodb" {
+        let r = g.dynamodb.handle(claim.operation, req)
+        g.persist_service("dynamodb")
+        r
+    } else if claim.service == "dynamodbstreams" {
+        g.dynamodb.handle_streams(claim.operation, req)
+    } else if claim.service == "ssm" {
+        if claim.operation == "GetParameter" {
+            if g.try_ssm_secretsmanager_ref(req) is .Some(sm_resp) {
+                sm_resp
+            } else {
+                g.ssm.handle(claim.operation, req)
+            }
+        } else {
+            let r = g.ssm.handle(claim.operation, req)
+            g.persist_service("ssm")
+            r
+        }
+    } else if claim.service == "secretsmanager" {
+        let r = g.secretsmanager.handle(claim.operation, req)
+        g.persist_service("secretsmanager")
+        r
+    } else if claim.service == "kms" {
+        let r = g.kms.handle(claim.operation, req)
+        g.persist_service("kms")
+        r
+    } else if claim.service == "logs" {
+        let res = g.cloudwatch.handle_logs(claim.operation, req)
+        g.persist_service("cloudwatch")
+        for del in res.deliveries {
+            if del.destination_arn.contains(":lambda:") {
+                let b64 = std.enc.base64_str(std.bytes.of_str(del.events_json), .Standard)
+                let payload = "{\"awslogs\":{\"data\":\"$b64\"}}"
+                let _ = g.invoke_lambda_and_side_effects(
+                    req.caller.account_id,
+                    req.caller.aws_region,
+                    del.destination_arn,
+                    payload,
+                    "Event",
+                    now_ms,
+                )
+            } else if del.destination_arn.contains(":sqs:") {
+                let empty: Map<str, str> = Map.new()
+                let _ = g.sqs.enqueue_by_arn(del.destination_arn, del.events_json, empty, now_ms)
+                g.persist_service("sqs")
+                g.pump_sqs_esms(now_ms)
+            }
+        }
+        res.response
+    } else if claim.service == "cloudwatch" {
+        let r = match claim.protocol {
+            .RpcV2Cbor | .AwsCborTarget => g.cloudwatch.handle_metrics_cbor(claim.operation, req),
+            _ => g.cloudwatch.handle_metrics_query(claim.operation, req),
+        }
+        g.persist_service("cloudwatch")
+        r
+    } else if claim.service == "events" {
+        let res = g.eventbridge.handle(claim.operation, req)
+        g.persist_service("events")
+        if !res.deliveries.is_empty() {
+            g.dispatch_eb_deliveries(req.caller.account_id, req.caller.aws_region, res.deliveries, now_ms)
+        }
+        res.response
+    } else if claim.service == "lambda" {
+        let res = g.lambda.handle(req)
+        let final_res = if res.s3_code_fetch is .Some((bucket, key)) {
+            let s3_bytes = g.s3.get_object_bytes_internal(req.caller.account_id, bucket, key)
+            g.lambda.handle_with_s3_code(req, s3_bytes)
+        } else {
+            res
+        }
+        if final_res.logs is .Some(log_out) {
+            g.ingest_lambda_logs(req.caller.account_id, req.caller.aws_region, log_out)
+            g.persist_service("cloudwatch")
+        }
+        if final_res.async_dest is .Some(dest) {
+            g.dispatch_async_dest(req.caller.account_id, req.caller.aws_region, dest, now_ms)
+        }
+        g.persist_service("lambda")
+        final_res.response
+    } else {
+        format_protocol_error(
+            claim,
+            floci_core.AwsError.new("UnsupportedService", "Service '${claim.service}' is not supported.", 501u16),
+            req,
+        )
+    }
+
+    ensure_request_id_header(mut resp, req_id)
+    resp
+}

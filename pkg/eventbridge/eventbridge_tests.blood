@@ -1,0 +1,267 @@
+/// Comprehensive unit tests for floci_eventbridge.
+namespace floci_eventbridge
+
+priv fn eb_req(body_json: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_body_str(body_json)
+}
+
+test "event buses auto-provision default, CRUD, and delete protection" {
+    let st = EventBridgeState.new(7u64)
+
+    // Default bus auto-provisioned on DescribeEventBus
+    let d0 = st.handle("DescribeEventBus", eb_req("{}"))
+    assert d0.response.status == 200u16
+    assert d0.response.body_str().contains("\"Name\":\"default\"")
+    assert d0.response.body_str().contains("arn:aws:events:us-east-1:000000000000:event-bus/default")
+
+    // Cannot delete default bus
+    let del_def = st.handle("DeleteEventBus", eb_req("{\"Name\":\"default\"}"))
+    assert del_def.response.status == 400u16
+    assert del_def.response.body_str().contains("ValidationException")
+
+    // Create custom bus with tags
+    let cr = st.handle("CreateEventBus", eb_req("{\"Name\":\"orders-bus\",\"Description\":\"Orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"dev\"}]}"))
+    assert cr.response.status == 200u16
+    assert cr.response.body_str().contains("event-bus/orders-bus")
+
+    // Duplicate bus fails
+    let dup = st.handle("CreateEventBus", eb_req("{\"Name\":\"orders-bus\"}"))
+    assert dup.response.status == 400u16
+    assert dup.response.body_str().contains("ResourceAlreadyExistsException")
+
+    // ListEventBuses with prefix
+    let lb = st.handle("ListEventBuses", eb_req("{\"NamePrefix\":\"orders\"}"))
+    assert lb.response.status == 200u16
+    assert lb.response.body_str().contains("orders-bus")
+    assert !lb.response.body_str().contains("\"Name\":\"default\"")
+
+    // Delete custom bus
+    let del = st.handle("DeleteEventBus", eb_req("{\"Name\":\"orders-bus\"}"))
+    assert del.response.status == 200u16
+    let miss = st.handle("DescribeEventBus", eb_req("{\"Name\":\"orders-bus\"}"))
+    assert miss.response.status == 400u16
+    assert miss.response.body_str().contains("ResourceNotFoundException")
+}
+
+test "rules, targets, delete-with-targets guard, enable/disable, and list-by-target" {
+    let st = EventBridgeState.new(11u64)
+    let r = st.handle("PutRule", eb_req("{\"Name\":\"order-created\",\"EventPattern\":\"{\\\"source\\\":[\\\"app.orders\\\"]}\",\"Description\":\"Orders rule\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"core\"}]}"))
+    assert r.response.status == 200u16
+    assert r.response.body_str().contains("arn:aws:events:us-east-1:000000000000:rule/order-created")
+
+    // Attach target
+    let pt = st.handle("PutTargets", eb_req("{\"Rule\":\"order-created\",\"Targets\":[{\"Id\":\"t1\",\"Arn\":\"arn:aws:sqs:us-east-1:000000000000:q.fifo\",\"RoleArn\":\"arn:aws:iam::000000000000:role/eb\",\"SqsParameters\":{\"MessageGroupId\":\"grp-1\"}}]}"))
+    assert pt.response.status == 200u16
+    assert pt.response.body_str().contains("\"FailedEntryCount\":0")
+
+    // DeleteRule must fail while targets exist
+    let del_fail = st.handle("DeleteRule", eb_req("{\"Name\":\"order-created\"}"))
+    assert del_fail.response.status == 400u16
+    assert del_fail.response.body_str().contains("Rule can't be deleted since it has targets")
+
+    // ListTargetsByRule and ListRuleNamesByTarget
+    let lt = st.handle("ListTargetsByRule", eb_req("{\"Rule\":\"order-created\"}"))
+    assert lt.response.status == 200u16
+    assert lt.response.body_str().contains("\"MessageGroupId\":\"grp-1\"")
+
+    let lrbt = st.handle("ListRuleNamesByTarget", eb_req("{\"TargetArn\":\"arn:aws:sqs:us-east-1:000000000000:q.fifo\"}"))
+    assert lrbt.response.status == 200u16
+    assert lrbt.response.body_str().contains("order-created")
+
+    // DisableRule prevents event delivery
+    let dis = st.handle("DisableRule", eb_req("{\"Name\":\"order-created\"}"))
+    assert dis.response.status == 200u16
+    let desc = st.handle("DescribeRule", eb_req("{\"Name\":\"order-created\"}"))
+    assert desc.response.body_str().contains("\"State\":\"DISABLED\"")
+
+    let pe_disabled = st.handle("PutEvents", eb_req("{\"Entries\":[{\"Source\":\"app.orders\",\"DetailType\":\"Created\",\"Detail\":\"{\\\"id\\\":1}\"}]}"))
+    assert pe_disabled.deliveries.is_empty()
+
+    // EnableRule restores delivery
+    let en = st.handle("EnableRule", eb_req("{\"Name\":\"order-created\"}"))
+    assert en.response.status == 200u16
+    let pe_enabled = st.handle("PutEvents", eb_req("{\"Entries\":[{\"Source\":\"app.orders\",\"DetailType\":\"Created\",\"Detail\":\"{\\\"id\\\":1}\"}]}"))
+    assert pe_enabled.deliveries.len() == 1u64
+    assert pe_enabled.deliveries[0].target_id == "t1"
+    assert pe_enabled.deliveries[0].role_arn == .Some("arn:aws:iam::000000000000:role/eb")
+    assert pe_enabled.deliveries[0].message_group_id == .Some("grp-1")
+
+    // Remove targets then delete rule succeeds
+    let rt = st.handle("RemoveTargets", eb_req("{\"Rule\":\"order-created\",\"Ids\":[\"t1\"]}"))
+    assert rt.response.status == 200u16
+    let del_ok = st.handle("DeleteRule", eb_req("{\"Name\":\"order-created\"}"))
+    assert del_ok.response.status == 200u16
+}
+
+test "TestEventPattern covers all operators: prefix, suffix, equals-ignore-case, wildcard, anything-but, numeric, exists, and $or" {
+    let ev = "{\"source\":\"aws.orders\",\"detail-type\":\"OrderPlaced\",\"detail\":{\"sku\":\"PROD-123-US\",\"status\":\"Confirmed\",\"amount\":42.5,\"tags\":[\"vip\",\"express\"],\"meta\":{\"region\":\"us-east-1\",\"note\":\"hello*world\"}}}"
+
+    // prefix (case-sensitive and equals-ignore-case)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"prefix\":\"PROD-\"}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"prefix\":\"prod-\"}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"prefix\":{\"equals-ignore-case\":\"prod-\"}}]}}", ev)
+
+    // suffix (case-sensitive and equals-ignore-case)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"suffix\":\"-US\"}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"suffix\":\"-EU\"}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"suffix\":{\"equals-ignore-case\":\"-us\"}}]}}", ev)
+
+    // equals-ignore-case
+    assert matches_event_pattern("{\"detail\":{\"status\":[{\"equals-ignore-case\":\"confirmed\"}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"status\":[{\"equals-ignore-case\":\"cancelled\"}]}}", ev)
+
+    // wildcard including escaped \*
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"wildcard\":\"PROD-*-US\"}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"wildcard\":\"PROD-*-EU\"}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"meta\":{\"note\":[{\"wildcard\":\"hello\\\\*world\"}]}}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"meta\":{\"note\":[{\"wildcard\":\"hello\\\\*mars\"}]}}}", ev)
+
+    // anything-but: scalar, list, prefix, suffix, wildcard, equals-ignore-case
+    assert matches_event_pattern("{\"detail\":{\"status\":[{\"anything-but\":\"Cancelled\"}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"status\":[{\"anything-but\":\"Confirmed\"}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"amount\":[{\"anything-but\":[10,20,30]}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"amount\":[{\"anything-but\":[42.5,50]}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"anything-but\":{\"prefix\":\"TEST-\"}}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"anything-but\":{\"prefix\":[\"TEST-\",\"PROD-\"]}}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"anything-but\":{\"suffix\":\"-EU\"}}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"anything-but\":{\"wildcard\":\"PROD-*\"}}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"status\":[{\"anything-but\":{\"equals-ignore-case\":\"confirmed\"}}]}}", ev)
+
+    // numeric range pairs (=, >, >=, <, <=)
+    assert matches_event_pattern("{\"detail\":{\"amount\":[{\"numeric\":[\"=\",42.5]}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"amount\":[{\"numeric\":[\">=\",40,\"<\",50]}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"amount\":[{\"numeric\":[\">\",42.5]}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"amount\":[{\"numeric\":[\">\",10,\"<=\",42.5]}]}}", ev)
+
+    // exists (true/false)
+    assert matches_event_pattern("{\"detail\":{\"sku\":[{\"exists\":true}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"missing\":[{\"exists\":true}]}}", ev)
+    assert matches_event_pattern("{\"detail\":{\"missing\":[{\"exists\":false}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"sku\":[{\"exists\":false}]}}", ev)
+
+    // Array OR semantics on event array field
+    assert matches_event_pattern("{\"detail\":{\"tags\":[\"express\"]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"tags\":[\"standard\"]}}", ev)
+
+    // $or sub-patterns
+    assert matches_event_pattern("{\"detail\":{\"$$or\":[{\"status\":[\"Cancelled\"]},{\"amount\":[{\"numeric\":[\">\",40]}]}]}}", ev)
+    assert !matches_event_pattern("{\"detail\":{\"$$or\":[{\"status\":[\"Cancelled\"]},{\"amount\":[{\"numeric\":[\"<\",10]}]}]}}", ev)
+
+    // TestEventPattern wire operation
+    let st = EventBridgeState.new(1u64)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("EventPattern", "{\"source\":[{\"prefix\":\"aws.\"}]}")
+    w.field_str("Event", ev)
+    w.end_object()
+    let resp = st.handle("TestEventPattern", eb_req(w.finish()))
+    assert resp.response.status == 200u16
+    assert resp.response.body_str() == "{\"Result\":true}"
+}
+
+test "InputTransformer, InputPath, Input, and put_event_internal rendering" {
+    let st = EventBridgeState.new(42u64)
+    let _ = st.handle("PutRule", eb_req("{\"Name\":\"transform-rule\",\"EventPattern\":\"{\\\"source\\\":[\\\"app.shop\\\"]}\"}"))
+
+    let tw = std.json.Writer.new()
+    tw.begin_object()
+    tw.field_str("Rule", "transform-rule")
+    tw.key("Targets")
+    tw.begin_array()
+    // Target 1: InputTransformer with string-position & value-position placeholders
+    tw.begin_object()
+    tw.field_str("Id", "tf")
+    tw.field_str("Arn", "arn:aws:lambda:us-east-1:000000000000:function:fn1")
+    tw.key("InputTransformer")
+    tw.begin_object()
+    tw.key("InputPathsMap")
+    tw.begin_object()
+    tw.field_str("order", "$.detail.orderId")
+    tw.field_str("total", "$.detail.total")
+    tw.field_str("firstItem", "$.detail.items[0]")
+    tw.end_object()
+    tw.field_str("InputTemplate", "{\"msg\":\"Order <order> (<firstItem>)\",\"total\":<total>,\"rule\":\"<aws.events.rule-name>\"}")
+    tw.end_object()
+    tw.end_object()
+    // Target 2: InputPath
+    tw.begin_object()
+    tw.field_str("Id", "ip")
+    tw.field_str("Arn", "arn:aws:lambda:us-east-1:000000000000:function:fn2")
+    tw.field_str("InputPath", "$.detail.orderId")
+    tw.end_object()
+    // Target 3: Constant Input
+    tw.begin_object()
+    tw.field_str("Id", "const")
+    tw.field_str("Arn", "arn:aws:lambda:us-east-1:000000000000:function:fn3")
+    tw.field_str("Input", "{\"static\":true}")
+    tw.end_object()
+    tw.end_array()
+    tw.end_object()
+    let pt = st.handle("PutTargets", eb_req(tw.finish()))
+    assert pt.response.status == 200u16
+
+    let deliveries = st.put_event_internal(
+        "000000000000", "us-east-1", "default", "app.shop", "OrderCreated",
+        "{\"orderId\":\"ORD-99\",\"total\":125.5,\"items\":[\"book\",\"pen\"]}",
+        ["arn:aws:s3:::orders"], 1_767_052_800_000i64,
+    )
+    assert deliveries.len() == 3u64
+    assert deliveries[0].target_id == "tf"
+    assert deliveries[0].payload_json == "{\"msg\":\"Order ORD-99 (book)\",\"total\":125.5,\"rule\":\"transform-rule\"}"
+    assert deliveries[1].target_id == "ip"
+    assert deliveries[1].payload_json == "ORD-99"
+    assert deliveries[2].target_id == "const"
+    assert deliveries[2].payload_json == "{\"static\":true}"
+}
+
+test "permissions, tags, archives, and export/import persistence" {
+    let st = EventBridgeState.new(99u64)
+    let _ = st.handle("DescribeEventBus", eb_req("{}"))
+    let bus_arn = "arn:aws:events:us-east-1:000000000000:event-bus/default"
+
+    // PutPermission & RemovePermission
+    let pp = st.handle("PutPermission", eb_req("{\"Action\":\"events:PutEvents\",\"Principal\":\"111122223333\",\"StatementId\":\"allow-acct\"}"))
+    assert pp.response.status == 200u16
+    let d1 = st.handle("DescribeEventBus", eb_req("{}"))
+    assert d1.response.body_str().contains("allow-acct")
+    let rp = st.handle("RemovePermission", eb_req("{\"StatementId\":\"allow-acct\"}"))
+    assert rp.response.status == 200u16
+    let d2 = st.handle("DescribeEventBus", eb_req("{}"))
+    assert !d2.response.body_str().contains("allow-acct")
+
+    // TagResource / ListTagsForResource / UntagResource
+    let tr = st.handle("TagResource", eb_req("{\"ResourceARN\":\"$bus_arn\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"},{\"Key\":\"owner\",\"Value\":\"ops\"}]}"))
+    assert tr.response.status == 200u16
+    let lt1 = st.handle("ListTagsForResource", eb_req("{\"ResourceARN\":\"$bus_arn\"}"))
+    assert lt1.response.body_str().contains("prod")
+    let ur = st.handle("UntagResource", eb_req("{\"ResourceARN\":\"$bus_arn\",\"TagKeys\":[\"owner\"]}"))
+    assert ur.response.status == 200u16
+    let lt2 = st.handle("ListTagsForResource", eb_req("{\"ResourceARN\":\"$bus_arn\"}"))
+    assert lt2.response.body_str().contains("prod")
+    assert !lt2.response.body_str().contains("ops")
+
+    // Archives record matching PutEvents
+    let ca = st.handle("CreateArchive", eb_req("{\"ArchiveName\":\"orders-archive\",\"EventSourceArn\":\"$bus_arn\",\"EventPattern\":\"{\\\"source\\\":[\\\"app.orders\\\"]}\",\"RetentionDays\":7}"))
+    assert ca.response.status == 200u16
+    let _ = st.handle("PutEvents", eb_req("{\"Entries\":[{\"Source\":\"app.orders\",\"DetailType\":\"New\",\"Detail\":\"{\\\"x\\\":1}\"},{\"Source\":\"app.other\",\"DetailType\":\"Skip\",\"Detail\":\"{\\\"x\\\":2}\"}]}"))
+    let da = st.handle("DescribeArchive", eb_req("{\"ArchiveName\":\"orders-archive\"}"))
+    assert da.response.status == 200u16
+    assert da.response.body_str().contains("\"EventCount\":1")
+
+    let la = st.handle("ListArchives", eb_req("{\"NamePrefix\":\"orders\"}"))
+    assert la.response.status == 200u16
+    assert la.response.body_str().contains("orders-archive")
+
+    // Export / Import round-trip
+    let snap = st.export_json()
+    let st2 = EventBridgeState.new(1u64)
+    st2.import_json(snap)
+    let da2 = st2.handle("DescribeArchive", eb_req("{\"ArchiveName\":\"orders-archive\"}"))
+    assert da2.response.status == 200u16
+    assert da2.response.body_str().contains("\"EventCount\":1")
+
+    let del_a = st2.handle("DeleteArchive", eb_req("{\"ArchiveName\":\"orders-archive\"}"))
+    assert del_a.response.status == 200u16
+}

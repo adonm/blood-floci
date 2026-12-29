@@ -1,0 +1,426 @@
+namespace floci_kms
+
+priv fn kms_req(body_json: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body_str(body_json)
+}
+
+priv fn parse_resp(resp: floci_core.AwsResponse) -> std.json.Value {
+    floci_core.parse_json_or_empty(resp.body)
+}
+
+priv fn b64(text: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(text), .Standard)
+}
+
+test "kms aes-256-gcm encrypt decrypt aad rejection and envelope format" {
+    let s = KmsState.new(42u64)
+    let r1 = s.handle("CreateKey", kms_req("{\"Description\":\"primary symmetric key\"}"))
+    assert r1.status == 200u16
+    let meta = floci_core.json_get(parse_resp(r1), "KeyMetadata")
+    let .Some(m) = meta else { assert false; return }
+    let key_id = floci_core.json_str_or(m, "KeyId", "")
+    let key_arn = floci_core.json_str_or(m, "Arn", "")
+    assert !key_id.is_empty()
+    assert key_arn.starts_with("arn:aws:kms:us-east-1:000000000000:key/")
+
+    let pt = b64("top-secret-payload")
+    let enc_resp = s.handle(
+        "Encrypt",
+        kms_req("{\"KeyId\":\"$key_id\",\"Plaintext\":\"$pt\",\"EncryptionContext\":{\"env\":\"prod\",\"app\":\"billing\"}}"),
+    )
+    assert enc_resp.status == 200u16
+    let enc_json = parse_resp(enc_resp)
+    let ct_b64 = floci_core.json_str_or(enc_json, "CiphertextBlob", "")
+    assert floci_core.json_str_or(enc_json, "KeyId", "") == key_arn
+    assert floci_core.json_str_or(enc_json, "EncryptionAlgorithm", "") == "SYMMETRIC_DEFAULT"
+
+    // Verify BKMS envelope magic header
+    let raw_ct = std.enc.base64_decode_vec(std.bytes.of_str(ct_b64), .Standard) catch { std.Malformed => [] }
+    assert raw_ct.len() >= 35u64
+    assert raw_ct[0u64] == 'B' && raw_ct[1u64] == 'K' && raw_ct[2u64] == 'M' && raw_ct[3u64] == 'S'
+
+    // Decrypt succeeds with same EncryptionContext in DIFFERENT key order (canonical sorted AAD)
+    let dec_ok = s.handle(
+        "Decrypt",
+        kms_req("{\"CiphertextBlob\":\"$ct_b64\",\"EncryptionContext\":{\"app\":\"billing\",\"env\":\"prod\"}}"),
+    )
+    assert dec_ok.status == 200u16
+    assert floci_core.json_str_or(parse_resp(dec_ok), "Plaintext", "") == pt
+
+    // Decrypt fails with wrong EncryptionContext -> InvalidCiphertextException
+    let dec_bad_ctx = s.handle(
+        "Decrypt",
+        kms_req("{\"CiphertextBlob\":\"$ct_b64\",\"EncryptionContext\":{\"app\":\"billing\",\"env\":\"staging\"}}"),
+    )
+    assert dec_bad_ctx.status == 400u16
+    assert floci_core.json_str_or(parse_resp(dec_bad_ctx), "__type", "") == "InvalidCiphertextException"
+
+    // Decrypt fails with missing EncryptionContext -> InvalidCiphertextException
+    let dec_no_ctx = s.handle("Decrypt", kms_req("{\"CiphertextBlob\":\"$ct_b64\"}"))
+    assert dec_no_ctx.status == 400u16
+    assert floci_core.json_str_or(parse_resp(dec_no_ctx), "__type", "") == "InvalidCiphertextException"
+
+    // Decrypt fails when tampering with ciphertext byte -> InvalidCiphertextException
+    raw_ct[raw_ct.len() - 1u64] = raw_ct[raw_ct.len() - 1u64] ^ 0x01u8
+    let tampered_b64 = std.enc.base64_str(raw_ct, .Standard)
+    let dec_tampered = s.handle(
+        "Decrypt",
+        kms_req("{\"CiphertextBlob\":\"$tampered_b64\",\"EncryptionContext\":{\"app\":\"billing\",\"env\":\"prod\"}}"),
+    )
+    assert dec_tampered.status == 400u16
+    assert floci_core.json_str_or(parse_resp(dec_tampered), "__type", "") == "InvalidCiphertextException"
+
+    // Decrypt fails when specifying a different KeyId -> InvalidCiphertextException
+    let r2 = s.handle("CreateKey", kms_req("{}"))
+    let .Some(m2) = floci_core.json_get(parse_resp(r2), "KeyMetadata") else { assert false; return }
+    let key2_id = floci_core.json_str_or(m2, "KeyId", "")
+    let dec_wrong_key = s.handle(
+        "Decrypt",
+        kms_req("{\"KeyId\":\"$key2_id\",\"CiphertextBlob\":\"$ct_b64\",\"EncryptionContext\":{\"app\":\"billing\",\"env\":\"prod\"}}"),
+    )
+    assert dec_wrong_key.status == 400u16
+    assert floci_core.json_str_or(parse_resp(dec_wrong_key), "__type", "") == "InvalidCiphertextException"
+}
+
+test "kms re-encrypt generate data key and generate random" {
+    let s = KmsState.new(7u64)
+    let .Some(m1) = floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{}"))), "KeyMetadata") else { assert false; return }
+    let .Some(m2) = floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{}"))), "KeyMetadata") else { assert false; return }
+    let k1 = floci_core.json_str_or(m1, "KeyId", "")
+    let k1_arn = floci_core.json_str_or(m1, "Arn", "")
+    let k2 = floci_core.json_str_or(m2, "KeyId", "")
+    let k2_arn = floci_core.json_str_or(m2, "Arn", "")
+
+    let pt = b64("migrate-me")
+    let ct1 = floci_core.json_str_or(
+        parse_resp(s.handle("Encrypt", kms_req("{\"KeyId\":\"$k1\",\"Plaintext\":\"$pt\",\"EncryptionContext\":{\"v\":\"1\"}}"))),
+        "CiphertextBlob",
+        "",
+    )
+    let re = s.handle(
+        "ReEncrypt",
+        kms_req("{\"CiphertextBlob\":\"$ct1\",\"DestinationKeyId\":\"$k2\",\"SourceEncryptionContext\":{\"v\":\"1\"},\"DestinationEncryptionContext\":{\"v\":\"2\"}}"),
+    )
+    assert re.status == 200u16
+    let re_j = parse_resp(re)
+    assert floci_core.json_str_or(re_j, "SourceKeyId", "") == k1_arn
+    assert floci_core.json_str_or(re_j, "KeyId", "") == k2_arn
+    let ct2 = floci_core.json_str_or(re_j, "CiphertextBlob", "")
+    let dec2 = s.handle("Decrypt", kms_req("{\"CiphertextBlob\":\"$ct2\",\"EncryptionContext\":{\"v\":\"2\"}}"))
+    assert dec2.status == 200u16
+    assert floci_core.json_str_or(parse_resp(dec2), "Plaintext", "") == pt
+
+    // GenerateDataKey AES_256
+    let dk = s.handle("GenerateDataKey", kms_req("{\"KeyId\":\"$k1\",\"KeySpec\":\"AES_256\",\"EncryptionContext\":{\"k\":\"v\"}}"))
+    assert dk.status == 200u16
+    let dk_j = parse_resp(dk)
+    let dk_pt_b64 = floci_core.json_str_or(dk_j, "Plaintext", "")
+    let dk_ct_b64 = floci_core.json_str_or(dk_j, "CiphertextBlob", "")
+    let dk_pt = std.enc.base64_decode_vec(std.bytes.of_str(dk_pt_b64), .Standard) catch { std.Malformed => [] }
+    assert dk_pt.len() == 32u64
+    let dk_dec = s.handle("Decrypt", kms_req("{\"CiphertextBlob\":\"$dk_ct_b64\",\"EncryptionContext\":{\"k\":\"v\"}}"))
+    assert floci_core.json_str_or(parse_resp(dk_dec), "Plaintext", "") == dk_pt_b64
+
+    // GenerateDataKeyWithoutPlaintext AES_128
+    let dk_no = s.handle("GenerateDataKeyWithoutPlaintext", kms_req("{\"KeyId\":\"$k1\",\"KeySpec\":\"AES_128\"}"))
+    assert dk_no.status == 200u16
+    let dk_no_j = parse_resp(dk_no)
+    assert floci_core.json_str(dk_no_j, "Plaintext") is .None
+    let dk_no_ct = floci_core.json_str_or(dk_no_j, "CiphertextBlob", "")
+    let dk_no_dec = s.handle("Decrypt", kms_req("{\"CiphertextBlob\":\"$dk_no_ct\"}"))
+    let dk128 = std.enc.base64_decode_vec(std.bytes.of_str(floci_core.json_str_or(parse_resp(dk_no_dec), "Plaintext", "")), .Standard) catch { std.Malformed => [] }
+    assert dk128.len() == 16u64
+
+    // GenerateRandom
+    let rnd = s.handle("GenerateRandom", kms_req("{\"NumberOfBytes\":48}"))
+    assert rnd.status == 200u16
+    let rnd_b = std.enc.base64_decode_vec(std.bytes.of_str(floci_core.json_str_or(parse_resp(rnd), "Plaintext", "")), .Standard) catch { std.Malformed => [] }
+    assert rnd_b.len() == 48u64
+}
+
+test "kms hmac generate and verify mac" {
+    let s = KmsState.new(99u64)
+    let r = s.handle("CreateKey", kms_req("{\"KeySpec\":\"HMAC_256\",\"KeyUsage\":\"GENERATE_VERIFY_MAC\"}"))
+    assert r.status == 200u16
+    let .Some(m) = floci_core.json_get(parse_resp(r), "KeyMetadata") else { assert false; return }
+    let key_id = floci_core.json_str_or(m, "KeyId", "")
+
+    let msg = b64("authenticate-this-message")
+    let gen = s.handle("GenerateMac", kms_req("{\"KeyId\":\"$key_id\",\"Message\":\"$msg\",\"MacAlgorithm\":\"HMAC_SHA_256\"}"))
+    assert gen.status == 200u16
+    let mac_b64 = floci_core.json_str_or(parse_resp(gen), "Mac", "")
+    let mac_bytes = std.enc.base64_decode_vec(std.bytes.of_str(mac_b64), .Standard) catch { std.Malformed => [] }
+    assert mac_bytes.len() == 32u64
+
+    let ver_ok = s.handle("VerifyMac", kms_req("{\"KeyId\":\"$key_id\",\"Message\":\"$msg\",\"Mac\":\"$mac_b64\",\"MacAlgorithm\":\"HMAC_SHA_256\"}"))
+    assert ver_ok.status == 200u16
+    assert (floci_core.json_bool(parse_resp(ver_ok), "MacValid") ?? false)
+
+    // Wrong message fails with KMSInvalidMacException
+    let bad_msg = b64("tampered-message")
+    let ver_bad = s.handle("VerifyMac", kms_req("{\"KeyId\":\"$key_id\",\"Message\":\"$bad_msg\",\"Mac\":\"$mac_b64\",\"MacAlgorithm\":\"HMAC_SHA_256\"}"))
+    assert ver_bad.status == 400u16
+    assert floci_core.json_str_or(parse_resp(ver_bad), "__type", "") == "KMSInvalidMacException"
+
+    // HMAC_512 check
+    let r512 = s.handle("CreateKey", kms_req("{\"KeySpec\":\"HMAC_512\"}"))
+    assert r512.status == 200u16
+    let .Some(m512) = floci_core.json_get(parse_resp(r512), "KeyMetadata") else { assert false; return }
+    let k512 = floci_core.json_str_or(m512, "KeyId", "")
+    let g512 = s.handle("GenerateMac", kms_req("{\"KeyId\":\"$k512\",\"Message\":\"$msg\",\"MacAlgorithm\":\"HMAC_SHA_512\"}"))
+    assert g512.status == 200u16
+    let mac512 = std.enc.base64_decode_vec(std.bytes.of_str(floci_core.json_str_or(parse_resp(g512), "Mac", "")), .Standard) catch { std.Malformed => [] }
+    assert mac512.len() == 64u64
+}
+
+test "kms ed25519 ecc and rsa sign verify and get public key" {
+    let s = KmsState.new(123u64)
+
+    // Native Ed25519 key
+    let re = s.handle("CreateKey", kms_req("{\"KeySpec\":\"ED25519\",\"KeyUsage\":\"SIGN_VERIFY\"}"))
+    assert re.status == 200u16
+    let .Some(me) = floci_core.json_get(parse_resp(re), "KeyMetadata") else { assert false; return }
+    let ed_id = floci_core.json_str_or(me, "KeyId", "")
+
+    let pk = s.handle("GetPublicKey", kms_req("{\"KeyId\":\"$ed_id\"}"))
+    assert pk.status == 200u16
+    let pk_der = std.enc.base64_decode_vec(std.bytes.of_str(floci_core.json_str_or(parse_resp(pk), "PublicKey", "")), .Standard) catch { std.Malformed => [] }
+    assert pk_der.len() == 44u64
+    assert pk_der[0u64] == 0x30u8 && pk_der[1u64] == 0x2Au8
+
+    let msg = b64("sign-me-with-ed25519")
+    let sig_r = s.handle("Sign", kms_req("{\"KeyId\":\"$ed_id\",\"Message\":\"$msg\",\"SigningAlgorithm\":\"ED25519_SHA_512\"}"))
+    assert sig_r.status == 200u16
+    let sig_b64 = floci_core.json_str_or(parse_resp(sig_r), "Signature", "")
+
+    // Verify via KMS API
+    let ver_r = s.handle("Verify", kms_req("{\"KeyId\":\"$ed_id\",\"Message\":\"$msg\",\"Signature\":\"$sig_b64\",\"SigningAlgorithm\":\"ED25519_SHA_512\"}"))
+    assert ver_r.status == 200u16
+    assert (floci_core.json_bool(parse_resp(ver_r), "SignatureValid") ?? false)
+
+    // Independent verification directly with std.crypto.ed25519_verify_bytes using the returned DER public key!
+    let raw_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        raw_pub[i] = pk_der[12u64 + i]
+    }
+    let sig_raw = std.enc.base64_decode_vec(std.bytes.of_str(sig_b64), .Standard) catch { std.Malformed => [] }
+    assert std.crypto.ed25519_verify_bytes(raw_pub, std.bytes.of_str("sign-me-with-ed25519"), sig_raw) == .Valid
+
+    // Wrong message rejected with KMSInvalidSignatureException
+    let bad_msg = b64("tampered")
+    let bad_ver = s.handle("Verify", kms_req("{\"KeyId\":\"$ed_id\",\"Message\":\"$bad_msg\",\"Signature\":\"$sig_b64\",\"SigningAlgorithm\":\"ED25519_SHA_512\"}"))
+    assert bad_ver.status == 400u16
+    assert floci_core.json_str_or(parse_resp(bad_ver), "__type", "") == "KMSInvalidSignatureException"
+
+    // ECC_NIST_P256 + RSA_2048 sign/verify roundtrips
+    let rp = s.handle("CreateKey", kms_req("{\"KeySpec\":\"ECC_NIST_P256\",\"KeyUsage\":\"SIGN_VERIFY\"}"))
+    let .Some(mp) = floci_core.json_get(parse_resp(rp), "KeyMetadata") else { assert false; return }
+    let ecc_id = floci_core.json_str_or(mp, "KeyId", "")
+    let ecc_sig = floci_core.json_str_or(parse_resp(s.handle("Sign", kms_req("{\"KeyId\":\"$ecc_id\",\"Message\":\"$msg\",\"SigningAlgorithm\":\"ECDSA_SHA_256\"}"))), "Signature", "")
+    assert s.handle("Verify", kms_req("{\"KeyId\":\"$ecc_id\",\"Message\":\"$msg\",\"Signature\":\"$ecc_sig\",\"SigningAlgorithm\":\"ECDSA_SHA_256\"}")).status == 200u16
+
+    let rr = s.handle("CreateKey", kms_req("{\"KeySpec\":\"RSA_2048\",\"KeyUsage\":\"SIGN_VERIFY\"}"))
+    let .Some(mr) = floci_core.json_get(parse_resp(rr), "KeyMetadata") else { assert false; return }
+    let rsa_id = floci_core.json_str_or(mr, "KeyId", "")
+    let rsa_sig = floci_core.json_str_or(parse_resp(s.handle("Sign", kms_req("{\"KeyId\":\"$rsa_id\",\"Message\":\"$msg\",\"SigningAlgorithm\":\"RSASSA_PSS_SHA_256\"}"))), "Signature", "")
+    assert s.handle("Verify", kms_req("{\"KeyId\":\"$rsa_id\",\"Message\":\"$msg\",\"Signature\":\"$rsa_sig\",\"SigningAlgorithm\":\"RSASSA_PSS_SHA_256\"}")).status == 200u16
+}
+
+test "kms aliases lifecycle deletion rotation policy tags grants and persistence" {
+    let s = KmsState.new(55u64)
+    let .Some(m1) = floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"Description\":\"v1\"}"))), "KeyMetadata") else { assert false; return }
+    let .Some(m2) = floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"Description\":\"v2\"}"))), "KeyMetadata") else { assert false; return }
+    let k1 = floci_core.json_str_or(m1, "KeyId", "")
+    let k2 = floci_core.json_str_or(m2, "KeyId", "")
+
+    // Aliases
+    assert s.handle("CreateAlias", kms_req("{\"AliasName\":\"alias/app-main\",\"TargetKeyId\":\"$k1\"}")).status == 200u16
+    let desc_alias = s.handle("DescribeKey", kms_req("{\"KeyId\":\"alias/app-main\"}"))
+    assert desc_alias.status == 200u16
+    let .Some(dm) = floci_core.json_get(parse_resp(desc_alias), "KeyMetadata") else { assert false; return }
+    assert floci_core.json_str_or(dm, "KeyId", "") == k1
+
+    assert s.handle("UpdateAlias", kms_req("{\"AliasName\":\"alias/app-main\",\"TargetKeyId\":\"$k2\"}")).status == 200u16
+    let list_a = parse_resp(s.handle("ListAliases", kms_req("{\"KeyId\":\"$k2\"}")))
+    assert floci_core.json_list(list_a, "Aliases").len() == 1u64
+    assert s.handle("DeleteAlias", kms_req("{\"AliasName\":\"alias/app-main\"}")).status == 200u16
+    assert s.handle("DescribeKey", kms_req("{\"KeyId\":\"alias/app-main\"}")).status == 400u16
+
+    // Rotation & Description
+    assert s.handle("UpdateKeyDescription", kms_req("{\"KeyId\":\"$k1\",\"Description\":\"updated\"}")).status == 200u16
+    assert s.handle("EnableKeyRotation", kms_req("{\"KeyId\":\"$k1\",\"RotationPeriodInDays\":180}")).status == 200u16
+    let rot_on = parse_resp(s.handle("GetKeyRotationStatus", kms_req("{\"KeyId\":\"$k1\"}")))
+    assert (floci_core.json_bool(rot_on, "KeyRotationEnabled") ?? false)
+    assert (floci_core.json_i64(rot_on, "RotationPeriodInDays") ?? 0i64) == 180i64
+    assert s.handle("DisableKeyRotation", kms_req("{\"KeyId\":\"$k1\"}")).status == 200u16
+    let rot_off = parse_resp(s.handle("GetKeyRotationStatus", kms_req("{\"KeyId\":\"$k1\"}")))
+    assert !(floci_core.json_bool(rot_off, "KeyRotationEnabled") ?? true)
+
+    // Policy
+    assert floci_core.json_str_list(parse_resp(s.handle("ListKeyPolicies", kms_req("{\"KeyId\":\"$k1\"}"))), "PolicyNames").len() == 1u64
+    assert s.handle("PutKeyPolicy", kms_req("{\"KeyId\":\"$k1\",\"PolicyName\":\"default\",\"Policy\":\"{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[]}\"}")).status == 200u16
+    let gp = parse_resp(s.handle("GetKeyPolicy", kms_req("{\"KeyId\":\"$k1\"}")))
+    assert floci_core.json_str_or(gp, "Policy", "").contains("2012-10-17")
+
+    // Tags
+    assert s.handle("TagResource", kms_req("{\"KeyId\":\"$k1\",\"Tags\":[{\"TagKey\":\"team\",\"TagValue\":\"core\"},{\"TagKey\":\"env\",\"TagValue\":\"dev\"}]}")).status == 200u16
+    assert floci_core.json_list(parse_resp(s.handle("ListResourceTags", kms_req("{\"KeyId\":\"$k1\"}"))), "Tags").len() == 2u64
+    assert s.handle("UntagResource", kms_req("{\"KeyId\":\"$k1\",\"TagKeys\":[\"env\"]}")).status == 200u16
+    assert floci_core.json_list(parse_resp(s.handle("ListResourceTags", kms_req("{\"KeyId\":\"$k1\"}"))), "Tags").len() == 1u64
+
+    // Grants (Create, List, Revoke, Retire)
+    let cg1 = parse_resp(s.handle("CreateGrant", kms_req("{\"KeyId\":\"$k1\",\"GranteePrincipal\":\"arn:aws:iam::000000000000:role/app\",\"Operations\":[\"Encrypt\",\"Decrypt\"],\"Name\":\"g1\"}")))
+    let gid1 = floci_core.json_str_or(cg1, "GrantId", "")
+    let cg2 = parse_resp(s.handle("CreateGrant", kms_req("{\"KeyId\":\"$k1\",\"GranteePrincipal\":\"arn:aws:iam::000000000000:role/app2\",\"Operations\":[\"Decrypt\"]}")))
+    let gtok2 = floci_core.json_str_or(cg2, "GrantToken", "")
+    assert floci_core.json_list(parse_resp(s.handle("ListGrants", kms_req("{\"KeyId\":\"$k1\"}"))), "Grants").len() == 2u64
+    assert s.handle("RevokeGrant", kms_req("{\"KeyId\":\"$k1\",\"GrantId\":\"$gid1\"}")).status == 200u16
+    assert s.handle("RetireGrant", kms_req("{\"GrantToken\":\"$gtok2\"}")).status == 200u16
+    assert floci_core.json_list(parse_resp(s.handle("ListGrants", kms_req("{\"KeyId\":\"$k1\"}"))), "Grants").len() == 0u64
+
+    // Disable / ScheduleKeyDeletion / CancelKeyDeletion / EnableKey
+    assert s.handle("DisableKey", kms_req("{\"KeyId\":\"$k1\"}")).status == 200u16
+    let hi_b64 = b64("hi")
+    assert s.handle("Encrypt", kms_req("{\"KeyId\":\"$k1\",\"Plaintext\":\"$hi_b64\"}")).status == 400u16
+    assert s.handle("ScheduleKeyDeletion", kms_req("{\"KeyId\":\"$k1\",\"PendingWindowInDays\":5}")).status == 400u16
+    let sd = s.handle("ScheduleKeyDeletion", kms_req("{\"KeyId\":\"$k1\",\"PendingWindowInDays\":7}"))
+    assert sd.status == 200u16
+    assert floci_core.json_str_or(parse_resp(sd), "KeyState", "") == "PendingDeletion"
+    assert s.handle("CancelKeyDeletion", kms_req("{\"KeyId\":\"$k1\"}")).status == 200u16
+    let .Some(after_cancel) = floci_core.json_get(parse_resp(s.handle("DescribeKey", kms_req("{\"KeyId\":\"$k1\"}"))), "KeyMetadata") else { assert false; return }
+    assert floci_core.json_str_or(after_cancel, "KeyState", "") == "Disabled"
+    assert s.handle("EnableKey", kms_req("{\"KeyId\":\"$k1\"}")).status == 200u16
+
+    // Internal encrypt_bytes / decrypt_bytes + export_json / import_json roundtrip
+    let ct_res = s.encrypt_bytes("000000000000", "us-east-1", "alias/aws/ssm", std.bytes.of_str("ssm-secret"), "param:/db/pass")
+    let .Ok(ct_bytes) = ct_res else { assert false; return }
+
+    let snap = s.export_json()
+    let restored = KmsState.new(1u64)
+    restored.import_json(snap)
+
+    let pt_res = restored.decrypt_bytes("000000000000", ct_bytes, "param:/db/pass")
+    let .Ok(pt_bytes) = pt_res else { assert false; return }
+    let pt_text = std.text.from_utf8(pt_bytes) catch { std.Malformed => { assert false; return } }
+    assert pt_text == "ssm-secret"
+
+    // Wrong AAD on internal decrypt_bytes fails
+    let bad_aad = restored.decrypt_bytes("000000000000", ct_bytes, "param:/other")
+    assert bad_aad is .Err(_)
+}
+test "kms pagination alias arn lookup grant filtering region isolation and clear" {
+    let s = KmsState.new(501u64)
+    let k1 = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"Description\":\"k1\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    let k2 = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"Description\":\"k2\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    let k3 = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"Description\":\"k3\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    assert !k1.is_empty() && !k2.is_empty() && !k3.is_empty()
+
+    // ListKeys pagination Limit=2
+    let lp1 = parse_resp(s.handle("ListKeys", kms_req("{\"Limit\":2}")))
+    assert floci_core.json_list(lp1, "Keys").len() == 2u64
+    assert (floci_core.json_bool(lp1, "Truncated") ?? false)
+    let .Some(marker) = floci_core.json_str(lp1, "NextMarker") else { assert false; return }
+    let lp2 = parse_resp(s.handle("ListKeys", kms_req("{\"Limit\":2,\"Marker\":\"$marker\"}")))
+    assert floci_core.json_list(lp2, "Keys").len() == 1u64
+    assert !(floci_core.json_bool(lp2, "Truncated") ?? true)
+
+    // DescribeKey by alias ARN + Encrypt by alias ARN
+    assert s.handle("CreateAlias", kms_req("{\"AliasName\":\"alias/billing\",\"TargetKeyId\":\"$k1\"}")).status == 200u16
+    let alias_arn = "arn:aws:kms:us-east-1:000000000000:alias/billing"
+    let d_arn = s.handle("DescribeKey", kms_req("{\"KeyId\":\"$alias_arn\"}"))
+    assert d_arn.status == 200u16
+    let .Some(dm) = floci_core.json_get(parse_resp(d_arn), "KeyMetadata") else { assert false; return }
+    assert floci_core.json_str_or(dm, "KeyId", "") == k1
+
+    // GetPublicKey rejected on symmetric key
+    let gp_sym = s.handle("GetPublicKey", kms_req("{\"KeyId\":\"$k1\"}"))
+    assert gp_sym.status == 400u16
+    assert floci_core.json_str_or(parse_resp(gp_sym), "__type", "") == "UnsupportedOperationException"
+
+    // GenerateDataKey using NumberOfBytes=64
+    let dk64 = parse_resp(s.handle("GenerateDataKey", kms_req("{\"KeyId\":\"$k1\",\"NumberOfBytes\":64}")))
+    let dk64_pt = std.enc.base64_decode_vec(std.bytes.of_str(floci_core.json_str_or(dk64, "Plaintext", "")), .Standard) catch {
+        std.Malformed => { assert false; return }
+    }
+    assert dk64_pt.len() == 64u64
+
+    // RetireGrant by KeyId + GrantId and ListGrants filter by GranteePrincipal
+    let cg = parse_resp(s.handle("CreateGrant", kms_req("{\"KeyId\":\"$k1\",\"GranteePrincipal\":\"arn:aws:iam::000000000000:role/worker\",\"Operations\":[\"Encrypt\"]}")))
+    let gid = floci_core.json_str_or(cg, "GrantId", "")
+    let lg_match = parse_resp(s.handle("ListGrants", kms_req("{\"KeyId\":\"$k1\",\"GranteePrincipal\":\"arn:aws:iam::000000000000:role/worker\"}")))
+    assert floci_core.json_list(lg_match, "Grants").len() == 1u64
+    let lg_other = parse_resp(s.handle("ListGrants", kms_req("{\"KeyId\":\"$k1\",\"GranteePrincipal\":\"arn:aws:iam::000000000000:role/other\"}")))
+    assert floci_core.json_list(lg_other, "Grants").len() == 0u64
+    assert s.handle("RetireGrant", kms_req("{\"KeyId\":\"$k1\",\"GrantId\":\"$gid\"}")).status == 200u16
+
+    // Multi-region isolation
+    let west_req = floci_core.AwsRequest.new(.Post, "/")
+        .with_caller(floci_core.CallerContext.default().with_region("us-west-2"))
+        .with_body_str("{\"KeyId\":\"$k1\"}")
+    assert s.handle("DescribeKey", west_req).status == 400u16
+
+    // Unsupported operation + clear()
+    assert s.handle("NonExistentKmsOp", kms_req("{}")).status == 400u16
+    s.clear()
+    assert floci_core.json_list(parse_resp(s.handle("ListKeys", kms_req("{}"))), "Keys").len() == 0u64
+}
+
+test "kms hmac_384 ecc_p384 and rsa_4096 variants" {
+    let s = KmsState.new(602u64)
+    let msg = b64("multi-spec-test")
+
+    let kh = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"KeySpec\":\"HMAC_384\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    let m384 = floci_core.json_str_or(
+        parse_resp(s.handle("GenerateMac", kms_req("{\"KeyId\":\"$kh\",\"Message\":\"$msg\",\"MacAlgorithm\":\"HMAC_SHA_384\"}"))),
+        "Mac",
+        "",
+    )
+    let m384_raw = std.enc.base64_decode_vec(std.bytes.of_str(m384), .Standard) catch {
+        std.Malformed => { assert false; return }
+    }
+    assert m384_raw.len() == 48u64
+    assert s.handle("VerifyMac", kms_req("{\"KeyId\":\"$kh\",\"Message\":\"$msg\",\"Mac\":\"$m384\",\"MacAlgorithm\":\"HMAC_SHA_384\"}")).status == 200u16
+
+    let ke = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"KeySpec\":\"ECC_NIST_P384\",\"KeyUsage\":\"SIGN_VERIFY\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    let se = floci_core.json_str_or(
+        parse_resp(s.handle("Sign", kms_req("{\"KeyId\":\"$ke\",\"Message\":\"$msg\",\"SigningAlgorithm\":\"ECDSA_SHA_384\"}"))),
+        "Signature",
+        "",
+    )
+    assert s.handle("Verify", kms_req("{\"KeyId\":\"$ke\",\"Message\":\"$msg\",\"Signature\":\"$se\",\"SigningAlgorithm\":\"ECDSA_SHA_384\"}")).status == 200u16
+    assert s.handle("Verify", kms_req("{\"KeyId\":\"$ke\",\"Message\":\"$msg\",\"Signature\":\"$se\",\"MessageType\":\"DIGEST\",\"SigningAlgorithm\":\"ECDSA_SHA_384\"}")).status == 400u16
+
+    let kr = floci_core.json_str_or(
+        floci_core.json_get(parse_resp(s.handle("CreateKey", kms_req("{\"KeySpec\":\"RSA_4096\",\"KeyUsage\":\"SIGN_VERIFY\"}"))), "KeyMetadata") ?? std.json.object().finish(),
+        "KeyId",
+        "",
+    )
+    let sr = floci_core.json_str_or(
+        parse_resp(s.handle("Sign", kms_req("{\"KeyId\":\"$kr\",\"Message\":\"$msg\",\"SigningAlgorithm\":\"RSASSA_PKCS1_V1_5_SHA_512\"}"))),
+        "Signature",
+        "",
+    )
+    assert s.handle("Verify", kms_req("{\"KeyId\":\"$kr\",\"Message\":\"$msg\",\"Signature\":\"$sr\",\"SigningAlgorithm\":\"RSASSA_PKCS1_V1_5_SHA_512\"}")).status == 200u16
+}

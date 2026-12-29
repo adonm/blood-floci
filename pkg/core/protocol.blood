@@ -1,0 +1,320 @@
+/// Faithful Blood port of Floci's ProtocolClaimer and AWS service wire routing.
+namespace floci_core
+
+/// Wire protocol family claimed for an incoming AWS request.
+@derive(Copy, Eq, Show)
+pub enum WireProtocol {
+    ControlPlane,
+    RpcV2Cbor,
+    RpcV2Json,
+    AwsJson10,
+    AwsJson11,
+    AwsCborTarget,
+    AwsQuery,
+    Rest,
+}
+
+/// Result of classifying an incoming HTTP request into protocol, service, and operation.
+@derive(Eq, Show)
+pub struct ProtocolClaim {
+    pub protocol: WireProtocol,
+    pub service: str,
+    pub operation: str,
+    pub target_prefix: str,
+    pub s3_vhost_bucket: Option<str>,
+}
+
+/// Returns true for `/_floci`, `/_localstack`, `/health`, and any path beneath `/_floci/` or `/_localstack/`.
+pub fn is_control_plane_path(path: str) -> bool {
+    path == "/health"
+        || path == "/_floci"
+        || path.starts_with("/_floci/")
+        || path == "/_localstack"
+        || path.starts_with("/_localstack/")
+}
+
+/// Extracts virtual-hosted S3 bucket from `Host: <bucket>.s3...` or `<bucket>.localhost.localstack.cloud`.
+pub fn extract_s3_vhost_bucket(host: str) -> Option<str> {
+    if host.is_empty() {
+        return .None
+    }
+    let colon = host.find(":") catch { _ => host.len() }
+    let hostname = ascii_lower(host[0..colon].trim())
+    if hostname.is_empty() || hostname == "localhost" || hostname == "127.0.0.1" || hostname == "0.0.0.0" {
+        return .None
+    }
+    let s3_dot = hostname.find(".s3.") catch { _ => hostname.len() }
+    if s3_dot > 0u64 && s3_dot < hostname.len() {
+        return .Some(hostname[0..s3_dot].clone())
+    }
+    let s3_dash = hostname.find(".s3-") catch { _ => hostname.len() }
+    if s3_dash > 0u64 && s3_dash < hostname.len() {
+        return .Some(hostname[0..s3_dash].clone())
+    }
+    if hostname.ends_with(".localhost.localstack.cloud") {
+        let prefix = hostname[0..hostname.len() - 26u64].clone()
+        if !prefix.is_empty() && !prefix.contains(".") && prefix != "s3" {
+            return .Some(prefix)
+        }
+    }
+    .None
+}
+
+/// Maps an `X-Amz-Target` prefix (e.g. `DynamoDB_20120810`, `AmazonSQS`, `TrentService`) to a service key.
+pub fn service_from_target_prefix(prefix: str) -> str {
+    if prefix == "AmazonSQS" { "sqs" }
+    else if prefix == "DynamoDB_20120810" { "dynamodb" }
+    else if prefix == "DynamoDBStreams_20120810" { "dynamodbstreams" }
+    else if prefix == "AmazonSSM" { "ssm" }
+    else if prefix == "secretsmanager" { "secretsmanager" }
+    else if prefix == "TrentService" { "kms" }
+    else if prefix == "Logs_20140328" { "logs" }
+    else if prefix == "AWSEvents" { "events" }
+    else if prefix == "GraniteServiceVersion20100801" { "cloudwatch" }
+    else { ascii_lower(prefix) }
+}
+
+/// Maps a Smithy RPC v2 service path segment (`/service/{svc}/operation/{op}`) to a service key.
+pub fn service_from_rpc_v2_name(name: str) -> str {
+    service_from_target_prefix(name)
+}
+
+/// Maps an AWS Query action + optional SigV4 signing service + Version to its owning service key.
+pub fn service_from_query(action: str, version: str, signing_service: str) -> str {
+    let sign = ascii_lower(signing_service)
+    if sign == "sts" { return "sts" }
+    if sign == "iam" { return "iam" }
+    if sign == "sqs" { return "sqs" }
+    if sign == "sns" { return "sns" }
+    if sign == "monitoring" || sign == "cloudwatch" { return "cloudwatch" }
+
+    if version == "2011-06-15" { return "sts" }
+    if version == "2010-05-08" { return "iam" }
+    if version == "2012-11-05" { return "sqs" }
+    if version == "2010-03-31" { return "sns" }
+    if version == "2010-08-01" { return "cloudwatch" }
+
+    if action == "GetCallerIdentity" || action == "AssumeRole" || action == "AssumeRoleWithWebIdentity"
+        || action == "AssumeRoleWithSAML" || action == "GetSessionToken" || action == "GetFederationToken"
+        || action == "DecodeAuthorizationMessage" || action == "GetAccessKeyInfo" || action == "AssumeRoot"
+    {
+        return "sts"
+    }
+    if action.contains("Queue") || action.contains("Message") || action == "ListDeadLetterSourceQueues" {
+        return "sqs"
+    }
+    if action.contains("Topic") || action.contains("Subscription") || action == "Publish"
+        || action == "PublishBatch" || action.contains("PlatformApplication") || action.contains("Endpoint")
+    {
+        return "sns"
+    }
+    if action.contains("Metric") || action.contains("Alarm") || action.contains("Dashboard") {
+        return "cloudwatch"
+    }
+    "iam"
+}
+
+priv fn parse_rpc_v2_path(path: str) -> Option<(str, str)> {
+    let trimmed = if path.ends_with("/") && path.len() > 1u64 {
+        path[0..path.len() - 1u64].clone()
+    } else {
+        path.clone()
+    }
+    let parts = trimmed.split("/")
+    let n = parts.len()
+    if n < 4u64 {
+        return .None
+    }
+    if parts[n - 4u64] == "service" && parts[n - 2u64] == "operation" {
+        let svc = parts[n - 3u64].clone()
+        let op = parts[n - 1u64].clone()
+        if !svc.is_empty() && !op.is_empty() {
+            return .Some((svc, op))
+        }
+    }
+    .None
+}
+
+priv fn is_cbor_media_type(ct: str) -> bool {
+    ct == "application/cbor" || ct == "application/x-amz-cbor-1.1"
+}
+
+priv fn is_root_path(path: str) -> bool {
+    path.is_empty() || path == "/"
+}
+
+priv fn is_lambda_rest_path(path: str) -> bool {
+    path.starts_with("/2015-03-31/functions")
+        || path.starts_with("/2015-03-31/event-source-mappings")
+        || path.starts_with("/2016-08-19/account-settings")
+        || path.starts_with("/2017-03-31/tags")
+        || path.starts_with("/2017-10-31/functions")
+        || path.starts_with("/2018-10-31/layers")
+        || path.starts_with("/2019-09-25/functions")
+        || path.starts_with("/2019-09-30/functions")
+        || path.starts_with("/2020-04-22/code-signing-configs")
+        || path.starts_with("/2020-06-30/functions")
+        || path.starts_with("/2021-10-31/functions")
+        || path.starts_with("/2021-11-15/functions")
+        || path.starts_with("/2022-07-01/functions")
+        || path.starts_with("/2024-08-31/functions")
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let dot = target.find(".") catch { _ => target.len() }
+    if dot < target.len() {
+        (target[0..dot].clone(), target[dot + 1u64..target.len()].clone())
+    } else {
+        (target.clone(), "")
+    }
+}
+
+/// Classifies an incoming HTTP request according to Floci's wire-protocol claiming precedence.
+pub fn claim_protocol(req: AwsRequest) -> ProtocolClaim {
+    if is_control_plane_path(req.path) {
+        return ProtocolClaim {
+            protocol: .ControlPlane,
+            service: "control_plane",
+            operation: "",
+            target_prefix: "",
+            s3_vhost_bucket: .None,
+        }
+    }
+
+    let media = req.content_type_base()
+    let is_post = req.method is .Post
+    let rpc_v2 = parse_rpc_v2_path(req.path)
+    let sig_svc = match extract_sigv4(req) {
+        .Some(info) => info.service,
+        .None => req.caller.signing_service.clone(),
+    }
+
+    if req.smithy_protocol() is .Some(sp_raw) {
+        let sp = sp_raw.trim()
+        if is_post {
+            if rpc_v2 is .Some((svc_name, op_name)) {
+                if sp == "rpc-v2-cbor" {
+                    return ProtocolClaim {
+                        protocol: .RpcV2Cbor,
+                        service: service_from_rpc_v2_name(svc_name),
+                        operation: op_name.clone(),
+                        target_prefix: svc_name.clone(),
+                        s3_vhost_bucket: .None,
+                    }
+                }
+                if sp == "rpc-v2-json" {
+                    return ProtocolClaim {
+                        protocol: .RpcV2Json,
+                        service: service_from_rpc_v2_name(svc_name),
+                        operation: op_name.clone(),
+                        target_prefix: svc_name.clone(),
+                        s3_vhost_bucket: .None,
+                    }
+                }
+            }
+        }
+    }
+
+    if is_post && is_cbor_media_type(media) {
+        if rpc_v2 is .Some((svc_name, op_name)) {
+            return ProtocolClaim {
+                protocol: .RpcV2Cbor,
+                service: service_from_rpc_v2_name(svc_name),
+                operation: op_name.clone(),
+                target_prefix: svc_name.clone(),
+                s3_vhost_bucket: .None,
+            }
+        }
+    }
+
+    if req.method is .Get && is_root_path(req.path) {
+        let qp = req.query_params()
+        if qp.get("Action") is .Some(action) {
+            let ver = qp.get("Version") ?? ""
+            return ProtocolClaim {
+                protocol: .AwsQuery,
+                service: service_from_query(action, ver, sig_svc),
+                operation: action,
+                target_prefix: "",
+                s3_vhost_bucket: .None,
+            }
+        }
+    }
+
+    if is_post {
+        if req.x_amz_target() is .Some(target) {
+            let (pfx, op) = split_target(target)
+            let svc = service_from_target_prefix(pfx)
+            if media == "application/x-amz-json-1.0" || media == "application/json" {
+                return ProtocolClaim {
+                    protocol: .AwsJson10,
+                    service: svc,
+                    operation: op,
+                    target_prefix: pfx,
+                    s3_vhost_bucket: .None,
+                }
+            }
+            if media == "application/x-amz-json-1.1" {
+                return ProtocolClaim {
+                    protocol: .AwsJson11,
+                    service: svc,
+                    operation: op,
+                    target_prefix: pfx,
+                    s3_vhost_bucket: .None,
+                }
+            }
+            if is_cbor_media_type(media) {
+                return ProtocolClaim {
+                    protocol: .AwsCborTarget,
+                    service: svc,
+                    operation: op,
+                    target_prefix: pfx,
+                    s3_vhost_bucket: .None,
+                }
+            }
+            return ProtocolClaim {
+                protocol: .AwsJson11,
+                service: svc,
+                operation: op,
+                target_prefix: pfx,
+                s3_vhost_bucket: .None,
+            }
+        }
+
+        if media == "application/x-www-form-urlencoded" {
+            let fp = req.form_params()
+            let qp = req.query_params()
+            let action_opt: Option<str> = if fp.get("Action") is .Some(a) { .Some(a) } else { qp.get("Action") }
+            if action_opt is .Some(action) {
+                let ver = if fp.get("Version") is .Some(v) { v } else { qp.get("Version") ?? "" }
+                let eff_sign = if sig_svc.is_empty() && !is_root_path(req.path) { "sqs" } else { sig_svc }
+                return ProtocolClaim {
+                    protocol: .AwsQuery,
+                    service: service_from_query(action, ver, eff_sign),
+                    operation: action,
+                    target_prefix: "",
+                    s3_vhost_bucket: .None,
+                }
+            }
+        }
+    }
+
+    if is_lambda_rest_path(req.path) || sig_svc == "lambda" {
+        return ProtocolClaim {
+            protocol: .Rest,
+            service: "lambda",
+            operation: "",
+            target_prefix: "",
+            s3_vhost_bucket: .None,
+        }
+    }
+
+    let vhost = extract_s3_vhost_bucket(req.host)
+    ProtocolClaim {
+        protocol: .Rest,
+        service: "s3",
+        operation: "",
+        target_prefix: "",
+        s3_vhost_bucket: vhost,
+    }
+}

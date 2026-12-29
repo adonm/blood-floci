@@ -1,0 +1,538 @@
+/// Comprehensive unit tests for floci_cloudwatch (Logs, Metrics Query XML, Metrics RPC v2 CBOR, Alarms, Dashboards).
+namespace floci_cloudwatch
+
+priv fn logs_req(body_json: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_body_str(body_json)
+}
+
+priv fn query_req(form_body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body_str(form_body)
+}
+
+priv fn cbor_req(op: str, move body: Vec<u8>) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/service/GraniteServiceVersion20100801/operation/$op")
+        .with_header("Content-Type", "application/cbor")
+        .with_header("Smithy-Protocol", "rpc-v2-cbor")
+        .with_body(move body)
+}
+
+test "logs CRUD, retention policies, and tagging (resource ARN + legacy log group)" {
+    let cw = CloudWatchState.new(10u64)
+
+    // CreateLogGroup & duplicate rejection
+    let r1 = cw.handle_logs("CreateLogGroup", logs_req("{\"logGroupName\":\"/app/api\",\"tags\":{\"env\":\"dev\"}}"))
+    assert r1.response.status == 200u16
+    let dup = cw.handle_logs("CreateLogGroup", logs_req("{\"logGroupName\":\"/app/api\"}"))
+    assert dup.response.status == 400u16
+    assert dup.response.body_str().contains("ResourceAlreadyExistsException")
+
+    let _ = cw.handle_logs("CreateLogGroup", logs_req("{\"logGroupName\":\"/app/worker\"}"))
+    let _ = cw.handle_logs("CreateLogGroup", logs_req("{\"logGroupName\":\"/sys/audit\"}"))
+
+    // PutRetentionPolicy & DescribeLogGroups prefix + pagination
+    let ret = cw.handle_logs("PutRetentionPolicy", logs_req("{\"logGroupName\":\"/app/api\",\"retentionInDays\":14}"))
+    assert ret.response.status == 200u16
+    let dg = cw.handle_logs("DescribeLogGroups", logs_req("{\"logGroupNamePrefix\":\"/app/\",\"limit\":1}"))
+    assert dg.response.status == 200u16
+    assert dg.response.body_str().contains("\"/app/api\"")
+    assert dg.response.body_str().contains("\"retentionInDays\":14")
+    assert dg.response.body_str().contains("\"nextToken\":\"1\"")
+
+    // DeleteRetentionPolicy
+    let _ = cw.handle_logs("DeleteRetentionPolicy", logs_req("{\"logGroupName\":\"/app/api\"}"))
+    let dg2 = cw.handle_logs("DescribeLogGroups", logs_req("{\"logGroupNamePrefix\":\"/app/api\"}"))
+    assert !dg2.response.body_str().contains("retentionInDays")
+
+    // Tagging via ARN (TagResource/ListTagsForResource/UntagResource) and legacy (TagLogGroup/ListTagsLogGroup/UntagLogGroup)
+    let arn = "arn:aws:logs:us-east-1:000000000000:log-group:/app/api"
+    let _ = cw.handle_logs("TagResource", logs_req("{\"resourceArn\":\"$arn\",\"tags\":{\"team\":\"platform\"}}"))
+    let lt = cw.handle_logs("ListTagsForResource", logs_req("{\"resourceArn\":\"$arn\"}"))
+    assert lt.response.status == 200u16
+    assert lt.response.body_str().contains("\"env\":\"dev\"")
+    assert lt.response.body_str().contains("\"team\":\"platform\"")
+
+    let _ = cw.handle_logs("TagLogGroup", logs_req("{\"logGroupName\":\"/app/api\",\"tags\":{\"tier\":\"1\"}}"))
+    let _ = cw.handle_logs("UntagLogGroup", logs_req("{\"logGroupName\":\"/app/api\",\"tags\":[\"env\"]}"))
+    let lt2 = cw.handle_logs("ListTagsLogGroup", logs_req("{\"logGroupName\":\"/app/api\"}"))
+    assert !lt2.response.body_str().contains("\"env\"")
+    assert lt2.response.body_str().contains("\"tier\":\"1\"")
+    let _ = cw.handle_logs("UntagResource", logs_req("{\"resourceArn\":\"$arn\",\"tagKeys\":[\"tier\"]}"))
+    let lt3 = cw.handle_logs("ListTagsForResource", logs_req("{\"resourceArn\":\"$arn\"}"))
+    assert !lt3.response.body_str().contains("\"tier\"")
+
+    // Log stream CRUD & DeleteLogGroup cleanup
+    let cs = cw.handle_logs("CreateLogStream", logs_req("{\"logGroupName\":\"/app/api\",\"logStreamName\":\"s1\"}"))
+    assert cs.response.status == 200u16
+    let ds = cw.handle_logs("DescribeLogStreams", logs_req("{\"logGroupName\":\"/app/api\",\"logStreamNamePrefix\":\"s\"}"))
+    assert ds.response.status == 200u16
+    assert ds.response.body_str().contains("\"logStreamName\":\"s1\"")
+    let dls = cw.handle_logs("DeleteLogStream", logs_req("{\"logGroupName\":\"/app/api\",\"logStreamName\":\"s1\"}"))
+    assert dls.response.status == 200u16
+    let dlg = cw.handle_logs("DeleteLogGroup", logs_req("{\"logGroupName\":\"/app/api\"}"))
+    assert dlg.response.status == 200u16
+}
+
+test "logs PutLogEvents, GetLogEvents pagination, FilterLogEvents patterns, ingest_log_line, and StartQuery/GetQueryResults" {
+    let cw = CloudWatchState.new(20u64)
+
+    // ingest_log_line auto-creates group and stream
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/orders", "i-001", 1_700_000_001_000i64, "INFO started service")
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/orders", "i-001", 1_700_000_002_000i64, "ERROR connection refused by db")
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/orders", "i-001", 1_700_000_003_000i64, "WARN retrying connection DEBUG")
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/orders", "i-002", 1_700_000_004_000i64, "{\"level\":\"ERROR\",\"status\":503,\"path\":\"/checkout\"}")
+
+    // GetLogEvents with startFromHead + limit + forward pagination
+    let g1 = cw.handle_logs("GetLogEvents", logs_req("{\"logGroupName\":\"/svc/orders\",\"logStreamName\":\"i-001\",\"startFromHead\":true,\"limit\":2}"))
+    assert g1.response.status == 200u16
+    assert g1.response.body_str().contains("started service")
+    assert g1.response.body_str().contains("connection refused")
+    assert !g1.response.body_str().contains("retrying connection")
+    assert g1.response.body_str().contains("\"nextForwardToken\":\"f/2\"")
+
+    let g2 = cw.handle_logs("GetLogEvents", logs_req("{\"logGroupName\":\"/svc/orders\",\"logStreamName\":\"i-001\",\"nextToken\":\"f/2\"}"))
+    assert g2.response.status == 200u16
+    assert g2.response.body_str().contains("retrying connection")
+    assert !g2.response.body_str().contains("started service")
+
+    // FilterLogEvents: quoted phrase, optional terms, negated term, JSON filter
+    let f_quote = cw.handle_logs("FilterLogEvents", logs_req("{\"logGroupName\":\"/svc/orders\",\"filterPattern\":\"\\\"connection refused\\\"\"}"))
+    assert f_quote.response.status == 200u16
+    assert f_quote.response.body_str().contains("connection refused by db")
+    assert !f_quote.response.body_str().contains("retrying")
+
+    let f_opt_neg = cw.handle_logs("FilterLogEvents", logs_req("{\"logGroupName\":\"/svc/orders\",\"filterPattern\":\"?ERROR ?WARN -DEBUG\"}"))
+    assert f_opt_neg.response.status == 200u16
+    assert f_opt_neg.response.body_str().contains("connection refused")
+    assert !f_opt_neg.response.body_str().contains("retrying connection DEBUG")
+
+    let f_json = cw.handle_logs("FilterLogEvents", logs_req("{\"logGroupName\":\"/svc/orders\",\"filterPattern\":\"{ $$.level = \\\"ERROR\\\" && $$.status >= 500 }\"}"))
+    assert f_json.response.status == 200u16
+    assert f_json.response.body_str().contains("/checkout")
+    assert !f_json.response.body_str().contains("started service")
+
+    // Logs Insights StartQuery + GetQueryResults
+    let sq = cw.handle_logs("StartQuery", logs_req("{\"logGroupName\":\"/svc/orders\",\"startTime\":1700000000,\"endTime\":1700000010,\"queryString\":\"fields @timestamp, @message | filter @message like /ERROR/ | sort @timestamp asc | limit 10\"}"))
+    assert sq.response.status == 200u16
+    let sq_val = floci_core.parse_json_str(sq.response.body_str()) ?? std.json.Value.Null
+    let qid = floci_core.json_str_or(sq_val, "queryId", "")
+    assert !qid.is_empty()
+
+    let qr = cw.handle_logs("GetQueryResults", logs_req("{\"queryId\":\"$qid\"}"))
+    assert qr.response.status == 200u16
+    assert qr.response.body_str().contains("\"status\":\"Complete\"")
+    assert qr.response.body_str().contains("\"recordsMatched\":2")
+    assert qr.response.body_str().contains("connection refused")
+    assert qr.response.body_str().contains("/checkout")
+}
+
+test "logs MetricFilter records CloudWatch Metrics and triggers Alarm, plus SubscriptionFilter deliveries" {
+    let cw = CloudWatchState.new(30u64)
+    let _ = cw.handle_logs("CreateLogGroup", logs_req("{\"logGroupName\":\"/app/payments\"}"))
+    let _ = cw.handle_logs("CreateLogStream", logs_req("{\"logGroupName\":\"/app/payments\",\"logStreamName\":\"s1\"}"))
+
+    // Configure MetricFilter for ERROR logs -> Custom/Payments :: PaymentErrors
+    let pmf = cw.handle_logs("PutMetricFilter", logs_req("{\"logGroupName\":\"/app/payments\",\"filterName\":\"err-count\",\"filterPattern\":\"ERROR\",\"metricTransformations\":[{\"metricName\":\"PaymentErrors\",\"metricNamespace\":\"Custom/Payments\",\"metricValue\":\"1\",\"unit\":\"Count\"}]}"))
+    assert pmf.response.status == 200u16
+    let dmf = cw.handle_logs("DescribeMetricFilters", logs_req("{\"logGroupName\":\"/app/payments\"}"))
+    assert dmf.response.body_str().contains("err-count")
+
+    // Configure Alarm on PaymentErrors Sum >= 2
+    let pa = cw.handle_metrics_query("PutMetricAlarm", query_req("AlarmName=high-pay-errors&Namespace=Custom/Payments&MetricName=PaymentErrors&Statistic=Sum&Period=60&EvaluationPeriods=1&Threshold=2&ComparisonOperator=GreaterThanOrEqualToThreshold"))
+    assert pa.status == 200u16
+
+    // Configure SubscriptionFilter -> Lambda ARN
+    let psf = cw.handle_logs("PutSubscriptionFilter", logs_req("{\"logGroupName\":\"/app/payments\",\"filterName\":\"ship-errors\",\"filterPattern\":\"ERROR\",\"destinationArn\":\"arn:aws:lambda:us-east-1:000000000000:function:log-shipper\"}"))
+    assert psf.response.status == 200u16
+    let dsf = cw.handle_logs("DescribeSubscriptionFilters", logs_req("{\"logGroupName\":\"/app/payments\"}"))
+    assert dsf.response.body_str().contains("ship-errors")
+
+    // PutLogEvents with 2 ERRORs and 1 INFO
+    let ple = cw.handle_logs("PutLogEvents", logs_req("{\"logGroupName\":\"/app/payments\",\"logStreamName\":\"s1\",\"logEvents\":[{\"timestamp\":1700000010000,\"message\":\"INFO ok\"},{\"timestamp\":1700000020000,\"message\":\"ERROR card declined\"},{\"timestamp\":1700000030000,\"message\":\"ERROR timeout\"}]}"))
+    assert ple.response.status == 200u16
+    assert ple.response.body_str().contains("nextSequenceToken")
+
+    // SubscriptionFilter produced 1 delivery containing only the 2 ERROR events
+    assert ple.deliveries.len() == 1u64
+    assert ple.deliveries[0].destination_arn == "arn:aws:lambda:us-east-1:000000000000:function:log-shipper"
+    assert ple.deliveries[0].events_json.contains("card declined")
+    assert ple.deliveries[0].events_json.contains("timeout")
+    assert !ple.deliveries[0].events_json.contains("INFO ok")
+
+    // MetricFilter published 2 datapoints -> Sum=2 in Query XML GetMetricStatistics
+    let stats = cw.handle_metrics_query("GetMetricStatistics", query_req("Namespace=Custom/Payments&MetricName=PaymentErrors&StartTime=2023-11-14T22:13:00Z&EndTime=2023-11-14T22:15:00Z&Period=60&Statistics.member.1=Sum&Statistics.member.2=SampleCount"))
+    assert stats.status == 200u16
+    assert stats.body_str().contains("<Sum>2.0</Sum>")
+    assert stats.body_str().contains("<SampleCount>2.0</SampleCount>")
+
+    // Alarm transitioned automatically to ALARM!
+    let da = cw.handle_metrics_query("DescribeAlarms", query_req("AlarmNames.member.1=high-pay-errors"))
+    assert da.status == 200u16
+    assert da.body_str().contains("<StateValue>ALARM</StateValue>")
+
+    // Delete filters
+    assert cw.handle_logs("DeleteMetricFilter", logs_req("{\"logGroupName\":\"/app/payments\",\"filterName\":\"err-count\"}")).response.status == 200u16
+    assert cw.handle_logs("DeleteSubscriptionFilter", logs_req("{\"logGroupName\":\"/app/payments\",\"filterName\":\"ship-errors\"}")).response.status == 200u16
+}
+
+test "CloudWatch Metrics Query XML: PutMetricData forms, ListMetrics, GetMetricStatistics, GetMetricData, Alarms, Dashboards, Tags" {
+    let cw = CloudWatchState.new(40u64)
+
+    // PutMetricData with Value, StatisticValues, and Values+Counts across two 60s buckets
+    let p1 = cw.handle_metrics_query("PutMetricData", query_req(
+        "Namespace=MyApp&MetricData.member.1.MetricName=Latency&MetricData.member.1.Value=10&MetricData.member.1.Unit=Milliseconds&MetricData.member.1.Timestamp=2025-01-01T00:00:10Z&MetricData.member.1.Dimensions.member.1.Name=Env&MetricData.member.1.Dimensions.member.1.Value=prod&MetricData.member.2.MetricName=Latency&MetricData.member.2.StatisticValues.SampleCount=3&MetricData.member.2.StatisticValues.Sum=90&MetricData.member.2.StatisticValues.Minimum=20&MetricData.member.2.StatisticValues.Maximum=40&MetricData.member.2.Unit=Milliseconds&MetricData.member.2.Timestamp=2025-01-01T00:00:45Z&MetricData.member.2.Dimensions.member.1.Name=Env&MetricData.member.2.Dimensions.member.1.Value=prod&MetricData.member.3.MetricName=Latency&MetricData.member.3.Values.member.1=50&MetricData.member.3.Values.member.2=100&MetricData.member.3.Counts.member.1=2&MetricData.member.3.Counts.member.2=1&MetricData.member.3.Unit=Milliseconds&MetricData.member.3.Timestamp=2025-01-01T00:01:15Z&MetricData.member.3.Dimensions.member.1.Name=Env&MetricData.member.3.Dimensions.member.1.Value=prod",
+    ))
+    assert p1.status == 200u16
+
+    // ListMetrics with dimension filter
+    let lm = cw.handle_metrics_query("ListMetrics", query_req("Namespace=MyApp&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=prod"))
+    assert lm.status == 200u16
+    assert lm.body_str().contains("<MetricName>Latency</MetricName>")
+    assert lm.body_str().contains("<Value>prod</Value>")
+
+    // GetMetricStatistics: bucket 00:00 has sc=4, sum=100, avg=25, min=10, max=40; bucket 00:01 has sc=3, sum=200, min=50, max=100
+    let gms = cw.handle_metrics_query("GetMetricStatistics", query_req(
+        "Namespace=MyApp&MetricName=Latency&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=prod&StartTime=2025-01-01T00:00:00Z&EndTime=2025-01-01T00:02:00Z&Period=60&Statistics.member.1=SampleCount&Statistics.member.2=Sum&Statistics.member.3=Average&Statistics.member.4=Minimum&Statistics.member.5=Maximum",
+    ))
+    assert gms.status == 200u16
+    let body = gms.body_str()
+    assert body.contains("<SampleCount>4.0</SampleCount>")
+    assert body.contains("<Sum>100.0</Sum>")
+    assert body.contains("<Average>25.0</Average>")
+    assert body.contains("<Minimum>10.0</Minimum>")
+    assert body.contains("<Maximum>40.0</Maximum>")
+    assert body.contains("<Sum>200.0</Sum>")
+    assert body.contains("<Maximum>100.0</Maximum>")
+
+    // GetMetricData
+    let gmd = cw.handle_metrics_query("GetMetricData", query_req(
+        "StartTime=2025-01-01T00:00:00Z&EndTime=2025-01-01T00:02:00Z&ScanBy=TimestampAscending&MetricDataQueries.member.1.Id=q1&MetricDataQueries.member.1.MetricStat.Metric.Namespace=MyApp&MetricDataQueries.member.1.MetricStat.Metric.MetricName=Latency&MetricDataQueries.member.1.MetricStat.Metric.Dimensions.member.1.Name=Env&MetricDataQueries.member.1.MetricStat.Metric.Dimensions.member.1.Value=prod&MetricDataQueries.member.1.MetricStat.Period=60&MetricDataQueries.member.1.MetricStat.Stat=Sum",
+    ))
+    assert gmd.status == 200u16
+    assert gmd.body_str().contains("<Id>q1</Id>")
+    assert gmd.body_str().contains("<member>100.0</member>")
+    assert gmd.body_str().contains("<member>200.0</member>")
+
+    // Alarm + DescribeAlarmsForMetric + SetAlarmState + DeleteAlarms
+    let _ = cw.handle_metrics_query("PutMetricAlarm", query_req("AlarmName=lat-high&Namespace=MyApp&MetricName=Latency&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=prod&Statistic=Maximum&Period=60&EvaluationPeriods=1&Threshold=90&ComparisonOperator=GreaterThanThreshold"))
+    let dafm = cw.handle_metrics_query("DescribeAlarmsForMetric", query_req("Namespace=MyApp&MetricName=Latency&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=prod"))
+    assert dafm.status == 200u16
+    assert dafm.body_str().contains("<AlarmName>lat-high</AlarmName>")
+    assert dafm.body_str().contains("<StateValue>ALARM</StateValue>")
+
+    let sas = cw.handle_metrics_query("SetAlarmState", query_req("AlarmName=lat-high&StateValue=OK&StateReason=ManualOverride"))
+    assert sas.status == 200u16
+    let da2 = cw.handle_metrics_query("DescribeAlarms", query_req("StateValue=OK"))
+    assert da2.body_str().contains("<StateReason>ManualOverride</StateReason>")
+
+    // Dashboards & Tagging
+    let pd = cw.handle_metrics_query("PutDashboard", query_req("DashboardName=ops-main&DashboardBody=%7B%22widgets%22%3A%5B%5D%7D"))
+    assert pd.status == 200u16
+    let gd = cw.handle_metrics_query("GetDashboard", query_req("DashboardName=ops-main"))
+    assert gd.status == 200u16
+    assert gd.body_str().contains("dashboard/ops-main")
+    let ld = cw.handle_metrics_query("ListDashboards", query_req("DashboardNamePrefix=ops"))
+    assert ld.body_str().contains("<DashboardName>ops-main</DashboardName>")
+
+    let dash_arn = "arn:aws:cloudwatch::000000000000:dashboard/ops-main"
+    assert cw.handle_metrics_query("TagResource", query_req("ResourceARN=$dash_arn&Tags.member.1.Key=env&Tags.member.1.Value=prod")).status == 200u16
+    let ltags = cw.handle_metrics_query("ListTagsForResource", query_req("ResourceARN=$dash_arn"))
+    assert ltags.body_str().contains("<Key>env</Key>")
+    assert ltags.body_str().contains("<Value>prod</Value>")
+    assert cw.handle_metrics_query("UntagResource", query_req("ResourceARN=$dash_arn&TagKeys.member.1=env")).status == 200u16
+    assert !cw.handle_metrics_query("ListTagsForResource", query_req("ResourceARN=$dash_arn")).body_str().contains("<Key>env</Key>")
+
+    assert cw.handle_metrics_query("DeleteDashboards", query_req("DashboardNames.member.1=ops-main")).status == 200u16
+    assert cw.handle_metrics_query("DeleteAlarms", query_req("AlarmNames.member.1=lat-high")).status == 200u16
+}
+
+test "CloudWatch Metrics Smithy rpc-v2-cbor: PutMetricData, ListMetrics, GetMetricStatistics, GetMetricData, PutMetricAlarm, Dashboards, Tags, and persistence" {
+    let cw = CloudWatchState.new(50u64)
+
+    // Encode PutMetricData request in CBOR with tag 1 epoch-seconds timestamp
+    let enc = cbor.Encoder.new()
+    enc.map(2u64)
+    enc.text("Namespace")
+    enc.text("CborApp")
+    enc.text("MetricData")
+    enc.array(2u64)
+    // Datum 1: 10.0 at 1735689610s (2025-01-01T00:00:10Z)
+    enc.map(4u64)
+    enc.text("MetricName")
+    enc.text("CPU")
+    enc.text("Value")
+    enc.f64(10.0)
+    enc.text("Unit")
+    enc.text("Percent")
+    enc.text("Timestamp")
+    enc.tag(1u64)
+    enc.i64(1_735_689_610i64)
+    // Datum 2: 30.0 at 1735689640s (same 60s bucket)
+    enc.map(4u64)
+    enc.text("MetricName")
+    enc.text("CPU")
+    enc.text("Value")
+    enc.f64(30.0)
+    enc.text("Unit")
+    enc.text("Percent")
+    enc.text("Timestamp")
+    enc.tag(1u64)
+    enc.i64(1_735_689_640i64)
+
+    let r_put = cw.handle_metrics_cbor("PutMetricData", cbor_req("PutMetricData", enc.finish()))
+    assert r_put.status == 200u16
+    assert r_put.header("smithy-protocol") == .Some("rpc-v2-cbor")
+
+    // ListMetrics over CBOR
+    let lm_enc = cbor.Encoder.new()
+    lm_enc.map(1u64)
+    lm_enc.text("Namespace")
+    lm_enc.text("CborApp")
+    let r_lm = cw.handle_metrics_cbor("ListMetrics", cbor_req("ListMetrics", lm_enc.finish()))
+    assert r_lm.status == 200u16
+    let lm_doc = cbor.Doc.parse(r_lm.body) catch { _ => { assert false; return } }
+    let .Some(metrics_arr) = lm_doc.get_text(lm_doc.root(), r_lm.body, "Metrics") else { assert false; return }
+    assert lm_doc.len(metrics_arr) == 1u64
+
+    // GetMetricStatistics over CBOR -> verify SampleCount=2, Sum=40, Average=20, Min=10, Max=30 and Tag 1 Timestamp!
+    let gs_enc = cbor.Encoder.new()
+    gs_enc.map(6u64)
+    gs_enc.text("Namespace")
+    gs_enc.text("CborApp")
+    gs_enc.text("MetricName")
+    gs_enc.text("CPU")
+    gs_enc.text("StartTime")
+    gs_enc.tag(1u64)
+    gs_enc.i64(1_735_689_600i64)
+    gs_enc.text("EndTime")
+    gs_enc.tag(1u64)
+    gs_enc.i64(1_735_689_720i64)
+    gs_enc.text("Period")
+    gs_enc.i64(60i64)
+    gs_enc.text("Statistics")
+    gs_enc.array(5u64)
+    gs_enc.text("SampleCount")
+    gs_enc.text("Sum")
+    gs_enc.text("Average")
+    gs_enc.text("Minimum")
+    gs_enc.text("Maximum")
+
+    let r_gs = cw.handle_metrics_cbor("GetMetricStatistics", cbor_req("GetMetricStatistics", gs_enc.finish()))
+    assert r_gs.status == 200u16
+    let gs_doc = cbor.Doc.parse(r_gs.body) catch { _ => { assert false; return } }
+    let .Some(dps_arr) = gs_doc.get_text(gs_doc.root(), r_gs.body, "Datapoints") else { assert false; return }
+    assert gs_doc.len(dps_arr) == 1u64
+    let it = gs_doc.array_iter(dps_arr)
+    let .Some(dp0) = it.next(gs_doc) else { assert false; return }
+    let .Some(ts_node) = gs_doc.get_text(dp0, r_gs.body, "Timestamp") else { assert false; return }
+    assert gs_doc.tag_number(ts_node) == .Some(1u64)
+    assert cbor_field_f64(gs_doc, dp0, r_gs.body, "SampleCount") == .Some(2.0)
+    assert cbor_field_f64(gs_doc, dp0, r_gs.body, "Sum") == .Some(40.0)
+    assert cbor_field_f64(gs_doc, dp0, r_gs.body, "Average") == .Some(20.0)
+    assert cbor_field_f64(gs_doc, dp0, r_gs.body, "Minimum") == .Some(10.0)
+    assert cbor_field_f64(gs_doc, dp0, r_gs.body, "Maximum") == .Some(30.0)
+
+    // PutMetricAlarm over CBOR -> auto-evaluates against existing CPU=20.0 > 15.0 -> ALARM
+    let al_enc = cbor.Encoder.new()
+    al_enc.map(7u64)
+    al_enc.text("AlarmName")
+    al_enc.text("cbor-cpu-alarm")
+    al_enc.text("Namespace")
+    al_enc.text("CborApp")
+    al_enc.text("MetricName")
+    al_enc.text("CPU")
+    al_enc.text("Statistic")
+    al_enc.text("Average")
+    al_enc.text("Period")
+    al_enc.i64(60i64)
+    al_enc.text("Threshold")
+    al_enc.f64(15.0)
+    al_enc.text("ComparisonOperator")
+    al_enc.text("GreaterThanThreshold")
+
+    let r_pa = cw.handle_metrics_cbor("PutMetricAlarm", cbor_req("PutMetricAlarm", al_enc.finish()))
+    assert r_pa.status == 200u16
+
+    let da_enc = cbor.Encoder.new()
+    da_enc.map(1u64)
+    da_enc.text("AlarmNames")
+    da_enc.array(1u64)
+    da_enc.text("cbor-cpu-alarm")
+    let r_da = cw.handle_metrics_cbor("DescribeAlarms", cbor_req("DescribeAlarms", da_enc.finish()))
+    assert r_da.status == 200u16
+    let da_doc = cbor.Doc.parse(r_da.body) catch { _ => { assert false; return } }
+    let .Some(al_arr) = da_doc.get_text(da_doc.root(), r_da.body, "MetricAlarms") else { assert false; return }
+    let ait = da_doc.array_iter(al_arr)
+    let .Some(a0) = ait.next(da_doc) else { assert false; return }
+    assert cbor_field_str(da_doc, a0, r_da.body, "StateValue") == .Some("ALARM")
+
+    // Export & Import persistence round-trip
+    let snap = cw.export_json()
+    let cw2 = CloudWatchState.new(1u64)
+    cw2.import_json(snap)
+    let q_da = cw2.handle_metrics_query("DescribeAlarms", query_req("AlarmNames.member.1=cbor-cpu-alarm"))
+    assert q_da.status == 200u16
+    assert q_da.body_str().contains("<StateValue>ALARM</StateValue>")
+}
+test "CloudWatch Metrics CBOR GetMetricData, Dashboards, Tags, and Alarm state transitions" {
+    let cw = CloudWatchState.new(60u64)
+
+    // PutMetricData via CBOR with StatisticValues and Values+Counts
+    let enc = cbor.Encoder.new()
+    enc.map(2u64)
+    enc.text("Namespace")
+    enc.text("App/Web")
+    enc.text("MetricData")
+    enc.array(2u64)
+    enc.map(4u64)
+    enc.text("MetricName")
+    enc.text("Errors")
+    enc.text("StatisticValues")
+    enc.map(4u64)
+    enc.text("SampleCount")
+    enc.f64(2.0)
+    enc.text("Sum")
+    enc.f64(6.0)
+    enc.text("Minimum")
+    enc.f64(2.0)
+    enc.text("Maximum")
+    enc.f64(4.0)
+    enc.text("Unit")
+    enc.text("Count")
+    enc.text("Timestamp")
+    enc.tag(1u64)
+    enc.i64(1_735_689_610i64)
+    enc.map(4u64)
+    enc.text("MetricName")
+    enc.text("Errors")
+    enc.text("Values")
+    enc.array(2u64)
+    enc.f64(1.0)
+    enc.f64(3.0)
+    enc.text("Counts")
+    enc.array(2u64)
+    enc.f64(2.0)
+    enc.f64(1.0)
+    enc.text("Timestamp")
+    enc.tag(1u64)
+    enc.i64(1_735_689_670i64)
+    assert cw.handle_metrics_cbor("PutMetricData", cbor_req("PutMetricData", enc.finish())).status == 200u16
+
+    // GetMetricData via CBOR
+    let gmd = cbor.Encoder.new()
+    gmd.map(4u64)
+    gmd.text("StartTime")
+    gmd.tag(1u64)
+    gmd.i64(1_735_689_600i64)
+    gmd.text("EndTime")
+    gmd.tag(1u64)
+    gmd.i64(1_735_689_720i64)
+    gmd.text("ScanBy")
+    gmd.text("TimestampAscending")
+    gmd.text("MetricDataQueries")
+    gmd.array(1u64)
+    gmd.map(2u64)
+    gmd.text("Id")
+    gmd.text("err_sum")
+    gmd.text("MetricStat")
+    gmd.map(3u64)
+    gmd.text("Metric")
+    gmd.map(2u64)
+    gmd.text("Namespace")
+    gmd.text("App/Web")
+    gmd.text("MetricName")
+    gmd.text("Errors")
+    gmd.text("Period")
+    gmd.i64(60i64)
+    gmd.text("Stat")
+    gmd.text("Sum")
+
+    let r_gmd = cw.handle_metrics_cbor("GetMetricData", cbor_req("GetMetricData", gmd.finish()))
+    assert r_gmd.status == 200u16
+    let gmd_doc = cbor.Doc.parse(r_gmd.body) catch { cbor.Error { .. } => { assert false; return } }
+    let .Some(res_arr) = gmd_doc.get_text(gmd_doc.root(), r_gmd.body, "MetricDataResults") else { assert false; return }
+    let rit = gmd_doc.array_iter(res_arr)
+    let .Some(r0) = rit.next(gmd_doc) else { assert false; return }
+    assert cbor_field_str(gmd_doc, r0, r_gmd.body, "Id") == .Some("err_sum")
+    let vals = cbor_field_f64_list(gmd_doc, r0, r_gmd.body, "Values")
+    assert vals.len() == 2u64
+    assert vals[0] == 6.0
+    assert vals[1] == 5.0
+
+    // Dashboards + Tags over CBOR
+    let pd = cbor.Encoder.new()
+    pd.map(2u64)
+    pd.text("DashboardName")
+    pd.text("cbor-dash")
+    pd.text("DashboardBody")
+    pd.text("{\"widgets\":[]}")
+    assert cw.handle_metrics_cbor("PutDashboard", cbor_req("PutDashboard", pd.finish())).status == 200u16
+
+    let gd = cbor.Encoder.new()
+    gd.map(1u64)
+    gd.text("DashboardName")
+    gd.text("cbor-dash")
+    let r_gd = cw.handle_metrics_cbor("GetDashboard", cbor_req("GetDashboard", gd.finish()))
+    assert r_gd.status == 200u16
+    let gd_doc = cbor.Doc.parse(r_gd.body) catch { cbor.Error { .. } => { assert false; return } }
+    let .Some(dash_arn) = cbor_field_str(gd_doc, gd_doc.root(), r_gd.body, "DashboardArn") else { assert false; return }
+    assert dash_arn == "arn:aws:cloudwatch::000000000000:dashboard/cbor-dash"
+
+    let tg = cbor.Encoder.new()
+    tg.map(2u64)
+    tg.text("ResourceARN")
+    tg.text(dash_arn)
+    tg.text("Tags")
+    tg.array(1u64)
+    tg.map(2u64)
+    tg.text("Key")
+    tg.text("env")
+    tg.text("Value")
+    tg.text("staging")
+    assert cw.handle_metrics_cbor("TagResource", cbor_req("TagResource", tg.finish())).status == 200u16
+
+    let lt = cbor.Encoder.new()
+    lt.map(1u64)
+    lt.text("ResourceARN")
+    lt.text(dash_arn)
+    let r_lt = cw.handle_metrics_cbor("ListTagsForResource", cbor_req("ListTagsForResource", lt.finish()))
+    assert r_lt.status == 200u16
+    let lt_doc = cbor.Doc.parse(r_lt.body) catch { cbor.Error { .. } => { assert false; return } }
+    let tags_map = cbor_field_tags_map(lt_doc, lt_doc.root(), r_lt.body, "Tags")
+    assert tags_map.lookup_str("env") == .Some("staging")
+
+    let dd = cbor.Encoder.new()
+    dd.map(1u64)
+    dd.text("DashboardNames")
+    dd.array(1u64)
+    dd.text("cbor-dash")
+    assert cw.handle_metrics_cbor("DeleteDashboards", cbor_req("DeleteDashboards", dd.finish())).status == 200u16
+}
+
+test "Logs Insights stats aggregation and alarm comparison operators" {
+    let cw = CloudWatchState.new(70u64)
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/web", "s1", 1_700_000_001_000i64, "{\"status\":\"200\"}")
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/web", "s1", 1_700_000_002_000i64, "{\"status\":\"500\"}")
+    cw.ingest_log_line("000000000000", "us-east-1", "/svc/web", "s1", 1_700_000_003_000i64, "{\"status\":\"500\"}")
+
+    let sq = cw.handle_logs("StartQuery", logs_req("{\"logGroupNames\":[\"/svc/web\"],\"startTime\":1700000000,\"endTime\":1700000010,\"queryString\":\"stats count() by status\"}"))
+    assert sq.response.status == 200u16
+    let sq_val = floci_core.parse_json_str(sq.response.body_str()) ?? std.json.Value.Null
+    let qid = floci_core.json_str_or(sq_val, "queryId", "")
+    let qr = cw.handle_logs("GetQueryResults", logs_req("{\"queryId\":\"$qid\"}"))
+    assert qr.response.status == 200u16
+    assert qr.response.body_str().contains("\"value\":\"500\"")
+    assert qr.response.body_str().contains("\"value\":\"2\"")
+
+    // Test LessThanThreshold and TreatMissingData=notBreaching
+    let _ = cw.handle_metrics_query("PutMetricAlarm", query_req("AlarmName=low-traffic&Namespace=Web&MetricName=RPS&Statistic=Average&Period=60&EvaluationPeriods=1&Threshold=10&ComparisonOperator=LessThanThreshold&TreatMissingData=notBreaching"))
+    let d0 = cw.handle_metrics_query("DescribeAlarms", query_req("AlarmNames.member.1=low-traffic"))
+    assert d0.body_str().contains("<StateValue>OK</StateValue>")
+
+    let _ = cw.handle_metrics_query("PutMetricData", query_req("Namespace=Web&MetricData.member.1.MetricName=RPS&MetricData.member.1.Value=3&MetricData.member.1.Timestamp=2025-01-01T00:00:10Z"))
+    let d1 = cw.handle_metrics_query("DescribeAlarms", query_req("AlarmNames.member.1=low-traffic"))
+    assert d1.body_str().contains("<StateValue>ALARM</StateValue>")
+}

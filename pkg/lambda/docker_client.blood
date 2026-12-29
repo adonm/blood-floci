@@ -1,0 +1,527 @@
+/// Pure-Blood Docker Engine HTTP/1.1 client over Unix domain sockets and TCP (`std.sys.Unix` + `std.sys.Net`).
+namespace floci_lambda
+
+/// Typed errors returned by [[DockerClient]] and wire codecs.
+@derive(Eq, Show)
+pub enum DockerError {
+    Io(str),
+    Http(u16, str),
+    Protocol(str),
+    InvalidEndpoint(str),
+}
+
+/// Parsed HTTP/1.1 response from the Docker Engine API.
+@derive(Eq, Show)
+pub struct DockerHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Container creation specification sent to `POST /containers/create`.
+@derive(Eq, Show)
+pub struct DockerContainerSpec {
+    pub image: str,
+    pub cmd: Vec<str>,
+    pub env: Vec<str>,
+    pub binds: Vec<str>,
+    pub working_dir: str,
+    pub memory_bytes: i64,
+}
+
+/// Parsed result of `POST /containers/{id}/wait`.
+@derive(Eq, Show)
+pub struct DockerWaitResult {
+    pub status_code: i64,
+    pub error_message: Option<str>,
+}
+
+/// Pure-Blood Docker Engine API client speaking HTTP/1.1 over AF_UNIX or TCP.
+@derive(Eq, Show)
+pub struct DockerClient {
+    pub endpoint: str,
+    pub api_version: str,
+}
+
+pub fn DockerClient.new(endpoint: str = "/var/run/docker.sock") -> DockerClient {
+    DockerClient {
+        endpoint: endpoint.clone(),
+        api_version: "v1.43",
+    }
+}
+
+/// Builds a wire-level HTTP/1.1 request for the Docker Engine API.
+pub fn build_http_request(
+    method: str,
+    path: str,
+    host: str,
+    body: [u8],
+    content_type: str,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    buf.push_str(method)
+    buf.push_str(" ")
+    buf.push_str(path)
+    buf.push_str(" HTTP/1.1\r\nHost: ")
+    buf.push_str(host)
+    buf.push_str("\r\nUser-Agent: blood-floci/0.1\r\nConnection: close\r\n")
+    if !content_type.is_empty() {
+        buf.push_str("Content-Type: ")
+        buf.push_str(content_type)
+        buf.push_str("\r\n")
+    }
+    if body.len() > 0u64 || method == "POST" || method == "PUT" {
+        buf.push_str("Content-Length: ")
+        buf.push_u64(body.len())
+        buf.push_str("\r\n")
+    }
+    buf.push_str("\r\n")
+    if body.len() > 0u64 {
+        buf.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn find_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let limit = raw.len() - 3u64
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf_from(raw: [u8], start: u64) -> Option<u64> {
+    if raw.len() < start + 2u64 {
+        return .None
+    }
+    let limit = raw.len() - 1u64
+    for i in start..limit {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ';' {
+            break
+        }
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let .Some(line_end) = find_crlf_from(raw, pos) else {
+            fail DockerError.Protocol("chunked encoding missing CRLF after size")
+        }
+        let size_slice = raw[pos..line_end]
+        let size_str = std.text.from_utf8_slice(size_slice) catch {
+            _ => fail DockerError.Protocol("non-UTF8 chunk size"),
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_str) else {
+            fail DockerError.Protocol("invalid hex chunk size: $size_str")
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            break
+        }
+        if pos + chunk_len > raw.len() {
+            fail DockerError.Protocol("truncated HTTP chunk body")
+        }
+        out.push_bytes(raw[pos..pos + chunk_len])
+        pos += chunk_len
+        if pos + 2u64 <= raw.len() && raw[pos] == '\r' && raw[pos + 1u64] == '\n' {
+            pos += 2u64
+        } else {
+            fail DockerError.Protocol("missing CRLF after HTTP chunk data")
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a raw HTTP/1.1 response (status line, headers, Content-Length / chunked / EOF body).
+pub fn parse_http_response(raw: [u8]) -> DockerHttpResponse fails { DockerError } {
+    let .Some(hdr_end) = find_crlf_crlf(raw) else {
+        fail DockerError.Protocol("HTTP response missing header terminator")
+    }
+    let hdr_text = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
+        _ => fail DockerError.Protocol("non-UTF8 HTTP response headers"),
+    }
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() {
+        fail DockerError.Protocol("empty HTTP status line")
+    }
+    let status_parts = lines[0u64].split(" ")
+    if status_parts.len() < 2u64 || !status_parts[0u64].starts_with("HTTP/") {
+        fail DockerError.Protocol("malformed HTTP status line: ${lines[0u64]}")
+    }
+    let status_u64 = std.num.parse_u64(status_parts[1u64].trim()) catch {
+        _ => fail DockerError.Protocol("invalid HTTP status code: ${status_parts[1u64]}"),
+    }
+    if status_u64 > 999u64 {
+        fail DockerError.Protocol("HTTP status code out of range")
+    }
+
+    let headers: Vec<(str, str)> = []
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch { _ => continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1u64..line.len()].trim()
+        if floci_core.eq_ascii_ci(name, "transfer-encoding") && floci_core.ascii_lower(value).contains("chunked") {
+            is_chunked = true
+        } else if floci_core.eq_ascii_ci(name, "content-length") {
+            let cl_opt: Option<u64> = try std.num.parse_u64(value)
+            if cl_opt is .Some(cl) {
+                content_len = .Some(cl)
+            }
+        }
+        headers.push((name, value))
+    }
+
+    let body_start = hdr_end + 4u64
+    let raw_body = raw[body_start..raw.len()]
+    let body: Vec<u8> = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else if content_len is .Some(cl) {
+        let take = if cl < raw_body.len() { cl } else { raw_body.len() }
+        let b = std.bytes.Bytes.with_capacity(take)
+        b.push_bytes(raw_body[0..take])
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(raw_body.len())
+        b.push_bytes(raw_body)
+        std.bytes.Bytes.into_vec(move b)
+    }
+
+    DockerHttpResponse {
+        status: status_u64.to_u16(),
+        headers,
+        body,
+    }
+}
+
+/// Builds the Docker Engine `POST /containers/create` JSON payload.
+pub fn build_create_container_body(spec: DockerContainerSpec) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Image", spec.image)
+    if !spec.cmd.is_empty() {
+        w.key("Cmd")
+        floci_core.write_str_list(mut w, spec.cmd)
+    }
+    if !spec.env.is_empty() {
+        w.key("Env")
+        floci_core.write_str_list(mut w, spec.env)
+    }
+    if !spec.working_dir.is_empty() {
+        w.field_str("WorkingDir", spec.working_dir)
+    }
+    w.field_bool("AttachStdout", true)
+    w.field_bool("AttachStderr", true)
+    w.key("HostConfig")
+    w.begin_object()
+    if !spec.binds.is_empty() {
+        w.key("Binds")
+        floci_core.write_str_list(mut w, spec.binds)
+    }
+    if spec.memory_bytes > 0i64 {
+        w.field_i64("Memory", spec.memory_bytes)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `Id` from a Docker `POST /containers/create` JSON response.
+pub fn parse_create_container_id(body: [u8]) -> str fails { DockerError } {
+    let .Some(v) = floci_core.parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from create container")
+    }
+    let .Some(id) = floci_core.json_str(v, "Id") else {
+        fail DockerError.Protocol("missing Id field in create container response")
+    }
+    if id.is_empty() {
+        fail DockerError.Protocol("empty container Id")
+    }
+    id
+}
+
+/// Parses `StatusCode` and optional `Error.Message` from `POST /containers/{id}/wait`.
+pub fn parse_wait_response(body: [u8]) -> DockerWaitResult fails { DockerError } {
+    let .Some(v) = floci_core.parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from wait container")
+    }
+    let status_code = floci_core.json_i64(v, "StatusCode") ?? -1i64
+    let err_msg: Option<str> = if floci_core.json_get(v, "Error") is .Some(err_obj) {
+        floci_core.json_str(err_obj, "Message")
+    } else {
+        .None
+    }
+    DockerWaitResult {
+        status_code,
+        error_message: err_msg,
+    }
+}
+
+/// Demultiplexes Docker's 8-byte framed stdout/stderr log stream into `(stdout, stderr)`.
+/// Falls back cleanly to plain UTF-8 stdout when payload is unframed (TTY mode).
+pub fn strip_docker_stream_headers(raw: [u8]) -> (str, str) {
+    if raw.len() == 0u64 {
+        return ("", "")
+    }
+    // Check if the payload starts with a valid Docker multiplex header (stream 1 or 2, 3 zero bytes).
+    let looks_framed = raw.len() >= 8u64
+        && (raw[0u64] == 1u8 || raw[0u64] == 2u8)
+        && raw[1u64] == 0u8
+        && raw[2u64] == 0u8
+        && raw[3u64] == 0u8
+    if !looks_framed {
+        let plain = std.text.from_utf8_slice(raw) catch { _ => "" }
+        return (plain, "")
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let stream_type = raw[pos]
+        let frame_len: u64 = (raw[pos + 4u64].to_u64() << 24u64)
+            | (raw[pos + 5u64].to_u64() << 16u64)
+            | (raw[pos + 6u64].to_u64() << 8u64)
+            | raw[pos + 7u64].to_u64()
+        pos += 8u64
+        if pos + frame_len > raw.len() {
+            break
+        }
+        if stream_type == 2u8 {
+            err_buf.push_bytes(raw[pos..pos + frame_len])
+        } else {
+            out_buf.push_bytes(raw[pos..pos + frame_len])
+        }
+        pos += frame_len
+    }
+    let stdout_str = out_buf.to_str() catch { _ => "" }
+    let stderr_str = err_buf.to_str() catch { _ => "" }
+    (stdout_str, stderr_str)
+}
+
+/// Parses an IPv4 `host:port` string into a `std.sys.SocketAddr` (supports `localhost`).
+pub fn parse_tcp_endpoint(endpoint: str) -> std.sys.SocketAddr fails { DockerError } {
+    let rest = if endpoint.starts_with("tcp://") {
+        endpoint[6u64..endpoint.len()].clone()
+    } else if endpoint.starts_with("http://") {
+        endpoint[7u64..endpoint.len()].clone()
+    } else {
+        fail DockerError.InvalidEndpoint("unsupported TCP Docker endpoint: $endpoint")
+    }
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let host_port = rest[0..slash].clone()
+    let colon = host_port.find(":") catch {
+        _ => fail DockerError.InvalidEndpoint("missing port in Docker endpoint: $endpoint"),
+    }
+    let host = host_port[0..colon].clone()
+    let port_str = host_port[colon + 1u64..host_port.len()].clone()
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        _ => fail DockerError.InvalidEndpoint("invalid port in Docker endpoint: $endpoint"),
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail DockerError.InvalidEndpoint("port out of range: $endpoint")
+    }
+    let ip: std.sys.Ipv4Addr = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        let octets = host.split(".")
+        if octets.len() != 4u64 {
+            fail DockerError.InvalidEndpoint("expected IPv4 address or localhost: $endpoint")
+        }
+        let a = std.num.parse_u64(octets[0u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let b = std.num.parse_u64(octets[1u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let c = std.num.parse_u64(octets[2u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let d = std.num.parse_u64(octets[3u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 {
+            fail DockerError.InvalidEndpoint("IPv4 octet out of range: $endpoint")
+        }
+        std.sys.Ipv4Addr { addr: (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32() }
+    }
+    std.sys.SocketAddr.v4(ip, port_u64.to_u16())
+}
+
+/// Normalizes a Unix socket endpoint (strips optional `unix://` prefix).
+pub fn normalize_unix_socket_path(endpoint: str) -> str fails { DockerError } {
+    let sock = if endpoint.starts_with("unix://") {
+        endpoint[7u64..endpoint.len()].clone()
+    } else {
+        endpoint.clone()
+    }
+    if sock.is_empty() {
+        fail DockerError.InvalidEndpoint("empty Docker Unix socket path")
+    }
+    sock
+}
+
+priv fn docker_exchange_fd(
+    move fd: std.os.Fd,
+    req_bytes: [u8],
+) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req_bytes) catch {
+        e => fail DockerError.Io("docker send failed: $e"),
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            e => fail DockerError.Io("docker recv failed: $e"),
+        }
+        if n == 0u64 {
+            break
+        }
+        if rx.len() > 16_777_216u64 {
+            fail DockerError.Protocol("docker response exceeded 16 MiB limit")
+        }
+    }
+    parse_http_response(rx.view_of())?
+}
+
+/// Sends an HTTP/1.1 request to the Docker Engine API over AF_UNIX or TCP.
+pub fn DockerClient.request(
+    c: DockerClient,
+    method: str,
+    path: str,
+    body: [u8],
+    content_type: str,
+) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+    let is_tcp = c.endpoint.starts_with("tcp://") || c.endpoint.starts_with("http://")
+    let host_hdr = if is_tcp { "localhost" } else { "docker" }
+    let req_bytes = build_http_request(method, path, host_hdr, body, content_type)
+    if is_tcp {
+        let addr = parse_tcp_endpoint(c.endpoint)?
+        let fd = std.sys.Net.connect(addr, .None) catch {
+            e => fail DockerError.Io("docker tcp connect ${c.endpoint}: $e"),
+        }
+        return docker_exchange_fd(move fd, req_bytes)?
+    }
+    let sock_path = normalize_unix_socket_path(c.endpoint)?
+    let fd = provide { std.sys.Unix.Live } {
+        std.sys.Unix.connect(sock_path) catch {
+            e => fail DockerError.Io("docker unix connect $sock_path: $e"),
+        }
+    }
+    docker_exchange_fd(move fd, req_bytes)?
+}
+
+/// Probes Docker daemon liveness via `GET /_ping`.
+pub fn DockerClient.ping(c: DockerClient) -> bool needs { std.sys.Net } {
+    let resp = c.request("GET", "/_ping", [], "") catch { _ => return false }
+    resp.status == 200u16
+}
+
+/// Creates a Docker container via `POST /{api_version}/containers/create`.
+pub fn DockerClient.create_container(
+    c: DockerClient,
+    spec: DockerContainerSpec,
+    name: str = "",
+) -> str needs { std.sys.Net } fails { DockerError } {
+    let path = if name.is_empty() {
+        "/${c.api_version}/containers/create"
+    } else {
+        "/${c.api_version}/containers/create?name=$name"
+    }
+    let json = build_create_container_body(spec)
+    let resp = c.request("POST", path, std.bytes.of_str(json), "application/json")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_slice(resp.body) catch { _ => "" }
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_create_container_id(resp.body)?
+}
+
+/// Starts a Docker container via `POST /{api_version}/containers/{id}/start`.
+pub fn DockerClient.start_container(
+    c: DockerClient,
+    container_id: str,
+) needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/start"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status != 204u16 && resp.status != 304u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_slice(resp.body) catch { _ => "" }
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Waits for a container to exit via `POST /{api_version}/containers/{id}/wait`.
+pub fn DockerClient.wait_container(
+    c: DockerClient,
+    container_id: str,
+) -> DockerWaitResult needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/wait"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_slice(resp.body) catch { _ => "" }
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_wait_response(resp.body)?
+}
+
+/// Retrieves container stdout/stderr via `GET /{api_version}/containers/{id}/logs?stdout=1&stderr=1`.
+pub fn DockerClient.container_logs(
+    c: DockerClient,
+    container_id: str,
+) -> (str, str) needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/logs?stdout=1&stderr=1"
+    let resp = c.request("GET", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_slice(resp.body) catch { _ => "" }
+        fail DockerError.Http(resp.status, msg)
+    }
+    strip_docker_stream_headers(resp.body)
+}
+
+/// Removes a Docker container via `DELETE /{api_version}/containers/{id}?force=...`.
+pub fn DockerClient.remove_container(
+    c: DockerClient,
+    container_id: str,
+    force: bool = true,
+) needs { std.sys.Net } fails { DockerError } {
+    let force_q = if force { "1" } else { "0" }
+    let path = "/${c.api_version}/containers/$container_id?force=$force_q"
+    let resp = c.request("DELETE", path, [], "")?
+    if resp.status != 204u16 && resp.status != 404u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_slice(resp.body) catch { _ => "" }
+        fail DockerError.Http(resp.status, msg)
+    }
+}

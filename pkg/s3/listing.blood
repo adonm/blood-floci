@@ -1,0 +1,377 @@
+/// S3 ListObjects v1, ListObjectsV2, and ListObjectVersions handlers with delimiter and pagination.
+namespace floci_s3
+
+priv struct ListEntry {
+    pub sort_key: str,
+    pub is_prefix: bool,
+    pub etag: str,
+    pub size: u64,
+    pub last_modified_ms: i64,
+}
+
+priv struct VersionListEntry {
+    pub key: str,
+    pub version_id: str,
+    pub is_prefix: bool,
+    pub is_delete_marker: bool,
+    pub is_latest: bool,
+    pub etag: str,
+    pub size: u64,
+    pub last_modified_ms: i64,
+}
+
+priv fn decode_continuation_token(token: str) -> str {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(token), .Standard) catch { std.Malformed { .. } => return token.clone() }
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => token.clone() }
+}
+
+priv fn encode_continuation_token(key: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(key), .Standard)
+}
+
+/// Computes the common prefix for `key` under `prefix` and `delimiter`, or `.None` if no delimiter occurs after `prefix`.
+priv fn compute_common_prefix(key: str, prefix: str, delimiter: str) -> Option<str> {
+    if delimiter.is_empty() || key.len() <= prefix.len() {
+        return .None
+    }
+    let rest = key[prefix.len()..key.len()]
+    let idx = rest.find(delimiter) catch { NotFound { .. } => return .None }
+    .Some(key[0u64..prefix.len() + idx + delimiter.len()].clone())
+}
+
+priv struct CommonListQuery {
+    pub prefix: str,
+    pub delimiter: str,
+    pub max_items: u64,
+    pub encoding_type: Option<str>,
+}
+
+priv fn parse_common_list_query(qp: floci_core.QueryParams, max_param: str) -> CommonListQuery {
+    CommonListQuery {
+        prefix: qp.get("prefix") ?? "",
+        delimiter: qp.get("delimiter") ?? "",
+        max_items: qp.get_u64(max_param) ?? 1000u64,
+        encoding_type: qp.get("encoding-type"),
+    }
+}
+
+/// `GET /{bucket}` (v1) and `GET /{bucket}?list-type=2` (v2) -> `ListObjects` / `ListObjectsV2`
+priv fn handle_list_objects(s: S3State, bucket_name: str, is_v2: bool, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let qp = req.query_params()
+    let clq = parse_common_list_query(qp, "max-keys")
+    let prefix = clq.prefix
+    let delimiter = clq.delimiter
+    let max_keys = clq.max_items
+    let encoding_type = clq.encoding_type
+    let continuation_token = qp.get("continuation-token")
+    let start_after = qp.get("start-after")
+    let marker = qp.get("marker")
+
+    let cursor: Option<str> = if is_v2 {
+        match continuation_token {
+            .Some(tok) => .Some(decode_continuation_token(tok)),
+            .None => start_after.clone(),
+        }
+    } else {
+        marker.clone()
+    }
+
+    let keys = b.objects.keys()
+    keys.sort()
+
+    let seen_prefixes: Map<str, bool> = Map.new()
+    let all_entries: Vec<ListEntry> = []
+    for k in keys {
+        if !k.starts_with(prefix) {
+            continue
+        }
+        let .Some(versions) = b.objects.get_view_str(k) else { continue }
+        let .Some(idx) = find_latest_version_idx(versions) else { continue }
+        let latest = versions[idx]
+        if latest.is_delete_marker {
+            continue
+        }
+        if compute_common_prefix(k, prefix, delimiter) is .Some(cp) {
+            if !seen_prefixes.contains_str(cp) {
+                let _ = seen_prefixes.put(cp.clone(), true)
+                all_entries.push(ListEntry {
+                    sort_key: cp,
+                    is_prefix: true,
+                    etag: "",
+                    size: 0u64,
+                    last_modified_ms: 0i64,
+                })
+            }
+        } else {
+            all_entries.push(ListEntry {
+                sort_key: k.clone(),
+                is_prefix: false,
+                etag: latest.etag.clone(),
+                size: latest.data.len(),
+                last_modified_ms: latest.last_modified_ms,
+            })
+        }
+    }
+
+    all_entries.sort_by({ a, b_ent => a.sort_key.cmp(b_ent.sort_key) })
+
+    let filtered: Vec<ListEntry> = []
+    for ent in all_entries {
+        if cursor is .Some(cur) {
+            if ent.sort_key <= cur {
+                continue
+            }
+        }
+        filtered.push(ListEntry {
+            sort_key: ent.sort_key.clone(),
+            is_prefix: ent.is_prefix,
+            etag: ent.etag.clone(),
+            size: ent.size,
+            last_modified_ms: ent.last_modified_ms,
+        })
+    }
+
+    let is_truncated = max_keys > 0u64 && filtered.len() > max_keys
+    let take_n = if filtered.len() < max_keys { filtered.len() } else { max_keys }
+
+    let page_objs: Vec<ListEntry> = []
+    let page_prefixes: Vec<str> = []
+    let last_returned_key = ""
+    for i in 0..take_n {
+        last_returned_key = filtered[i].sort_key.clone()
+        if filtered[i].is_prefix {
+            page_prefixes.push(filtered[i].sort_key.clone())
+        } else {
+            page_objs.push(ListEntry {
+                sort_key: filtered[i].sort_key.clone(),
+                is_prefix: false,
+                etag: filtered[i].etag.clone(),
+                size: filtered[i].size,
+                last_modified_ms: filtered[i].last_modified_ms,
+            })
+        }
+    }
+
+    let owner_cid = canonical_owner_id(b.account_id)
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("ListBucketResult", S3_XMLNS)
+    w.elem("Name", b.name)
+    w.elem("Prefix", maybe_encode_key(prefix, encoding_type))
+    if !delimiter.is_empty() {
+        w.elem("Delimiter", maybe_encode_key(delimiter, encoding_type))
+    }
+    w.elem_u64("MaxKeys", max_keys)
+    if is_v2 {
+        w.elem_u64("KeyCount", take_n)
+    }
+    w.elem_bool("IsTruncated", is_truncated)
+    for obj in page_objs {
+        w.open("Contents")
+        w.elem("Key", maybe_encode_key(obj.sort_key, encoding_type))
+        w.elem("LastModified", floci_core.format_iso8601_millis(obj.last_modified_ms))
+        w.elem("ETag", obj.etag)
+        w.elem_u64("Size", obj.size)
+        w.elem("StorageClass", "STANDARD")
+        if !is_v2 || qp.get("fetch-owner") == .Some("true") {
+            write_xml_principal(mut w, "Owner", owner_cid)
+        }
+        w.close("Contents")
+    }
+    for cp in page_prefixes {
+        w.open("CommonPrefixes")
+        w.elem("Prefix", maybe_encode_key(cp, encoding_type))
+        w.close("CommonPrefixes")
+    }
+    if encoding_type is .Some(et) {
+        w.elem("EncodingType", et)
+    }
+    if is_v2 {
+        if continuation_token is .Some(ct) {
+            w.elem("ContinuationToken", ct)
+        }
+        if is_truncated {
+            w.elem("NextContinuationToken", encode_continuation_token(last_returned_key))
+        }
+        if start_after is .Some(sa) {
+            w.elem("StartAfter", maybe_encode_key(sa, encoding_type))
+        }
+    } else {
+        w.elem("Marker", maybe_encode_key(marker ?? "", encoding_type))
+        if is_truncated {
+            w.elem("NextMarker", maybe_encode_key(last_returned_key, encoding_type))
+        }
+    }
+    w.close("ListBucketResult")
+    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+}
+
+/// `GET /{bucket}?versions` -> `ListObjectVersions`
+priv fn handle_list_object_versions(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let qp = req.query_params()
+    let clq = parse_common_list_query(qp, "max-keys")
+    let prefix = clq.prefix
+    let delimiter = clq.delimiter
+    let max_keys = clq.max_items
+    let encoding_type = clq.encoding_type
+    let key_marker = qp.get("key-marker") ?? ""
+    let version_id_marker = qp.get("version-id-marker") ?? ""
+
+    if !version_id_marker.is_empty() && key_marker.is_empty() {
+        return dispatch_resp(s3_err(
+            400u16,
+            "InvalidArgument",
+            "A version-id marker cannot be specified without a key marker.",
+            "/$bucket_name",
+            req_id,
+        ))
+    }
+
+    let keys = b.objects.keys()
+    keys.sort()
+
+    let seen_prefixes: Map<str, bool> = Map.new()
+    let entries: Vec<VersionListEntry> = []
+    for k in keys {
+        if !k.starts_with(prefix) {
+            continue
+        }
+        let .Some(versions) = b.objects.get_view_str(k) else { continue }
+        if versions.len() == 0u64 {
+            continue
+        }
+        if compute_common_prefix(k, prefix, delimiter) is .Some(cp) {
+            if !seen_prefixes.contains_str(cp) {
+                let _ = seen_prefixes.put(cp.clone(), true)
+                entries.push(VersionListEntry {
+                    key: cp,
+                    version_id: "",
+                    is_prefix: true,
+                    is_delete_marker: false,
+                    is_latest: false,
+                    etag: "",
+                    size: 0u64,
+                    last_modified_ms: 0i64,
+                })
+            }
+            continue
+        }
+        // Emit versions newest-first per AWS S3 ListObjectVersions ordering.
+        let i = versions.len()
+        while i > 0u64 {
+            i -= 1u64
+            let v = versions[i]
+            entries.push(VersionListEntry {
+                key: v.key.clone(),
+                version_id: v.version_id.clone(),
+                is_prefix: false,
+                is_delete_marker: v.is_delete_marker,
+                is_latest: v.is_latest,
+                etag: v.etag.clone(),
+                size: v.data.len(),
+                last_modified_ms: v.last_modified_ms,
+            })
+        }
+    }
+
+    // Apply key-marker / version-id-marker pagination cursor.
+    let filtered: Vec<VersionListEntry> = []
+    let past_marker = key_marker.is_empty()
+    for ent in entries {
+        if !past_marker {
+            if ent.key < key_marker {
+                continue
+            }
+            if ent.key == key_marker {
+                if version_id_marker.is_empty() {
+                    continue
+                }
+                if ent.version_id == version_id_marker {
+                    past_marker = true
+                }
+                continue
+            }
+            past_marker = true
+        }
+        filtered.push(VersionListEntry {
+            key: ent.key.clone(),
+            version_id: ent.version_id.clone(),
+            is_prefix: ent.is_prefix,
+            is_delete_marker: ent.is_delete_marker,
+            is_latest: ent.is_latest,
+            etag: ent.etag.clone(),
+            size: ent.size,
+            last_modified_ms: ent.last_modified_ms,
+        })
+    }
+
+    let is_truncated = max_keys > 0u64 && filtered.len() > max_keys
+    let take_n = if filtered.len() < max_keys { filtered.len() } else { max_keys }
+
+    let next_key_marker = ""
+    let next_vid_marker = ""
+    let common_prefixes: Vec<str> = []
+
+    let owner_cid = canonical_owner_id(b.account_id)
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("ListVersionsResult", S3_XMLNS)
+    w.elem("Name", b.name)
+    w.elem("Prefix", maybe_encode_key(prefix, encoding_type))
+    w.elem("KeyMarker", maybe_encode_key(key_marker, encoding_type))
+    w.elem("VersionIdMarker", version_id_marker)
+    if !delimiter.is_empty() {
+        w.elem("Delimiter", maybe_encode_key(delimiter, encoding_type))
+    }
+    w.elem_u64("MaxKeys", max_keys)
+    w.elem_bool("IsTruncated", is_truncated)
+
+    for i in 0..take_n {
+        let e = filtered[i]
+        next_key_marker = e.key.clone()
+        next_vid_marker = e.version_id.clone()
+        if e.is_prefix {
+            common_prefixes.push(e.key.clone())
+        } else if e.is_delete_marker {
+            w.open("DeleteMarker")
+            w.elem("Key", maybe_encode_key(e.key, encoding_type))
+            w.elem("VersionId", e.version_id)
+            w.elem_bool("IsLatest", e.is_latest)
+            w.elem("LastModified", floci_core.format_iso8601_millis(e.last_modified_ms))
+            write_xml_principal(mut w, "Owner", owner_cid)
+            w.close("DeleteMarker")
+        } else {
+            w.open("Version")
+            w.elem("Key", maybe_encode_key(e.key, encoding_type))
+            w.elem("VersionId", e.version_id)
+            w.elem_bool("IsLatest", e.is_latest)
+            w.elem("LastModified", floci_core.format_iso8601_millis(e.last_modified_ms))
+            w.elem("ETag", e.etag)
+            w.elem_u64("Size", e.size)
+            w.elem("StorageClass", "STANDARD")
+            write_xml_principal(mut w, "Owner", owner_cid)
+            w.close("Version")
+        }
+    }
+
+    if is_truncated {
+        w.elem("NextKeyMarker", maybe_encode_key(next_key_marker, encoding_type))
+        w.elem("NextVersionIdMarker", next_vid_marker)
+    }
+    for cp in common_prefixes {
+        w.open("CommonPrefixes")
+        w.elem("Prefix", maybe_encode_key(cp, encoding_type))
+        w.close("CommonPrefixes")
+    }
+    if encoding_type is .Some(et) {
+        w.elem("EncodingType", et)
+    }
+    w.close("ListVersionsResult")
+    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+}

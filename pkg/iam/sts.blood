@@ -1,0 +1,637 @@
+/// AWS STS Query XML handler (`https://sts.amazonaws.com/doc/2011-06-15/`).
+namespace floci_iam
+
+/// Handles AWS STS Query API requests.
+pub fn IamState.handle_sts(mut s: IamState, req: floci_core.AwsRequest) -> floci_core.AwsResponse {
+    let q = parse_query_context(s, req)
+
+    if q.action == "GetCallerIdentity" {
+        return sts_get_caller_identity(q.caller, q.req_id)
+    }
+    if q.action == "AssumeRole" {
+        return sts_assume_role(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    if q.action == "AssumeRoleWithWebIdentity" {
+        return sts_assume_role_with_web_identity(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    if q.action == "AssumeRoleWithSAML" {
+        return sts_assume_role_with_saml(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    if q.action == "GetSessionToken" {
+        return sts_get_session_token(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    if q.action == "GetFederationToken" {
+        return sts_get_federation_token(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    if q.action == "DecodeAuthorizationMessage" {
+        return sts_decode_authorization_message(q.params, q.req_id)
+    }
+    if q.action == "GetAccessKeyInfo" {
+        return sts_get_access_key_info(s, q.params, q.req_id)
+    }
+    if q.action == "AssumeRoot" {
+        return sts_assume_root(mut s, q.caller, q.params, q.now_ms, q.req_id)
+    }
+    sts_error(400u16, "InvalidAction", "Could not find operation ${q.action} for version 2011-06-15", q.req_id)
+}
+
+priv fn write_credentials_xml(
+    mut w: floci_core.XmlWriter,
+    akid: str,
+    secret: str,
+    token: str,
+    expiration_ms: i64,
+) {
+    w.open("Credentials")
+    w.elem("AccessKeyId", akid)
+    w.elem("SecretAccessKey", secret)
+    w.elem("SessionToken", token)
+    w.elem("Expiration", floci_core.format_iso8601(expiration_ms))
+    w.close("Credentials")
+}
+
+priv fn write_assumed_role_user_xml(mut w: floci_core.XmlWriter, arn: str, assumed_role_id: str) {
+    w.open("AssumedRoleUser")
+    w.elem("Arn", arn)
+    w.elem("AssumedRoleId", assumed_role_id)
+    w.close("AssumedRoleUser")
+}
+
+priv fn extract_policy_arns(params: floci_core.QueryParams) -> Vec<str> {
+    let groups = params.indexed_groups("PolicyArns")
+    let out: Vec<str> = []
+    for g in groups {
+        if g.lookup_str("arn") is .Some(a) {
+            if !a.is_empty() {
+                out.push(a)
+            }
+        }
+    }
+    out
+}
+
+priv fn validate_session_policies(
+    s: IamState,
+    inline_policy: Option<str>,
+    policy_arns: Vec<str>,
+    req_id: str,
+) -> Option<floci_core.AwsResponse> {
+    if inline_policy is .Some(doc) {
+        if validate_policy_document(doc) is .Some(msg) {
+            return .Some(sts_error(400u16, "MalformedPolicyDocument", msg, req_id))
+        }
+    }
+    for arn in policy_arns {
+        if find_policy(s, arn) is .None {
+            return .Some(sts_error(400u16, "PackedPolicyTooLarge", "Policy $arn does not exist or is not attachable.", req_id))
+        }
+    }
+    .None
+}
+
+priv fn packed_policy_utilization(inline_policy: Option<str>, policy_arns: Vec<str>, tags: Map<str, str>) -> u64 {
+    let bytes: u64 = 0u64
+    if inline_policy is .Some(p) {
+        bytes += p.len()
+    }
+    for a in policy_arns {
+        bytes += a.len()
+    }
+    for e in tags.entries() {
+        bytes += e.0.len() + e.1.len()
+    }
+    let pct = (bytes * 100u64) / 2048u64
+    if pct > 100u64 { 100u64 } else { pct }
+}
+
+priv fn register_session(mut s: IamState, move sess: StsSession) {
+    let tok = sess.session_token.clone()
+    let akid = sess.access_key_id.clone()
+    let _ = s.sessions_by_token.put(tok.clone(), move sess)
+    let _ = s.session_token_by_akid.put(akid, tok)
+}
+
+priv fn find_role_for_assume(s: IamState, role_arn: str) -> Option<IamRole> {
+    let .Some(rname) = role_name_from_arn(role_arn) else { return .None }
+    let .Some(key) = map_find_ci_key(s.roles, rname) else { return .None }
+    let .Some(role) = s.roles.lookup_str(key) else { return .None }
+    if role.arn == role_arn || floci_core.eq_ascii_ci(role.role_name, rname) {
+        .Some(role)
+    } else {
+        .None
+    }
+}
+
+priv struct ValidatedAssumeTarget {
+    pub role: IamRole,
+    pub role_arn: str,
+    pub duration: i64,
+    pub inline_policy: Option<str>,
+    pub policy_arns: Vec<str>,
+}
+
+priv enum AssumeTargetResult {
+    Ok { target: ValidatedAssumeTarget },
+    Err { resp: floci_core.AwsResponse },
+}
+
+/// Shared validator for AssumeRole, AssumeRoleWithWebIdentity, and AssumeRoleWithSAML.
+priv fn validate_assume_target(
+    s: IamState,
+    params: floci_core.QueryParams,
+    denied_msg: str,
+    req_id: str,
+) -> AssumeTargetResult {
+    let .Some(role_arn) = params.get("RoleArn") else {
+        return .Err { resp: sts_error(400u16, "ValidationError", "RoleArn is required.", req_id) }
+    }
+    let duration = params.get_i64("DurationSeconds") ?? 3600i64
+    if duration < 900i64 || duration > 43200i64 {
+        return .Err { resp: sts_error(400u16, "ValidationError", "DurationSeconds must be between 900 and 43200.", req_id) }
+    }
+    let .Some(role) = find_role_for_assume(s, role_arn) else {
+        return .Err { resp: sts_error(403u16, "AccessDenied", denied_msg, req_id) }
+    }
+    if duration > role.max_session_duration {
+        return .Err {
+            resp: sts_error(400u16, "ValidationError", "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.", req_id),
+        }
+    }
+    let inline_policy = params.get("Policy")
+    let policy_arns = extract_policy_arns(params)
+    if validate_session_policies(s, inline_policy, policy_arns, req_id) is .Some(err) {
+        return .Err { resp: err }
+    }
+    .Ok {
+        target: ValidatedAssumeTarget { role, role_arn, duration, inline_policy, policy_arns },
+    }
+}
+
+priv fn sts_get_caller_identity(caller: floci_core.CallerContext, req_id: str) -> floci_core.AwsResponse {
+    let w = floci_core.XmlWriter.new()
+    w.elem("UserId", caller.user_id)
+    w.elem("Account", caller.account_id)
+    w.elem("Arn", caller.arn)
+    sts_ok("GetCallerIdentity", req_id, w.finish())
+}
+
+priv fn sts_get_access_key_info(
+    s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(akid) = params.get("AccessKeyId") else {
+        return sts_error(400u16, "ValidationError", "AccessKeyId is required.", req_id)
+    }
+    if akid.is_empty() {
+        return sts_error(400u16, "ValidationError", "Access key ID is not valid.", req_id)
+    }
+    let account_opt: Option<str> = if s.access_keys.lookup_str(akid) is .Some(key) {
+        .Some(key.account_id)
+    } else if s.session_token_by_akid.lookup_str(akid) is .Some(tok) {
+        match s.sessions_by_token.lookup_str(tok) {
+            .Some(sess) => .Some(sess.account_id),
+            .None => .None,
+        }
+    } else if floci_core.is_twelve_digits(akid) {
+        .Some(akid)
+    } else {
+        .None
+    }
+    let .Some(acct) = account_opt else {
+        return sts_error(400u16, "ValidationError", "Access key ID is not valid.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    w.elem("Account", acct)
+    sts_ok("GetAccessKeyInfo", req_id, w.finish())
+}
+
+priv fn sts_decode_authorization_message(
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(encoded) = params.get("EncodedMessage") else {
+        return sts_error(400u16, "ValidationError", "EncodedMessage is required.", req_id)
+    }
+    if encoded.is_empty() {
+        return sts_error(400u16, "InvalidAuthorizationMessageException", "Invalid authorization message.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    w.elem("DecodedMessage", encoded)
+    sts_ok("DecodeAuthorizationMessage", req_id, w.finish())
+}
+
+priv fn sts_get_session_token(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    if caller.access_key_id.starts_with("ASIA") {
+        return sts_error(403u16, "AccessDenied", "Cannot call GetSessionToken with session credentials", req_id)
+    }
+    let duration = params.get_i64("DurationSeconds") ?? 43200i64
+    if duration < 900i64 || duration > 129600i64 {
+        return sts_error(400u16, "ValidationError", "DurationSeconds must be between 900 and 129600.", req_id)
+    }
+    let akid = s.rng.aws_id("ASIA", 16u64)
+    let secret = s.rng.next_alnum(40u64)
+    let token = s.rng.next_alnum(200u64)
+    let exp_ms = now_ms + duration * 1000i64
+
+    let sess = StsSession {
+        access_key_id: akid.clone(),
+        secret_access_key: secret.clone(),
+        session_token: token.clone(),
+        principal_arn: caller.arn.clone(),
+        role_arn: .None,
+        user_id: caller.user_id.clone(),
+        account_id: caller.account_id.clone(),
+        expiration_ms: exp_ms,
+        inline_policy: .None,
+        managed_policy_arns: [],
+        session_tags: Map.new(),
+        source_access_key_id: .Some(caller.access_key_id.clone()),
+    }
+    register_session(mut s, move sess)
+
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, akid, secret, token, exp_ms)
+    sts_ok("GetSessionToken", req_id, w.finish())
+}
+
+priv fn sts_get_federation_token(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    if caller.access_key_id.starts_with("ASIA") {
+        return sts_error(403u16, "AccessDenied", "Cannot call GetFederationToken with session credentials", req_id)
+    }
+    let .Some(name) = params.get("Name") else {
+        return sts_error(400u16, "ValidationError", "Name is required.", req_id)
+    }
+    if name.len() < 2u64 || name.len() > 32u64 {
+        return sts_error(400u16, "ValidationError", "Name length must be between 2 and 32 characters.", req_id)
+    }
+    let duration = params.get_i64("DurationSeconds") ?? 43200i64
+    if duration < 900i64 || duration > 129600i64 {
+        return sts_error(400u16, "ValidationError", "DurationSeconds must be between 900 and 129600.", req_id)
+    }
+    let inline_policy = params.get("Policy")
+    let policy_arns = extract_policy_arns(params)
+    if validate_session_policies(s, inline_policy, policy_arns, req_id) is .Some(err) {
+        return err
+    }
+
+    let tag_pairs = params.indexed_pairs("Tags", "Key", "Value")
+    let tags: Map<str, str> = Map.new()
+    apply_tags(mut tags, tag_pairs)
+
+    let akid = s.rng.aws_id("ASIA", 16u64)
+    let secret = s.rng.next_alnum(40u64)
+    let token = s.rng.next_alnum(200u64)
+    let exp_ms = now_ms + duration * 1000i64
+    let fed_id = "${caller.account_id}:$name"
+    let fed_arn = floci_core.build_arn(caller.partition, "sts", "", caller.account_id, "federated-user/$name")
+    let packed = packed_policy_utilization(inline_policy, policy_arns, tags)
+
+    let sess = StsSession {
+        access_key_id: akid.clone(),
+        secret_access_key: secret.clone(),
+        session_token: token.clone(),
+        principal_arn: fed_arn.clone(),
+        role_arn: .None,
+        user_id: fed_id.clone(),
+        account_id: caller.account_id.clone(),
+        expiration_ms: exp_ms,
+        inline_policy: inline_policy.clone(),
+        managed_policy_arns: policy_arns.clone(),
+        session_tags: tags.clone(),
+        source_access_key_id: .Some(caller.access_key_id.clone()),
+    }
+    register_session(mut s, move sess)
+
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, akid, secret, token, exp_ms)
+    w.open("FederatedUser")
+    w.elem("FederatedUserId", fed_id)
+    w.elem("Arn", fed_arn)
+    w.close("FederatedUser")
+    w.elem_u64("PackedPolicySize", packed)
+    sts_ok("GetFederationToken", req_id, w.finish())
+}
+
+priv fn sts_assume_role(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(session_name) = params.get("RoleSessionName") else {
+        return sts_error(400u16, "ValidationError", "RoleSessionName is required.", req_id)
+    }
+    if session_name.len() < 2u64 || session_name.len() > 64u64 {
+        return sts_error(400u16, "ValidationError", "RoleSessionName must be between 2 and 64 characters.", req_id)
+    }
+    let raw_arn = params.get("RoleArn") ?? ""
+    let denied = "User: ${caller.arn} is not authorized to perform: sts:AssumeRole on resource: $raw_arn"
+    let target = match validate_assume_target(s, params, denied, req_id) {
+        .Ok { target } => target,
+        .Err { resp } => return resp,
+    }
+
+    let trust_conds: Map<str, str> = Map.new()
+    let _ = trust_conds.put("sts:RoleSessionName", session_name.clone())
+    if params.get("ExternalId") is .Some(ext_id) {
+        let _ = trust_conds.put("sts:ExternalId", ext_id)
+    }
+    let tag_pairs = params.indexed_pairs("Tags", "Key", "Value")
+    let tags: Map<str, str> = Map.new()
+    let tag_keys_csv = ""
+    for pair in tag_pairs {
+        let _ = tags.put(pair.0.clone(), pair.1.clone())
+        let _ = trust_conds.put("aws:RequestTag/${pair.0}", pair.1.clone())
+        if !tag_keys_csv.is_empty() {
+            tag_keys_csv.push(",")
+        }
+        tag_keys_csv.push(pair.0)
+    }
+    if !tag_keys_csv.is_empty() {
+        let _ = trust_conds.put("aws:TagKeys", tag_keys_csv)
+    }
+
+    let caller_role_arn: Option<str> = if caller.session_token is .Some(tok) {
+        if s.sessions_by_token.lookup_str(tok) is .Some(cs) { cs.role_arn } else { .None }
+    } else {
+        .None
+    }
+
+    let trust = evaluate_trust_policy(
+        target.role.assume_role_policy_document,
+        "sts:AssumeRole",
+        caller.arn,
+        caller_role_arn,
+        caller.account_id,
+        trust_conds,
+    )
+    if trust != .Allowed {
+        return sts_error(403u16, "AccessDenied", "User: ${caller.arn} is not authorized to perform: sts:AssumeRole on resource: ${target.role_arn}", req_id)
+    }
+
+    let minted = mint_assumed_role_session(mut s, target, session_name, caller, now_ms, tags)
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, minted.akid, minted.secret, minted.token, minted.exp_ms)
+    write_assumed_role_user_xml(mut w, minted.assumed_arn, minted.assumed_id)
+    w.elem_u64("PackedPolicySize", minted.packed)
+    w.elem_opt("SourceIdentity", params.get("SourceIdentity"))
+    sts_ok("AssumeRole", req_id, w.finish())
+}
+
+priv struct MintedRoleSession {
+    pub akid: str,
+    pub secret: str,
+    pub token: str,
+    pub exp_ms: i64,
+    pub assumed_arn: str,
+    pub assumed_id: str,
+    pub packed: u64,
+}
+
+priv fn mint_assumed_role_session(
+    mut s: IamState,
+    target: ValidatedAssumeTarget,
+    session_name: str,
+    caller: floci_core.CallerContext,
+    now_ms: i64,
+    tags: Map<str, str>,
+) -> MintedRoleSession {
+    let parsed = floci_core.Arn.parse(target.role.arn)
+    let part = match parsed { .Some(a) => a.partition.clone(), .None => caller.partition.clone() }
+    let acct = match parsed { .Some(a) => a.account_id.clone(), .None => caller.account_id.clone() }
+
+    let akid = s.rng.aws_id("ASIA", 16u64)
+    let secret = s.rng.next_alnum(40u64)
+    let token = s.rng.next_alnum(200u64)
+    let exp_ms = now_ms + target.duration * 1000i64
+    let assumed_arn = floci_core.build_arn(part, "sts", "", acct, "assumed-role/${target.role.role_name}/$session_name")
+    let assumed_id = "${target.role.role_id}:$session_name"
+    let packed = packed_policy_utilization(target.inline_policy, target.policy_arns, tags)
+
+    let sess = StsSession {
+        access_key_id: akid.clone(),
+        secret_access_key: secret.clone(),
+        session_token: token.clone(),
+        principal_arn: assumed_arn.clone(),
+        role_arn: .Some(target.role.arn.clone()),
+        user_id: assumed_id.clone(),
+        account_id: acct,
+        expiration_ms: exp_ms,
+        inline_policy: target.inline_policy.clone(),
+        managed_policy_arns: target.policy_arns.clone(),
+        session_tags: tags.clone(),
+        source_access_key_id: .None,
+    }
+    register_session(mut s, move sess)
+    MintedRoleSession { akid, secret, token, exp_ms, assumed_arn, assumed_id, packed }
+}
+
+priv struct WebIdClaims {
+    pub sub: str,
+    pub iss: str,
+    pub aud: str,
+}
+
+priv fn decode_jwt_payload_str(b64_part: str) -> Option<str> {
+    let payload_bytes = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(b64_part),
+        .UrlNoPad,
+        .Lenient,
+    ) catch { std.Malformed => return .None }
+    let text = std.text.from_utf8_slice(payload_bytes) catch { std.Malformed => return .None }
+    .Some(text)
+}
+
+priv fn decode_jwt_claims(token: str, provider_id: Option<str>) -> WebIdClaims {
+    let fallback_iss: str = match provider_id {
+        .Some(p) => p.clone(),
+        .None => "https://token.actions.githubusercontent.com",
+    }
+    let parts = token.split(".")
+    if parts.len() == 3u64 {
+        if decode_jwt_payload_str(parts[1]) is .Some(payload_str) {
+            if floci_core.parse_json_str(payload_str) is .Some(val) {
+                let sub = floci_core.json_str_or(val, "sub", "web-identity-user")
+                let iss = floci_core.json_str_or(val, "iss", fallback_iss)
+                let aud = match floci_core.json_get(val, "aud") {
+                    .Some(av) => {
+                        let list = json_string_or_list(av)
+                        if !list.is_empty() { list[0].clone() } else { "sts.amazonaws.com" }
+                    },
+                    .None => "sts.amazonaws.com",
+                }
+                return WebIdClaims { sub, iss, aud }
+            }
+        }
+    }
+    WebIdClaims { sub: "web-identity-user", iss: fallback_iss, aud: "sts.amazonaws.com" }
+}
+
+priv fn sts_assume_role_with_web_identity(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(session_name) = params.get("RoleSessionName") else {
+        return sts_error(400u16, "ValidationError", "RoleSessionName is required.", req_id)
+    }
+    let .Some(web_token) = params.get("WebIdentityToken") else {
+        return sts_error(400u16, "ValidationError", "WebIdentityToken is required.", req_id)
+    }
+    let target = match validate_assume_target(s, params, "Not authorized to perform sts:AssumeRoleWithWebIdentity", req_id) {
+        .Ok { target } => target,
+        .Err { resp } => return resp,
+    }
+
+    let claims = decode_jwt_claims(web_token, params.get("ProviderId"))
+    let minted = mint_assumed_role_session(mut s, target, session_name, caller, now_ms, Map.new())
+
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, minted.akid, minted.secret, minted.token, minted.exp_ms)
+    write_assumed_role_user_xml(mut w, minted.assumed_arn, minted.assumed_id)
+    w.elem("SubjectFromWebIdentityToken", claims.sub)
+    w.elem("Provider", claims.iss)
+    w.elem("Audience", claims.aud)
+    w.elem_u64("PackedPolicySize", minted.packed)
+    sts_ok("AssumeRoleWithWebIdentity", req_id, w.finish())
+}
+
+priv struct SamlClaims {
+    pub issuer: str,
+    pub subject: str,
+}
+
+priv fn find_xml_descendant_text(node: floci_core.XmlNode, target_tag: str) -> Option<str> {
+    if node.tag == target_tag && !node.text.trim().is_empty() {
+        return .Some(node.text.trim())
+    }
+    for c in node.children {
+        if find_xml_descendant_text(c, target_tag) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn decode_saml_claims(assertion_b64: str) -> SamlClaims {
+    let raw_bytes = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(assertion_b64.trim()),
+        .Standard,
+        .Lenient,
+    ) catch { std.Malformed => std.bytes.of_str(assertion_b64) }
+    if floci_core.parse_xml(raw_bytes) is .Some(doc) {
+        let issuer = find_xml_descendant_text(doc, "Issuer") ?? "urn:floci:saml:idp"
+        let subject = find_xml_descendant_text(doc, "NameID") ?? "saml-user"
+        return SamlClaims { issuer, subject }
+    }
+    SamlClaims { issuer: "urn:floci:saml:idp", subject: "saml-user" }
+}
+
+priv fn sts_assume_role_with_saml(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(principal_arn) = params.get("PrincipalArn") else {
+        return sts_error(400u16, "ValidationError", "PrincipalArn is required.", req_id)
+    }
+    if principal_arn.is_empty() {
+        return sts_error(400u16, "ValidationError", "PrincipalArn is required.", req_id)
+    }
+    let .Some(saml_assertion) = params.get("SAMLAssertion") else {
+        return sts_error(400u16, "ValidationError", "SAMLAssertion is required.", req_id)
+    }
+    let target = match validate_assume_target(s, params, "Not authorized to perform sts:AssumeRoleWithSAML", req_id) {
+        .Ok { target } => target,
+        .Err { resp } => return resp,
+    }
+
+    let claims = decode_saml_claims(saml_assertion)
+    let session_name = if claims.subject.len() >= 2u64 { claims.subject.clone() } else { "saml-session" }
+    let minted = mint_assumed_role_session(mut s, target, session_name, caller, now_ms, Map.new())
+
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, minted.akid, minted.secret, minted.token, minted.exp_ms)
+    write_assumed_role_user_xml(mut w, minted.assumed_arn, minted.assumed_id)
+    w.elem("Issuer", claims.issuer)
+    w.elem("Audience", "urn:amazon:webservices")
+    w.elem("NameQualifier", s.rng.next_alnum(28u64))
+    w.elem("SubjectType", "persistent")
+    w.elem("Subject", claims.subject)
+    w.elem_u64("PackedPolicySize", minted.packed)
+    sts_ok("AssumeRoleWithSAML", req_id, w.finish())
+}
+
+priv fn sts_assume_root(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(target_principal) = params.get("TargetPrincipal") else {
+        return sts_error(400u16, "ValidationError", "TargetPrincipal is required.", req_id)
+    }
+    let task_policy_arn = params.get("TaskPolicyArn.arn") ?? (params.get("TaskPolicyArn") ?? "")
+    if task_policy_arn.is_empty() {
+        return sts_error(400u16, "ValidationError", "TaskPolicyArn is required.", req_id)
+    }
+    let target_acct = if floci_core.is_twelve_digits(target_principal) {
+        target_principal.clone()
+    } else if floci_core.Arn.parse(target_principal) is .Some(pa) {
+        pa.account_id.clone()
+    } else {
+        return sts_error(400u16, "ValidationError", "Invalid TargetPrincipal: $target_principal", req_id)
+    }
+    let .Some(task_pol) = find_policy(s, task_policy_arn) else {
+        return sts_error(400u16, "ValidationError", "TaskPolicyArn $task_policy_arn was not found.", req_id)
+    }
+    let duration = params.get_i64("DurationSeconds") ?? 900i64
+    if duration < 60i64 || duration > 900i64 {
+        return sts_error(400u16, "ValidationError", "DurationSeconds for AssumeRoot must be between 60 and 900.", req_id)
+    }
+
+    let akid = s.rng.aws_id("ASIA", 16u64)
+    let secret = s.rng.next_alnum(40u64)
+    let token = s.rng.next_alnum(200u64)
+    let exp_ms = now_ms + duration * 1000i64
+    let root_arn = floci_core.build_arn(caller.partition, "iam", "", target_acct, "root")
+
+    let sess = StsSession {
+        access_key_id: akid.clone(),
+        secret_access_key: secret.clone(),
+        session_token: token.clone(),
+        principal_arn: root_arn,
+        role_arn: .None,
+        user_id: target_acct.clone(),
+        account_id: target_acct,
+        expiration_ms: exp_ms,
+        inline_policy: default_policy_doc(task_pol),
+        managed_policy_arns: [task_pol.arn.clone()],
+        session_tags: Map.new(),
+        source_access_key_id: .None,
+    }
+    register_session(mut s, move sess)
+
+    let w = floci_core.XmlWriter.new()
+    write_credentials_xml(mut w, akid, secret, token, exp_ms)
+    sts_ok("AssumeRoot", req_id, w.finish())
+}

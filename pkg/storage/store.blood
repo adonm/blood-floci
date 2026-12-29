@@ -1,0 +1,281 @@
+/// Account-scoped key/value and blob persistence for blood-floci.
+///
+/// Supports Floci's storage modes:
+/// - `Memory`: pure in-memory store (zero filesystem I/O).
+/// - `Persistent` / `Hybrid` / `Wal`: backed by Blood's pure-Blood `kv.KvDb` LSM engine
+///   (checksummed WAL + SSTables + crash recovery).
+namespace floci_storage
+
+@derive(Eq, Show)
+pub enum StorageError {
+    Io(str),
+    Kv(str),
+}
+
+/// Key/value entry returned from prefix scans.
+@derive(Eq, Show)
+pub struct StoreEntry {
+    pub key: str,
+    pub value: Vec<u8>,
+}
+
+/// Pure in-memory account-scoped key-value store (usable in pure `caps: []` contexts and VM tests).
+pub struct MemoryStore {
+    priv entries: Map<str, Vec<u8>>,
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { entries: Map.new() }
+}
+
+pub fn MemoryStore.put(mut s: MemoryStore, key: str, value: [u8]) {
+    let owned: Vec<u8> = []
+    for i in 0..value.len() {
+        owned.push(value[i])
+    }
+    let _ = s.entries.put(key.clone(), move owned)
+}
+
+pub fn MemoryStore.get(s: MemoryStore, key: str) -> Option<Vec<u8>> {
+    s.entries.lookup_str(key)
+}
+
+pub fn MemoryStore.delete(mut s: MemoryStore, key: str) -> bool {
+    s.entries.remove(key) is .Some(_)
+}
+
+pub fn MemoryStore.contains(s: MemoryStore, key: str) -> bool {
+    s.entries.contains_str(key)
+}
+
+pub fn MemoryStore.scan_prefix(s: MemoryStore, prefix: str) -> Vec<StoreEntry> {
+    let out: Vec<StoreEntry> = []
+    let pairs = s.entries.entries()
+    for pair in pairs {
+        if pair.0.starts_with(prefix) {
+            out.push(StoreEntry { key: pair.0.clone(), value: pair.1.clone() })
+        }
+    }
+    out.sort_by({ a, b => a.key.cmp(b.key) })
+    out
+}
+
+pub fn MemoryStore.delete_prefix(mut s: MemoryStore, prefix: str) -> u64 {
+    let keys = s.entries.keys()
+    let removed: u64 = 0u64
+    for k in keys {
+        if k.starts_with(prefix) {
+            if s.entries.remove(k) is .Some(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+pub fn MemoryStore.clear(mut s: MemoryStore) {
+    s.entries.clear()
+}
+
+pub fn MemoryStore.len(s: MemoryStore) -> u64 {
+    s.entries.len()
+}
+
+/// Persistent LSM key/value store backed by Blood's `kv.KvDb` (`B2W2` WAL + `B2SST01` tables).
+pub linear struct PersistentStore {
+    priv dir: str,
+    priv db: kv.KvDb,
+}
+
+pub fn PersistentStore.open(dir: str) -> PersistentStore needs { std.sys.Fs } fails { StorageError } {
+    std.sys.Fs.make_dir_all(dir) catch { e => fail StorageError.Io("make_dir_all $dir: $e") }
+    let db = kv.KvDb.open(dir) catch { e => fail StorageError.Kv("kv open $dir: $e") }
+    PersistentStore { dir: dir.clone(), db }
+}
+
+pub fn PersistentStore.dir(s: PersistentStore) -> str {
+    s.dir.clone()
+}
+
+pub fn PersistentStore.put(mut s: PersistentStore, key: str, value: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    let kbytes = std.bytes.of_str(key)
+    s.db.put(kbytes, value) catch { e => fail StorageError.Kv("kv put $key: $e") }
+}
+
+pub fn PersistentStore.get(mut s: PersistentStore, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let kbytes = std.bytes.of_str(key)
+    s.db.get(kbytes) catch { e => fail StorageError.Kv("kv get $key: $e") }
+}
+
+pub fn PersistentStore.delete(mut s: PersistentStore, key: str) needs { std.sys.Fs } fails { StorageError } {
+    let kbytes = std.bytes.of_str(key)
+    s.db.delete(kbytes) catch { e => fail StorageError.Kv("kv delete $key: $e") }
+}
+
+pub fn PersistentStore.scan_prefix(s: PersistentStore, prefix: str) -> Vec<StoreEntry> needs { std.sys.Fs } fails { StorageError } {
+    let pbytes = std.bytes.of_str(prefix)
+    let raw_entries = s.db.scan_prefix(pbytes) catch { e => fail StorageError.Kv("kv scan $prefix: $e") }
+    let out: Vec<StoreEntry> = []
+    for ent in raw_entries {
+        let k_opt: Option<str> = try std.text.from_utf8_slice(ent.key)
+        let .Some(k) = k_opt else { continue }
+        out.push(StoreEntry { key: k, value: ent.value.clone() })
+    }
+    out
+}
+
+pub fn PersistentStore.clear_all(mut s: PersistentStore) needs { std.sys.Fs } fails { StorageError } {
+    let all = s.scan_prefix("")?
+    for ent in all {
+        s.delete(ent.key)?
+    }
+}
+
+pub fn PersistentStore.flush(mut s: PersistentStore) needs { std.sys.Fs } fails { StorageError } {
+    s.db.flush() catch { e => fail StorageError.Kv("kv flush: $e") }
+}
+
+pub fn PersistentStore.close(move s: PersistentStore) needs { std.sys.Fs } {
+    let PersistentStore { dir: _, db } = move s
+    db.close_quiet()
+}
+
+priv fn restore_persistent(mut slot: Option<PersistentStore>, move store: PersistentStore) needs { std.sys.Fs } {
+    let prev = std.mem.replace<Option<PersistentStore>>(mut slot, .Some(move store))
+    match move prev {
+        .None => (),
+        .Some(old) => old.close(),
+    }
+}
+
+/// Unified storage engine supporting both in-memory and persistent `kv.KvDb` modes.
+pub linear struct StateStore {
+    priv mem: MemoryStore,
+    priv persistent: Option<PersistentStore>,
+}
+
+pub fn StateStore.open(mode: floci_core.StorageMode, dir: str) -> StateStore needs { std.sys.Fs } fails { StorageError } {
+    match mode {
+        .Memory => StateStore { mem: MemoryStore.new(), persistent: .None },
+        .Persistent => StateStore { mem: MemoryStore.new(), persistent: .Some(PersistentStore.open(dir)?) },
+        .Hybrid => StateStore { mem: MemoryStore.new(), persistent: .Some(PersistentStore.open(dir)?) },
+        .Wal => StateStore { mem: MemoryStore.new(), persistent: .Some(PersistentStore.open(dir)?) },
+    }
+}
+
+pub fn StateStore.in_memory() -> StateStore {
+    StateStore { mem: MemoryStore.new(), persistent: .None }
+}
+
+pub fn StateStore.is_persistent(s: StateStore) -> bool {
+    s.persistent is .Some(_)
+}
+
+/// Builds a canonical Floci account-namespaced storage key (`<account_id>/<service>/<key>`).
+pub fn scoped_key(account_id: str, service: str, key: str) -> str {
+    "$account_id/$service/$key"
+}
+
+pub fn StateStore.put(mut s: StateStore, key: str, value: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
+        .None => s.mem.put(key, value),
+        .Some(p) => {
+            let store = move p
+            let res: Result<(), StorageError> = try store.put(key, value)
+            restore_persistent(mut s.persistent, move store)
+            match res {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn StateStore.put_str(mut s: StateStore, key: str, value: str) needs { std.sys.Fs } fails { StorageError } {
+    let bytes = std.bytes.of_str(value)
+    s.put(key, bytes)?
+}
+
+pub fn StateStore.get(mut s: StateStore, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
+        .None => s.mem.get(key),
+        .Some(p) => {
+            let store = move p
+            let res: Result<Option<Vec<u8>>, StorageError> = try store.get(key)
+            restore_persistent(mut s.persistent, move store)
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn StateStore.get_str(mut s: StateStore, key: str) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(bytes) = s.get(key)? else { return .None }
+    let text_opt: Option<str> = try std.text.from_utf8(bytes)
+    let .Some(text) = text_opt else { return .None }
+    .Some(text)
+}
+
+pub fn StateStore.delete(mut s: StateStore, key: str) needs { std.sys.Fs } fails { StorageError } {
+    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
+        .None => {
+            let _ = s.mem.delete(key)
+        },
+        .Some(p) => {
+            let store = move p
+            let res: Result<(), StorageError> = try store.delete(key)
+            restore_persistent(mut s.persistent, move store)
+            match res {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn StateStore.scan_prefix(s: StateStore, prefix: str) -> Vec<StoreEntry> needs { std.sys.Fs } fails { StorageError } {
+    match s.persistent {
+        .None => s.mem.scan_prefix(prefix),
+        .Some(p) => p.scan_prefix(prefix)?,
+    }
+}
+
+pub fn StateStore.clear_all(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
+    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
+        .None => s.mem.clear(),
+        .Some(p) => {
+            let store = move p
+            let res: Result<(), StorageError> = try store.clear_all()
+            restore_persistent(mut s.persistent, move store)
+            match res {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn StateStore.flush(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
+    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
+        .None => (),
+        .Some(p) => {
+            let store = move p
+            let res: Result<(), StorageError> = try store.flush()
+            restore_persistent(mut s.persistent, move store)
+            match res {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn StateStore.close(move s: StateStore) needs { std.sys.Fs } {
+    let StateStore { mem: _, persistent } = move s
+    match move persistent {
+        .None => (),
+        .Some(p) => p.close(),
+    }
+}

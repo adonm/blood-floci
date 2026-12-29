@@ -1,0 +1,1347 @@
+/// AWS IAM handlers for Users, Access Keys, Login Profiles, Groups, Roles (incl. Service-Linked),
+/// Instance Profiles, OIDC Providers, Account Aliases, Account Summary, and Account Password Policy.
+namespace floci_iam
+
+/// Resolves `UserName` from params, falling back to the calling IAM user if omitted.
+priv fn resolve_target_user_name(
+    s: IamState,
+    params: floci_core.QueryParams,
+    caller: floci_core.CallerContext,
+) -> Option<str> {
+    if params.get("UserName") is .Some(u) {
+        if !u.is_empty() {
+            return .Some(u)
+        }
+    }
+    if s.access_keys.lookup_str(caller.access_key_id) is .Some(k) {
+        return .Some(k.user_name)
+    }
+    user_name_from_arn(caller.arn)
+}
+
+priv fn check_optional_boundary(s: IamState, boundary: Option<str>, req_id: str) -> Option<floci_core.AwsResponse> {
+    if boundary is .Some(b_arn) {
+        if find_policy(s, b_arn) is .None {
+            return .Some(iam_error(404u16, "NoSuchEntity", "Policy $b_arn does not exist or is not attachable.", req_id))
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// Users
+// =============================================================================
+
+priv fn iam_create_user(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(user_name) = params.get("UserName") else {
+        return iam_error(400u16, "ValidationError", "UserName is required.", req_id)
+    }
+    if map_find_ci_key(s.users, user_name) is .Some(_) {
+        return iam_error(409u16, "EntityAlreadyExists", "User with name $user_name already exists.", req_id)
+    }
+    let boundary = params.get("PermissionsBoundary")
+    if check_optional_boundary(s, boundary, req_id) is .Some(err) {
+        return err
+    }
+    let path = normalize_path(params.get("Path"))
+    let user_id = s.rng.aws_id("AIDA", 16u64)
+    let arn = iam_arn(caller.partition, caller.account_id, "user", path, user_name)
+    let tags: Map<str, str> = Map.new()
+    apply_tags(mut tags, params.indexed_pairs("Tags", "Key", "Value"))
+
+    let user = IamUser {
+        user_id,
+        user_name: user_name.clone(),
+        path,
+        arn,
+        create_date_ms: now_ms,
+        tags,
+        attached_policy_arns: [],
+        inline_policies: Map.new(),
+        permissions_boundary_arn: boundary,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("User")
+    write_user_body_xml(mut w, user, true)
+    w.close("User")
+    let _ = s.users.put(user_name, move user)
+    iam_ok("CreateUser", req_id, w.finish())
+}
+
+priv fn iam_get_user(
+    s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(user_name) = resolve_target_user_name(s, params, caller) else {
+        return iam_error(404u16, "NoSuchEntity", "The user cannot be found.", req_id)
+    }
+    let .Some(key) = map_find_ci_key(s.users, user_name) else {
+        return iam_error(404u16, "NoSuchEntity", "The user with name $user_name cannot be found.", req_id)
+    }
+    let .Some(user) = s.users.lookup_str(key) else {
+        return iam_error(404u16, "NoSuchEntity", "The user with name $user_name cannot be found.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("User")
+    write_user_body_xml(mut w, user, true)
+    w.close("User")
+    iam_ok("GetUser", req_id, w.finish())
+}
+
+priv fn iam_update_user(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (old_key, user) = match lookup_ci_param(s.users, params, "UserName", "user", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let new_name = params.get("NewUserName") ?? user.user_name.clone()
+    let new_path = if params.get("NewPath") is .Some(np) { normalize_path(.Some(np)) } else { user.path.clone() }
+
+    if !floci_core.eq_ascii_ci(new_name, old_key) {
+        if map_find_ci_key(s.users, new_name) is .Some(_) {
+            return iam_error(409u16, "EntityAlreadyExists", "User with name $new_name already exists.", req_id)
+        }
+    }
+
+    let acct = match floci_core.Arn.parse(user.arn) { .Some(a) => a.account_id, .None => caller.account_id.clone() }
+    let part = match floci_core.Arn.parse(user.arn) { .Some(a) => a.partition, .None => caller.partition.clone() }
+    let updated = user.clone()
+    updated.user_name = new_name.clone()
+    updated.path = new_path.clone()
+    updated.arn = iam_arn(part, acct, "user", new_path, new_name)
+
+    let _ = s.users.remove(old_key)
+    let _ = s.users.put(new_name.clone(), move updated)
+
+    if new_name != old_key {
+        rename_user_references(mut s, old_key, new_name)
+    }
+    iam_empty_ok("UpdateUser", req_id)
+}
+
+priv fn rename_user_references(mut s: IamState, old_key: str, new_name: str) {
+    let ak_entries = s.access_keys.entries()
+    for entry in ak_entries {
+        if entry.1.user_name == old_key {
+            let ak = entry.1.clone()
+            ak.user_name = new_name.clone()
+            let _ = s.access_keys.put(entry.0.clone(), move ak)
+        }
+    }
+    if s.login_profiles.remove(old_key) is .Some(lp) {
+        let new_lp = lp.clone()
+        new_lp.user_name = new_name.clone()
+        let _ = s.login_profiles.put(new_name.clone(), move new_lp)
+    }
+    let g_entries = s.groups.entries()
+    for ge in g_entries {
+        if vec_contains_str(ge.1.user_names, old_key) {
+            let g = ge.1.clone()
+            let _ = vec_remove_str(mut g.user_names, old_key)
+            g.user_names.push(new_name.clone())
+            let _ = s.groups.put(ge.0.clone(), move g)
+        }
+    }
+}
+
+priv fn iam_delete_user(mut s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let (key, user) = match lookup_ci_param(s.users, params, "UserName", "user", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    if !user.attached_policy_arns.is_empty() || !user.inline_policies.is_empty() {
+        return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must detach all policies first.", req_id)
+    }
+    if s.login_profiles.contains_str(key) {
+        return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must delete login profile first.", req_id)
+    }
+    for entry in s.access_keys.entries() {
+        if entry.1.user_name == key {
+            return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must delete access keys first.", req_id)
+        }
+    }
+    for entry in s.groups.entries() {
+        if vec_contains_str(entry.1.user_names, key) {
+            return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must remove from all groups first.", req_id)
+        }
+    }
+    let _ = s.users.remove(key)
+    iam_empty_ok("DeleteUser", req_id)
+}
+
+priv fn iam_list_users(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let prefix = params.get("PathPrefix") ?? ""
+    let items: Vec<IamUser> = []
+    for entry in s.users.entries() {
+        if prefix.is_empty() || entry.1.path.starts_with(prefix) {
+            items.push(entry.1.clone())
+        }
+    }
+    items.sort_by({ a, b => a.user_name.cmp(b.user_name) })
+    let page = compute_page(items.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("Users")
+    for i in page.start..page.end {
+        w.open("member")
+        write_user_body_xml(mut w, items[i], false)
+        w.close("member")
+    }
+    w.close("Users")
+    write_pagination_xml(mut w, page)
+    iam_ok("ListUsers", req_id, w.finish())
+}
+
+// =============================================================================
+// Access Keys
+// =============================================================================
+
+priv fn iam_create_access_key(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(user_name) = resolve_target_user_name(s, params, caller) else {
+        return iam_error(404u16, "NoSuchEntity", "The user cannot be found.", req_id)
+    }
+    let .Some(key) = map_find_ci_key(s.users, user_name) else {
+        return iam_error(404u16, "NoSuchEntity", "The user with name $user_name cannot be found.", req_id)
+    }
+    let count: u64 = 0u64
+    for entry in s.access_keys.entries() {
+        if entry.1.user_name == key {
+            count += 1u64
+        }
+    }
+    if count >= 2u64 {
+        return iam_error(409u16, "LimitExceeded", "Cannot exceed quota for AccessKeysPerUser: 2", req_id)
+    }
+    let akid = s.rng.aws_id("AKIA", 16u64)
+    let secret = s.rng.next_alnum(40u64)
+    let ak = AccessKey {
+        access_key_id: akid.clone(),
+        secret_access_key: secret,
+        user_name: key,
+        account_id: caller.account_id.clone(),
+        status: "Active",
+        create_date_ms: now_ms,
+        last_used_ms: .None,
+        last_used_service: "N/A",
+        last_used_region: "N/A",
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("AccessKey")
+    write_access_key_body_xml(mut w, ak, true)
+    w.close("AccessKey")
+    let _ = s.access_keys.put(akid, move ak)
+    iam_ok("CreateAccessKey", req_id, w.finish())
+}
+
+priv fn iam_delete_access_key(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(akid) = params.get("AccessKeyId") else {
+        return iam_error(400u16, "ValidationError", "AccessKeyId is required.", req_id)
+    }
+    let .Some(ak) = s.access_keys.lookup_str(akid) else {
+        return iam_error(404u16, "NoSuchEntity", "The Access Key with id $akid cannot be found", req_id)
+    }
+    if resolve_target_user_name(s, params, caller) is .Some(un) {
+        if !floci_core.eq_ascii_ci(ak.user_name, un) {
+            return iam_error(404u16, "NoSuchEntity", "The Access Key with id $akid cannot be found", req_id)
+        }
+    }
+    let _ = s.access_keys.remove(akid)
+    iam_empty_ok("DeleteAccessKey", req_id)
+}
+
+priv fn iam_update_access_key(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(akid) = params.get("AccessKeyId") else {
+        return iam_error(400u16, "ValidationError", "AccessKeyId is required.", req_id)
+    }
+    let .Some(status) = params.get("Status") else {
+        return iam_error(400u16, "ValidationError", "Status is required.", req_id)
+    }
+    if status != "Active" && status != "Inactive" {
+        return iam_error(400u16, "ValidationError", "Status must be Active or Inactive.", req_id)
+    }
+    let .Some(ak) = s.access_keys.lookup_str(akid) else {
+        return iam_error(404u16, "NoSuchEntity", "The Access Key with id $akid cannot be found", req_id)
+    }
+    if resolve_target_user_name(s, params, caller) is .Some(un) {
+        if !floci_core.eq_ascii_ci(ak.user_name, un) {
+            return iam_error(404u16, "NoSuchEntity", "The Access Key with id $akid cannot be found", req_id)
+        }
+    }
+    let updated = ak.clone()
+    updated.status = status
+    let _ = s.access_keys.put(akid, move updated)
+    iam_empty_ok("UpdateAccessKey", req_id)
+}
+
+priv fn iam_list_access_keys(
+    s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let target_user = resolve_target_user_name(s, params, caller)
+    if params.get("UserName") is .Some(un) {
+        if !un.is_empty() && map_find_ci_key(s.users, un) is .None {
+            return iam_error(404u16, "NoSuchEntity", "The user with name $un cannot be found.", req_id)
+        }
+    }
+    let items: Vec<AccessKey> = []
+    for entry in s.access_keys.entries() {
+        let include = match target_user {
+            .Some(u) => floci_core.eq_ascii_ci(entry.1.user_name, u),
+            .None => true,
+        }
+        if include {
+            items.push(entry.1.clone())
+        }
+    }
+    items.sort_by({ a, b => a.access_key_id.cmp(b.access_key_id) })
+    let page = compute_page(items.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("AccessKeyMetadata")
+    for i in page.start..page.end {
+        w.open("member")
+        write_access_key_body_xml(mut w, items[i], false)
+        w.close("member")
+    }
+    w.close("AccessKeyMetadata")
+    write_pagination_xml(mut w, page)
+    iam_ok("ListAccessKeys", req_id, w.finish())
+}
+
+priv fn iam_get_access_key_last_used(
+    s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(akid) = params.get("AccessKeyId") else {
+        return iam_error(400u16, "ValidationError", "AccessKeyId is required.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    if s.access_keys.lookup_str(akid) is .Some(ak) {
+        w.elem("UserName", ak.user_name)
+        w.open("AccessKeyLastUsed")
+        if ak.last_used_ms is .Some(ms) {
+            w.elem("LastUsedDate", floci_core.format_iso8601(ms))
+        }
+        w.elem("ServiceName", ak.last_used_service)
+        w.elem("Region", ak.last_used_region)
+        w.close("AccessKeyLastUsed")
+    } else {
+        w.open("AccessKeyLastUsed")
+        w.elem("ServiceName", "N/A")
+        w.elem("Region", "N/A")
+        w.close("AccessKeyLastUsed")
+    }
+    iam_ok("GetAccessKeyLastUsed", req_id, w.finish())
+}
+
+// =============================================================================
+// Login Profiles
+// =============================================================================
+
+priv fn lookup_login_profile_for_req(
+    s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> EntityLookup<LoginProfile> {
+    let .Some(user_name) = resolve_target_user_name(s, params, caller) else {
+        return .Err { resp: iam_error(404u16, "NoSuchEntity", "Cannot find Login Profile.", req_id) }
+    }
+    let .Some(key) = map_find_ci_key(s.login_profiles, user_name) else {
+        return .Err { resp: iam_error(404u16, "NoSuchEntity", "Login Profile for User $user_name cannot be found.", req_id) }
+    }
+    let .Some(lp) = s.login_profiles.lookup_str(key) else {
+        return .Err { resp: iam_error(404u16, "NoSuchEntity", "Login Profile for User $user_name cannot be found.", req_id) }
+    }
+    .Found { key, value: lp }
+}
+
+priv fn iam_create_login_profile(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(user_name) = resolve_target_user_name(s, params, caller) else {
+        return iam_error(400u16, "ValidationError", "UserName is required.", req_id)
+    }
+    let .Some(password) = params.get("Password") else {
+        return iam_error(400u16, "ValidationError", "Password is required.", req_id)
+    }
+    let .Some(key) = map_find_ci_key(s.users, user_name) else {
+        return iam_error(404u16, "NoSuchEntity", "The user with name $user_name cannot be found.", req_id)
+    }
+    if s.login_profiles.contains_str(key) {
+        return iam_error(409u16, "EntityAlreadyExists", "Login Profile for User $key already exists.", req_id)
+    }
+    let reset = params.get_bool("PasswordResetRequired") ?? false
+    let lp = LoginProfile {
+        user_name: key.clone(),
+        password_hash: floci_core.sha256_hex(std.bytes.of_str(password)),
+        password_reset_required: reset,
+        create_date_ms: now_ms,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("LoginProfile")
+    write_login_profile_body_xml(mut w, lp)
+    w.close("LoginProfile")
+    let _ = s.login_profiles.put(key, move lp)
+    iam_ok("CreateLoginProfile", req_id, w.finish())
+}
+
+priv fn iam_get_login_profile(
+    s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let lp = match lookup_login_profile_for_req(s, caller, params, req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("LoginProfile")
+    write_login_profile_body_xml(mut w, lp)
+    w.close("LoginProfile")
+    iam_ok("GetLoginProfile", req_id, w.finish())
+}
+
+priv fn iam_update_login_profile(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (key, lp) = match lookup_ci_param(s.login_profiles, params, "UserName", "Login Profile for User", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let updated = lp.clone()
+    if params.get("Password") is .Some(pwd) {
+        updated.password_hash = floci_core.sha256_hex(std.bytes.of_str(pwd))
+    }
+    if params.get_bool("PasswordResetRequired") is .Some(r) {
+        updated.password_reset_required = r
+    }
+    let _ = s.login_profiles.put(key, move updated)
+    iam_empty_ok("UpdateLoginProfile", req_id)
+}
+
+priv fn iam_delete_login_profile(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let key = match lookup_login_profile_for_req(s, caller, params, req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let _ = s.login_profiles.remove(key)
+    iam_empty_ok("DeleteLoginProfile", req_id)
+}
+
+// =============================================================================
+// Groups
+// =============================================================================
+
+priv fn iam_create_group(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(group_name) = params.get("GroupName") else {
+        return iam_error(400u16, "ValidationError", "GroupName is required.", req_id)
+    }
+    if map_find_ci_key(s.groups, group_name) is .Some(_) {
+        return iam_error(409u16, "EntityAlreadyExists", "Group with name $group_name already exists.", req_id)
+    }
+    let path = normalize_path(params.get("Path"))
+    let group = IamGroup {
+        group_id: s.rng.aws_id("AGPA", 16u64),
+        group_name: group_name.clone(),
+        path: path.clone(),
+        arn: iam_arn(caller.partition, caller.account_id, "group", path, group_name),
+        create_date_ms: now_ms,
+        user_names: [],
+        attached_policy_arns: [],
+        inline_policies: Map.new(),
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("Group")
+    write_group_body_xml(mut w, group)
+    w.close("Group")
+    let _ = s.groups.put(group_name, move group)
+    iam_ok("CreateGroup", req_id, w.finish())
+}
+
+priv fn iam_get_group(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let group = match lookup_ci_param(s.groups, params, "GroupName", "group", req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let members: Vec<IamUser> = []
+    for uname in group.user_names {
+        if s.users.lookup_str(uname) is .Some(u) {
+            members.push(u)
+        }
+    }
+    members.sort_by({ a, b => a.user_name.cmp(b.user_name) })
+    let page = compute_page(members.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("Group")
+    write_group_body_xml(mut w, group)
+    w.close("Group")
+    w.open("Users")
+    for i in page.start..page.end {
+        w.open("member")
+        write_user_body_xml(mut w, members[i], false)
+        w.close("member")
+    }
+    w.close("Users")
+    write_pagination_xml(mut w, page)
+    iam_ok("GetGroup", req_id, w.finish())
+}
+
+priv fn iam_update_group(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (old_key, group) = match lookup_ci_param(s.groups, params, "GroupName", "group", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let new_name = params.get("NewGroupName") ?? group.group_name.clone()
+    let new_path = if params.get("NewPath") is .Some(np) { normalize_path(.Some(np)) } else { group.path.clone() }
+    if !floci_core.eq_ascii_ci(new_name, old_key) {
+        if map_find_ci_key(s.groups, new_name) is .Some(_) {
+            return iam_error(409u16, "EntityAlreadyExists", "Group with name $new_name already exists.", req_id)
+        }
+    }
+    let acct = match floci_core.Arn.parse(group.arn) { .Some(a) => a.account_id, .None => caller.account_id.clone() }
+    let part = match floci_core.Arn.parse(group.arn) { .Some(a) => a.partition, .None => caller.partition.clone() }
+    let updated = group.clone()
+    updated.group_name = new_name.clone()
+    updated.path = new_path.clone()
+    updated.arn = iam_arn(part, acct, "group", new_path, new_name)
+    let _ = s.groups.remove(old_key)
+    let _ = s.groups.put(new_name, move updated)
+    iam_empty_ok("UpdateGroup", req_id)
+}
+
+priv fn iam_delete_group(mut s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let (key, group) = match lookup_ci_param(s.groups, params, "GroupName", "group", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    if !group.user_names.is_empty() || !group.attached_policy_arns.is_empty() || !group.inline_policies.is_empty() {
+        return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must remove users and detach policies first.", req_id)
+    }
+    let _ = s.groups.remove(key)
+    iam_empty_ok("DeleteGroup", req_id)
+}
+
+priv fn iam_list_groups(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let prefix = params.get("PathPrefix") ?? ""
+    let items: Vec<IamGroup> = []
+    for entry in s.groups.entries() {
+        if prefix.is_empty() || entry.1.path.starts_with(prefix) {
+            items.push(entry.1.clone())
+        }
+    }
+    render_groups_list("ListGroups", mut items, params, req_id)
+}
+
+priv fn render_groups_list(
+    action: str,
+    mut items: Vec<IamGroup>,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    items.sort_by({ a, b => a.group_name.cmp(b.group_name) })
+    let page = compute_page(items.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("Groups")
+    for i in page.start..page.end {
+        w.open("member")
+        write_group_body_xml(mut w, items[i])
+        w.close("member")
+    }
+    w.close("Groups")
+    write_pagination_xml(mut w, page)
+    iam_ok(action, req_id, w.finish())
+}
+
+priv fn iam_group_membership(
+    mut s: IamState,
+    add: bool,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let action = if add { "AddUserToGroup" } else { "RemoveUserFromGroup" }
+    let (gkey, group) = match lookup_ci_param(s.groups, params, "GroupName", "group", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let ukey = match lookup_ci_param(s.users, params, "UserName", "user", req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let updated = group.clone()
+    if add {
+        if !vec_contains_str(updated.user_names, ukey) {
+            updated.user_names.push(ukey)
+        }
+    } else if !vec_remove_str(mut updated.user_names, ukey) {
+        return iam_error(404u16, "NoSuchEntity", "User $ukey is not in group $gkey.", req_id)
+    }
+    let _ = s.groups.put(gkey, move updated)
+    iam_empty_ok(action, req_id)
+}
+
+priv fn iam_list_groups_for_user(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let ukey = match lookup_ci_param(s.users, params, "UserName", "user", req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let items: Vec<IamGroup> = []
+    for entry in s.groups.entries() {
+        if vec_contains_str(entry.1.user_names, ukey) {
+            items.push(entry.1.clone())
+        }
+    }
+    render_groups_list("ListGroupsForUser", mut items, params, req_id)
+}
+
+// =============================================================================
+// Roles & Service-Linked Roles
+// =============================================================================
+
+priv fn iam_create_role(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(role_name) = params.get("RoleName") else {
+        return iam_error(400u16, "ValidationError", "RoleName is required.", req_id)
+    }
+    let trust_doc = match require_valid_policy_doc(params, "AssumeRolePolicyDocument", req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    if map_find_ci_key(s.roles, role_name) is .Some(_) {
+        return iam_error(409u16, "EntityAlreadyExists", "Role with name $role_name already exists.", req_id)
+    }
+    let max_dur = params.get_i64("MaxSessionDuration") ?? 3600i64
+    if max_dur < 3600i64 || max_dur > 43200i64 {
+        return iam_error(400u16, "ValidationError", "MaxSessionDuration must be between 3600 and 43200.", req_id)
+    }
+    let boundary = params.get("PermissionsBoundary")
+    if check_optional_boundary(s, boundary, req_id) is .Some(err) {
+        return err
+    }
+    let path = normalize_path(params.get("Path"))
+    let tags: Map<str, str> = Map.new()
+    apply_tags(mut tags, params.indexed_pairs("Tags", "Key", "Value"))
+    let role = IamRole {
+        role_id: s.rng.aws_id("AROA", 16u64),
+        role_name: role_name.clone(),
+        path: path.clone(),
+        arn: iam_arn(caller.partition, caller.account_id, "role", path, role_name),
+        assume_role_policy_document: trust_doc,
+        description: params.get("Description"),
+        max_session_duration: max_dur,
+        create_date_ms: now_ms,
+        tags,
+        attached_policy_arns: [],
+        inline_policies: Map.new(),
+        permissions_boundary_arn: boundary,
+        service_linked_role: false,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("Role")
+    write_role_body_xml(mut w, role, true)
+    w.close("Role")
+    let _ = s.roles.put(role_name, move role)
+    iam_ok("CreateRole", req_id, w.finish())
+}
+
+priv fn iam_get_role(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let role = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("Role")
+    write_role_body_xml(mut w, role, true)
+    w.close("Role")
+    iam_ok("GetRole", req_id, w.finish())
+}
+
+priv fn iam_update_role(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    return_role: bool,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (key, role) = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let updated = role.clone()
+    if params.get("Description") is .Some(desc) {
+        updated.description = .Some(desc)
+    }
+    if params.get_i64("MaxSessionDuration") is .Some(dur) {
+        if dur < 3600i64 || dur > 43200i64 {
+            return iam_error(400u16, "ValidationError", "MaxSessionDuration must be between 3600 and 43200.", req_id)
+        }
+        updated.max_session_duration = dur
+    }
+    if return_role {
+        let w = floci_core.XmlWriter.new()
+        w.open("Role")
+        write_role_body_xml(mut w, updated, true)
+        w.close("Role")
+        let _ = s.roles.put(key, move updated)
+        return iam_ok("UpdateRoleDescription", req_id, w.finish())
+    }
+    let _ = s.roles.put(key, move updated)
+    iam_empty_ok("UpdateRole", req_id)
+}
+
+priv fn iam_delete_role(mut s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let (key, role) = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    if !role.attached_policy_arns.is_empty() || !role.inline_policies.is_empty() {
+        return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must detach all policies first.", req_id)
+    }
+    for entry in s.instance_profiles.entries() {
+        if vec_contains_str(entry.1.role_names, key) {
+            return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must remove from all instance profiles first.", req_id)
+        }
+    }
+    let _ = s.roles.remove(key)
+    iam_empty_ok("DeleteRole", req_id)
+}
+
+priv fn iam_list_roles(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let prefix = params.get("PathPrefix") ?? ""
+    let items: Vec<IamRole> = []
+    for entry in s.roles.entries() {
+        if prefix.is_empty() || entry.1.path.starts_with(prefix) {
+            items.push(entry.1.clone())
+        }
+    }
+    items.sort_by({ a, b => a.role_name.cmp(b.role_name) })
+    let page = compute_page(items.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("Roles")
+    for i in page.start..page.end {
+        w.open("member")
+        write_role_body_xml(mut w, items[i], false)
+        w.close("member")
+    }
+    w.close("Roles")
+    write_pagination_xml(mut w, page)
+    iam_ok("ListRoles", req_id, w.finish())
+}
+
+priv fn iam_update_assume_role_policy(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let doc = match require_valid_policy_doc(params, "PolicyDocument", req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let (key, role) = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let updated = role.clone()
+    updated.assume_role_policy_document = doc
+    let _ = s.roles.put(key, move updated)
+    iam_empty_ok("UpdateAssumeRolePolicy", req_id)
+}
+
+priv fn derive_slr_name(service_name: str, custom_suffix: Option<str>) -> str {
+    let dot = service_name.find(".") catch { NotFound => service_name.len() }
+    let prefix = if dot > 0u64 { service_name[0..dot].clone() } else { service_name.clone() }
+    let base_name = if prefix == "autoscaling" {
+        "AWSServiceRoleForAutoScaling"
+    } else if prefix == "ecs" {
+        "AWSServiceRoleForECS"
+    } else if prefix == "eks" {
+        "AWSServiceRoleForAmazonEKS"
+    } else if prefix == "rds" {
+        "AWSServiceRoleForRDS"
+    } else if prefix == "elasticloadbalancing" {
+        "AWSServiceRoleForElasticLoadBalancing"
+    } else {
+        let cap = if !prefix.is_empty() {
+            let first = floci_core.ascii_upper(prefix[0..1u64].clone())
+            let rest = prefix[1u64..prefix.len()].clone()
+            "$first$rest"
+        } else {
+            "Service"
+        }
+        "AWSServiceRoleFor$cap"
+    }
+    if custom_suffix is .Some(sfx) {
+        if !sfx.is_empty() {
+            return "${base_name}_$sfx"
+        }
+    }
+    base_name
+}
+
+priv fn iam_create_service_linked_role(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(service_name) = params.get("AWSServiceName") else {
+        return iam_error(400u16, "ValidationError", "AWSServiceName is required.", req_id)
+    }
+    let role_name = derive_slr_name(service_name, params.get("CustomSuffix"))
+    if map_find_ci_key(s.roles, role_name) is .Some(_) {
+        return iam_error(400u16, "InvalidInput", "Service role name $role_name has been taken in this account, please try a different suffix.", req_id)
+    }
+    let path = "/aws-service-role/$service_name/"
+    let trust_doc = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"$service_name\"},\"Action\":\"sts:AssumeRole\"}]}"
+    let role = IamRole {
+        role_id: s.rng.aws_id("AROA", 16u64),
+        role_name: role_name.clone(),
+        path: path.clone(),
+        arn: iam_arn(caller.partition, caller.account_id, "role", path, role_name),
+        assume_role_policy_document: trust_doc,
+        description: params.get("Description"),
+        max_session_duration: 3600i64,
+        create_date_ms: now_ms,
+        tags: Map.new(),
+        attached_policy_arns: [],
+        inline_policies: Map.new(),
+        permissions_boundary_arn: .None,
+        service_linked_role: true,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("Role")
+    write_role_body_xml(mut w, role, true)
+    w.close("Role")
+    let _ = s.roles.put(role_name, move role)
+    iam_ok("CreateServiceLinkedRole", req_id, w.finish())
+}
+
+priv fn iam_delete_service_linked_role(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (key, role) = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    if !role.service_linked_role && !role.path.starts_with("/aws-service-role/") {
+        return iam_error(400u16, "InvalidInput", "Role $key is not a service-linked role.", req_id)
+    }
+    let _ = s.roles.remove(key)
+    let task_id = "task/aws-service-role/$key/${s.rng.next_uuid()}"
+    let task = SlrDeletionTask { task_id: task_id.clone(), status: "SUCCEEDED" }
+    let _ = s.slr_deletion_tasks.put(task_id.clone(), move task)
+    let w = floci_core.XmlWriter.new()
+    w.elem("DeletionTaskId", task_id)
+    iam_ok("DeleteServiceLinkedRole", req_id, w.finish())
+}
+
+priv fn iam_get_slr_deletion_status(
+    s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(task_id) = params.get("DeletionTaskId") else {
+        return iam_error(400u16, "ValidationError", "DeletionTaskId is required.", req_id)
+    }
+    let .Some(task) = s.slr_deletion_tasks.lookup_str(task_id) else {
+        return iam_error(404u16, "NoSuchEntity", "Deletion task $task_id cannot be found.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    w.elem("Status", task.status)
+    iam_ok("GetServiceLinkedRoleDeletionStatus", req_id, w.finish())
+}
+
+// =============================================================================
+// Instance Profiles
+// =============================================================================
+
+priv fn iam_create_instance_profile(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(name) = params.get("InstanceProfileName") else {
+        return iam_error(400u16, "ValidationError", "InstanceProfileName is required.", req_id)
+    }
+    if map_find_ci_key(s.instance_profiles, name) is .Some(_) {
+        return iam_error(409u16, "EntityAlreadyExists", "Instance Profile $name already exists.", req_id)
+    }
+    let path = normalize_path(params.get("Path"))
+    let tags: Map<str, str> = Map.new()
+    apply_tags(mut tags, params.indexed_pairs("Tags", "Key", "Value"))
+    let ip = InstanceProfile {
+        instance_profile_id: s.rng.aws_id("AIPA", 16u64),
+        instance_profile_name: name.clone(),
+        path: path.clone(),
+        arn: iam_arn(caller.partition, caller.account_id, "instance-profile", path, name),
+        create_date_ms: now_ms,
+        role_names: [],
+        tags,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("InstanceProfile")
+    write_instance_profile_body_xml(mut w, s, ip, true)
+    w.close("InstanceProfile")
+    let _ = s.instance_profiles.put(name, move ip)
+    iam_ok("CreateInstanceProfile", req_id, w.finish())
+}
+
+priv fn iam_get_instance_profile(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let ip = match lookup_ci_param(s.instance_profiles, params, "InstanceProfileName", "instance profile", req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("InstanceProfile")
+    write_instance_profile_body_xml(mut w, s, ip, true)
+    w.close("InstanceProfile")
+    iam_ok("GetInstanceProfile", req_id, w.finish())
+}
+
+priv fn iam_delete_instance_profile(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (key, ip) = match lookup_ci_param(s.instance_profiles, params, "InstanceProfileName", "instance profile", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    if !ip.role_names.is_empty() {
+        return iam_error(409u16, "DeleteConflict", "Cannot delete entity, must remove roles from instance profile first.", req_id)
+    }
+    let _ = s.instance_profiles.remove(key)
+    iam_empty_ok("DeleteInstanceProfile", req_id)
+}
+
+priv fn render_instance_profiles_list(
+    action: str,
+    s: IamState,
+    mut items: Vec<InstanceProfile>,
+    detailed: bool,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    items.sort_by({ a, b => a.instance_profile_name.cmp(b.instance_profile_name) })
+    let page = compute_page(items.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("InstanceProfiles")
+    for i in page.start..page.end {
+        w.open("member")
+        write_instance_profile_body_xml(mut w, s, items[i], detailed)
+        w.close("member")
+    }
+    w.close("InstanceProfiles")
+    write_pagination_xml(mut w, page)
+    iam_ok(action, req_id, w.finish())
+}
+
+priv fn iam_list_instance_profiles(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let prefix = params.get("PathPrefix") ?? ""
+    let items: Vec<InstanceProfile> = []
+    for entry in s.instance_profiles.entries() {
+        if prefix.is_empty() || entry.1.path.starts_with(prefix) {
+            items.push(entry.1.clone())
+        }
+    }
+    render_instance_profiles_list("ListInstanceProfiles", s, mut items, false, params, req_id)
+}
+
+priv fn iam_list_instance_profiles_for_role(
+    s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let rkey = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let items: Vec<InstanceProfile> = []
+    for entry in s.instance_profiles.entries() {
+        if vec_contains_str(entry.1.role_names, rkey) {
+            items.push(entry.1.clone())
+        }
+    }
+    render_instance_profiles_list("ListInstanceProfilesForRole", s, mut items, true, params, req_id)
+}
+
+priv fn iam_instance_profile_role_op(
+    mut s: IamState,
+    add: bool,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let action = if add { "AddRoleToInstanceProfile" } else { "RemoveRoleFromInstanceProfile" }
+    let (ip_key, ip) = match lookup_ci_param(s.instance_profiles, params, "InstanceProfileName", "instance profile", req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let rkey = match lookup_ci_param(s.roles, params, "RoleName", "role", req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let updated = ip.clone()
+    if add {
+        if vec_contains_str(updated.role_names, rkey) {
+            return iam_empty_ok(action, req_id)
+        }
+        if !updated.role_names.is_empty() {
+            return iam_error(409u16, "LimitExceeded", "Cannot exceed quota for InstanceSessionsPerInstanceProfile: 1", req_id)
+        }
+        updated.role_names.push(rkey)
+    } else if !vec_remove_str(mut updated.role_names, rkey) {
+        return iam_error(404u16, "NoSuchEntity", "Role $rkey is not in instance profile $ip_key.", req_id)
+    }
+    let _ = s.instance_profiles.put(ip_key, move updated)
+    iam_empty_ok(action, req_id)
+}
+
+// =============================================================================
+// OIDC Providers
+// =============================================================================
+
+priv fn strip_url_scheme(url: str) -> str {
+    if url.starts_with("https://") {
+        url[8u64..url.len()].clone()
+    } else if url.starts_with("http://") {
+        url[7u64..url.len()].clone()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn lookup_oidc_param(
+    s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> EntityLookup<OidcProvider> {
+    let .Some(arn) = params.get("OpenIDConnectProviderArn") else {
+        return .Err { resp: iam_error(400u16, "ValidationError", "OpenIDConnectProviderArn is required.", req_id) }
+    }
+    let .Some(prov) = s.oidc_providers.lookup_str(arn) else {
+        return .Err { resp: iam_error(404u16, "NoSuchEntity", "OpenIDConnect Provider not found for arn $arn", req_id) }
+    }
+    .Found { key: arn, value: prov }
+}
+
+priv fn iam_create_oidc_provider(
+    mut s: IamState,
+    caller: floci_core.CallerContext,
+    params: floci_core.QueryParams,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(url) = params.get("Url") else {
+        return iam_error(400u16, "ValidationError", "Url is required.", req_id)
+    }
+    let stripped = strip_url_scheme(url)
+    let arn = floci_core.build_arn(caller.partition, "iam", "", caller.account_id, "oidc-provider/$stripped")
+    if s.oidc_providers.contains_str(arn) {
+        return iam_error(409u16, "EntityAlreadyExists", "Provider with url $url already exists.", req_id)
+    }
+    let client_ids = params.indexed_list("ClientIDList")
+    let thumbprints = params.indexed_list("ThumbprintList")
+    let tags: Map<str, str> = Map.new()
+    apply_tags(mut tags, params.indexed_pairs("Tags", "Key", "Value"))
+
+    let prov = OidcProvider {
+        arn: arn.clone(),
+        url: stripped,
+        client_ids,
+        thumbprints,
+        create_date_ms: now_ms,
+        tags,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.elem("OpenIDConnectProviderArn", arn)
+    write_tags_element_xml(mut w, prov.tags)
+    let _ = s.oidc_providers.put(arn, move prov)
+    iam_ok("CreateOpenIDConnectProvider", req_id, w.finish())
+}
+
+priv fn iam_get_oidc_provider(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let prov = match lookup_oidc_param(s, params, req_id) {
+        .Found { value, .. } => value,
+        .Err { resp } => return resp,
+    }
+    let w = floci_core.XmlWriter.new()
+    w.elem("Url", prov.url)
+    w.open("ClientIDList")
+    for cid in prov.client_ids {
+        w.elem("member", cid)
+    }
+    w.close("ClientIDList")
+    w.open("ThumbprintList")
+    for tp in prov.thumbprints {
+        w.elem("member", tp)
+    }
+    w.close("ThumbprintList")
+    w.elem("CreateDate", floci_core.format_iso8601(prov.create_date_ms))
+    write_tags_element_xml(mut w, prov.tags)
+    iam_ok("GetOpenIDConnectProvider", req_id, w.finish())
+}
+
+priv fn iam_delete_oidc_provider(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let arn = match lookup_oidc_param(s, params, req_id) {
+        .Found { key, .. } => key,
+        .Err { resp } => return resp,
+    }
+    let _ = s.oidc_providers.remove(arn)
+    iam_empty_ok("DeleteOpenIDConnectProvider", req_id)
+}
+
+priv fn iam_list_oidc_providers(s: IamState, req_id: str) -> floci_core.AwsResponse {
+    let arns = s.oidc_providers.keys()
+    arns.sort_by({ a, b => a.cmp(b) })
+    let w = floci_core.XmlWriter.new()
+    w.open("OpenIDConnectProviderList")
+    for arn in arns {
+        w.open("member")
+        w.elem("Arn", arn)
+        w.close("member")
+    }
+    w.close("OpenIDConnectProviderList")
+    iam_ok("ListOpenIDConnectProviders", req_id, w.finish())
+}
+
+priv fn iam_oidc_client_id_op(
+    mut s: IamState,
+    add: bool,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let action = if add { "AddClientIDToOpenIDConnectProvider" } else { "RemoveClientIDFromOpenIDConnectProvider" }
+    let (arn, prov) = match lookup_oidc_param(s, params, req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let .Some(client_id) = params.get("ClientID") else {
+        return iam_error(400u16, "ValidationError", "ClientID is required.", req_id)
+    }
+    let updated = prov.clone()
+    if add {
+        if !vec_contains_str(updated.client_ids, client_id) {
+            updated.client_ids.push(client_id)
+        }
+    } else {
+        let _ = vec_remove_str(mut updated.client_ids, client_id)
+    }
+    let _ = s.oidc_providers.put(arn, move updated)
+    iam_empty_ok(action, req_id)
+}
+
+priv fn iam_update_oidc_thumbprint(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let (arn, prov) = match lookup_oidc_param(s, params, req_id) {
+        .Found { key, value } => (key, value),
+        .Err { resp } => return resp,
+    }
+    let updated = prov.clone()
+    updated.thumbprints = params.indexed_list("ThumbprintList")
+    let _ = s.oidc_providers.put(arn, move updated)
+    iam_empty_ok("UpdateOpenIDConnectProviderThumbprint", req_id)
+}
+
+// =============================================================================
+// Account Aliases, Summary, and Password Policy
+// =============================================================================
+
+priv fn iam_create_account_alias(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(alias) = params.get("AccountAlias") else {
+        return iam_error(400u16, "ValidationError", "AccountAlias is required.", req_id)
+    }
+    if alias.len() < 3u64 || alias.len() > 63u64 {
+        return iam_error(400u16, "ValidationError", "AccountAlias must be between 3 and 63 characters.", req_id)
+    }
+    s.account_aliases = [alias]
+    iam_empty_ok("CreateAccountAlias", req_id)
+}
+
+priv fn iam_delete_account_alias(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let .Some(alias) = params.get("AccountAlias") else {
+        return iam_error(400u16, "ValidationError", "AccountAlias is required.", req_id)
+    }
+    if !vec_remove_str(mut s.account_aliases, alias) {
+        return iam_error(404u16, "NoSuchEntity", "The account alias $alias cannot be found.", req_id)
+    }
+    iam_empty_ok("DeleteAccountAlias", req_id)
+}
+
+priv fn iam_list_account_aliases(s: IamState, params: floci_core.QueryParams, req_id: str) -> floci_core.AwsResponse {
+    let page = compute_page(s.account_aliases.len(), params)
+    let w = floci_core.XmlWriter.new()
+    w.open("AccountAliases")
+    for i in page.start..page.end {
+        w.elem("member", s.account_aliases[i])
+    }
+    w.close("AccountAliases")
+    write_pagination_xml(mut w, page)
+    iam_ok("ListAccountAliases", req_id, w.finish())
+}
+
+priv fn write_summary_entry(mut w: floci_core.XmlWriter, key: str, val: u64) {
+    w.open("entry")
+    w.elem("key", key)
+    w.elem_u64("value", val)
+    w.close("entry")
+}
+
+priv fn iam_get_account_summary(s: IamState, req_id: str) -> floci_core.AwsResponse {
+    let customer_policies: u64 = 0u64
+    let policy_versions_in_use: u64 = 0u64
+    for entry in s.policies.entries() {
+        if !entry.1.is_aws_managed {
+            customer_policies += 1u64
+            policy_versions_in_use += entry.1.versions.len()
+        }
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("SummaryMap")
+    write_summary_entry(mut w, "Users", s.users.len())
+    write_summary_entry(mut w, "UsersQuota", 5000u64)
+    write_summary_entry(mut w, "Groups", s.groups.len())
+    write_summary_entry(mut w, "GroupsQuota", 300u64)
+    write_summary_entry(mut w, "Roles", s.roles.len())
+    write_summary_entry(mut w, "RolesQuota", 1000u64)
+    write_summary_entry(mut w, "Policies", customer_policies)
+    write_summary_entry(mut w, "PoliciesQuota", 1500u64)
+    write_summary_entry(mut w, "PolicyVersionsInUse", policy_versions_in_use)
+    write_summary_entry(mut w, "PolicyVersionsInUseQuota", 10000u64)
+    write_summary_entry(mut w, "InstanceProfiles", s.instance_profiles.len())
+    write_summary_entry(mut w, "InstanceProfilesQuota", 1000u64)
+    write_summary_entry(mut w, "Providers", s.oidc_providers.len())
+    write_summary_entry(mut w, "AccessKeysPerUserQuota", 2u64)
+    write_summary_entry(mut w, "GroupsPerUserQuota", 10u64)
+    write_summary_entry(mut w, "AttachedPoliciesPerUserQuota", 10u64)
+    write_summary_entry(mut w, "AttachedPoliciesPerGroupQuota", 10u64)
+    write_summary_entry(mut w, "AttachedPoliciesPerRoleQuota", 10u64)
+    write_summary_entry(mut w, "AccountAccessKeysPresent", 0u64)
+    write_summary_entry(mut w, "AccountMFAEnabled", 0u64)
+    write_summary_entry(mut w, "AccountSigningCertificatesPresent", 0u64)
+    write_summary_entry(mut w, "AccountPasswordPresent", 0u64)
+    write_summary_entry(mut w, "MFADevices", 0u64)
+    write_summary_entry(mut w, "MFADevicesInUse", 0u64)
+    write_summary_entry(mut w, "ServerCertificates", 0u64)
+    write_summary_entry(mut w, "ServerCertificatesQuota", 20u64)
+    write_summary_entry(mut w, "SigningCertificatesPerUserQuota", 2u64)
+    write_summary_entry(mut w, "GlobalEndpointTokenVersion", 2u64)
+    w.close("SummaryMap")
+    iam_ok("GetAccountSummary", req_id, w.finish())
+}
+
+priv fn iam_update_password_policy(
+    mut s: IamState,
+    params: floci_core.QueryParams,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let min_len = params.get_u64("MinimumPasswordLength") ?? 6u64
+    if min_len < 6u64 || min_len > 128u64 {
+        return iam_error(400u16, "ValidationError", "MinimumPasswordLength must be between 6 and 128.", req_id)
+    }
+    let pp = AccountPasswordPolicy {
+        minimum_password_length: min_len,
+        require_symbols: params.get_bool("RequireSymbols") ?? false,
+        require_numbers: params.get_bool("RequireNumbers") ?? false,
+        require_uppercase_characters: params.get_bool("RequireUppercaseCharacters") ?? false,
+        require_lowercase_characters: params.get_bool("RequireLowercaseCharacters") ?? false,
+        allow_users_to_change_password: params.get_bool("AllowUsersToChangePassword") ?? false,
+        max_password_age: params.get_u64("MaxPasswordAge"),
+        password_reuse_prevention: params.get_u64("PasswordReusePrevention"),
+        hard_expiry: params.get_bool("HardExpiry") ?? false,
+    }
+    s.password_policy = .Some(move pp)
+    iam_empty_ok("UpdateAccountPasswordPolicy", req_id)
+}
+
+priv fn iam_get_password_policy(s: IamState, req_id: str) -> floci_core.AwsResponse {
+    let .Some(pp) = s.password_policy else {
+        return iam_error(404u16, "NoSuchEntity", "The account policy with name PasswordPolicy cannot be found.", req_id)
+    }
+    let w = floci_core.XmlWriter.new()
+    write_password_policy_xml(mut w, pp)
+    iam_ok("GetAccountPasswordPolicy", req_id, w.finish())
+}
+
+priv fn iam_delete_password_policy(mut s: IamState, req_id: str) -> floci_core.AwsResponse {
+    if s.password_policy is .None {
+        return iam_error(404u16, "NoSuchEntity", "The account policy with name PasswordPolicy cannot be found.", req_id)
+    }
+    s.password_policy = .None
+    iam_empty_ok("DeleteAccountPasswordPolicy", req_id)
+}

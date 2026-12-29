@@ -1,0 +1,1734 @@
+/// Full DynamoDB Expression Engine: tokenizer, recursive-descent parser, and evaluator for
+/// ConditionExpression, FilterExpression, KeyConditionExpression, UpdateExpression,
+/// ProjectionExpression, and legacy Expected / KeyConditions / Filter / AttributeUpdates.
+namespace floci_dynamodb
+
+// ── Tokenizer ──────────────────────────────────────────────────────────────────
+
+priv enum ExprTok {
+    Ident { text: str },
+    NameRef { text: str },
+    ValRef { text: str },
+    IntLit { val: u64 },
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    Comma,
+    Eof,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn tokenize_expr(input: str) -> Result<Vec<ExprTok>, str> {
+    let out: Vec<ExprTok> = []
+    let n = input.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = input.byte(i)
+        if is_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == '(' { out.push(.LParen); i += 1u64; continue }
+        if b == ')' { out.push(.RParen); i += 1u64; continue }
+        if b == '[' { out.push(.LBracket); i += 1u64; continue }
+        if b == ']' { out.push(.RBracket); i += 1u64; continue }
+        if b == '.' { out.push(.Dot); i += 1u64; continue }
+        if b == ',' { out.push(.Comma); i += 1u64; continue }
+        if b == '+' { out.push(.Plus); i += 1u64; continue }
+        if b == '-' { out.push(.Minus); i += 1u64; continue }
+        if b == '=' { out.push(.Eq); i += 1u64; continue }
+        if b == '<' {
+            if i + 1u64 < n && input.byte(i + 1u64) == '>' {
+                out.push(.Ne)
+                i += 2u64
+            } else if i + 1u64 < n && input.byte(i + 1u64) == '=' {
+                out.push(.Le)
+                i += 2u64
+            } else {
+                out.push(.Lt)
+                i += 1u64
+            }
+            continue
+        }
+        if b == '>' {
+            if i + 1u64 < n && input.byte(i + 1u64) == '=' {
+                out.push(.Ge)
+                i += 2u64
+            } else {
+                out.push(.Gt)
+                i += 1u64
+            }
+            continue
+        }
+        if b == '#' || b == ':' {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(input.byte(i)) {
+                i += 1u64
+            }
+            if i == start + 1u64 {
+                return .Err("Invalid expression placeholder at position $start")
+            }
+            let text = input[start..i].clone()
+            if b == '#' {
+                out.push(.NameRef { text })
+            } else {
+                out.push(.ValRef { text })
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let start = i
+            while i < n && input.byte(i) >= '0' && input.byte(i) <= '9' {
+                i += 1u64
+            }
+            let slice = input[start..i]
+            let v = std.num.parse_u64(slice) catch { _ => return .Err("Invalid integer index: $slice") }
+            out.push(.IntLit { val: v })
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            while i < n && is_ident_cont(input.byte(i)) {
+                i += 1u64
+            }
+            let text = input[start..i].clone()
+            out.push(.Ident { text })
+            continue
+        }
+        return .Err("Unexpected character in expression at position $i")
+    }
+    out.push(.Eof)
+    .Ok(out)
+}
+
+// ── Shared Parser Cursor ───────────────────────────────────────────────────────
+
+priv struct ExprParser {
+    priv toks: Vec<ExprTok>,
+    priv pos: u64,
+}
+
+priv fn parser_peek(p: ExprParser) -> ExprTok {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].clone()
+    } else {
+        .Eof
+    }
+}
+
+priv fn parser_peek_at(p: ExprParser, offset: u64) -> ExprTok {
+    let idx = p.pos + offset
+    if idx < p.toks.len() {
+        p.toks[idx].clone()
+    } else {
+        .Eof
+    }
+}
+
+priv fn parser_advance(mut p: ExprParser) -> ExprTok {
+    let tok = parser_peek(p)
+    if p.pos < p.toks.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+priv fn tok_is_kw(tok: ExprTok, kw: str) -> bool {
+    match tok {
+        .Ident { text } => floci_core.eq_ascii_ci(text, kw),
+        _ => false,
+    }
+}
+
+priv fn tok_is_fn(p: ExprParser, fn_name: str) -> bool {
+    match parser_peek(p) {
+        .Ident { text } => text == fn_name && (parser_peek_at(p, 1u64) is .LParen),
+        _ => false,
+    }
+}
+
+// ── Document Paths ─────────────────────────────────────────────────────────────
+
+priv enum PathStep {
+    Attr { name: str },
+    Index { idx: u64 },
+}
+
+priv fn resolve_name_token(tok: ExprTok, names: Map<str, str>) -> Result<str, str> {
+    match tok {
+        .Ident { text } => .Ok(text.clone()),
+        .NameRef { text } => {
+            let .Some(resolved) = names.lookup_str(text) else {
+                return .Err("An expression attribute name used in the document path is not defined; attribute name: $text")
+            }
+            .Ok(resolved)
+        },
+        _ => .Err("Expected attribute name in document path"),
+    }
+}
+
+priv fn parse_path(mut p: ExprParser, names: Map<str, str>) -> Result<Vec<PathStep>, str> {
+    let first = parser_advance(mut p)
+    let root_name = match resolve_name_token(first, names) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let steps: Vec<PathStep> = []
+    steps.push(.Attr { name: root_name })
+
+    while true {
+        let next = parser_peek(p)
+        if next is .Dot {
+            let _ = parser_advance(mut p)
+            let seg = parser_advance(mut p)
+            let name = match resolve_name_token(seg, names) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            steps.push(.Attr { name })
+        } else if next is .LBracket {
+            let _ = parser_advance(mut p)
+            let idx_tok = parser_advance(mut p)
+            let .IntLit { val: idx } = idx_tok else {
+                return .Err("Expected non-negative integer index inside [...]")
+            }
+            if !(parser_advance(mut p) is .RBracket) {
+                return .Err("Expected closing ']' in document path")
+            }
+            steps.push(.Index { idx })
+        } else {
+            break
+        }
+    }
+    .Ok(steps)
+}
+
+priv fn eval_path(item: Map<str, AttrValue>, steps: Vec<PathStep>) -> Option<AttrValue> {
+    if steps.is_empty() {
+        return .None
+    }
+    let .Attr { name: root } = steps[0u64] else { return .None }
+    let .Some(cur) = item.lookup_str(root) else { return .None }
+    let i: u64 = 1u64
+    while i < steps.len() {
+        match steps[i] {
+            .Attr { name } => {
+                let .M { vals } = cur else { return .None }
+                let .Some(next) = vals.lookup_str(name) else { return .None }
+                cur = next
+            },
+            .Index { idx } => {
+                let .L { vals } = cur else { return .None }
+                if idx >= vals.len() {
+                    return .None
+                }
+                cur = vals[idx].clone()
+            },
+        }
+        i += 1u64
+    }
+    .Some(cur)
+}
+
+// ── Condition / Filter / KeyCondition AST ──────────────────────────────────────
+
+@derive(Copy)
+priv enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+priv enum ExprOperand {
+    Path { steps: Vec<PathStep> },
+    Val { name: str },
+    Size { steps: Vec<PathStep> },
+}
+
+priv enum CondExpr {
+    And { terms: Vec<CondExpr> },
+    Or { terms: Vec<CondExpr> },
+    Not { inner: Vec<CondExpr> },
+    Compare { op: CmpOp, left: ExprOperand, right: ExprOperand },
+    Between { target: ExprOperand, low: ExprOperand, high: ExprOperand },
+    In { target: ExprOperand, choices: Vec<ExprOperand> },
+    AttrExists { steps: Vec<PathStep> },
+    AttrNotExists { steps: Vec<PathStep> },
+    AttrType { steps: Vec<PathStep>, type_op: ExprOperand },
+    BeginsWith { steps: Vec<PathStep>, prefix_op: ExprOperand },
+    Contains { steps: Vec<PathStep>, search_op: ExprOperand },
+}
+
+priv fn parse_fn_single_path(mut p: ExprParser, names: Map<str, str>, fn_name: str) -> Result<Vec<PathStep>, str> {
+    let _ = parser_advance(mut p)
+    let _ = parser_advance(mut p)
+    let steps = match parse_path(mut p, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if !(parser_advance(mut p) is .RParen) {
+        return .Err("Expected ')' after $fn_name(path)")
+    }
+    .Ok(steps)
+}
+
+priv fn parse_fn_path_and_op(mut p: ExprParser, names: Map<str, str>, fn_name: str) -> Result<(Vec<PathStep>, ExprOperand), str> {
+    let _ = parser_advance(mut p)
+    let _ = parser_advance(mut p)
+    let steps = match parse_path(mut p, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if !(parser_advance(mut p) is .Comma) {
+        return .Err("Expected ',' in $fn_name(path, operand)")
+    }
+    let op = match parse_operand(mut p, names) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    if !(parser_advance(mut p) is .RParen) {
+        return .Err("Expected ')' after $fn_name(path, operand)")
+    }
+    .Ok((steps, op))
+}
+
+priv fn parse_operand(mut p: ExprParser, names: Map<str, str>) -> Result<ExprOperand, str> {
+    if tok_is_fn(p, "size") {
+        let steps = match parse_fn_single_path(mut p, names, "size") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Size { steps })
+    }
+    let tok = parser_peek(p)
+    if tok is .ValRef { text } {
+        let _ = parser_advance(mut p)
+        return .Ok(.Val { name: text })
+    }
+    let steps = match parse_path(mut p, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Path { steps })
+}
+
+priv fn parse_or_cond(mut p: ExprParser, names: Map<str, str>) -> Result<CondExpr, str> {
+    let first = match parse_and_cond(mut p, names) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    if !tok_is_kw(parser_peek(p), "OR") {
+        return .Ok(first)
+    }
+    let terms: Vec<CondExpr> = []
+    terms.push(first)
+    while tok_is_kw(parser_peek(p), "OR") {
+        let _ = parser_advance(mut p)
+        let rhs = match parse_and_cond(mut p, names) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        terms.push(rhs)
+    }
+    .Ok(.Or { terms })
+}
+
+priv fn parse_and_cond(mut p: ExprParser, names: Map<str, str>) -> Result<CondExpr, str> {
+    let first = match parse_not_cond(mut p, names) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    if !tok_is_kw(parser_peek(p), "AND") {
+        return .Ok(first)
+    }
+    let terms: Vec<CondExpr> = []
+    terms.push(first)
+    while tok_is_kw(parser_peek(p), "AND") {
+        let _ = parser_advance(mut p)
+        let rhs = match parse_not_cond(mut p, names) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        terms.push(rhs)
+    }
+    .Ok(.And { terms })
+}
+
+priv fn parse_not_cond(mut p: ExprParser, names: Map<str, str>) -> Result<CondExpr, str> {
+    if tok_is_kw(parser_peek(p), "NOT") {
+        let _ = parser_advance(mut p)
+        let sub = match parse_not_cond(mut p, names) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        let inner: Vec<CondExpr> = []
+        inner.push(sub)
+        return .Ok(.Not { inner })
+    }
+    parse_primary_cond(mut p, names)
+}
+
+priv fn parse_primary_cond(mut p: ExprParser, names: Map<str, str>) -> Result<CondExpr, str> {
+    if parser_peek(p) is .LParen {
+        let _ = parser_advance(mut p)
+        let inner = match parse_or_cond(mut p, names) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        if !(parser_advance(mut p) is .RParen) {
+            return .Err("Expected closing ')' in condition expression")
+        }
+        return .Ok(inner)
+    }
+
+    if tok_is_fn(p, "attribute_exists") {
+        let steps = match parse_fn_single_path(mut p, names, "attribute_exists") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.AttrExists { steps })
+    }
+    if tok_is_fn(p, "attribute_not_exists") {
+        let steps = match parse_fn_single_path(mut p, names, "attribute_not_exists") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.AttrNotExists { steps })
+    }
+    if tok_is_fn(p, "attribute_type") {
+        let (steps, type_op) = match parse_fn_path_and_op(mut p, names, "attribute_type") {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.AttrType { steps, type_op })
+    }
+    if tok_is_fn(p, "begins_with") {
+        let (steps, prefix_op) = match parse_fn_path_and_op(mut p, names, "begins_with") {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.BeginsWith { steps, prefix_op })
+    }
+    if tok_is_fn(p, "contains") {
+        let (steps, search_op) = match parse_fn_path_and_op(mut p, names, "contains") {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Contains { steps, search_op })
+    }
+
+    let left = match parse_operand(mut p, names) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+
+    let op_tok = parser_peek(p)
+    if tok_is_kw(op_tok, "BETWEEN") {
+        let _ = parser_advance(mut p)
+        let low = match parse_operand(mut p, names) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if !tok_is_kw(parser_advance(mut p), "AND") {
+            return .Err("Expected AND in BETWEEN expression")
+        }
+        let high = match parse_operand(mut p, names) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Between { target: left, low, high })
+    }
+
+    if tok_is_kw(op_tok, "IN") {
+        let _ = parser_advance(mut p)
+        if !(parser_advance(mut p) is .LParen) {
+            return .Err("Expected '(' after IN")
+        }
+        let choices: Vec<ExprOperand> = []
+        while true {
+            let ch = match parse_operand(mut p, names) {
+                .Ok(o) => o,
+                .Err(e) => return .Err(e),
+            }
+            choices.push(ch)
+            if parser_peek(p) is .Comma {
+                let _ = parser_advance(mut p)
+            } else {
+                break
+            }
+        }
+        if !(parser_advance(mut p) is .RParen) {
+            return .Err("Expected ')' after IN (...)")
+        }
+        return .Ok(.In { target: left, choices })
+    }
+
+    let cmp_op: Option<CmpOp> = match op_tok {
+        .Eq => .Some(.Eq),
+        .Ne => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .Le => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .Ge => .Some(.Ge),
+        _ => .None,
+    }
+    let .Some(op) = cmp_op else {
+        return .Err("Expected comparison operator (=, <>, <, <=, >, >=, BETWEEN, IN)")
+    }
+    let _ = parser_advance(mut p)
+    let right = match parse_operand(mut p, names) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Compare { op, left, right })
+}
+
+priv fn parse_cond_expr(expr: str, names: Map<str, str>) -> Result<CondExpr, str> {
+    let toks = match tokenize_expr(expr) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let p = ExprParser { toks, pos: 0u64 }
+    let parsed = match parse_or_cond(mut p, names) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    if !(parser_peek(p) is .Eof) {
+        return .Err("Unexpected trailing tokens in expression")
+    }
+    .Ok(parsed)
+}
+
+// ── Condition / Filter Evaluator ───────────────────────────────────────────────
+
+priv fn eval_operand(op: ExprOperand, item: Map<str, AttrValue>, values: Map<str, AttrValue>) -> Result<Option<AttrValue>, str> {
+    match op {
+        .Path { steps } => .Ok(eval_path(item, steps)),
+        .Val { name } => {
+            let .Some(v) = values.lookup_str(name) else {
+                return .Err("An expression attribute value used in expression is not defined; attribute value: $name")
+            }
+            .Ok(.Some(v))
+        },
+        .Size { steps } => {
+            let .Some(av) = eval_path(item, steps) else { return .Ok(.None) }
+            let .Some(sz) = attr_size_fn(av) else { return .Ok(.None) }
+            let s = ""
+            std.text.push_u64(mut s, sz)
+            .Ok(.Some(.N { val: s }))
+        },
+    }
+}
+
+priv fn eval_begins_with(av: AttrValue, pv: AttrValue) -> bool {
+    match av {
+        .S { val: s } => {
+            if pv is .S { val: pfx } { s.starts_with(pfx) } else { false }
+        },
+        .B { val: b } => {
+            let .B { val: pfx } = pv else { return false }
+            let .Ok(bs) = decode_b64(b) else { return false }
+            let .Ok(bp) = decode_b64(pfx) else { return false }
+            bytes_starts_with(bs, bp)
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_contains_val(av: AttrValue, sv: AttrValue) -> bool {
+    match av {
+        .S { val: hs } => {
+            if sv is .S { val: nd } { hs.contains(nd) } else { false }
+        },
+        .Ss { vals } => {
+            if sv is .S { val: nd } { str_set_contains(vals, nd) } else { false }
+        },
+        .Ns { vals } => {
+            if sv is .N { val: nd } { num_set_contains(vals, nd) } else { false }
+        },
+        .Bs { vals } => {
+            if sv is .B { val: nd } { bin_set_contains(vals, nd) } else { false }
+        },
+        .L { vals } => {
+            for elem in vals {
+                if attr_eq(elem, sv) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_cmp_values(op: CmpOp, lv: Option<AttrValue>, rv: Option<AttrValue>) -> bool {
+    if op is .Eq {
+        let .Some(l) = lv else { return false }
+        let .Some(r) = rv else { return false }
+        return attr_eq(l, r)
+    }
+    if op is .Ne {
+        let .Some(l) = lv else { return true }
+        let .Some(r) = rv else { return true }
+        return !attr_eq(l, r)
+    }
+    let .Some(l) = lv else { return false }
+    let .Some(r) = rv else { return false }
+    if !attr_is_ordered_pair(l, r) {
+        return false
+    }
+    let ord = attr_cmp_scalar(l, r)
+    match op {
+        .Lt => ord is .Less,
+        .Le => (ord is .Less) || (ord is .Equal),
+        .Gt => ord is .Greater,
+        .Ge => (ord is .Greater) || (ord is .Equal),
+        _ => false,
+    }
+}
+
+priv fn eval_cond(expr: CondExpr, item: Map<str, AttrValue>, values: Map<str, AttrValue>) -> Result<bool, str> {
+    match expr {
+        .And { terms } => {
+            for t in terms {
+                let ok = match eval_cond(t, item, values) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+                if !ok { return .Ok(false) }
+            }
+            .Ok(true)
+        },
+        .Or { terms } => {
+            for t in terms {
+                let ok = match eval_cond(t, item, values) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+                if ok { return .Ok(true) }
+            }
+            .Ok(false)
+        },
+        .Not { inner } => {
+            if inner.is_empty() { return .Ok(true) }
+            let ok = match eval_cond(inner[0u64], item, values) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(!ok)
+        },
+        .Compare { op, left, right } => {
+            let lv = match eval_operand(left, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let rv = match eval_operand(right, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(eval_cmp_values(op, lv, rv))
+        },
+        .Between { target, low, high } => {
+            let tv = match eval_operand(target, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let lv = match eval_operand(low, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let hv = match eval_operand(high, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .Some(t) = tv else { return .Ok(false) }
+            let .Some(lo) = lv else { return .Ok(false) }
+            let .Some(hi) = hv else { return .Ok(false) }
+            if !attr_is_ordered_pair(t, lo) || !attr_is_ordered_pair(t, hi) {
+                return .Ok(false)
+            }
+            let c_lo = attr_cmp_scalar(t, lo)
+            let c_hi = attr_cmp_scalar(t, hi)
+            .Ok(((c_lo is .Greater) || (c_lo is .Equal)) && ((c_hi is .Less) || (c_hi is .Equal)))
+        },
+        .In { target, choices } => {
+            let tv = match eval_operand(target, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .Some(t) = tv else { return .Ok(false) }
+            for ch in choices {
+                let cv = match eval_operand(ch, item, values) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                if cv is .Some(c) && attr_eq(t, c) {
+                    return .Ok(true)
+                }
+            }
+            .Ok(false)
+        },
+        .AttrExists { steps } => .Ok(eval_path(item, steps) is .Some(_)),
+        .AttrNotExists { steps } => .Ok(eval_path(item, steps) is .None),
+        .AttrType { steps, type_op } => {
+            let tv = match eval_operand(type_op, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .Some(av) = eval_path(item, steps) else { return .Ok(false) }
+            let .Some(.S { val: tcode }) = tv else { return .Ok(false) }
+            .Ok(attr_type_code(av) == tcode)
+        },
+        .BeginsWith { steps, prefix_op } => {
+            let pv = match eval_operand(prefix_op, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .Some(av) = eval_path(item, steps) else { return .Ok(false) }
+            let .Some(p) = pv else { return .Ok(false) }
+            .Ok(eval_begins_with(av, p))
+        },
+        .Contains { steps, search_op } => {
+            let sv = match eval_operand(search_op, item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .Some(av) = eval_path(item, steps) else { return .Ok(false) }
+            let .Some(s) = sv else { return .Ok(false) }
+            .Ok(eval_contains_val(av, s))
+        },
+    }
+}
+
+/// Validates a parsed `KeyConditionExpression` against `(pk_name, sk_name_opt)` and ensures
+/// the partition key has an equality condition and any second clause targets the sort key cleanly.
+priv fn validate_key_condition(expr: CondExpr, pk_name: str, sk_name: Option<str>, values: Map<str, AttrValue>) -> Result<(), str> {
+    let flat: Vec<CondExpr> = []
+    flatten_and_terms(expr, mut flat)
+    if flat.is_empty() || flat.len() > 2u64 {
+        return .Err("Query key condition not supported")
+    }
+    let saw_pk = false
+    let saw_sk = false
+    for term in flat {
+        match term {
+            .Compare { op, left, right } => {
+                let .Path { steps } = left else { return .Err("Invalid KeyConditionExpression: left operand must be a key attribute") }
+                if steps.len() != 1u64 { return .Err("Key condition attribute cannot be nested") }
+                let .Attr { name: aname } = steps[0u64] else { return .Err("Invalid key attribute") }
+                let .Val { name: vname } = right else { return .Err("KeyConditionExpression right operand must be a value placeholder") }
+                if !values.contains_str(vname) {
+                    return .Err("ExpressionAttributeValues missing $vname")
+                }
+                if aname == pk_name {
+                    if !(op is .Eq) {
+                        return .Err("Query key condition not supported: partition key must use '='")
+                    }
+                    saw_pk = true
+                } else if sk_name is .Some(sk) && aname == sk {
+                    if op is .Ne {
+                        return .Err("Query key condition not supported: '<>' not allowed on sort key")
+                    }
+                    saw_sk = true
+                } else {
+                    return .Err("Query condition missed key schema element: $aname")
+                }
+            },
+            .Between { target, low, high } => {
+                let .Path { steps } = target else { return .Err("Invalid BETWEEN target in KeyConditionExpression") }
+                if steps.len() != 1u64 { return .Err("Key condition attribute cannot be nested") }
+                let .Attr { name: aname } = steps[0u64] else { return .Err("Invalid key attribute") }
+                let .Some(sk) = sk_name else { return .Err("BETWEEN only supported on sort key") }
+                if aname != sk { return .Err("BETWEEN only supported on sort key $sk") }
+                if low is .Val { name: ln } && !values.contains_str(ln) { return .Err("ExpressionAttributeValues missing $ln") }
+                if high is .Val { name: hn } && !values.contains_str(hn) { return .Err("ExpressionAttributeValues missing $hn") }
+                saw_sk = true
+            },
+            .BeginsWith { steps, prefix_op } => {
+                if steps.len() != 1u64 { return .Err("Key condition attribute cannot be nested") }
+                let .Attr { name: aname } = steps[0u64] else { return .Err("Invalid key attribute") }
+                let .Some(sk) = sk_name else { return .Err("begins_with only supported on sort key") }
+                if aname != sk { return .Err("begins_with only supported on sort key $sk") }
+                if prefix_op is .Val { name: pn } && !values.contains_str(pn) { return .Err("ExpressionAttributeValues missing $pn") }
+                saw_sk = true
+            },
+            _ => return .Err("Invalid operator in KeyConditionExpression"),
+        }
+    }
+    if !saw_pk {
+        return .Err("Query condition missed key schema element: $pk_name")
+    }
+    let _ = saw_sk
+    .Ok(())
+}
+
+priv fn flatten_and_terms(expr: CondExpr, mut out: Vec<CondExpr>) {
+    match expr {
+        .And { terms } => {
+            for t in terms {
+                flatten_and_terms(t, mut out)
+            }
+        },
+        _ => out.push(expr.clone()),
+    }
+}
+
+// ── Legacy Expected / KeyConditions / QueryFilter / ScanFilter ─────────────────
+
+priv fn eval_legacy_condition_map(
+    cond_map_json: std.json.Value,
+    item: Map<str, AttrValue>,
+    conditional_op: str,
+) -> Result<bool, str> {
+    let entries = floci_core.json_entries(cond_map_json)
+    if entries.is_empty() {
+        return .Ok(true)
+    }
+    let use_or = conditional_op == "OR"
+    for pair in entries {
+        let attr_name = pair.0
+        let spec = pair.1
+        let actual = item.lookup_str(attr_name)
+        let matched = match eval_single_legacy_cond(spec, actual) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        if use_or && matched {
+            return .Ok(true)
+        }
+        if !use_or && !matched {
+            return .Ok(false)
+        }
+    }
+    .Ok(!use_or)
+}
+
+priv fn eval_single_legacy_cond(spec: std.json.Value, actual: Option<AttrValue>) -> Result<bool, str> {
+    if floci_core.json_str(spec, "ComparisonOperator") is .Some(op) {
+        let vals_json = floci_core.json_list(spec, "AttributeValueList")
+        let vals: Vec<AttrValue> = []
+        for vj in vals_json {
+            let av = match attr_from_json(vj) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            vals.push(av)
+        }
+        if op == "NULL" { return .Ok(actual is .None) }
+        if op == "NOT_NULL" { return .Ok(actual is .Some(_)) }
+        if op == "EQ" {
+            if vals.is_empty() { return .Err("EQ requires 1 value") }
+            return .Ok(eval_cmp_values(.Eq, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "NE" {
+            if vals.is_empty() { return .Err("NE requires 1 value") }
+            return .Ok(eval_cmp_values(.Ne, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "LT" {
+            if vals.is_empty() { return .Err("LT requires 1 value") }
+            return .Ok(eval_cmp_values(.Lt, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "LE" {
+            if vals.is_empty() { return .Err("LE requires 1 value") }
+            return .Ok(eval_cmp_values(.Le, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "GT" {
+            if vals.is_empty() { return .Err("GT requires 1 value") }
+            return .Ok(eval_cmp_values(.Gt, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "GE" {
+            if vals.is_empty() { return .Err("GE requires 1 value") }
+            return .Ok(eval_cmp_values(.Ge, actual, .Some(vals[0u64].clone())))
+        }
+        if op == "BETWEEN" {
+            if vals.len() < 2u64 { return .Err("BETWEEN requires 2 values") }
+            let .Some(a) = actual else { return .Ok(false) }
+            if !attr_is_ordered_pair(a, vals[0u64]) || !attr_is_ordered_pair(a, vals[1u64]) {
+                return .Ok(false)
+            }
+            let c1 = attr_cmp_scalar(a, vals[0u64])
+            let c2 = attr_cmp_scalar(a, vals[1u64])
+            return .Ok(((c1 is .Greater) || (c1 is .Equal)) && ((c2 is .Less) || (c2 is .Equal)))
+        }
+        if op == "IN" {
+            let .Some(a) = actual else { return .Ok(false) }
+            for v in vals {
+                if attr_eq(a, v) { return .Ok(true) }
+            }
+            return .Ok(false)
+        }
+        if op == "BEGINS_WITH" {
+            if vals.is_empty() { return .Err("BEGINS_WITH requires 1 value") }
+            let .Some(a) = actual else { return .Ok(false) }
+            return .Ok(eval_begins_with(a, vals[0u64]))
+        }
+        if op == "CONTAINS" {
+            if vals.is_empty() { return .Err("CONTAINS requires 1 value") }
+            let .Some(a) = actual else { return .Ok(false) }
+            return .Ok(eval_contains_val(a, vals[0u64]))
+        }
+        if op == "NOT_CONTAINS" {
+            if vals.is_empty() { return .Err("NOT_CONTAINS requires 1 value") }
+            let .Some(a) = actual else { return .Ok(true) }
+            return .Ok(!eval_contains_val(a, vals[0u64]))
+        }
+        return .Err("Unsupported ComparisonOperator: $op")
+    }
+
+    // Legacy Expected shorthand: Exists + optional Value
+    let exists_opt = floci_core.json_bool(spec, "Exists")
+    let val_opt = floci_core.json_get(spec, "Value")
+    if exists_opt is .Some(false) {
+        return .Ok(actual is .None)
+    }
+    if val_opt is .Some(vj) {
+        let expected_av = match attr_from_json(vj) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let .Some(a) = actual else { return .Ok(false) }
+        return .Ok(attr_eq(a, expected_av))
+    }
+    if exists_opt is .Some(true) {
+        return .Ok(actual is .Some(_))
+    }
+    .Ok(true)
+}
+
+// ── UpdateExpression AST, Parser, and Evaluator ────────────────────────────────
+
+priv enum UpdateValExpr {
+    Val { name: str },
+    Path { steps: Vec<PathStep> },
+    Add { left: Vec<UpdateValExpr>, right: Vec<UpdateValExpr> },
+    Sub { left: Vec<UpdateValExpr>, right: Vec<UpdateValExpr> },
+    IfNotExists { steps: Vec<PathStep>, fallback: Vec<UpdateValExpr> },
+    ListAppend { left: Vec<UpdateValExpr>, right: Vec<UpdateValExpr> },
+}
+
+priv enum UpdateAction {
+    Set { steps: Vec<PathStep>, expr: UpdateValExpr },
+    Remove { steps: Vec<PathStep> },
+    Add { steps: Vec<PathStep>, val_name: str },
+    Delete { steps: Vec<PathStep>, val_name: str },
+}
+
+priv fn is_update_clause_kw(tok: ExprTok) -> bool {
+    tok_is_kw(tok, "SET")
+        || tok_is_kw(tok, "REMOVE")
+        || tok_is_kw(tok, "ADD")
+        || tok_is_kw(tok, "DELETE")
+}
+
+priv fn parse_update_atom(mut p: ExprParser, names: Map<str, str>) -> Result<UpdateValExpr, str> {
+    if parser_peek(p) is .LParen {
+        let _ = parser_advance(mut p)
+        let inner = match parse_update_val_expr(mut p, names) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        if !(parser_advance(mut p) is .RParen) {
+            return .Err("Expected ')' in UpdateExpression")
+        }
+        return .Ok(inner)
+    }
+    if tok_is_fn(p, "if_not_exists") {
+        let _ = parser_advance(mut p)
+        let _ = parser_advance(mut p)
+        let steps = match parse_path(mut p, names) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if !(parser_advance(mut p) is .Comma) {
+            return .Err("Expected ',' in if_not_exists(path, value)")
+        }
+        let fb = match parse_update_val_expr(mut p, names) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !(parser_advance(mut p) is .RParen) {
+            return .Err("Expected ')' after if_not_exists")
+        }
+        let fb_vec: Vec<UpdateValExpr> = []
+        fb_vec.push(fb)
+        return .Ok(.IfNotExists { steps, fallback: fb_vec })
+    }
+    if tok_is_fn(p, "list_append") {
+        let _ = parser_advance(mut p)
+        let _ = parser_advance(mut p)
+        let lhs = match parse_update_val_expr(mut p, names) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !(parser_advance(mut p) is .Comma) {
+            return .Err("Expected ',' in list_append(a, b)")
+        }
+        let rhs = match parse_update_val_expr(mut p, names) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !(parser_advance(mut p) is .RParen) {
+            return .Err("Expected ')' after list_append")
+        }
+        let lv: Vec<UpdateValExpr> = []
+        lv.push(lhs)
+        let rv: Vec<UpdateValExpr> = []
+        rv.push(rhs)
+        return .Ok(.ListAppend { left: lv, right: rv })
+    }
+    if parser_peek(p) is .ValRef { text } {
+        let _ = parser_advance(mut p)
+        return .Ok(.Val { name: text })
+    }
+    let steps = match parse_path(mut p, names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Path { steps })
+}
+
+priv fn parse_update_val_expr(mut p: ExprParser, names: Map<str, str>) -> Result<UpdateValExpr, str> {
+    let lhs = match parse_update_atom(mut p, names) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let next = parser_peek(p)
+    if (next is .Plus) || (next is .Minus) {
+        let is_add = next is .Plus
+        let _ = parser_advance(mut p)
+        let rhs = match parse_update_atom(mut p, names) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let lv: Vec<UpdateValExpr> = [lhs]
+        let rv: Vec<UpdateValExpr> = [rhs]
+        return .Ok(if is_add { .Add { left: lv, right: rv } } else { .Sub { left: lv, right: rv } })
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_update_expr(expr: str, names: Map<str, str>) -> Result<Vec<UpdateAction>, str> {
+    let toks = match tokenize_expr(expr) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let p = ExprParser { toks, pos: 0u64 }
+    let actions: Vec<UpdateAction> = []
+
+    while !(parser_peek(p) is .Eof) {
+        let clause_tok = parser_advance(mut p)
+        if tok_is_kw(clause_tok, "SET") {
+            while true {
+                let steps = match parse_path(mut p, names) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                if !(parser_advance(mut p) is .Eq) {
+                    return .Err("Expected '=' in SET action")
+                }
+                let val_expr = match parse_update_val_expr(mut p, names) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                actions.push(.Set { steps, expr: val_expr })
+                if parser_peek(p) is .Comma {
+                    let _ = parser_advance(mut p)
+                } else {
+                    break
+                }
+            }
+        } else if tok_is_kw(clause_tok, "REMOVE") {
+            while true {
+                let steps = match parse_path(mut p, names) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                actions.push(.Remove { steps })
+                if parser_peek(p) is .Comma {
+                    let _ = parser_advance(mut p)
+                } else {
+                    break
+                }
+            }
+        } else if tok_is_kw(clause_tok, "ADD") {
+            while true {
+                let steps = match parse_path(mut p, names) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                let vtok = parser_advance(mut p)
+                let .ValRef { text: vname } = vtok else {
+                    return .Err("Expected value placeholder in ADD action")
+                }
+                actions.push(.Add { steps, val_name: vname })
+                if parser_peek(p) is .Comma {
+                    let _ = parser_advance(mut p)
+                } else {
+                    break
+                }
+            }
+        } else if tok_is_kw(clause_tok, "DELETE") {
+            while true {
+                let steps = match parse_path(mut p, names) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                let vtok = parser_advance(mut p)
+                let .ValRef { text: vname } = vtok else {
+                    return .Err("Expected value placeholder in DELETE action")
+                }
+                actions.push(.Delete { steps, val_name: vname })
+                if parser_peek(p) is .Comma {
+                    let _ = parser_advance(mut p)
+                } else {
+                    break
+                }
+            }
+        } else {
+            return .Err("Expected SET, REMOVE, ADD, or DELETE in UpdateExpression")
+        }
+        if !(parser_peek(p) is .Eof) && !is_update_clause_kw(parser_peek(p)) {
+            return .Err("Unexpected token in UpdateExpression")
+        }
+    }
+    if actions.is_empty() {
+        return .Err("UpdateExpression cannot be empty")
+    }
+    .Ok(actions)
+}
+
+priv fn eval_update_num_binop(
+    lhs_expr: UpdateValExpr,
+    rhs_expr: UpdateValExpr,
+    is_add: bool,
+    item: Map<str, AttrValue>,
+    values: Map<str, AttrValue>,
+) -> Result<AttrValue, str> {
+    let lv = match eval_update_val_expr(lhs_expr, item, values) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let rv = match eval_update_val_expr(rhs_expr, item, values) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .N { val: a } = lv else { return .Err("An operand in the update expression has an incorrect data type") }
+    let .N { val: b } = rv else { return .Err("An operand in the update expression has an incorrect data type") }
+    let out = match arith_num_str(a, b, is_add) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.N { val: out })
+}
+
+priv fn eval_update_val_expr(
+    expr: UpdateValExpr,
+    item: Map<str, AttrValue>,
+    values: Map<str, AttrValue>,
+) -> Result<AttrValue, str> {
+    match expr {
+        .Val { name } => {
+            let .Some(v) = values.lookup_str(name) else {
+                return .Err("An expression attribute value used in expression is not defined: $name")
+            }
+            .Ok(v)
+        },
+        .Path { steps } => {
+            let .Some(v) = eval_path(item, steps) else {
+                return .Err("The provided expression refers to an attribute that does not exist in the item")
+            }
+            .Ok(v)
+        },
+        .Add { left, right } => eval_update_num_binop(left[0u64], right[0u64], true, item, values),
+        .Sub { left, right } => eval_update_num_binop(left[0u64], right[0u64], false, item, values),
+        .IfNotExists { steps, fallback } => {
+            if eval_path(item, steps) is .Some(existing) {
+                return .Ok(existing)
+            }
+            eval_update_val_expr(fallback[0u64], item, values)
+        },
+        .ListAppend { left, right } => {
+            let lv = match eval_update_val_expr(left[0u64], item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let rv = match eval_update_val_expr(right[0u64], item, values) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let .L { vals: la } = lv else { return .Err("list_append requires List operands") }
+            let .L { vals: lb } = rv else { return .Err("list_append requires List operands") }
+            let out: Vec<AttrValue> = []
+            for x in la { out.push(x.clone()) }
+            for y in lb { out.push(y.clone()) }
+            .Ok(.L { vals: out })
+        },
+    }
+}
+
+/// Recursively sets an `AttrValue` inside a nested `AttrValue` container at `steps[depth..]`.
+priv fn set_nested_val(cur: AttrValue, steps: Vec<PathStep>, depth: u64, move new_val: AttrValue) -> Result<AttrValue, str> {
+    let is_last = depth + 1u64 == steps.len()
+    match steps[depth] {
+        .Attr { name } => {
+            let .M { vals } = cur else {
+                return .Err("The document path provided in the update expression is invalid for update")
+            }
+            let next_map = vals.clone()
+            if is_last {
+                let _ = next_map.put(name.clone(), move new_val)
+            } else {
+                let .Some(child) = next_map.lookup_str(name) else {
+                    return .Err("The document path provided in the update expression is invalid for update")
+                }
+                let updated_child = match set_nested_val(child, steps, depth + 1u64, move new_val) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let _ = next_map.put(name.clone(), move updated_child)
+            }
+            .Ok(.M { vals: next_map })
+        },
+        .Index { idx } => {
+            let .L { vals } = cur else {
+                return .Err("The document path provided in the update expression is invalid for update")
+            }
+            let next_list = vals.clone()
+            if is_last {
+                if idx < next_list.len() {
+                    next_list[idx] = move new_val
+                } else {
+                    next_list.push(move new_val)
+                }
+            } else {
+                if idx >= next_list.len() {
+                    return .Err("The document path provided in the update expression is invalid for update")
+                }
+                let updated_child = match set_nested_val(next_list[idx].clone(), steps, depth + 1u64, move new_val) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                next_list[idx] = move updated_child
+            }
+            .Ok(.L { vals: next_list })
+        },
+    }
+}
+
+priv fn set_item_at_path(mut item: Map<str, AttrValue>, steps: Vec<PathStep>, move new_val: AttrValue) -> Result<(), str> {
+    if steps.is_empty() {
+        return .Err("Empty document path")
+    }
+    let .Attr { name: root } = steps[0u64] else {
+        return .Err("Document path must start with an attribute name")
+    }
+    if steps.len() == 1u64 {
+        let _ = item.put(root.clone(), move new_val)
+        return .Ok(())
+    }
+    let .Some(existing) = item.lookup_str(root) else {
+        return .Err("The document path provided in the update expression is invalid for update")
+    }
+    let updated = match set_nested_val(existing, steps, 1u64, move new_val) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let _ = item.put(root.clone(), move updated)
+    .Ok(())
+}
+
+priv fn remove_nested_val(cur: AttrValue, steps: Vec<PathStep>, depth: u64) -> Result<AttrValue, str> {
+    let is_last = depth + 1u64 == steps.len()
+    match steps[depth] {
+        .Attr { name } => {
+            let .M { vals } = cur else {
+                return .Err("The document path provided in the update expression is invalid for update")
+            }
+            let next_map = vals.clone()
+            if is_last {
+                let _ = next_map.remove(name)
+            } else if next_map.lookup_str(name) is .Some(child) {
+                let updated_child = match remove_nested_val(child, steps, depth + 1u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let _ = next_map.put(name.clone(), move updated_child)
+            }
+            .Ok(.M { vals: next_map })
+        },
+        .Index { idx } => {
+            let .L { vals } = cur else {
+                return .Err("The document path provided in the update expression is invalid for update")
+            }
+            let next_list = vals.clone()
+            if is_last {
+                if idx < next_list.len() {
+                    let _ = next_list.remove(idx) catch { NotFound => .Null }
+                }
+            } else if idx < next_list.len() {
+                let updated_child = match remove_nested_val(next_list[idx].clone(), steps, depth + 1u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                next_list[idx] = move updated_child
+            }
+            .Ok(.L { vals: next_list })
+        },
+    }
+}
+
+priv fn remove_item_at_path(mut item: Map<str, AttrValue>, steps: Vec<PathStep>) -> Result<(), str> {
+    if steps.is_empty() {
+        return .Ok(())
+    }
+    let .Attr { name: root } = steps[0u64] else {
+        return .Err("Document path must start with an attribute name")
+    }
+    if steps.len() == 1u64 {
+        let _ = item.remove(root)
+        return .Ok(())
+    }
+    let .Some(existing) = item.lookup_str(root) else {
+        return .Ok(())
+    }
+    let updated = match remove_nested_val(existing, steps, 1u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let _ = item.put(root.clone(), move updated)
+    .Ok(())
+}
+
+priv fn apply_add_action(mut item: Map<str, AttrValue>, steps: Vec<PathStep>, add_val: AttrValue) -> Result<(), str> {
+    let existing = eval_path(item, steps)
+    match add_val {
+        .N { val: dv } => {
+            match existing {
+                .None => set_item_at_path(mut item, steps, .N { val: dv.clone() }),
+                .Some(.N { val: ov }) => {
+                    let sum = match arith_num_str(ov, dv, true) {
+                        .Ok(s) => s,
+                        .Err(e) => return .Err(e),
+                    }
+                    set_item_at_path(mut item, steps, .N { val: sum })
+                },
+                .Some(_) => .Err("An operand in the update expression has an incorrect data type"),
+            }
+        },
+        .Ss { vals: dv } => {
+            match existing {
+                .None => set_item_at_path(mut item, steps, .Ss { vals: dv.clone() }),
+                .Some(.Ss { vals: ov }) => {
+                    let merged = ov.clone()
+                    for x in dv {
+                        if !str_set_contains(merged, x) { merged.push(x.clone()) }
+                    }
+                    set_item_at_path(mut item, steps, .Ss { vals: merged })
+                },
+                .Some(_) => .Err("An operand in the update expression has an incorrect data type"),
+            }
+        },
+        .Ns { vals: dv } => {
+            match existing {
+                .None => set_item_at_path(mut item, steps, .Ns { vals: dv.clone() }),
+                .Some(.Ns { vals: ov }) => {
+                    let merged = ov.clone()
+                    for x in dv {
+                        if !num_set_contains(merged, x) { merged.push(x.clone()) }
+                    }
+                    set_item_at_path(mut item, steps, .Ns { vals: merged })
+                },
+                .Some(_) => .Err("An operand in the update expression has an incorrect data type"),
+            }
+        },
+        .Bs { vals: dv } => {
+            match existing {
+                .None => set_item_at_path(mut item, steps, .Bs { vals: dv.clone() }),
+                .Some(.Bs { vals: ov }) => {
+                    let merged = ov.clone()
+                    for x in dv {
+                        if !bin_set_contains(merged, x) { merged.push(x.clone()) }
+                    }
+                    set_item_at_path(mut item, steps, .Bs { vals: merged })
+                },
+                .Some(_) => .Err("An operand in the update expression has an incorrect data type"),
+            }
+        },
+        _ => .Err("ADD action only supports Number and Set types"),
+    }
+}
+
+priv fn apply_delete_action(mut item: Map<str, AttrValue>, steps: Vec<PathStep>, del_val: AttrValue) -> Result<(), str> {
+    let existing = eval_path(item, steps)
+    match del_val {
+        .Ss { vals: dv } => {
+            let .Some(ex) = existing else { return .Ok(()) }
+            let .Ss { vals: ov } = ex else { return .Err("DELETE action type mismatch") }
+            let kept: Vec<str> = []
+            for x in ov {
+                if !str_set_contains(dv, x) { kept.push(x.clone()) }
+            }
+            if kept.is_empty() {
+                remove_item_at_path(mut item, steps)
+            } else {
+                set_item_at_path(mut item, steps, .Ss { vals: kept })
+            }
+        },
+        .Ns { vals: dv } => {
+            let .Some(ex) = existing else { return .Ok(()) }
+            let .Ns { vals: ov } = ex else { return .Err("DELETE action type mismatch") }
+            let kept: Vec<str> = []
+            for x in ov {
+                if !num_set_contains(dv, x) { kept.push(x.clone()) }
+            }
+            if kept.is_empty() {
+                remove_item_at_path(mut item, steps)
+            } else {
+                set_item_at_path(mut item, steps, .Ns { vals: kept })
+            }
+        },
+        .Bs { vals: dv } => {
+            let .Some(ex) = existing else { return .Ok(()) }
+            let .Bs { vals: ov } = ex else { return .Err("DELETE action type mismatch") }
+            let kept: Vec<str> = []
+            for x in ov {
+                if !bin_set_contains(dv, x) { kept.push(x.clone()) }
+            }
+            if kept.is_empty() {
+                remove_item_at_path(mut item, steps)
+            } else {
+                set_item_at_path(mut item, steps, .Bs { vals: kept })
+            }
+        },
+        _ => .Err("DELETE action only supports Set types"),
+    }
+}
+
+/// Applies a parsed `UpdateExpression` to `item`. Evaluates SET expressions against a snapshot
+/// of the original item and applies list-index REMOVEs in descending index order.
+/// Returns the list of top-level attribute names touched (for `UPDATED_OLD` / `UPDATED_NEW`).
+priv fn apply_update_expression(
+    mut item: Map<str, AttrValue>,
+    expr: str,
+    names: Map<str, str>,
+    values: Map<str, AttrValue>,
+) -> Result<Vec<str>, str> {
+    let actions = match parse_update_expr(expr, names) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    let snapshot = item.clone()
+    let touched: Vec<str> = []
+
+    // Pre-evaluate SET values against original snapshot.
+    let set_vals: Vec<(Vec<PathStep>, AttrValue)> = []
+    let remove_list_paths: Vec<(u64, Vec<PathStep>)> = []
+    let remove_attr_paths: Vec<Vec<PathStep>> = []
+    let add_ops: Vec<(Vec<PathStep>, AttrValue)> = []
+    let del_ops: Vec<(Vec<PathStep>, AttrValue)> = []
+
+    for act in actions {
+        match act {
+            .Set { steps, expr: ve } => {
+                let v = match eval_update_val_expr(ve, snapshot, values) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                if !steps.is_empty() && steps[0u64] is .Attr { name } {
+                    if !str_set_contains(touched, name) { touched.push(name.clone()) }
+                }
+                set_vals.push((steps.clone(), v))
+            },
+            .Remove { steps } => {
+                if !steps.is_empty() && steps[0u64] is .Attr { name } {
+                    if !str_set_contains(touched, name) { touched.push(name.clone()) }
+                }
+                let last_idx = steps.len() - 1u64
+                if steps[last_idx] is .Index { idx } {
+                    remove_list_paths.push((idx, steps.clone()))
+                } else {
+                    remove_attr_paths.push(steps.clone())
+                }
+            },
+            .Add { steps, val_name } => {
+                let .Some(v) = values.lookup_str(val_name) else {
+                    return .Err("ExpressionAttributeValues missing $val_name")
+                }
+                if !steps.is_empty() && steps[0u64] is .Attr { name } {
+                    if !str_set_contains(touched, name) { touched.push(name.clone()) }
+                }
+                add_ops.push((steps.clone(), v))
+            },
+            .Delete { steps, val_name } => {
+                let .Some(v) = values.lookup_str(val_name) else {
+                    return .Err("ExpressionAttributeValues missing $val_name")
+                }
+                if !steps.is_empty() && steps[0u64] is .Attr { name } {
+                    if !str_set_contains(touched, name) { touched.push(name.clone()) }
+                }
+                del_ops.push((steps.clone(), v))
+            },
+        }
+    }
+
+    for pair in set_vals {
+        let _ = match set_item_at_path(mut item, pair.0, pair.1.clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    for steps in remove_attr_paths {
+        let _ = match remove_item_at_path(mut item, steps) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    // Remove list elements from highest index downward so indices stay stable.
+    remove_list_paths.sort_by({ a, b => flip_ordering(a.0.cmp(b.0)) })
+    for pair in remove_list_paths {
+        let _ = match remove_item_at_path(mut item, pair.1) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    for pair in add_ops {
+        let _ = match apply_add_action(mut item, pair.0, pair.1) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    for pair in del_ops {
+        let _ = match apply_delete_action(mut item, pair.0, pair.1) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    .Ok(touched)
+}
+
+/// Applies legacy `AttributeUpdates` (`PUT`, `ADD`, `DELETE`) to an item.
+priv fn apply_legacy_attribute_updates(
+    mut item: Map<str, AttrValue>,
+    updates_json: std.json.Value,
+) -> Result<Vec<str>, str> {
+    let touched: Vec<str> = []
+    let entries = floci_core.json_entries(updates_json)
+    for pair in entries {
+        let attr_name = pair.0
+        let spec = pair.1
+        let action = floci_core.json_str_or(spec, "Action", "PUT")
+        let steps: Vec<PathStep> = []
+        steps.push(.Attr { name: attr_name.clone() })
+        if !str_set_contains(touched, attr_name) {
+            touched.push(attr_name.clone())
+        }
+        if action == "PUT" {
+            let .Some(vj) = floci_core.json_get(spec, "Value") else {
+                let _ = item.remove(attr_name)
+                continue
+            }
+            let av = match attr_from_json(vj) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let _ = item.put(attr_name.clone(), move av)
+        } else if action == "ADD" {
+            let .Some(vj) = floci_core.json_get(spec, "Value") else {
+                return .Err("ADD AttributeUpdate requires Value")
+            }
+            let av = match attr_from_json(vj) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let _ = match apply_add_action(mut item, steps, av) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+        } else if action == "DELETE" {
+            if floci_core.json_get(spec, "Value") is .Some(vj) {
+                let av = match attr_from_json(vj) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                let _ = match apply_delete_action(mut item, steps, av) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                let _ = item.remove(attr_name)
+            }
+        } else {
+            return .Err("Unsupported AttributeUpdates Action: $action")
+        }
+    }
+    .Ok(touched)
+}
+
+// ── ProjectionExpression & AttributesToGet ─────────────────────────────────────
+
+priv struct ProjNode {
+    priv include_all: bool,
+    priv map_children: Map<str, ProjNode>,
+    priv list_children: Vec<(u64, ProjNode)>,
+}
+
+priv fn proj_node_new() -> ProjNode {
+    ProjNode {
+        include_all: false,
+        map_children: Map.new(),
+        list_children: [],
+    }
+}
+
+priv fn proj_insert(mut node: ProjNode, steps: Vec<PathStep>, depth: u64) {
+    if depth >= steps.len() {
+        node.include_all = true
+        return
+    }
+    match steps[depth] {
+        .Attr { name } => {
+            let child = node.map_children.lookup_str(name) ?? proj_node_new()
+            proj_insert(mut child, steps, depth + 1u64)
+            let _ = node.map_children.put(name.clone(), move child)
+        },
+        .Index { idx } => {
+            let found: Option<u64> = .None
+            for i in 0..node.list_children.len() {
+                if node.list_children[i].0 == idx {
+                    found = .Some(i)
+                    break
+                }
+            }
+            if found is .Some(pos) {
+                let child = node.list_children[pos].1.clone()
+                proj_insert(mut child, steps, depth + 1u64)
+                node.list_children[pos] = (idx, child)
+            } else {
+                let child = proj_node_new()
+                proj_insert(mut child, steps, depth + 1u64)
+                node.list_children.push((idx, child))
+            }
+        },
+    }
+}
+
+priv fn parse_projection_trie(expr: str, names: Map<str, str>) -> Result<ProjNode, str> {
+    let toks = match tokenize_expr(expr) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let p = ExprParser { toks, pos: 0u64 }
+    let root = proj_node_new()
+    while true {
+        let steps = match parse_path(mut p, names) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        proj_insert(mut root, steps, 0u64)
+        if parser_peek(p) is .Comma {
+            let _ = parser_advance(mut p)
+        } else {
+            break
+        }
+    }
+    if !(parser_peek(p) is .Eof) {
+        return .Err("Unexpected token in ProjectionExpression")
+    }
+    .Ok(root)
+}
+
+priv fn project_attr(val: AttrValue, node: ProjNode) -> Option<AttrValue> {
+    if node.include_all {
+        return .Some(val.clone())
+    }
+    match val {
+        .M { vals } => {
+            let out = project_map_with_node(vals, node)
+            if out.is_empty() { .None } else { .Some(.M { vals: out }) }
+        },
+        .L { vals } => {
+            let sorted = node.list_children.clone()
+            sorted.sort_by({ a, b => a.0.cmp(b.0) })
+            let out: Vec<AttrValue> = []
+            for pair in sorted {
+                let idx = pair.0
+                if idx < vals.len() {
+                    if project_attr(vals[idx], pair.1) is .Some(pv) {
+                        out.push(pv)
+                    }
+                }
+            }
+            if out.is_empty() { .None } else { .Some(.L { vals: out }) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn project_map_with_node(item: Map<str, AttrValue>, node: ProjNode) -> Map<str, AttrValue> {
+    let out: Map<str, AttrValue> = Map.new()
+    let entries = node.map_children.entries()
+    for pair in entries {
+        if item.lookup_str(pair.0) is .Some(v) {
+            if project_attr(v, pair.1) is .Some(pv) {
+                let _ = out.put(pair.0.clone(), move pv)
+            }
+        }
+    }
+    out
+}
+
+/// Projects an item using either `ProjectionExpression` (with `ExpressionAttributeNames`)
+/// or legacy `AttributesToGet`.
+priv fn project_item(
+    item: Map<str, AttrValue>,
+    proj_expr: Option<str>,
+    attrs_to_get: Vec<str>,
+    names: Map<str, str>,
+) -> Result<Map<str, AttrValue>, str> {
+    if proj_expr is .Some(pe) {
+        if !pe.trim().is_empty() {
+            let root = match parse_projection_trie(pe, names) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(project_map_with_node(item, root))
+        }
+    }
+    if !attrs_to_get.is_empty() {
+        let out: Map<str, AttrValue> = Map.new()
+        for k in attrs_to_get {
+            if item.lookup_str(k) is .Some(v) {
+                let _ = out.put(k.clone(), move v)
+            }
+        }
+        return .Ok(out)
+    }
+    .Ok(item.clone())
+}

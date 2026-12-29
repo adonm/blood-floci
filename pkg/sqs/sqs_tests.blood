@@ -1,0 +1,478 @@
+namespace floci_sqs
+
+priv fn json_req(body: str, now_ms: i64 = 1_767_052_800_000i64) -> floci_core.AwsRequest {
+    let caller = floci_core.CallerContext.default().with_now(now_ms)
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", SQS_JSON_CONTENT_TYPE)
+        .with_body_str(body)
+        .with_caller(move caller)
+}
+
+priv fn query_req(form: str, path: str = "/", now_ms: i64 = 1_767_052_800_000i64) -> floci_core.AwsRequest {
+    let caller = floci_core.CallerContext.default().with_now(now_ms)
+    floci_core.AwsRequest.new(.Post, path)
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body_str(form)
+        .with_caller(move caller)
+}
+
+priv fn parse_resp_json(resp: floci_core.AwsResponse) -> std.json.Value {
+    floci_core.parse_json_or_empty(resp.body)
+}
+
+test "sqs queue lifecycle json and query parity" {
+    let s = SqsState.new(42u64)
+
+    // Create via JSON 1.0
+    let r1 = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"orders\",\"Attributes\":{\"VisibilityTimeout\":\"45\"},\"tags\":{\"env\":\"dev\"}}"))
+    assert r1.status == 200u16
+    let d1 = parse_resp_json(r1)
+    let qurl = floci_core.json_str_or(d1, "QueueUrl", "")
+    assert qurl == "http://localhost:4566/000000000000/orders"
+
+    // Idempotent CreateQueue with same attributes succeeds
+    let r_idem = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"orders\",\"Attributes\":{\"VisibilityTimeout\":\"45\"}}"))
+    assert r_idem.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(r_idem), "QueueUrl", "") == qurl
+
+    // Conflicting attributes returns QueueNameExists (JSON) and QueueAlreadyExists (Query)
+    let r_conf_j = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"orders\",\"Attributes\":{\"VisibilityTimeout\":\"60\"}}"))
+    assert r_conf_j.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(r_conf_j), "__type", "") == "QueueNameExists"
+
+    let r_conf_q = s.handle_query("CreateQueue", query_req("Action=CreateQueue&QueueName=orders&Attribute.1.Name=VisibilityTimeout&Attribute.1.Value=60"))
+    assert r_conf_q.status == 400u16
+    assert r_conf_q.body_str().contains("<Code>QueueAlreadyExists</Code>")
+
+    // Create second queue via Query XML
+    let r2 = s.handle_query("CreateQueue", query_req("Action=CreateQueue&QueueName=orders-archive&Tag.1.Key=tier&Tag.1.Value=cold"))
+    assert r2.status == 200u16
+    assert r2.body_str().contains("<QueueUrl>http://localhost:4566/000000000000/orders-archive</QueueUrl>")
+
+    // GetQueueUrl in both protocols
+    let rg_j = s.handle_json("GetQueueUrl", json_req("{\"QueueName\":\"orders\"}"))
+    assert rg_j.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(rg_j), "QueueUrl", "") == qurl
+
+    let rg_q = s.handle_query("GetQueueUrl", query_req("Action=GetQueueUrl&QueueName=orders-archive"))
+    assert rg_q.status == 200u16
+    assert rg_q.body_str().contains("orders-archive")
+
+    // ListQueues with prefix and pagination
+    let rl1 = s.handle_json("ListQueues", json_req("{\"QueueNamePrefix\":\"orders\",\"MaxResults\":1}"))
+    assert rl1.status == 200u16
+    let ld1 = parse_resp_json(rl1)
+    let page1 = floci_core.json_str_list(ld1, "QueueUrls")
+    assert page1.len() == 1u64
+    let nt = floci_core.json_str_or(ld1, "NextToken", "")
+    assert !nt.is_empty()
+
+    let rl2 = s.handle_json("ListQueues", json_req("{\"QueueNamePrefix\":\"orders\",\"MaxResults\":1,\"NextToken\":\"$nt\"}"))
+    assert rl2.status == 200u16
+    let ld2 = parse_resp_json(rl2)
+    assert floci_core.json_str_list(ld2, "QueueUrls").len() == 1u64
+    assert floci_core.json_str(ld2, "NextToken") is .None
+
+    // GetQueueAttributes & SetQueueAttributes
+    let ga = s.handle_json("GetQueueAttributes", json_req("{\"QueueUrl\":\"$qurl\",\"AttributeNames\":[\"All\"]}"))
+    assert ga.status == 200u16
+    let attrs = floci_core.json_str_map(parse_resp_json(ga), "Attributes")
+    assert attrs.lookup_str("QueueArn") == .Some("arn:aws:sqs:us-east-1:000000000000:orders")
+    assert attrs.lookup_str("VisibilityTimeout") == .Some("45")
+
+    let sa = s.handle_query("SetQueueAttributes", query_req("Action=SetQueueAttributes&QueueUrl=$qurl&Attribute.1.Name=VisibilityTimeout&Attribute.1.Value=15"))
+    assert sa.status == 200u16
+
+    let ga2 = s.handle_query("GetQueueAttributes", query_req("Action=GetQueueAttributes&QueueUrl=$qurl&AttributeName.1=VisibilityTimeout"))
+    assert ga2.status == 200u16
+    assert ga2.body_str().contains("<Name>VisibilityTimeout</Name><Value>15</Value>")
+
+    // DeleteQueue + non-existent error mapping
+    let rd = s.handle_json("DeleteQueue", json_req("{\"QueueUrl\":\"$qurl\"}"))
+    assert rd.status == 200u16
+
+    let r_miss_j = s.handle_json("GetQueueUrl", json_req("{\"QueueName\":\"orders\"}"))
+    assert r_miss_j.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(r_miss_j), "__type", "") == "QueueDoesNotExist"
+
+    let r_miss_q = s.handle_query("GetQueueUrl", query_req("Action=GetQueueUrl&QueueName=orders"))
+    assert r_miss_q.status == 400u16
+    assert r_miss_q.body_str().contains("<Code>AWS.SimpleQueueService.NonExistentQueue</Code>")
+}
+
+test "sqs md5 of body and exact binary md5 of message attributes" {
+    let attrs: Map<str, SqsMessageAttribute> = Map.new()
+    let _ = attrs.put("b_num", SqsMessageAttribute {
+        data_type: "Number",
+        string_value: .Some("42"),
+        binary_value: .None,
+    })
+    let _ = attrs.put("a_str", SqsMessageAttribute {
+        data_type: "String",
+        string_value: .Some("hello"),
+        binary_value: .None,
+    })
+    let _ = attrs.put("c_bin", SqsMessageAttribute {
+        data_type: "Binary",
+        string_value: .None,
+        binary_value: .Some([1u8, 2u8, 3u8]),
+    })
+
+    // Independently build the exact AWS SQS MD5 binary payload in sorted key order: a_str, b_num, c_bin
+    let expected_buf = std.bytes.Bytes.new()
+    // a_str
+    expected_buf.push_u32_be(5u32)
+    expected_buf.push_str("a_str")
+    expected_buf.push_u32_be(6u32)
+    expected_buf.push_str("String")
+    expected_buf.push_byte(1u8)
+    expected_buf.push_u32_be(5u32)
+    expected_buf.push_str("hello")
+    // b_num
+    expected_buf.push_u32_be(5u32)
+    expected_buf.push_str("b_num")
+    expected_buf.push_u32_be(6u32)
+    expected_buf.push_str("Number")
+    expected_buf.push_byte(1u8)
+    expected_buf.push_u32_be(2u32)
+    expected_buf.push_str("42")
+    // c_bin
+    expected_buf.push_u32_be(5u32)
+    expected_buf.push_str("c_bin")
+    expected_buf.push_u32_be(6u32)
+    expected_buf.push_str("Binary")
+    expected_buf.push_byte(2u8)
+    expected_buf.push_u32_be(3u32)
+    expected_buf.push_bytes([1u8, 2u8, 3u8])
+    let expected_md5 = floci_core.md5_hex(expected_buf.view_of())
+
+    assert compute_message_attributes_md5(attrs) == .Some(expected_md5.clone())
+
+    // Verify wire SendMessage + ReceiveMessage attribute selection (JSON send -> Query receive)
+    let s = SqsState.new(7u64)
+    let _ = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"md5q\"}"))
+    let qurl = "http://localhost:4566/000000000000/md5q"
+    let b64_bin = std.enc.base64_str([1u8, 2u8, 3u8], .Standard)
+    let send_body = "{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"hello world\",\"MessageAttributes\":{\"b_num\":{\"DataType\":\"Number\",\"StringValue\":\"42\"},\"a_str\":{\"DataType\":\"String\",\"StringValue\":\"hello\"},\"c_bin\":{\"DataType\":\"Binary\",\"BinaryValue\":\"$b64_bin\"}},\"MessageSystemAttributes\":{\"AWSTraceHeader\":{\"DataType\":\"String\",\"StringValue\":\"Root=1-abc-def\"}}}"
+    let sr = s.handle_json("SendMessage", json_req(send_body))
+    assert sr.status == 200u16
+    let sd = parse_resp_json(sr)
+    assert floci_core.json_str_or(sd, "MD5OfMessageBody", "") == "5eb63bbbe01eeed093cb22bb8f5acdc3"
+    assert floci_core.json_str_or(sd, "MD5OfMessageAttributes", "") == expected_md5
+
+    // Receive via Query XML asking for All message & system attributes
+    let rr = s.handle_query(
+        "ReceiveMessage",
+        query_req("Action=ReceiveMessage&QueueUrl=$qurl&AttributeName.1=All&MessageAttributeName.1=All"),
+    )
+    assert rr.status == 200u16
+    let xml = rr.body_str()
+    assert xml.contains("<MD5OfBody>5eb63bbbe01eeed093cb22bb8f5acdc3</MD5OfBody>")
+    assert xml.contains("<MD5OfMessageAttributes>$expected_md5</MD5OfMessageAttributes>")
+    assert xml.contains("<Name>AWSTraceHeader</Name><Value>Root=1-abc-def</Value>")
+    assert xml.contains("<BinaryValue>$b64_bin</BinaryValue>")
+}
+
+test "sqs fifo validation content based dedup and per group ordering" {
+    let s = SqsState.new(99u64)
+    let t0 = 1_700_000_000_000i64
+
+    // Reject .fifo without FifoQueue=true and FifoQueue=true without .fifo
+    let bad1 = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"jobs.fifo\"}", t0))
+    assert bad1.status == 400u16
+    let bad2 = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"jobs\",\"Attributes\":{\"FifoQueue\":\"true\"}}", t0))
+    assert bad2.status == 400u16
+
+    // Create valid FIFO queue with ContentBasedDeduplication
+    let cr = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"jobs.fifo\",\"Attributes\":{\"FifoQueue\":\"true\",\"ContentBasedDeduplication\":\"true\"}}", t0))
+    assert cr.status == 200u16
+    let qurl = floci_core.json_str_or(parse_resp_json(cr), "QueueUrl", "")
+
+    // Send G1 msg1
+    let s1 = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"g1-first\",\"MessageGroupId\":\"G1\"}", t0))
+    assert s1.status == 200u16
+    let d1 = parse_resp_json(s1)
+    let id1 = floci_core.json_str_or(d1, "MessageId", "")
+    let seq1 = floci_core.json_str_or(d1, "SequenceNumber", "")
+    assert seq1 == "1"
+
+    // Duplicate body within 5 minutes returns same MessageId and SequenceNumber
+    let s1_dup = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"g1-first\",\"MessageGroupId\":\"G1\"}", t0 + 60_000i64))
+    assert s1_dup.status == 200u16
+    let d1_dup = parse_resp_json(s1_dup)
+    assert floci_core.json_str_or(d1_dup, "MessageId", "") == id1
+    assert floci_core.json_str_or(d1_dup, "SequenceNumber", "") == seq1
+
+    // Send G1 msg2 and G2 msg1
+    let s2 = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"g1-second\",\"MessageGroupId\":\"G1\"}", t0 + 1_000i64))
+    assert s2.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(s2), "SequenceNumber", "") == "2"
+
+    let s3 = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"g2-first\",\"MessageGroupId\":\"G2\"}", t0 + 2_000i64))
+    assert s3.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(s3), "SequenceNumber", "") == "3"
+
+    // Receive 1 -> gets g1-first (G1 is now in-flight)
+    let r1 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1,\"AttributeNames\":[\"All\"]}", t0 + 3_000i64))
+    let m1 = floci_core.json_list(parse_resp_json(r1), "Messages")
+    assert m1.len() == 1u64
+    assert floci_core.json_str_or(m1[0], "Body", "") == "g1-first"
+    let rh1 = floci_core.json_str_or(m1[0], "ReceiptHandle", "")
+
+    // Receive 1 while G1 is in-flight -> MUST skip g1-second and return g2-first!
+    let r2 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1}", t0 + 4_000i64))
+    let m2 = floci_core.json_list(parse_resp_json(r2), "Messages")
+    assert m2.len() == 1u64
+    assert floci_core.json_str_or(m2[0], "Body", "") == "g2-first"
+
+    // Receive 1 while both G1 and G2 are in-flight -> empty!
+    let r3 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1}", t0 + 5_000i64))
+    assert floci_core.json_list(parse_resp_json(r3), "Messages").len() == 0u64
+
+    // Delete g1-first -> now g1-second is unblocked!
+    let del1 = s.handle_json("DeleteMessage", json_req("{\"QueueUrl\":\"$qurl\",\"ReceiptHandle\":\"$rh1\"}", t0 + 6_000i64))
+    assert del1.status == 200u16
+
+    let r4 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1}", t0 + 7_000i64))
+    let m4 = floci_core.json_list(parse_resp_json(r4), "Messages")
+    assert m4.len() == 1u64
+    assert floci_core.json_str_or(m4[0], "Body", "") == "g1-second"
+
+    // After 5 minutes (>300_000 ms), same body "g1-first" is no longer deduplicated
+    let s_after = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"g1-first\",\"MessageGroupId\":\"G1\"}", t0 + 305_000i64))
+    assert s_after.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(s_after), "MessageId", "") != id1
+    assert floci_core.json_str_or(parse_resp_json(s_after), "SequenceNumber", "") == "4"
+}
+
+test "sqs visibility timeout delay change visibility and dlq redrive" {
+    let s = SqsState.new(123u64)
+    let t0 = 1_700_000_000_000i64
+
+    // Create DLQ and main queue with RedrivePolicy maxReceiveCount=2
+    let r_dlq = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"dlq\"}", t0))
+    let dlq_url = floci_core.json_str_or(parse_resp_json(r_dlq), "QueueUrl", "")
+    let dlq_arn = "arn:aws:sqs:us-east-1:000000000000:dlq"
+
+    let r_main = s.handle_json(
+        "CreateQueue",
+        json_req("{\"QueueName\":\"main\",\"Attributes\":{\"VisibilityTimeout\":\"10\",\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":2}\"}}", t0),
+    )
+    assert r_main.status == 200u16
+    let main_url = floci_core.json_str_or(parse_resp_json(r_main), "QueueUrl", "")
+
+    // ListDeadLetterSourceQueues (both JSON `queueUrls` and Query XML)
+    let ld_j = s.handle_json("ListDeadLetterSourceQueues", json_req("{\"QueueUrl\":\"$dlq_url\"}", t0))
+    assert ld_j.status == 200u16
+    let srcs = floci_core.json_str_list(parse_resp_json(ld_j), "queueUrls")
+    assert srcs.len() == 1u64
+    assert srcs[0] == main_url
+
+    let ld_q = s.handle_query("ListDeadLetterSourceQueues", query_req("Action=ListDeadLetterSourceQueues&QueueUrl=$dlq_url", "/", t0))
+    assert ld_q.status == 200u16
+    assert ld_q.body_str().contains("<QueueUrl>$main_url</QueueUrl>")
+
+    // Send delayed message (DelaySeconds=5)
+    let _ = s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$main_url\",\"MessageBody\":\"poison\",\"DelaySeconds\":5}", t0))
+    let ga_del = s.handle_json("GetQueueAttributes", json_req("{\"QueueUrl\":\"$main_url\",\"AttributeNames\":[\"All\"]}", t0 + 1_000i64))
+    let a_del = floci_core.json_str_map(parse_resp_json(ga_del), "Attributes")
+    assert a_del.lookup_str("ApproximateNumberOfMessagesDelayed") == .Some("1")
+    assert a_del.lookup_str("ApproximateNumberOfMessages") == .Some("0")
+
+    // Receive #1 at t0 + 5s -> receive_count=1
+    let r1 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$main_url\",\"AttributeNames\":[\"All\"]}", t0 + 5_000i64))
+    let m1 = floci_core.json_list(parse_resp_json(r1), "Messages")
+    assert m1.len() == 1u64
+    let rh1 = floci_core.json_str_or(m1[0], "ReceiptHandle", "")
+    assert floci_core.json_str_map(m1[0], "Attributes").lookup_str("ApproximateReceiveCount") == .Some("1")
+
+    // ChangeMessageVisibility=0 immediately releases message for re-delivery
+    let cv = s.handle_json("ChangeMessageVisibility", json_req("{\"QueueUrl\":\"$main_url\",\"ReceiptHandle\":\"$rh1\",\"VisibilityTimeout\":0}", t0 + 6_000i64))
+    assert cv.status == 200u16
+
+    // Receive #2 at t0 + 6s -> receive_count=2
+    let r2 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$main_url\",\"AttributeNames\":[\"All\"]}", t0 + 6_000i64))
+    let m2 = floci_core.json_list(parse_resp_json(r2), "Messages")
+    assert m2.len() == 1u64
+    assert floci_core.json_str_map(m2[0], "Attributes").lookup_str("ApproximateReceiveCount") == .Some("2")
+
+    // Let VisibilityTimeout (10s) expire -> Receive #3 at t0 + 20s triggers DLQ redrive!
+    let r3 = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$main_url\"}", t0 + 20_000i64))
+    assert floci_core.json_list(parse_resp_json(r3), "Messages").len() == 0u64
+
+    // Message is now in DLQ with DeadLetterQueueSourceArn set!
+    let r_dlq_msg = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$dlq_url\",\"AttributeNames\":[\"All\"]}", t0 + 21_000i64))
+    let dm = floci_core.json_list(parse_resp_json(r_dlq_msg), "Messages")
+    assert dm.len() == 1u64
+    assert floci_core.json_str_or(dm[0], "Body", "") == "poison"
+    let dlq_attrs = floci_core.json_str_map(dm[0], "Attributes")
+    assert dlq_attrs.lookup_str("DeadLetterQueueSourceArn") == .Some("arn:aws:sqs:us-east-1:000000000000:main")
+}
+
+test "sqs batch operations validation and partial failures" {
+    let s = SqsState.new(5u64)
+    let _ = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"batchq\"}"))
+    let qurl = "http://localhost:4566/000000000000/batchq"
+
+    // Empty batch rejected
+    let r_empty = s.handle_json("SendMessageBatch", json_req("{\"QueueUrl\":\"$qurl\",\"Entries\":[]}"))
+    assert r_empty.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(r_empty), "__type", "") == "EmptyBatchRequest"
+
+    // Duplicate IDs rejected
+    let r_dup = s.handle_json("SendMessageBatch", json_req("{\"QueueUrl\":\"$qurl\",\"Entries\":[{\"Id\":\"a\",\"MessageBody\":\"1\"},{\"Id\":\"a\",\"MessageBody\":\"2\"}]}"))
+    assert r_dup.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(r_dup), "__type", "") == "BatchEntryIdsNotDistinct"
+
+    // >10 entries rejected
+    let eleven = "{\"QueueUrl\":\"$qurl\",\"Entries\":[{\"Id\":\"1\",\"MessageBody\":\"a\"},{\"Id\":\"2\",\"MessageBody\":\"a\"},{\"Id\":\"3\",\"MessageBody\":\"a\"},{\"Id\":\"4\",\"MessageBody\":\"a\"},{\"Id\":\"5\",\"MessageBody\":\"a\"},{\"Id\":\"6\",\"MessageBody\":\"a\"},{\"Id\":\"7\",\"MessageBody\":\"a\"},{\"Id\":\"8\",\"MessageBody\":\"a\"},{\"Id\":\"9\",\"MessageBody\":\"a\"},{\"Id\":\"10\",\"MessageBody\":\"a\"},{\"Id\":\"11\",\"MessageBody\":\"a\"}]}"
+    let r_many = s.handle_json("SendMessageBatch", json_req(eleven))
+    assert r_many.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(r_many), "__type", "") == "TooManyEntriesInBatchRequest"
+
+    // Valid SendMessageBatch via JSON + Query
+    let r_sb = s.handle_json("SendMessageBatch", json_req("{\"QueueUrl\":\"$qurl\",\"Entries\":[{\"Id\":\"e1\",\"MessageBody\":\"m1\"},{\"Id\":\"e2\",\"MessageBody\":\"m2\"}]}"))
+    assert r_sb.status == 200u16
+    assert floci_core.json_list(parse_resp_json(r_sb), "Successful").len() == 2u64
+
+    let r_sb_q = s.handle_query("SendMessageBatch", query_req("Action=SendMessageBatch&QueueUrl=$qurl&SendMessageBatchRequestEntry.1.Id=q1&SendMessageBatchRequestEntry.1.MessageBody=m3"))
+    assert r_sb_q.status == 200u16
+    assert r_sb_q.body_str().contains("<SendMessageBatchResultEntry><Id>q1</Id>")
+
+    // Receive all 3 messages
+    let r_rec = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":10}"))
+    let msgs = floci_core.json_list(parse_resp_json(r_rec), "Messages")
+    assert msgs.len() == 3u64
+    let rh1 = floci_core.json_str_or(msgs[0], "ReceiptHandle", "")
+    let rh2 = floci_core.json_str_or(msgs[1], "ReceiptHandle", "")
+
+    // ChangeMessageVisibilityBatch with 1 valid + 1 invalid handle
+    let r_cvb = s.handle_json("ChangeMessageVisibilityBatch", json_req("{\"QueueUrl\":\"$qurl\",\"Entries\":[{\"Id\":\"v1\",\"ReceiptHandle\":\"$rh1\",\"VisibilityTimeout\":60},{\"Id\":\"v2\",\"ReceiptHandle\":\"bogus\",\"VisibilityTimeout\":60}]}"))
+    assert r_cvb.status == 200u16
+    let cvd = parse_resp_json(r_cvb)
+    assert floci_core.json_list(cvd, "Successful").len() == 1u64
+    assert floci_core.json_list(cvd, "Failed").len() == 1u64
+
+    // DeleteMessageBatch with 2 valid + 1 invalid handle
+    let r_db = s.handle_json("DeleteMessageBatch", json_req("{\"QueueUrl\":\"$qurl\",\"Entries\":[{\"Id\":\"d1\",\"ReceiptHandle\":\"$rh1\"},{\"Id\":\"d2\",\"ReceiptHandle\":\"$rh2\"},{\"Id\":\"d3\",\"ReceiptHandle\":\"bad\"}]}"))
+    assert r_db.status == 200u16
+    let dbd = parse_resp_json(r_db)
+    assert floci_core.json_list(dbd, "Successful").len() == 2u64
+    assert floci_core.json_list(dbd, "Failed").len() == 1u64
+
+    // PurgeQueue clears remaining message
+    let rp = s.handle_json("PurgeQueue", json_req("{\"QueueUrl\":\"$qurl\"}"))
+    assert rp.status == 200u16
+    let ga = s.handle_json("GetQueueAttributes", json_req("{\"QueueUrl\":\"$qurl\",\"AttributeNames\":[\"All\"]}"))
+    let a = floci_core.json_str_map(parse_resp_json(ga), "Attributes")
+    assert a.lookup_str("ApproximateNumberOfMessages") == .Some("0")
+    assert a.lookup_str("ApproximateNumberOfMessagesNotVisible") == .Some("0")
+}
+
+test "sqs tags permissions gateway helpers and snapshot roundtrip" {
+    let s = SqsState.new(11u64)
+    let t0 = 1_700_000_000_000i64
+    let _ = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"gw-q\"}", t0))
+    let qurl = "http://localhost:4566/000000000000/gw-q"
+    let qarn = "arn:aws:sqs:us-east-1:000000000000:gw-q"
+
+    // TagQueue / ListQueueTags / UntagQueue
+    assert s.handle_json("TagQueue", json_req("{\"QueueUrl\":\"$qurl\",\"Tags\":{\"a\":\"1\",\"b\":\"2\"}}", t0)).status == 200u16
+    let lt = s.handle_json("ListQueueTags", json_req("{\"QueueUrl\":\"$qurl\"}", t0))
+    assert floci_core.json_str_map(parse_resp_json(lt), "Tags").lookup_str("a") == .Some("1")
+    assert s.handle_json("UntagQueue", json_req("{\"QueueUrl\":\"$qurl\",\"TagKeys\":[\"a\"]}", t0)).status == 200u16
+    let lt2 = s.handle_query("ListQueueTags", query_req("Action=ListQueueTags&QueueUrl=$qurl", "/", t0))
+    assert !lt2.body_str().contains("<Key>a</Key>")
+    assert lt2.body_str().contains("<Key>b</Key><Value>2</Value>")
+
+    // AddPermission / get_queue_policy_by_arn / RemovePermission
+    assert s.get_queue_policy_by_arn(qarn) is .None
+    let ap = s.handle_json("AddPermission", json_req("{\"QueueUrl\":\"$qurl\",\"Label\":\"allow-sns\",\"AWSAccountIds\":[\"111122223333\"],\"Actions\":[\"SendMessage\"]}", t0))
+    assert ap.status == 200u16
+    let pol = s.get_queue_policy_by_arn(qarn) ?? ""
+    assert pol.contains("allow-sns")
+    assert pol.contains("SQS:SendMessage")
+
+    // Duplicate label fails
+    let ap_dup = s.handle_json("AddPermission", json_req("{\"QueueUrl\":\"$qurl\",\"Label\":\"allow-sns\",\"AWSAccountIds\":[\"111122223333\"],\"Actions\":[\"SendMessage\"]}", t0))
+    assert ap_dup.status == 400u16
+
+    // RemovePermission removes policy when last statement removed
+    assert s.handle_json("RemovePermission", json_req("{\"QueueUrl\":\"$qurl\",\"Label\":\"allow-sns\"}", t0)).status == 200u16
+    assert s.get_queue_policy_by_arn(qarn) is .None
+
+    // Internal gateway helpers: enqueue_by_arn, poll_by_arn, delete_by_arn
+    let ma: Map<str, str> = Map.new()
+    let _ = ma.put("source", "sns")
+    let enq_id = s.enqueue_by_arn(qarn, "fanout-payload", ma, t0)
+    assert enq_id is .Some(_)
+
+    // Snapshot export -> import preserves state
+    let snap = s.export_json()
+    let s2 = SqsState.new(1u64)
+    s2.import_json(snap)
+
+    let polled = s2.poll_by_arn(qarn, 5u64, t0 + 1_000i64)
+    assert polled.len() == 1u64
+    let pm = polled[0]
+    assert pm.body == "fanout-payload"
+    assert pm.md5_of_body == floci_core.md5_hex(std.bytes.of_str("fanout-payload"))
+    assert pm.aws_region == "us-east-1"
+    assert pm.queue_arn == qarn
+    assert !pm.message_id.is_empty()
+    assert pm.attributes.lookup_str("ApproximateReceiveCount") == .Some("1")
+    assert pm.message_attributes.lookup_str("source") is .Some(_)
+    assert s2.delete_by_arn(qarn, pm.receipt_handle)
+
+    s2.clear()
+    assert s2.poll_by_arn(qarn, 5u64, t0 + 2_000i64).is_empty()
+}
+test "sqs query xml parity path url prefix attributes and retention expiry" {
+    let s = SqsState.new(77u64)
+    let t0 = 1_700_000_000_000i64
+
+    // Create queue with 60s retention via Query XML
+    let cr = s.handle_query("CreateQueue", query_req("Action=CreateQueue&QueueName=qxml&Attribute.1.Name=MessageRetentionPeriod&Attribute.1.Value=60", "/", t0))
+    assert cr.status == 200u16
+
+    // SendMessage using path-based QueueUrl fallback + Query MessageAttributes + SystemAttributes
+    let sr = s.handle_query(
+        "SendMessage",
+        query_req(
+            "Action=SendMessage&MessageBody=path-msg&MessageAttribute.1.Name=app.env&MessageAttribute.1.Value.DataType=String&MessageAttribute.1.Value.StringValue=prod&MessageAttribute.2.Name=other.key&MessageAttribute.2.Value.DataType=String&MessageAttribute.2.Value.StringValue=skip&MessageSystemAttribute.1.Name=AWSTraceHeader&MessageSystemAttribute.1.Value.DataType=String&MessageSystemAttribute.1.Value.StringValue=Root=1-2-3",
+            "/000000000000/qxml",
+            t0,
+        ),
+    )
+    assert sr.status == 200u16
+
+    // Receive via JSON selecting ONLY `app.*` prefix -> MD5OfMessageAttributes covers only `app.env`!
+    let qurl = "http://localhost:4566/000000000000/qxml"
+    let rr = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\",\"MessageAttributeNames\":[\"app.*\"],\"MessageSystemAttributeNames\":[\"AWSTraceHeader\"]}", t0 + 1_000i64))
+    assert rr.status == 200u16
+    let msgs = floci_core.json_list(parse_resp_json(rr), "Messages")
+    assert msgs.len() == 1u64
+    let sel_ma = floci_core.json_get(msgs[0], "MessageAttributes") ?? std.json.object().finish()
+    assert floci_core.json_get(sel_ma, "app.env") is .Some(_)
+    assert floci_core.json_get(sel_ma, "other.key") is .None
+    let expected_only_app: Map<str, SqsMessageAttribute> = Map.new()
+    let _ = expected_only_app.put("app.env", SqsMessageAttribute { data_type: "String", string_value: .Some("prod"), binary_value: .None })
+    assert floci_core.json_str(msgs[0], "MD5OfMessageAttributes") == compute_message_attributes_md5(expected_only_app)
+    let rh = floci_core.json_str_or(msgs[0], "ReceiptHandle", "")
+
+    // Query XML ChangeMessageVisibilityBatch, DeleteMessageBatch, AddPermission, RemovePermission, PurgeQueue
+    assert s.handle_query("ChangeMessageVisibilityBatch", query_req("Action=ChangeMessageVisibilityBatch&QueueUrl=$qurl&ChangeMessageVisibilityBatchRequestEntry.1.Id=c1&ChangeMessageVisibilityBatchRequestEntry.1.ReceiptHandle=$rh&ChangeMessageVisibilityBatchRequestEntry.1.VisibilityTimeout=0", "/", t0 + 2_000i64)).status == 200u16
+    assert s.handle_query("AddPermission", query_req("Action=AddPermission&QueueUrl=$qurl&Label=qperm&AWSAccountId.1=222233334444&ActionName.1=ReceiveMessage", "/", t0 + 2_000i64)).status == 200u16
+    assert s.handle_query("RemovePermission", query_req("Action=RemovePermission&QueueUrl=$qurl&Label=qperm", "/", t0 + 2_000i64)).status == 200u16
+
+    // Message expires after MessageRetentionPeriod (60s)
+    let r_exp = s.handle_json("ReceiveMessage", json_req("{\"QueueUrl\":\"$qurl\"}", t0 + 65_000i64))
+    assert floci_core.json_list(parse_resp_json(r_exp), "Messages").is_empty()
+
+    // FIFO queue without ContentBasedDeduplication rejects SendMessage missing MessageDeduplicationId
+    let _ = s.handle_json("CreateQueue", json_req("{\"QueueName\":\"strict.fifo\",\"Attributes\":{\"FifoQueue\":\"true\"}}", t0))
+    let f_url = "http://localhost:4566/000000000000/strict.fifo"
+    assert s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$f_url\",\"MessageBody\":\"hi\",\"MessageGroupId\":\"g1\"}", t0)).status == 400u16
+    assert s.handle_json("SendMessage", json_req("{\"QueueUrl\":\"$f_url\",\"MessageBody\":\"hi\",\"MessageGroupId\":\"g1\",\"MessageDeduplicationId\":\"d1\"}", t0)).status == 200u16
+    assert s.handle_query("PurgeQueue", query_req("Action=PurgeQueue&QueueUrl=$f_url", "/", t0)).status == 200u16
+}

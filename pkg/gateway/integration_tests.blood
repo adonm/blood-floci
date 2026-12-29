@@ -1,0 +1,356 @@
+/// End-to-end cross-service integration tests for the unified `FlociGateway`.
+namespace floci_gateway
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_slice(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// Builds a valid uncompressed (STORE) single-file ZIP archive for Lambda deployment tests.
+priv fn make_single_file_zip(filename: str, content: str) -> Vec<u8> {
+    let name_bytes = std.bytes.of_str(filename)
+    let data_bytes = std.bytes.of_str(content)
+    let crc = floci_core.crc32_u32(data_bytes)
+    let size = data_bytes.len().to_u32()
+    let name_len = name_bytes.len().to_u16()
+
+    let out: Vec<u8> = []
+    // Local file header
+    push_u32_le(mut out, 0x04034b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16) // STORE
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, crc)
+    push_u32_le(mut out, size)
+    push_u32_le(mut out, size)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0u16)
+    push_slice(mut out, name_bytes)
+    push_slice(mut out, data_bytes)
+
+    let cd_offset = out.len().to_u32()
+    // Central directory entry
+    push_u32_le(mut out, 0x02014b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, crc)
+    push_u32_le(mut out, size)
+    push_u32_le(mut out, size)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_slice(mut out, name_bytes)
+
+    let cd_size = out.len().to_u32() - cd_offset
+    // End of central directory
+    push_u32_le(mut out, 0x06054b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+priv fn sigv4_auth(akid: str, aws_region: str, service: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=$akid/20261230/$aws_region/$service/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn json10_req(target: str, body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.0")
+        .with_header("X-Amz-Target", target)
+        .with_body_str(body)
+}
+
+priv fn json11_req(target: str, body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_header("X-Amz-Target", target)
+        .with_body_str(body)
+}
+
+priv fn form_req(body: str, service: str, akid: str = "test") -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_header("Authorization", sigv4_auth(akid, "us-east-1", service))
+        .with_body_str(body)
+}
+
+priv fn xml_tag_text(xml: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let s_opt: Option<u64> = try xml.find(open)
+    let .Some(s) = s_opt else { return .None }
+    let start = s + open.len()
+    let tail = xml[start..xml.len()]
+    let e_opt: Option<u64> = try tail.find(close)
+    let .Some(e) = e_opt else { return .None }
+    .Some(tail[0..e].clone())
+}
+
+test "e2e s3 notifications fan out to sqs sns and eventbridge" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Create 3 SQS queues: direct S3, via SNS, via EventBridge
+        let q1_r = gw.handle_aws_request(json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"s3-direct\"}"), now)
+        assert q1_r.status == 200u16
+        let q1_url = floci_core.json_str(floci_core.parse_json_or_empty(q1_r.body), "QueueUrl") ?? ""
+
+        let q2_r = gw.handle_aws_request(json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"s3-via-sns\"}"), now)
+        let q2_url = floci_core.json_str(floci_core.parse_json_or_empty(q2_r.body), "QueueUrl") ?? ""
+
+        let q3_r = gw.handle_aws_request(json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"s3-via-eb\"}"), now)
+        let q3_url = floci_core.json_str(floci_core.parse_json_or_empty(q3_r.body), "QueueUrl") ?? ""
+
+        // Create SNS topic and subscribe q2
+        let t_r = gw.handle_aws_request(form_req("Action=CreateTopic&Name=uploads&Version=2010-03-31", "sns"), now)
+        assert t_r.status == 200u16
+        let topic_arn = "arn:aws:sns:us-east-1:000000000000:uploads"
+        let sub_r = gw.handle_aws_request(
+            form_req("Action=Subscribe&Version=2010-03-31&TopicArn=$topic_arn&Protocol=sqs&Endpoint=arn:aws:sqs:us-east-1:000000000000:s3-via-sns", "sns"),
+            now,
+        )
+        assert sub_r.status == 200u16
+
+        // Create EventBridge rule matching aws.s3 Object Created -> q3
+        let rule_r = gw.handle_aws_request(
+            json11_req("AWSEvents.PutRule", "{\"Name\":\"s3-created\",\"EventPattern\":\"{\\\"source\\\":[\\\"aws.s3\\\"]}\"}"),
+            now,
+        )
+        assert rule_r.status == 200u16
+        let tgt_r = gw.handle_aws_request(
+            json11_req("AWSEvents.PutTargets", "{\"Rule\":\"s3-created\",\"Targets\":[{\"Id\":\"q3\",\"Arn\":\"arn:aws:sqs:us-east-1:000000000000:s3-via-eb\"}]}"),
+            now,
+        )
+        assert tgt_r.status == 200u16
+
+        // Create S3 bucket and configure Queue + Topic + EventBridge notifications
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/ingest-bucket"), now).status == 200u16
+        let notif_xml = "<NotificationConfiguration><QueueConfiguration><Id>q</Id><Queue>arn:aws:sqs:us-east-1:000000000000:s3-direct</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration><TopicConfiguration><Id>t</Id><Topic>$topic_arn</Topic><Event>s3:ObjectCreated:*</Event></TopicConfiguration><EventBridgeConfiguration/></NotificationConfiguration>"
+        let pn = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Put, "/ingest-bucket").with_query("notification").with_body_str(notif_xml),
+            now,
+        )
+        assert pn.status == 200u16
+
+        // PutObject triggers all 3 pipelines simultaneously!
+        let po = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Put, "/ingest-bucket/photos/cat.jpg").with_body_str("JPEGDATA"),
+            now,
+        )
+        assert po.status == 200u16
+
+        let r1 = gw.handle_aws_request(json10_req("AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$q1_url\"}"), now)
+        assert r1.body_str().contains("photos/cat.jpg")
+
+        let r2 = gw.handle_aws_request(json10_req("AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$q2_url\"}"), now)
+        assert r2.body_str().contains("photos/cat.jpg")
+
+        let r3 = gw.handle_aws_request(json10_req("AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$q3_url\"}"), now)
+        assert r3.body_str().contains("Object Created") && r3.body_str().contains("photos/cat.jpg")
+    }
+}
+
+test "e2e sqs event source mapping triggers python lambda deployed from s3 and writes cloudwatch logs" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Upload real Python ZIP into S3
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/artifacts"), now).status == 200u16
+        let py_code = "def handler(event, ctx):\n    for rec in event.get('Records', []):\n        print('ESM_GOT:' + rec['body'])\n    return {'ok': True}\n"
+        let zip_bytes = make_single_file_zip("worker.py", py_code)
+        assert gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Put, "/artifacts/worker.zip").with_body(move zip_bytes),
+            now,
+        ).status == 200u16
+
+        // Create Lambda function referencing S3Bucket + S3Key
+        let cf = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Post, "/2015-03-31/functions")
+                .with_header("Content-Type", "application/json")
+                .with_body_str("{\"FunctionName\":\"sqs-worker\",\"Runtime\":\"python3.12\",\"Role\":\"arn:aws:iam::000000000000:role/r\",\"Handler\":\"worker.handler\",\"Code\":{\"S3Bucket\":\"artifacts\",\"S3Key\":\"worker.zip\"}}"),
+            now,
+        )
+        assert cf.status == 201u16
+
+        // Create SQS queue & bind Lambda Event Source Mapping
+        let q_r = gw.handle_aws_request(json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"jobs\"}"), now)
+        let q_url = floci_core.json_str(floci_core.parse_json_or_empty(q_r.body), "QueueUrl") ?? ""
+        let esm_r = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Post, "/2015-03-31/event-source-mappings")
+                .with_header("Content-Type", "application/json")
+                .with_body_str("{\"EventSourceArn\":\"arn:aws:sqs:us-east-1:000000000000:jobs\",\"FunctionName\":\"sqs-worker\",\"BatchSize\":5,\"Enabled\":true}"),
+            now,
+        )
+        assert esm_r.status == 202u16 || esm_r.status == 200u16
+
+        // SendMessage triggers ESM -> runs Python Lambda -> deletes message -> logs to CloudWatch!
+        let sm = gw.handle_aws_request(
+            json10_req("AmazonSQS.SendMessage", "{\"QueueUrl\":\"$q_url\",\"MessageBody\":\"job-999\"}"),
+            now,
+        )
+        assert sm.status == 200u16
+
+        // Queue should now be empty because ESM succeeded and deleted the message
+        let rec = gw.handle_aws_request(json10_req("AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$q_url\"}"), now)
+        assert !rec.body_str().contains("job-999")
+
+        // CloudWatch Logs should contain the Python handler's stdout!
+        let logs = gw.handle_aws_request(
+            json11_req("Logs_20140328.FilterLogEvents", "{\"logGroupName\":\"/aws/lambda/sqs-worker\",\"filterPattern\":\"ESM_GOT\"}"),
+            now,
+        )
+        assert logs.status == 200u16
+        assert logs.body_str().contains("ESM_GOT:job-999")
+    }
+}
+
+test "e2e iam enforcement sts assume role and s3 authorization" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.iam_enforcement_enabled = true
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Root creates bucket, IAM role with S3 read-only policy, and assumes the role
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/secure-bucket"), now).status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/secure-bucket/readme.txt").with_body_str("secret"), now).status == 200u16
+
+        let trust = floci_core.percent_encode_uri("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"*\"},\"Action\":\"sts:AssumeRole\"}]}", true)
+        let cr = gw.handle_aws_request(
+            form_req("Action=CreateRole&Version=2010-05-08&RoleName=reader&AssumeRolePolicyDocument=$trust", "iam"),
+            now,
+        )
+        assert cr.status == 200u16
+
+        let policy_doc = floci_core.percent_encode_uri("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Resource\":\"*\"}]}", true)
+        let prp = gw.handle_aws_request(
+            form_req("Action=PutRolePolicy&Version=2010-05-08&RoleName=reader&PolicyName=ro&PolicyDocument=$policy_doc", "iam"),
+            now,
+        )
+        assert prp.status == 200u16
+
+        let ar = gw.handle_aws_request(
+            form_req("Action=AssumeRole&Version=2011-06-15&RoleArn=arn:aws:iam::000000000000:role/reader&RoleSessionName=dev", "sts"),
+            now,
+        )
+        assert ar.status == 200u16
+        let asia_akid = xml_tag_text(ar.body_str(), "AccessKeyId") ?? ""
+        let sess_tok = xml_tag_text(ar.body_str(), "SessionToken") ?? ""
+        assert asia_akid.starts_with("ASIA")
+        assert !sess_tok.is_empty()
+
+        // GetCallerIdentity with ASIA session resolves to assumed-role ARN
+        let who = gw.handle_aws_request(
+            form_req("Action=GetCallerIdentity&Version=2011-06-15", "sts", asia_akid)
+                .with_header("X-Amz-Security-Token", sess_tok),
+            now,
+        )
+        assert who.status == 200u16
+        assert who.body_str().contains("arn:aws:sts::000000000000:assumed-role/reader/dev")
+
+        // Allowed: s3:GetObject succeeds with 200
+        let ok_get = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Get, "/secure-bucket/readme.txt")
+                .with_header("Authorization", sigv4_auth(asia_akid, "us-east-1", "s3"))
+                .with_header("X-Amz-Security-Token", sess_tok),
+            now,
+        )
+        assert ok_get.status == 200u16
+        assert ok_get.body_str() == "secret"
+
+        // Denied: s3:PutObject fails with 403 AccessDenied!
+        let denied_put = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Put, "/secure-bucket/hack.txt")
+                .with_header("Authorization", sigv4_auth(asia_akid, "us-east-1", "s3"))
+                .with_header("X-Amz-Security-Token", sess_tok)
+                .with_body_str("nope"),
+            now,
+        )
+        assert denied_put.status == 403u16
+        assert denied_put.body_str().contains("AccessDenied")
+    }
+}
+
+test "e2e persistent wal gateway survives close reopen and resets cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("floci-e2e-wal")?
+        defer tmp.close_quiet()
+        let now: i64 = 1_767_052_800_000i64
+
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = "${tmp.path()}/state"
+
+        {
+            let gw1 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw1.close()
+            assert gw1.handle_aws_request(floci_core.AwsRequest.new(.Put, "/persist-b"), now).status == 200u16
+            assert gw1.handle_aws_request(floci_core.AwsRequest.new(.Put, "/persist-b/k").with_body_str("durable-v1"), now).status == 200u16
+            assert gw1.handle_aws_request(
+                json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/app/env\",\"Value\":\"staging\",\"Type\":\"String\"}"),
+                now,
+            ).status == 200u16
+            assert gw1.handle_aws_request(
+                json11_req("secretsmanager.CreateSecret", "{\"Name\":\"api-tok\",\"SecretString\":\"tok-777\"}"),
+                now,
+            ).status == 200u16
+        }
+
+        {
+            let gw2 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw2.close()
+            let g_obj = gw2.handle_aws_request(floci_core.AwsRequest.new(.Get, "/persist-b/k"), now)
+            assert g_obj.status == 200u16 && g_obj.body_str() == "durable-v1"
+
+            let g_ssm = gw2.handle_aws_request(
+                json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/app/env\"}"),
+                now,
+            )
+            assert g_ssm.status == 200u16 && g_ssm.body_str().contains("staging")
+
+            let g_ref = gw2.handle_aws_request(
+                json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/aws/reference/secretsmanager/api-tok\",\"WithDecryption\":true}"),
+                now,
+            )
+            assert g_ref.status == 200u16 && g_ref.body_str().contains("tok-777")
+
+            // Reset wipes all in-memory and WAL state
+            let rst = gw2.handle_aws_request(floci_core.AwsRequest.new(.Post, "/_floci/state/reset"), now)
+            assert rst.status == 200u16
+            assert gw2.handle_aws_request(floci_core.AwsRequest.new(.Get, "/persist-b/k"), now).status == 404u16
+        }
+    }
+}

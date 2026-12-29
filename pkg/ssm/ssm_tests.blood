@@ -1,0 +1,213 @@
+namespace floci_ssm
+
+priv fn ssm_req(body_json: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body_str(body_json)
+}
+
+priv fn ssm_json(resp: floci_core.AwsResponse) -> std.json.Value {
+    floci_core.parse_json_or_empty(resp.body)
+}
+
+test "ssm put get overwrite secure string and allowed pattern regex" {
+    let s = SsmState.new(11u64)
+
+    // Create basic String parameter
+    let p1 = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/db/host\",\"Value\":\"db1.internal\",\"Type\":\"String\",\"Description\":\"primary db\"}"))
+    assert p1.status == 200u16
+    assert (floci_core.json_u64(ssm_json(p1), "Version") ?? 0u64) == 1u64
+
+    // Duplicate without Overwrite fails with ParameterAlreadyExists
+    let dup = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/db/host\",\"Value\":\"db2.internal\",\"Type\":\"String\"}"))
+    assert dup.status == 400u16
+    assert floci_core.json_str_or(ssm_json(dup), "__type", "") == "ParameterAlreadyExists"
+
+    // Overwrite increments version to 2
+    let p2 = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/db/host\",\"Value\":\"db2.internal\",\"Overwrite\":true}"))
+    assert p2.status == 200u16
+    assert (floci_core.json_u64(ssm_json(p2), "Version") ?? 0u64) == 2u64
+
+    // GetParameter returns latest (v2) and ARN without double slash
+    let g_latest = s.handle("GetParameter", ssm_req("{\"Name\":\"/app/db/host\"}"))
+    assert g_latest.status == 200u16
+    let .Some(param) = floci_core.json_get(ssm_json(g_latest), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(param, "Value", "") == "db2.internal"
+    assert (floci_core.json_u64(param, "Version") ?? 0u64) == 2u64
+    assert floci_core.json_str_or(param, "ARN", "") == "arn:aws:ssm:us-east-1:000000000000:parameter/app/db/host"
+
+    // Selector by :version returns v1
+    let g_v1 = s.handle("GetParameter", ssm_req("{\"Name\":\"/app/db/host:1\"}"))
+    assert g_v1.status == 200u16
+    let .Some(pv1) = floci_core.json_get(ssm_json(g_v1), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pv1, "Value", "") == "db1.internal"
+    assert (floci_core.json_u64(pv1, "Version") ?? 0u64) == 1u64
+
+    // AllowedPattern validated via real regex
+    let pat_bad = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/port\",\"Value\":\"not-a-port\",\"Type\":\"String\",\"AllowedPattern\":\"^[0-9]{1,5}$\"}"))
+    assert pat_bad.status == 400u16
+    assert floci_core.json_str_or(ssm_json(pat_bad), "__type", "") == "ParameterPatternMismatchException"
+
+    let pat_invalid = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/port\",\"Value\":\"8080\",\"Type\":\"String\",\"AllowedPattern\":\"[unclosed\"}"))
+    assert pat_invalid.status == 400u16
+    assert floci_core.json_str_or(ssm_json(pat_invalid), "__type", "") == "InvalidAllowedPatternException"
+
+    let pat_ok = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/port\",\"Value\":\"5432\",\"Type\":\"String\",\"AllowedPattern\":\"^[0-9]{1,5}$\"}"))
+    assert pat_ok.status == 200u16
+
+    // SecureString encryption vs WithDecryption
+    let sec = s.handle("PutParameter", ssm_req("{\"Name\":\"/app/db/pass\",\"Value\":\"s3cr3t!\",\"Type\":\"SecureString\"}"))
+    assert sec.status == 200u16
+    let g_enc = s.handle("GetParameter", ssm_req("{\"Name\":\"/app/db/pass\",\"WithDecryption\":false}"))
+    let .Some(penc) = floci_core.json_get(ssm_json(g_enc), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(penc, "Value", "") != "s3cr3t!"
+    let g_dec = s.handle("GetParameter", ssm_req("{\"Name\":\"/app/db/pass\",\"WithDecryption\":true}"))
+    let .Some(pdec) = floci_core.json_get(ssm_json(g_dec), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pdec, "Value", "") == "s3cr3t!"
+}
+
+test "ssm labels history selectors and unlabel" {
+    let s = SsmState.new(22u64)
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/svc/ver\",\"Value\":\"1.0\",\"Type\":\"String\"}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/svc/ver\",\"Value\":\"2.0\",\"Type\":\"String\",\"Overwrite\":true}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/svc/ver\",\"Value\":\"3.0\",\"Type\":\"String\",\"Overwrite\":true}")).status == 200u16
+
+    // Label v1 as prod, v2 as canary
+    let l1 = s.handle("LabelParameterVersion", ssm_req("{\"Name\":\"/svc/ver\",\"ParameterVersion\":1,\"Labels\":[\"prod\",\"v1_release\"]}"))
+    assert l1.status == 200u16
+    assert floci_core.json_str_list(ssm_json(l1), "InvalidLabels").is_empty()
+
+    // Select by :label
+    let g_prod = s.handle("GetParameter", ssm_req("{\"Name\":\"/svc/ver:prod\"}"))
+    assert g_prod.status == 200u16
+    let .Some(pp) = floci_core.json_get(ssm_json(g_prod), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pp, "Value", "") == "1.0"
+
+    // Moving label "prod" to v2 detaches it from v1
+    assert s.handle("LabelParameterVersion", ssm_req("{\"Name\":\"/svc/ver\",\"ParameterVersion\":2,\"Labels\":[\"prod\"]}")).status == 200u16
+    let g_prod2 = s.handle("GetParameter", ssm_req("{\"Name\":\"/svc/ver:prod\"}"))
+    let .Some(pp2) = floci_core.json_get(ssm_json(g_prod2), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pp2, "Value", "") == "2.0"
+
+    // History returns all 3 versions with labels
+    let hist = s.handle("GetParameterHistory", ssm_req("{\"Name\":\"/svc/ver\"}"))
+    assert hist.status == 200u16
+    let hlist = floci_core.json_list(ssm_json(hist), "Parameters")
+    assert hlist.len() == 3u64
+    assert floci_core.json_str_list(hlist[0u64], "Labels").len() == 1u64
+    assert floci_core.json_str_list(hlist[1u64], "Labels").len() == 1u64
+
+    // Unlabel removes prod from v2 and reports nonexistent in InvalidLabels
+    let ul = s.handle("UnlabelParameterVersion", ssm_req("{\"Name\":\"/svc/ver\",\"ParameterVersion\":2,\"Labels\":[\"prod\",\"missing\"]}"))
+    assert ul.status == 200u16
+    let ulj = ssm_json(ul)
+    assert floci_core.json_str_list(ulj, "RemovedLabels").len() == 1u64
+    assert floci_core.json_str_list(ulj, "InvalidLabels").len() == 1u64
+    assert s.handle("GetParameter", ssm_req("{\"Name\":\"/svc/ver:prod\"}")).status == 400u16
+}
+
+test "ssm path recursion filters pagination batch delete tags and persistence" {
+    let s = SsmState.new(33u64)
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/app/a\",\"Value\":\"va\",\"Type\":\"String\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/app/b\",\"Value\":\"vb\",\"Type\":\"StringList\"}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/app/sub/c\",\"Value\":\"vc\",\"Type\":\"SecureString\",\"Tier\":\"Advanced\"}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/other/x\",\"Value\":\"vx\",\"Type\":\"String\"}")).status == 200u16
+
+    // Non-recursive GetParametersByPath("/app") returns /app/a and /app/b (not /app/sub/c)
+    let flat = ssm_json(s.handle("GetParametersByPath", ssm_req("{\"Path\":\"/app\",\"Recursive\":false}")))
+    assert floci_core.json_list(flat, "Parameters").len() == 2u64
+
+    // Recursive GetParametersByPath("/app") with pagination MaxResults=2
+    let p1 = ssm_json(s.handle("GetParametersByPath", ssm_req("{\"Path\":\"/app\",\"Recursive\":true,\"WithDecryption\":true,\"MaxResults\":2}")))
+    assert floci_core.json_list(p1, "Parameters").len() == 2u64
+    let .Some(tok) = floci_core.json_str(p1, "NextToken") else { assert false; return }
+    let p2 = ssm_json(s.handle("GetParametersByPath", ssm_req("{\"Path\":\"/app\",\"Recursive\":true,\"WithDecryption\":true,\"MaxResults\":2,\"NextToken\":\"$tok\"}")))
+    assert floci_core.json_list(p2, "Parameters").len() == 1u64
+    assert floci_core.json_str(p2, "NextToken") is .None
+
+    // DescribeParameters filters: Name Contains, Type Equals, Tier Equals, Path OneLevel/Recursive
+    let d_contains = ssm_json(s.handle("DescribeParameters", ssm_req("{\"ParameterFilters\":[{\"Key\":\"Name\",\"Option\":\"Contains\",\"Values\":[\"sub\"]}]}")))
+    assert floci_core.json_list(d_contains, "Parameters").len() == 1u64
+
+    let d_type = ssm_json(s.handle("DescribeParameters", ssm_req("{\"ParameterFilters\":[{\"Key\":\"Type\",\"Option\":\"Equals\",\"Values\":[\"SecureString\"]}]}")))
+    assert floci_core.json_list(d_type, "Parameters").len() == 1u64
+
+    let d_tier = ssm_json(s.handle("DescribeParameters", ssm_req("{\"ParameterFilters\":[{\"Key\":\"Tier\",\"Option\":\"BeginsWith\",\"Values\":[\"Adv\"]}]}")))
+    assert floci_core.json_list(d_tier, "Parameters").len() == 1u64
+
+    let d_path = ssm_json(s.handle("DescribeParameters", ssm_req("{\"ParameterFilters\":[{\"Key\":\"Path\",\"Option\":\"OneLevel\",\"Values\":[\"/app\"]}]}")))
+    assert floci_core.json_list(d_path, "Parameters").len() == 2u64
+
+    // GetParameters batch with valid + invalid
+    let gp = ssm_json(s.handle("GetParameters", ssm_req("{\"Names\":[\"/app/a\",\"/does/not/exist\"]}")))
+    assert floci_core.json_list(gp, "Parameters").len() == 1u64
+    assert floci_core.json_str_list(gp, "InvalidParameters").len() == 1u64
+
+    // Tags add/list/remove
+    assert s.handle("AddTagsToResource", ssm_req("{\"ResourceType\":\"Parameter\",\"ResourceId\":\"/app/a\",\"Tags\":[{\"Key\":\"owner\",\"Value\":\"ops\"}]}")).status == 200u16
+    assert floci_core.json_list(ssm_json(s.handle("ListTagsForResource", ssm_req("{\"ResourceType\":\"Parameter\",\"ResourceId\":\"/app/a\"}"))), "TagList").len() == 2u64
+    assert s.handle("RemoveTagsFromResource", ssm_req("{\"ResourceType\":\"Parameter\",\"ResourceId\":\"/app/a\",\"TagKeys\":[\"owner\"]}")).status == 200u16
+    assert floci_core.json_list(ssm_json(s.handle("ListTagsForResource", ssm_req("{\"ResourceType\":\"Parameter\",\"ResourceId\":\"/app/a\"}"))), "TagList").len() == 1u64
+
+    // Export / import JSON snapshot
+    let snap = s.export_json()
+    let restored = SsmState.new(1u64)
+    restored.import_json(snap)
+    let gr = restored.handle("GetParameter", ssm_req("{\"Name\":\"/app/sub/c\",\"WithDecryption\":true}"))
+    assert gr.status == 200u16
+    let .Some(pr) = floci_core.json_get(ssm_json(gr), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pr, "Value", "") == "vc"
+
+    // DeleteParameter and DeleteParameters
+    assert restored.handle("DeleteParameter", ssm_req("{\"Name\":\"/other/x\"}")).status == 200u16
+    assert restored.handle("DeleteParameter", ssm_req("{\"Name\":\"/other/x\"}")).status == 400u16
+    let dp = ssm_json(restored.handle("DeleteParameters", ssm_req("{\"Names\":[\"/app/a\",\"/app/missing\"]}")))
+    assert floci_core.json_str_list(dp, "DeletedParameters").len() == 1u64
+    assert floci_core.json_str_list(dp, "InvalidParameters").len() == 1u64
+}
+test "ssm arn lookup label path filter tag filter validation and clear" {
+    let s = SsmState.new(44u64)
+
+    // Overwrite=true with Tags rejected
+    let bad_ow = s.handle("PutParameter", ssm_req("{\"Name\":\"/cfg/a\",\"Value\":\"1\",\"Overwrite\":true,\"Tags\":[{\"Key\":\"k\",\"Value\":\"v\"}]}"))
+    assert bad_ow.status == 400u16
+    assert floci_core.json_str_or(ssm_json(bad_ow), "__type", "") == "ValidationException"
+
+    // Create two versions of /cfg/a and label v1 as "stable"
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/cfg/a\",\"Value\":\"v1\",\"Type\":\"String\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}")).status == 200u16
+    assert s.handle("PutParameter", ssm_req("{\"Name\":\"/cfg/a\",\"Value\":\"v2\",\"Type\":\"String\",\"Overwrite\":true}")).status == 200u16
+    assert s.handle("LabelParameterVersion", ssm_req("{\"Name\":\"/cfg/a\",\"ParameterVersion\":1,\"Labels\":[\"stable\",\"awsInvalid\"]}")).status == 200u16
+
+    // GetParameter by full ARN with :label selector
+    let arn_lbl = "arn:aws:ssm:us-east-1:000000000000:parameter/cfg/a:stable"
+    let ga = s.handle("GetParameter", ssm_req("{\"Name\":\"$arn_lbl\"}"))
+    assert ga.status == 200u16
+    let .Some(pa) = floci_core.json_get(ssm_json(ga), "Parameter") else { assert false; return }
+    assert floci_core.json_str_or(pa, "Value", "") == "v1"
+    assert floci_core.json_str_or(pa, "Selector", "") == ":stable"
+
+    // GetParametersByPath with Label filter returns labeled historical v1
+    let by_lbl = ssm_json(s.handle("GetParametersByPath", ssm_req("{\"Path\":\"/cfg\",\"ParameterFilters\":[{\"Key\":\"Label\",\"Values\":[\"stable\"]}]}")))
+    let lp = floci_core.json_list(by_lbl, "Parameters")
+    assert lp.len() == 1u64
+    assert floci_core.json_str_or(lp[0u64], "Value", "") == "v1"
+
+    // DescribeParameters with tag:<key> filter
+    let by_tag = ssm_json(s.handle("DescribeParameters", ssm_req("{\"ParameterFilters\":[{\"Key\":\"tag:env\",\"Values\":[\"prod\"]}]}")))
+    assert floci_core.json_list(by_tag, "Parameters").len() == 1u64
+
+    // Exceeding 10 labels on a version fails with ParameterVersionLabelLimitExceeded
+    let too_many = s.handle("LabelParameterVersion", ssm_req("{\"Name\":\"/cfg/a\",\"ParameterVersion\":1,\"Labels\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}"))
+    assert too_many.status == 400u16
+    assert floci_core.json_str_or(ssm_json(too_many), "__type", "") == "ParameterVersionLabelLimitExceeded"
+
+    // Multi-region isolation + clear()
+    let west = floci_core.AwsRequest.new(.Post, "/")
+        .with_caller(floci_core.CallerContext.default().with_region("eu-west-1"))
+        .with_body_str("{\"Name\":\"/cfg/a\"}")
+    assert s.handle("GetParameter", west).status == 400u16
+
+    assert s.handle("UnknownSsmOp", ssm_req("{}")).status == 400u16
+    s.clear()
+    assert s.handle("GetParameter", ssm_req("{\"Name\":\"/cfg/a\"}")).status == 400u16
+}

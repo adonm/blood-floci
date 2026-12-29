@@ -1,0 +1,1219 @@
+/// AWS SSM Parameter Store (`AmazonSSM.*`, JSON 1.1) operations.
+namespace floci_ssm
+
+priv const SSM_CONTENT_TYPE: str = "application/x-amz-json-1.1"
+priv const MAX_LABELS_PER_VERSION: u64 = 10u64
+
+priv fn ssm_ok(body: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsResponse.json_amz11(200u16, body).with_request_id(request_id)
+}
+
+priv fn ssm_err(err: floci_core.AwsError, request_id: str) -> floci_core.AwsResponse {
+    err.to_json_response(SSM_CONTENT_TYPE, request_id)
+}
+
+priv fn encrypt_secure_string(mut s: SsmState, param_name: str, plaintext: str) -> Result<str, floci_core.AwsError> {
+    let nonce = s.rng.next_bytes(12u64)
+    let out = std.bytes.Bytes.with_capacity(12u64 + plaintext.len() + 16u64)
+    out.push_bytes(nonce)
+    let aad = std.bytes.of_str(param_name)
+    let plain = std.bytes.of_str(plaintext)
+    std.crypto.aes_gcm_seal(s.secure_key, nonce, aad, plain, mut out) catch {
+        _ => return .Err(floci_core.AwsError.internal("Failed to encrypt SecureString parameter."))
+    }
+    .Ok(std.enc.base64_str(out.view_of(), .Standard))
+}
+
+priv fn effective_value(v: ParameterVersion, with_decryption: bool) -> str {
+    if v.param_type == "SecureString" && !with_decryption {
+        if !v.encrypted_value.is_empty() {
+            v.encrypted_value.clone()
+        } else {
+            std.enc.base64_str(std.bytes.of_str(v.value), .Standard)
+        }
+    } else {
+        v.value.clone()
+    }
+}
+
+/// Normalizes a parameter name or ARN and splits off an optional `:version` or `:label` selector.
+priv struct ParsedParamRef {
+    priv base_name: str,
+    priv selector: Option<str>,
+}
+
+priv fn parse_param_ref(raw: str) -> Result<ParsedParamRef, floci_core.AwsError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(floci_core.AwsError.validation("Parameter name cannot be empty."))
+    }
+    let work = trimmed.clone()
+    if trimmed.starts_with("arn:") {
+        let .Some(arn) = floci_core.Arn.parse(trimmed) else {
+            return .Err(floci_core.AwsError.validation("Invalid parameter ARN: $trimmed"))
+        }
+        if arn.service != "ssm" || !arn.resource.starts_with("parameter/") {
+            return .Err(floci_core.AwsError.validation("Invalid SSM parameter ARN: $trimmed"))
+        }
+        // arn:...:parameter/foo/bar -> /foo/bar, arn:...:parameter/simple -> simple (check slash presence later)
+        let after = "${arn.resource[9u64..arn.resource.len()]}"
+        work = after
+    }
+
+    // Split on first ':' in parameter name (AWS parameter names cannot contain ':').
+    let colon_idx = work.find(":") catch { std.NotFound => work.len() }
+    if colon_idx < work.len() {
+        let base = "${work[0u64..colon_idx]}"
+        let sel = "${work[(colon_idx + 1u64)..work.len()]}"
+        if base.is_empty() || sel.is_empty() || sel.contains(":") {
+            return .Err(floci_core.AwsError.validation(
+                "Invalid parameter name. Please use correct syntax for referencing a version/label <name>:<version/label>",
+            ))
+        }
+        .Ok(ParsedParamRef { base_name: base, selector: .Some(sel) })
+    } else {
+        .Ok(ParsedParamRef { base_name: work, selector: .None })
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lookup_param_record(
+    s: SsmState,
+    account_id: str,
+    aws_region: str,
+    base_name: str,
+) -> Option<ParameterRecord> {
+    let direct = ssm_param_storage_id(account_id, aws_region, base_name)
+    if s.params.lookup_str(direct) is .Some(rec) {
+        return .Some(rec)
+    }
+    // If ARN extraction left a leading '/' for a non-hierarchical parameter (e.g. `arn:...:parameter/myparam`),
+    // try stripping the single leading '/'.
+    if base_name.starts_with("/") && base_name.len() > 1u64 {
+        let stripped = "${base_name[1u64..base_name.len()]}"
+        if !stripped.contains("/") {
+            let alt = ssm_param_storage_id(account_id, aws_region, stripped)
+            return s.params.lookup_str(alt)
+        }
+    }
+    .None
+}
+
+priv fn select_version(
+    rec: ParameterRecord,
+    selector_opt: Option<str>,
+    original_name: str,
+) -> Result<ParameterVersion, floci_core.AwsError> {
+    let .Some(sel) = selector_opt else {
+        return .Ok(rec.versions[rec.versions.len() - 1u64].clone())
+    }
+    if is_all_digits(sel) {
+        let ver = std.text.parse_u64(sel) catch {
+            std.Malformed => {
+                return .Err(floci_core.AwsError.bad_request(
+                    "ParameterVersionNotFound",
+                    "Systems Manager could not find version or label $sel for $original_name.",
+                ))
+            },
+            std.Overflow => {
+                return .Err(floci_core.AwsError.bad_request(
+                    "ParameterVersionNotFound",
+                    "Systems Manager could not find version or label $sel for $original_name.",
+                ))
+            },
+        }
+        for v in rec.versions {
+            if v.version == ver {
+                return .Ok(v.clone())
+            }
+        }
+        return .Err(floci_core.AwsError.bad_request(
+            "ParameterVersionNotFound",
+            "Systems Manager could not find version $ver of ${rec.name}.",
+        ))
+    }
+    for v in rec.versions {
+        if v.labels.contains(sel) {
+            return .Ok(v.clone())
+        }
+    }
+    .Err(floci_core.AwsError.bad_request(
+        "ParameterVersionNotFound",
+        "Systems Manager could not find version or label $sel for ${rec.name}.",
+    ))
+}
+
+priv fn write_parameter_node(
+    mut w: std.json.Writer,
+    rec: ParameterRecord,
+    ver: ParameterVersion,
+    with_decryption: bool,
+    selector: Option<str>,
+) {
+    w.begin_object()
+    w.field_str("Name", rec.name)
+    w.field_str("Type", ver.param_type)
+    w.field_str("Value", effective_value(ver, with_decryption))
+    w.field_u64("Version", ver.version)
+    if selector is .Some(sel) {
+        w.field_str("Selector", ":$sel")
+    }
+    w.field_i64("LastModifiedDate", ver.last_modified_date)
+    w.field_str("ARN", rec.arn)
+    w.field_str("DataType", ver.data_type)
+    w.end_object()
+}
+
+priv fn parse_ssm_next_token(token_opt: Option<str>) -> Result<u64, floci_core.AwsError> {
+    let .Some(tok) = token_opt else { return .Ok(0u64) }
+    if tok.is_empty() {
+        return .Ok(0u64)
+    }
+    let idx = std.text.parse_u64(tok) catch {
+        std.Malformed => return .Err(floci_core.AwsError.bad_request("InvalidNextToken", "The specified token is not valid.")),
+        std.Overflow => return .Err(floci_core.AwsError.bad_request("InvalidNextToken", "The specified token is not valid.")),
+    }
+    .Ok(idx)
+}
+
+priv fn parse_ssm_filters(body: std.json.Value) -> Vec<SsmFilter> {
+    let out: Vec<SsmFilter> = []
+    for f in floci_core.json_list(body, "ParameterFilters") {
+        let key = floci_core.json_str_or(f, "Key", "")
+        let opt = floci_core.json_str_or(f, "Option", "")
+        let vals = floci_core.json_str_list(f, "Values")
+        out.push(SsmFilter { key, option: opt, values: vals })
+    }
+    // Also support legacy `Filters` field on DescribeParameters
+    for f in floci_core.json_list(body, "Filters") {
+        let key = floci_core.json_str_or(f, "Key", "")
+        let vals = floci_core.json_str_list(f, "Values")
+        out.push(SsmFilter { key, option: "Equals", values: vals })
+    }
+    out
+}
+
+priv fn is_under_path(param_name: str, path: str, recursive: bool) -> bool {
+    let norm = if path.ends_with("/") { path.clone() } else { "$path/" }
+    if !param_name.starts_with(norm) {
+        return false
+    }
+    if recursive {
+        return true
+    }
+    let rest = "${param_name[norm.len()..param_name.len()]}"
+    !rest.contains("/")
+}
+
+priv fn match_text_option(actual: str, option: str, target: str) -> bool {
+    if option == "BeginsWith" {
+        actual.starts_with(target)
+    } else if option == "Contains" {
+        actual.contains(target)
+    } else {
+        actual == target
+    }
+}
+
+priv fn validate_filter(f: SsmFilter, allow_label: bool) -> Result<(), floci_core.AwsError> {
+    let is_tag = f.key.starts_with("tag:") && f.key.len() > 4u64
+    let known = is_tag
+        || f.key == "Name"
+        || f.key == "Type"
+        || f.key == "KeyId"
+        || f.key == "Path"
+        || f.key == "Tier"
+        || f.key == "DataType"
+        || (allow_label && f.key == "Label")
+    if !known {
+        return .Err(floci_core.AwsError.bad_request("InvalidFilterKey", "The specified key isn't valid."))
+    }
+    if !f.option.is_empty() {
+        let valid_opt = if f.key == "Path" {
+            f.option == "Recursive" || f.option == "OneLevel" || f.option == "Equals" || f.option == "BeginsWith"
+        } else if f.key == "Label" {
+            f.option == "Equals"
+        } else {
+            f.option == "Equals" || f.option == "BeginsWith" || f.option == "Contains"
+        }
+        if !valid_opt {
+            return .Err(floci_core.AwsError.bad_request(
+                "InvalidFilterOption",
+                "The specified filter option isn't valid.",
+            ))
+        }
+    }
+    if !is_tag && f.values.is_empty() {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidFilterValue",
+            "The filter value isn't valid. Verify the value and try again.",
+        ))
+    }
+    if f.key == "Path" {
+        for v in f.values {
+            if !v.starts_with("/") {
+                return .Err(floci_core.AwsError.bad_request(
+                    "InvalidFilterValue",
+                    "The filter value isn't valid. Path must start with '/'.",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn matches_ssm_filter(rec: ParameterRecord, ver: ParameterVersion, f: SsmFilter) -> bool {
+    if f.key == "Path" {
+        let recursive = f.option == "Recursive" || f.option == "BeginsWith"
+        for p in f.values {
+            if is_under_path(rec.name, p, recursive) {
+                return true
+            }
+        }
+        return false
+    }
+    if f.key.starts_with("tag:") {
+        let tag_key = "${f.key[4u64..f.key.len()]}"
+        let .Some(tag_val) = rec.tags.lookup_str(tag_key) else { return false }
+        if f.values.is_empty() {
+            return true
+        }
+        let opt = if f.option.is_empty() { "Equals" } else { f.option }
+        for target in f.values {
+            if match_text_option(tag_val, opt, target) {
+                return true
+            }
+        }
+        return false
+    }
+    let opt = if f.option.is_empty() { "Equals" } else { f.option }
+    let field_val = if f.key == "Name" {
+        rec.name.clone()
+    } else if f.key == "Type" {
+        ver.param_type.clone()
+    } else if f.key == "KeyId" {
+        ver.key_id.clone()
+    } else if f.key == "Tier" {
+        ver.tier.clone()
+    } else if f.key == "DataType" {
+        ver.data_type.clone()
+    } else {
+        ""
+    }
+    for target in f.values {
+        if match_text_option(field_val, opt, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 100u64 {
+        return false
+    }
+    let first = label.byte(0u64)
+    if first >= '0' && first <= '9' {
+        return false
+    }
+    let low = floci_core.ascii_lower(label)
+    if low.starts_with("aws") || low.starts_with("ssm") {
+        return false
+    }
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn handle_put_parameter(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "Name", "").trim()
+    let .Some(value) = floci_core.json_str(body, "Value") else {
+        return ssm_err(floci_core.AwsError.validation("Value is required."), caller.request_id)
+    }
+    if raw_name.is_empty() {
+        return ssm_err(floci_core.AwsError.validation("Name is required."), caller.request_id)
+    }
+    if raw_name.contains(":") {
+        return ssm_err(floci_core.AwsError.validation("Parameter name cannot contain ':'."), caller.request_id)
+    }
+
+    let overwrite = floci_core.json_bool(body, "Overwrite") ?? false
+    let tag_items = floci_core.json_list(body, "Tags")
+    if overwrite && !tag_items.is_empty() {
+        return ssm_err(
+            floci_core.AwsError.validation(
+                "Invalid request: tags and overwrite can't be used together.",
+            ),
+            caller.request_id,
+        )
+    }
+
+    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, raw_name)
+    let existing_opt = s.params.lookup_str(storage_id)
+    if existing_opt is .Some(_) && !overwrite {
+        return ssm_err(
+            floci_core.AwsError.bad_request(
+                "ParameterAlreadyExists",
+                "The parameter already exists. To overwrite this value, set the overwrite option in the request to true.",
+            ),
+            caller.request_id,
+        )
+    }
+
+    let prev_ver_opt: Option<ParameterVersion> = match existing_opt {
+        .Some(ref_rec) => .Some(ref_rec.versions[ref_rec.versions.len() - 1u64].clone()),
+        .None => .None,
+    }
+
+    let param_type = match floci_core.json_str(body, "Type") {
+        .Some(t) => t,
+        .None => match prev_ver_opt {
+            .Some(pv) => pv.param_type.clone(),
+            .None => "String",
+        },
+    }
+    if param_type != "String" && param_type != "StringList" && param_type != "SecureString" {
+        return ssm_err(
+            floci_core.AwsError.validation("Unsupported parameter Type: $param_type"),
+            caller.request_id,
+        )
+    }
+
+    let data_type = match floci_core.json_str(body, "DataType") {
+        .Some(dt) => dt,
+        .None => match prev_ver_opt {
+            .Some(pv) => pv.data_type.clone(),
+            .None => "text",
+        },
+    }
+    if data_type != "text" && data_type != "aws:ec2:image" && data_type != "aws:ssm:integration" {
+        return ssm_err(
+            floci_core.AwsError.validation("The following data type is not supported: $data_type"),
+            caller.request_id,
+        )
+    }
+
+    let tier = match floci_core.json_str(body, "Tier") {
+        .Some(t) => {
+            if t == "Intelligent-Tiering" {
+                if value.len() > 4096u64 { "Advanced" } else { "Standard" }
+            } else if t == "Standard" || t == "Advanced" {
+                t
+            } else {
+                return ssm_err(floci_core.AwsError.validation("Invalid Tier: $t"), caller.request_id)
+            }
+        },
+        .None => match prev_ver_opt {
+            .Some(pv) => pv.tier.clone(),
+            .None => "Standard",
+        },
+    }
+
+    let allowed_pattern = floci_core.json_str_or(body, "AllowedPattern", "")
+    if !allowed_pattern.is_empty() {
+        let matcher = regex.Matcher.compile(allowed_pattern, regex.CompileOptions {}) catch {
+            regex.Refused => {
+                return ssm_err(
+                    floci_core.AwsError.bad_request(
+                        "InvalidAllowedPatternException",
+                        "The request doesn't meet the regular expression requirement.",
+                    ),
+                    caller.request_id,
+                )
+            }
+        }
+        if !matcher.matches(value) {
+            return ssm_err(
+                floci_core.AwsError.bad_request(
+                    "ParameterPatternMismatchException",
+                    "Parameter value, cannot be validated against allowedPattern: $allowed_pattern",
+                ),
+                caller.request_id,
+            )
+        }
+    }
+
+    let description = floci_core.json_str_or(body, "Description", "")
+    let key_id = if param_type == "SecureString" {
+        match floci_core.json_str(body, "KeyId") {
+            .Some(k) => if k.is_empty() { "alias/aws/ssm" } else { k },
+            .None => "alias/aws/ssm",
+        }
+    } else {
+        floci_core.json_str_or(body, "KeyId", "")
+    }
+    let encrypted_value = if param_type == "SecureString" {
+        match encrypt_secure_string(mut s, raw_name, value) {
+            .Ok(enc) => enc,
+            .Err(e) => return ssm_err(e, caller.request_id),
+        }
+    } else {
+        ""
+    }
+
+    let new_version_num = match existing_opt {
+        .Some(rec) => rec.versions[rec.versions.len() - 1u64].version + 1u64,
+        .None => 1u64,
+    }
+
+    let new_ver = ParameterVersion {
+        version: new_version_num,
+        value,
+        encrypted_value,
+        param_type,
+        key_id,
+        description,
+        allowed_pattern,
+        tier: tier.clone(),
+        data_type,
+        last_modified_date: caller.now_epoch_secs(),
+        last_modified_user: caller.arn.clone(),
+        labels: [],
+    }
+
+    match existing_opt {
+        .Some(existing) => {
+            existing.versions.push(move new_ver)
+            let _ = s.params.put(move storage_id, move existing)
+        },
+        .None => {
+            let tags: Map<str, str> = Map.new()
+            for ti in tag_items {
+                let tk = floci_core.json_str_or(ti, "Key", "")
+                let tv = floci_core.json_str_or(ti, "Value", "")
+                if !tk.is_empty() {
+                    let _ = tags.put(move tk, move tv)
+                }
+            }
+            let arn = ssm_parameter_arn(caller, raw_name)
+            let rec = ParameterRecord {
+                account_id: caller.account_id.clone(),
+                aws_region: caller.aws_region.clone(),
+                name: raw_name,
+                arn,
+                versions: [move new_ver],
+                tags,
+            }
+            let _ = s.params.put(move storage_id, move rec)
+        },
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("Version", new_version_num)
+    w.field_str("Tier", tier)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_parameter(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "Name", "")
+    let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
+    let parsed = match parse_param_ref(raw_name) {
+        .Ok(p) => p,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
+            caller.request_id,
+        )
+    }
+    let ver = match select_version(rec, parsed.selector, raw_name) {
+        .Ok(v) => v,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Parameter")
+    write_parameter_node(mut w, rec, ver, with_dec, parsed.selector)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_parameters(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let names = floci_core.json_str_list(body, "Names")
+    let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
+    let invalid: Vec<str> = []
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Parameters")
+    w.begin_array()
+    for raw_name in names {
+        let parsed = match parse_param_ref(raw_name) {
+            .Ok(p) => p,
+            .Err(_) => {
+                invalid.push(raw_name.clone())
+                continue
+            },
+        }
+        let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
+            invalid.push(raw_name.clone())
+            continue
+        }
+        let ver = match select_version(rec, parsed.selector, raw_name) {
+            .Ok(v) => v,
+            .Err(_) => {
+                invalid.push(raw_name.clone())
+                continue
+            },
+        }
+        write_parameter_node(mut w, rec, ver, with_dec, parsed.selector)
+    }
+    w.end_array()
+    w.key("InvalidParameters")
+    floci_core.write_str_list(mut w, invalid)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv struct PathMatch {
+    priv rec: ParameterRecord,
+    priv ver: ParameterVersion,
+}
+
+priv fn handle_get_parameters_by_path(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let .Some(raw_path) = floci_core.json_str(body, "Path") else {
+        return ssm_err(floci_core.AwsError.validation("Path is required."), caller.request_id)
+    }
+    let path = raw_path.trim()
+    if !path.starts_with("/") {
+        return ssm_err(floci_core.AwsError.validation("Path must start with '/'."), caller.request_id)
+    }
+    let recursive = floci_core.json_bool(body, "Recursive") ?? false
+    let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
+    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 100i64 {
+                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 100."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 10u64,
+    }
+
+    let filters = parse_ssm_filters(body)
+    let label_filters: Vec<SsmFilter> = []
+    let other_filters: Vec<SsmFilter> = []
+    for f in filters {
+        match validate_filter(f, true) {
+            .Ok(_) => (),
+            .Err(e) => return ssm_err(e, caller.request_id),
+        }
+        if f.key == "Label" {
+            label_filters.push(f.clone())
+        } else {
+            other_filters.push(f.clone())
+        }
+    }
+
+    let matched: Vec<PathMatch> = []
+    for pair in s.params.entries() {
+        let rec = pair.1
+        if rec.account_id != caller.account_id || rec.aws_region != caller.aws_region {
+            continue
+        }
+        if !is_under_path(rec.name, path, recursive) {
+            continue
+        }
+        if label_filters.is_empty() {
+            let latest = rec.versions[rec.versions.len() - 1u64]
+            let pass = for f in other_filters {
+                if !matches_ssm_filter(rec, latest, f) {
+                    break false
+                }
+            } else { true }
+            if pass {
+                matched.push(PathMatch { rec: rec.clone(), ver: latest.clone() })
+            }
+        } else {
+            for v in rec.versions {
+                let lbl_ok = for lf in label_filters {
+                    let any_lbl = for want in lf.values {
+                        if v.labels.contains(want) {
+                            break true
+                        }
+                    } else { false }
+                    if !any_lbl {
+                        break false
+                    }
+                } else { true }
+                if !lbl_ok {
+                    continue
+                }
+                let pass = for f in other_filters {
+                    if !matches_ssm_filter(rec, v, f) {
+                        break false
+                    }
+                } else { true }
+                if pass {
+                    matched.push(PathMatch { rec: rec.clone(), ver: v.clone() })
+                }
+            }
+        }
+    }
+    matched.sort_by({ a, b =>
+        let c = a.rec.name.cmp(b.rec.name)
+        if c != .Equal { c } else { a.ver.version.cmp(b.ver.version) }
+    })
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + max_results > matched.len() { matched.len() } else { start + max_results }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Parameters")
+    w.begin_array()
+    for i in start..end {
+        write_parameter_node(mut w, matched[i].rec, matched[i].ver, with_dec, .None)
+    }
+    w.end_array()
+    if end < matched.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_delete_parameter(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let name = floci_core.json_str_or(body, "Name", "").trim()
+    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, name)
+    if s.params.remove(storage_id) is .None {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $name not found."),
+            caller.request_id,
+        )
+    }
+    ssm_ok("{}", caller.request_id)
+}
+
+priv fn handle_delete_parameters(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let names = floci_core.json_str_list(body, "Names")
+    let deleted: Vec<str> = []
+    let invalid: Vec<str> = []
+    for raw in names {
+        let name = raw.trim()
+        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, name)
+        if s.params.remove(storage_id) is .Some(_) {
+            deleted.push(name)
+        } else {
+            invalid.push(raw.clone())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("DeletedParameters")
+    floci_core.write_str_list(mut w, deleted)
+    w.key("InvalidParameters")
+    floci_core.write_str_list(mut w, invalid)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_describe_parameters(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 50i64 {
+                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 50."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 50u64,
+    }
+    let filters = parse_ssm_filters(body)
+    for f in filters {
+        match validate_filter(f, false) {
+            .Ok(_) => (),
+            .Err(e) => return ssm_err(e, caller.request_id),
+        }
+    }
+
+    let matched: Vec<ParameterRecord> = []
+    for pair in s.params.entries() {
+        let rec = pair.1
+        if rec.account_id != caller.account_id || rec.aws_region != caller.aws_region {
+            continue
+        }
+        let latest = rec.versions[rec.versions.len() - 1u64]
+        let pass = for f in filters {
+            if !matches_ssm_filter(rec, latest, f) {
+                break false
+            }
+        } else { true }
+        if pass {
+            matched.push(rec.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.name.cmp(b.name) })
+
+    let start = if offset > matched.len() { matched.len() } else { offset }
+    let end = if start + max_results > matched.len() { matched.len() } else { start + max_results }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Parameters")
+    w.begin_array()
+    for i in start..end {
+        let rec = matched[i]
+        let latest = rec.versions[rec.versions.len() - 1u64]
+        w.begin_object()
+        w.field_str("Name", rec.name)
+        w.field_str("ARN", rec.arn)
+        w.field_str("Type", latest.param_type)
+        if !latest.key_id.is_empty() {
+            w.field_str("KeyId", latest.key_id)
+        }
+        w.field_i64("LastModifiedDate", latest.last_modified_date)
+        w.field_str("LastModifiedUser", latest.last_modified_user)
+        if !latest.description.is_empty() {
+            w.field_str("Description", latest.description)
+        }
+        if !latest.allowed_pattern.is_empty() {
+            w.field_str("AllowedPattern", latest.allowed_pattern)
+        }
+        w.field_u64("Version", latest.version)
+        w.field_str("Tier", latest.tier)
+        w.field_str("DataType", latest.data_type)
+        w.key("Policies")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    if end < matched.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_get_parameter_history(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "Name", "")
+    let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
+    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 50i64 {
+                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 50."), caller.request_id)
+            }
+            m.to_u64()
+        },
+        .None => 50u64,
+    }
+    let parsed = match parse_param_ref(raw_name) {
+        .Ok(p) => p,
+        .Err(e) => return ssm_err(e, caller.request_id),
+    }
+    let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
+            caller.request_id,
+        )
+    }
+
+    let start = if offset > rec.versions.len() { rec.versions.len() } else { offset }
+    let end = if start + max_results > rec.versions.len() { rec.versions.len() } else { start + max_results }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Parameters")
+    w.begin_array()
+    for i in start..end {
+        let v = rec.versions[i]
+        w.begin_object()
+        w.field_str("Name", rec.name)
+        w.field_str("Type", v.param_type)
+        if !v.key_id.is_empty() {
+            w.field_str("KeyId", v.key_id)
+        }
+        w.field_i64("LastModifiedDate", v.last_modified_date)
+        w.field_str("LastModifiedUser", v.last_modified_user)
+        if !v.description.is_empty() {
+            w.field_str("Description", v.description)
+        }
+        w.field_str("Value", effective_value(v, with_dec))
+        if !v.allowed_pattern.is_empty() {
+            w.field_str("AllowedPattern", v.allowed_pattern)
+        }
+        w.field_u64("Version", v.version)
+        w.key("Labels")
+        floci_core.write_str_list(mut w, v.labels)
+        w.field_str("Tier", v.tier)
+        w.field_str("DataType", v.data_type)
+        w.end_object()
+    }
+    w.end_array()
+    if end < rec.versions.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_label_parameter_version(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "Name", "").trim()
+    let labels = floci_core.json_str_list(body, "Labels")
+    if labels.is_empty() || labels.len() > MAX_LABELS_PER_VERSION {
+        return ssm_err(
+            floci_core.AwsError.validation("Labels must contain between 1 and 10 entries."),
+            caller.request_id,
+        )
+    }
+    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, raw_name)
+    let .Some(rec) = s.params.lookup_str(storage_id) else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
+            caller.request_id,
+        )
+    }
+    let target_ver = match floci_core.json_u64(body, "ParameterVersion") {
+        .Some(v) => v,
+        .None => rec.versions[rec.versions.len() - 1u64].version,
+    }
+
+    let target_idx: Option<u64> = .None
+    for i in 0u64..rec.versions.len() {
+        if rec.versions[i].version == target_ver {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(tidx) = target_idx else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterVersionNotFound", "Parameter version $target_ver not found."),
+            caller.request_id,
+        )
+    }
+
+    let invalid: Vec<str> = []
+    let valid_labels: Vec<str> = []
+    for lbl in labels {
+        if !is_valid_label(lbl) {
+            invalid.push(lbl.clone())
+        } else if !valid_labels.contains(lbl) {
+            valid_labels.push(lbl.clone())
+        }
+    }
+
+    // Check max 10 labels on target version after adding new labels
+    let existing_count = rec.versions[tidx].labels.len()
+    let to_add: u64 = 0u64
+    for lbl in valid_labels {
+        if !rec.versions[tidx].labels.contains(lbl) {
+            to_add += 1u64
+        }
+    }
+    if existing_count + to_add > MAX_LABELS_PER_VERSION {
+        return ssm_err(
+            floci_core.AwsError.bad_request(
+                "ParameterVersionLabelLimitExceeded",
+                "The parameter version already has the maximum number of labels (10).",
+            ),
+            caller.request_id,
+        )
+    }
+
+    // Remove any of valid_labels from other versions (each label attaches to at most one version)
+    for i in 0u64..rec.versions.len() {
+        if i == tidx {
+            continue
+        }
+        let kept: Vec<str> = []
+        for existing_lbl in rec.versions[i].labels {
+            if !valid_labels.contains(existing_lbl) {
+                kept.push(existing_lbl.clone())
+            }
+        }
+        rec.versions[i].labels = kept
+    }
+    for lbl in valid_labels {
+        if !rec.versions[tidx].labels.contains(lbl) {
+            rec.versions[tidx].labels.push(lbl.clone())
+        }
+    }
+
+    let _ = s.params.put(move storage_id, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("InvalidLabels")
+    floci_core.write_str_list(mut w, invalid)
+    w.field_u64("ParameterVersion", target_ver)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_unlabel_parameter_version(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let raw_name = floci_core.json_str_or(body, "Name", "").trim()
+    let .Some(target_ver) = floci_core.json_u64(body, "ParameterVersion") else {
+        return ssm_err(floci_core.AwsError.validation("ParameterVersion is required."), caller.request_id)
+    }
+    let labels = floci_core.json_str_list(body, "Labels")
+    if labels.is_empty() {
+        return ssm_err(floci_core.AwsError.validation("Labels is required."), caller.request_id)
+    }
+    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, raw_name)
+    let .Some(rec) = s.params.lookup_str(storage_id) else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
+            caller.request_id,
+        )
+    }
+
+    let target_idx: Option<u64> = .None
+    for i in 0u64..rec.versions.len() {
+        if rec.versions[i].version == target_ver {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(tidx) = target_idx else {
+        return ssm_err(
+            floci_core.AwsError.bad_request("ParameterVersionNotFound", "Parameter version $target_ver not found."),
+            caller.request_id,
+        )
+    }
+
+    let removed: Vec<str> = []
+    let invalid: Vec<str> = []
+    for lbl in labels {
+        if rec.versions[tidx].labels.contains(lbl) {
+            if !removed.contains(lbl) {
+                removed.push(lbl.clone())
+            }
+        } else {
+            invalid.push(lbl.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    for existing_lbl in rec.versions[tidx].labels {
+        if !removed.contains(existing_lbl) {
+            kept.push(existing_lbl.clone())
+        }
+    }
+    rec.versions[tidx].labels = kept
+    let _ = s.params.put(move storage_id, move rec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("RemovedLabels")
+    floci_core.write_str_list(mut w, removed)
+    w.key("InvalidLabels")
+    floci_core.write_str_list(mut w, invalid)
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+priv fn handle_add_tags(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let res_type = floci_core.json_str_or(body, "ResourceType", "")
+    let res_id = floci_core.json_str_or(body, "ResourceId", "")
+    if res_type == "Parameter" {
+        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
+        let .Some(rec) = s.params.lookup_str(storage_id) else {
+            return ssm_err(
+                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
+                caller.request_id,
+            )
+        }
+        for t in floci_core.json_list(body, "Tags") {
+            let tk = floci_core.json_str_or(t, "Key", "")
+            let tv = floci_core.json_str_or(t, "Value", "")
+            if !tk.is_empty() {
+                let _ = rec.tags.put(move tk, move tv)
+            }
+        }
+        let _ = s.params.put(move storage_id, move rec)
+        return ssm_ok("{}", caller.request_id)
+    }
+
+    let extra_key = "${caller.account_id}::${caller.aws_region}::$res_type::$res_id"
+    let tag_map = s.extra_tags.lookup_str(extra_key) ?? Map.new()
+    for t in floci_core.json_list(body, "Tags") {
+        let tk = floci_core.json_str_or(t, "Key", "")
+        let tv = floci_core.json_str_or(t, "Value", "")
+        if !tk.is_empty() {
+            let _ = tag_map.put(move tk, move tv)
+        }
+    }
+    let _ = s.extra_tags.put(move extra_key, move tag_map)
+    ssm_ok("{}", caller.request_id)
+}
+
+priv fn handle_remove_tags(
+    mut s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let res_type = floci_core.json_str_or(body, "ResourceType", "")
+    let res_id = floci_core.json_str_or(body, "ResourceId", "")
+    let tag_keys = floci_core.json_str_list(body, "TagKeys")
+    if res_type == "Parameter" {
+        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
+        let .Some(rec) = s.params.lookup_str(storage_id) else {
+            return ssm_err(
+                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
+                caller.request_id,
+            )
+        }
+        for tk in tag_keys {
+            let _ = rec.tags.remove(tk)
+        }
+        let _ = s.params.put(move storage_id, move rec)
+        return ssm_ok("{}", caller.request_id)
+    }
+
+    let extra_key = "${caller.account_id}::${caller.aws_region}::$res_type::$res_id"
+    if s.extra_tags.lookup_str(extra_key) is .Some(tag_map) {
+        for tk in tag_keys {
+            let _ = tag_map.remove(tk)
+        }
+        let _ = s.extra_tags.put(move extra_key, move tag_map)
+    }
+    ssm_ok("{}", caller.request_id)
+}
+
+priv fn handle_list_tags(
+    s: SsmState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsResponse {
+    let res_type = floci_core.json_str_or(body, "ResourceType", "")
+    let res_id = floci_core.json_str_or(body, "ResourceId", "")
+    let tags: Map<str, str> = if res_type == "Parameter" {
+        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
+        let .Some(rec) = s.params.lookup_str(storage_id) else {
+            return ssm_err(
+                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
+                caller.request_id,
+            )
+        }
+        rec.tags
+    } else {
+        let extra_key = "${caller.account_id}::${caller.aws_region}::$res_type::$res_id"
+        s.extra_tags.lookup_str(extra_key) ?? Map.new()
+    }
+
+    let pairs = tags.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TagList")
+    w.begin_array()
+    for pair in pairs {
+        w.begin_object()
+        w.field_str("Key", pair.0)
+        w.field_str("Value", pair.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    ssm_ok(w.finish(), caller.request_id)
+}
+
+/// Dispatches an AWS SSM Parameter Store (`AmazonSSM.*`, JSON 1.1) operation.
+pub fn SsmState.handle(
+    mut s: SsmState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let caller = req.caller
+
+    if operation == "PutParameter" { handle_put_parameter(mut s, body, caller) }
+    else if operation == "GetParameter" { handle_get_parameter(s, body, caller) }
+    else if operation == "GetParameters" { handle_get_parameters(s, body, caller) }
+    else if operation == "GetParametersByPath" { handle_get_parameters_by_path(s, body, caller) }
+    else if operation == "DeleteParameter" { handle_delete_parameter(mut s, body, caller) }
+    else if operation == "DeleteParameters" { handle_delete_parameters(mut s, body, caller) }
+    else if operation == "DescribeParameters" { handle_describe_parameters(s, body, caller) }
+    else if operation == "GetParameterHistory" { handle_get_parameter_history(s, body, caller) }
+    else if operation == "LabelParameterVersion" { handle_label_parameter_version(mut s, body, caller) }
+    else if operation == "UnlabelParameterVersion" { handle_unlabel_parameter_version(mut s, body, caller) }
+    else if operation == "AddTagsToResource" { handle_add_tags(mut s, body, caller) }
+    else if operation == "RemoveTagsFromResource" { handle_remove_tags(mut s, body, caller) }
+    else if operation == "ListTagsForResource" { handle_list_tags(s, body, caller) }
+    else {
+        ssm_err(
+            floci_core.AwsError.bad_request("UnsupportedOperation", "Operation $operation is not supported."),
+            caller.request_id,
+        )
+    }
+}

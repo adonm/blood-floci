@@ -1,0 +1,723 @@
+/// DynamoDB AttributeValue data model, exact numeric/binary/string comparisons,
+/// deep equality, JSON wire serialization, and canonical key encoding.
+namespace floci_dynamodb
+
+/// DynamoDB typed attribute value (`S`, `N`, `B`, `BOOL`, `NULL`, `SS`, `NS`, `BS`, `L`, `M`).
+priv enum AttrValue {
+    S { val: str },
+    N { val: str },
+    B { val: str },
+    Bool { val: bool },
+    Null,
+    Ss { vals: Vec<str> },
+    Ns { vals: Vec<str> },
+    Bs { vals: Vec<str> },
+    L { vals: Vec<AttrValue> },
+    M { vals: Map<str, AttrValue> },
+}
+
+/// Normalized base-10 scientific representation: `(-1)^neg * 0.<digits> * 10^exp10`.
+/// Zero is represented uniquely as `neg: false, digits: "", exp10: 0`.
+priv struct DecimalNum {
+    priv neg: bool,
+    priv digits: str,
+    priv exp10: i64,
+}
+
+/// Parses a DynamoDB numeric string (optional sign, integer/fractional digits, optional `e`/`E` exponent).
+priv fn parse_decimal(raw: str) -> Option<DecimalNum> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    let neg = false
+    let first = s.byte(0u64)
+    if first == '-' {
+        neg = true
+        i = 1u64
+    } else if first == '+' {
+        i = 1u64
+    }
+
+    let raw_digits = std.bytes.Bytes.with_capacity(n)
+    let int_digits: i64 = 0i64
+    let seen_dot = false
+    let saw_digit = false
+
+    while i < n {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+            raw_digits.push_byte(b)
+            if !seen_dot {
+                int_digits += 1i64
+            }
+            i += 1u64
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else if b == 'e' || b == 'E' {
+            i += 1u64
+            break
+        } else {
+            return .None
+        }
+    }
+
+    if !saw_digit {
+        return .None
+    }
+
+    let exp_part: i64 = 0i64
+    if i < n || (i > 0u64 && (s.byte(i - 1u64) == 'e' || s.byte(i - 1u64) == 'E')) {
+        if i >= n {
+            return .None
+        }
+        let exp_neg = false
+        let eb = s.byte(i)
+        if eb == '-' {
+            exp_neg = true
+            i += 1u64
+        } else if eb == '+' {
+            i += 1u64
+        }
+        if i >= n {
+            return .None
+        }
+        let exp_acc: i64 = 0i64
+        while i < n {
+            let d = s.byte(i)
+            if d < '0' || d > '9' {
+                return .None
+            }
+            if exp_acc < 1_000_000_000i64 {
+                exp_acc = exp_acc * 10i64 + (d - '0').to_i64()
+            }
+            i += 1u64
+        }
+        exp_part = if exp_neg { 0i64 - exp_acc } else { exp_acc }
+    }
+
+    let d_str = raw_digits.to_str() catch { std.Malformed => return .None }
+    let start: u64 = 0u64
+    while start < d_str.len() && d_str.byte(start) == '0' {
+        start += 1u64
+    }
+    if start == d_str.len() {
+        return .Some(DecimalNum { neg: false, digits: "", exp10: 0i64 })
+    }
+    let end = d_str.len()
+    while end > start && d_str.byte(end - 1u64) == '0' {
+        end -= 1u64
+    }
+    let trimmed = d_str[start..end].clone()
+    let exp10 = (int_digits - start.to_i64()) + exp_part
+    .Some(DecimalNum { neg, digits: trimmed, exp10 })
+}
+
+priv fn is_valid_number_str(s: str) -> bool {
+    parse_decimal(s) is .Some(_)
+}
+
+priv fn flip_ordering(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+priv fn cmp_decimal(a: DecimalNum, b: DecimalNum) -> Ordering {
+    let a_zero = a.digits.is_empty()
+    let b_zero = b.digits.is_empty()
+    if a_zero && b_zero {
+        return .Equal
+    }
+    if a_zero {
+        return if b.neg { .Greater } else { .Less }
+    }
+    if b_zero {
+        return if a.neg { .Less } else { .Greater }
+    }
+    if a.neg != b.neg {
+        return if a.neg { .Less } else { .Greater }
+    }
+    let mag: Ordering = if a.exp10 < b.exp10 {
+        .Less
+    } else if a.exp10 > b.exp10 {
+        .Greater
+    } else {
+        a.digits.cmp(b.digits)
+    }
+    if a.neg { flip_ordering(mag) } else { mag }
+}
+
+/// Exact decimal comparison of two DynamoDB `N` strings.
+priv fn cmp_num_str(a: str, b: str) -> Ordering {
+    let .Some(da) = parse_decimal(a) else { return a.cmp(b) }
+    let .Some(db) = parse_decimal(b) else { return a.cmp(b) }
+    cmp_decimal(da, db)
+}
+
+/// Canonical representation of a DynamoDB `N` string for map keys and equality.
+priv fn canon_num_str(s: str) -> str {
+    let .Some(d) = parse_decimal(s) else { return s.trim() }
+    if d.digits.is_empty() {
+        return "0"
+    }
+    let out = ""
+    if d.neg {
+        out.push("-")
+    }
+    out.push(d.digits)
+    out.push("e")
+    std.text.push_i64(mut out, d.exp10)
+    out
+}
+
+/// Formats an `f64` cleanly into a DynamoDB numeric string (integer form when exact).
+priv fn format_f64_num(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    if v == std.f64.trunc(v) && v >= -9_007_199_254_740_992.0 && v <= 9_007_199_254_740_992.0 {
+        let out = ""
+        std.text.push_i64(mut out, v.to_i64())
+        return out
+    }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    out
+}
+
+/// Exact integer fast path + `f64` fallback for DynamoDB numeric `+` and `-`.
+priv fn arith_num_str(a: str, b: str, is_add: bool) -> Result<str, str> {
+    if !is_valid_number_str(a) || !is_valid_number_str(b) {
+        return .Err("An operand in the update expression has an incorrect data type")
+    }
+    let ia_opt: Option<i64> = try std.num.parse_i64(a.trim())
+    let ib_opt: Option<i64> = try std.num.parse_i64(b.trim())
+    if ia_opt is .Some(ia) && ib_opt is .Some(ib) {
+        let lim = 4_000_000_000_000_000_000i64
+        if ia > (0i64 - lim) && ia < lim && ib > (0i64 - lim) && ib < lim {
+            let res = if is_add { ia + ib } else { ia - ib }
+            let out = ""
+            std.text.push_i64(mut out, res)
+            return .Ok(out)
+        }
+    }
+    let fa = std.num.parse_f64(a.trim()) catch { _ => return .Err("Number format error") }
+    let fb = std.num.parse_f64(b.trim()) catch { _ => return .Err("Number format error") }
+    let res = if is_add { fa + fb } else { fa - fb }
+    if !std.f64.is_finite(res) {
+        return .Err("Number overflow")
+    }
+    .Ok(format_f64_num(res))
+}
+
+priv fn decode_b64(s: str) -> Result<Vec<u8>, str> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch {
+        _ => return .Err("Invalid base64 binary attribute value")
+    }
+    .Ok(bytes)
+}
+
+priv fn canon_b64(s: str) -> str {
+    match decode_b64(s) {
+        .Ok(bytes) => std.enc.base64_str(bytes, .Standard),
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > haystack.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_b64_str(a: str, b: str) -> Ordering {
+    let ba = match decode_b64(a) {
+        .Ok(v) => v,
+        .Err(_) => std.bytes.of_str(a),
+    }
+    let bb = match decode_b64(b) {
+        .Ok(v) => v,
+        .Err(_) => std.bytes.of_str(b),
+    }
+    cmp_bytes(ba, bb)
+}
+
+/// Returns the DynamoDB type code (`S`, `N`, `B`, `BOOL`, `NULL`, `SS`, `NS`, `BS`, `L`, `M`).
+priv fn attr_type_code(v: AttrValue) -> str {
+    match v {
+        .S { .. } => "S",
+        .N { .. } => "N",
+        .B { .. } => "B",
+        .Bool { .. } => "BOOL",
+        .Null => "NULL",
+        .Ss { .. } => "SS",
+        .Ns { .. } => "NS",
+        .Bs { .. } => "BS",
+        .L { .. } => "L",
+        .M { .. } => "M",
+    }
+}
+
+/// Returns true iff `a` and `b` have the same ordered scalar type (`S`, `N`, or `B`).
+priv fn attr_is_ordered_pair(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        .S { .. } => b is .S { .. },
+        .N { .. } => b is .N { .. },
+        .B { .. } => b is .B { .. },
+        _ => false,
+    }
+}
+
+/// Orders two same-type scalar attribute values (`S`, `N`, or `B`).
+priv fn attr_cmp_scalar(a: AttrValue, b: AttrValue) -> Ordering {
+    match a {
+        .S { val: sa } => {
+            if b is .S { val: sb } { sa.cmp(sb) } else { .Equal }
+        },
+        .N { val: na } => {
+            if b is .N { val: nb } { cmp_num_str(na, nb) } else { .Equal }
+        },
+        .B { val: ba } => {
+            if b is .B { val: bb } { cmp_b64_str(ba, bb) } else { .Equal }
+        },
+        _ => .Equal,
+    }
+}
+
+priv fn str_set_contains(set: Vec<str>, target: str) -> bool {
+    for x in set {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn num_set_contains(set: Vec<str>, target: str) -> bool {
+    for x in set {
+        if cmp_num_str(x, target) is .Equal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bin_set_contains(set: Vec<str>, target: str) -> bool {
+    for x in set {
+        if cmp_b64_str(x, target) is .Equal {
+            return true
+        }
+    }
+    false
+}
+
+/// Deep DynamoDB equality (order-independent for sets and maps; numeric-value equal for `N`/`NS`).
+priv fn attr_eq(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        .S { val: sa } => {
+            if b is .S { val: sb } { sa == sb } else { false }
+        },
+        .N { val: na } => {
+            if b is .N { val: nb } { cmp_num_str(na, nb) is .Equal } else { false }
+        },
+        .B { val: ba } => {
+            if b is .B { val: bb } { cmp_b64_str(ba, bb) is .Equal } else { false }
+        },
+        .Bool { val: ba } => {
+            if b is .Bool { val: bb } { ba == bb } else { false }
+        },
+        .Null => b is .Null,
+        .Ss { vals: sa } => {
+            let .Ss { vals: sb } = b else { return false }
+            if sa.len() != sb.len() { return false }
+            for x in sa {
+                if !str_set_contains(sb, x) { return false }
+            }
+            true
+        },
+        .Ns { vals: na } => {
+            let .Ns { vals: nb } = b else { return false }
+            if na.len() != nb.len() { return false }
+            for x in na {
+                if !num_set_contains(nb, x) { return false }
+            }
+            true
+        },
+        .Bs { vals: ba } => {
+            let .Bs { vals: bb } = b else { return false }
+            if ba.len() != bb.len() { return false }
+            for x in ba {
+                if !bin_set_contains(bb, x) { return false }
+            }
+            true
+        },
+        .L { vals: la } => {
+            let .L { vals: lb } = b else { return false }
+            if la.len() != lb.len() { return false }
+            for i in 0..la.len() {
+                if !attr_eq(la[i], lb[i]) { return false }
+            }
+            true
+        },
+        .M { vals: ma } => {
+            let .M { vals: mb } = b else { return false }
+            if ma.len() != mb.len() { return false }
+            let entries = ma.entries()
+            for pair in entries {
+                let .Some(vb) = mb.get_view_str(pair.0) else { return false }
+                if !attr_eq(pair.1, vb) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// Computes DynamoDB `size(path)` value. Returns `None` for `N`, `BOOL`, `NULL`.
+priv fn attr_size_fn(v: AttrValue) -> Option<u64> {
+    match v {
+        .S { val } => .Some(val.len()),
+        .B { val } => match decode_b64(val) {
+            .Ok(bytes) => .Some(bytes.len()),
+            .Err(_) => .Some(0u64),
+        },
+        .Ss { vals } => .Some(vals.len()),
+        .Ns { vals } => .Some(vals.len()),
+        .Bs { vals } => .Some(vals.len()),
+        .L { vals } => .Some(vals.len()),
+        .M { vals } => .Some(vals.len()),
+        _ => .None,
+    }
+}
+
+/// Approximate storage size in bytes for a single `AttrValue`.
+priv fn attr_byte_size(v: AttrValue) -> u64 {
+    match v {
+        .S { val } => val.len(),
+        .N { val } => val.len() + 1u64,
+        .B { val } => match decode_b64(val) {
+            .Ok(bytes) => bytes.len(),
+            .Err(_) => val.len(),
+        },
+        .Bool { .. } => 1u64,
+        .Null => 1u64,
+        .Ss { vals } => {
+            let sum: u64 = 0u64
+            for x in vals { sum += x.len() }
+            sum
+        },
+        .Ns { vals } => {
+            let sum: u64 = 0u64
+            for x in vals { sum += x.len() + 1u64 }
+            sum
+        },
+        .Bs { vals } => {
+            let sum: u64 = 0u64
+            for x in vals {
+                sum += match decode_b64(x) {
+                    .Ok(bytes) => bytes.len(),
+                    .Err(_) => x.len(),
+                }
+            }
+            sum
+        },
+        .L { vals } => {
+            let sum: u64 = 3u64
+            for x in vals { sum += attr_byte_size(x) + 1u64 }
+            sum
+        },
+        .M { vals } => {
+            let sum: u64 = 3u64
+            let entries = vals.entries()
+            for pair in entries {
+                sum += pair.0.len() + attr_byte_size(pair.1) + 1u64
+            }
+            sum
+        },
+    }
+}
+
+/// Approximate storage size in bytes of an item.
+priv fn item_byte_size(item: Map<str, AttrValue>) -> u64 {
+    let sum: u64 = 0u64
+    let entries = item.entries()
+    for pair in entries {
+        sum += pair.0.len() + attr_byte_size(pair.1)
+    }
+    if sum == 0u64 { 1u64 } else { sum }
+}
+
+/// Parses a DynamoDB wire-format `AttributeValue` JSON object (`{"S": "..."}`, etc.).
+priv fn attr_from_json(v: std.json.Value) -> Result<AttrValue, str> {
+    let entries = floci_core.json_entries(v)
+    if entries.len() != 1u64 {
+        return .Err("Supplied AttributeValue is empty, must contain exactly one datatype")
+    }
+    let k = entries[0u64].0.clone()
+    let val = entries[0u64].1.clone()
+    if k == "S" {
+        let .Some(s) = val.as_str() else { return .Err("AttributeValue S must be a string") }
+        return .Ok(.S { val: s })
+    }
+    if k == "N" {
+        let .Some(n) = val.as_str() else { return .Err("AttributeValue N must be a string") }
+        if !is_valid_number_str(n) {
+            return .Err("The parameter cannot be converted to a numeric value: $n")
+        }
+        return .Ok(.N { val: n })
+    }
+    if k == "B" {
+        let .Some(b) = val.as_str() else { return .Err("AttributeValue B must be a base64 string") }
+        let _ = match decode_b64(b) {
+            .Ok(raw) => raw,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.B { val: b })
+    }
+    if k == "BOOL" {
+        let .Some(flag) = val.as_bool() else { return .Err("AttributeValue BOOL must be a boolean") }
+        return .Ok(.Bool { val: flag })
+    }
+    if k == "NULL" {
+        let .Some(_) = val.as_bool() else { return .Err("AttributeValue NULL must be a boolean") }
+        return .Ok(.Null)
+    }
+    if k == "SS" {
+        let out: Vec<str> = []
+        match val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let .Some(s) = items[i].as_str() else { return .Err("SS elements must be strings") }
+                    if !str_set_contains(out, s) {
+                        out.push(s)
+                    }
+                }
+            },
+            _ => return .Err("AttributeValue SS must be a list"),
+        }
+        return .Ok(.Ss { vals: out })
+    }
+    if k == "NS" {
+        let out: Vec<str> = []
+        match val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let .Some(s) = items[i].as_str() else { return .Err("NS elements must be strings") }
+                    if !is_valid_number_str(s) {
+                        return .Err("Invalid number in NS: $s")
+                    }
+                    if !num_set_contains(out, s) {
+                        out.push(s)
+                    }
+                }
+            },
+            _ => return .Err("AttributeValue NS must be a list"),
+        }
+        return .Ok(.Ns { vals: out })
+    }
+    if k == "BS" {
+        let out: Vec<str> = []
+        match val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let .Some(s) = items[i].as_str() else { return .Err("BS elements must be base64 strings") }
+                    let _ = match decode_b64(s) {
+                        .Ok(raw) => raw,
+                        .Err(e) => return .Err(e),
+                    }
+                    if !bin_set_contains(out, s) {
+                        out.push(s)
+                    }
+                }
+            },
+            _ => return .Err("AttributeValue BS must be a list"),
+        }
+        return .Ok(.Bs { vals: out })
+    }
+    if k == "L" {
+        let out: Vec<AttrValue> = []
+        match val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let elem = match attr_from_json(items[i]) {
+                        .Ok(av) => av,
+                        .Err(e) => return .Err(e),
+                    }
+                    out.push(elem)
+                }
+            },
+            _ => return .Err("AttributeValue L must be a list"),
+        }
+        return .Ok(.L { vals: out })
+    }
+    if k == "M" {
+        let out: Map<str, AttrValue> = Map.new()
+        let sub_entries = floci_core.json_entries(val)
+        if !(val is .Object { .. }) {
+            return .Err("AttributeValue M must be an object")
+        }
+        for pair in sub_entries {
+            let av = match attr_from_json(pair.1) {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let _ = out.put(pair.0.clone(), move av)
+        }
+        return .Ok(.M { vals: out })
+    }
+    .Err("Unsupported AttributeValue type: $k")
+}
+
+/// Parses a DynamoDB item JSON object (`{ "pk": {"S": "1"}, ... }`).
+priv fn item_from_json(v: std.json.Value) -> Result<Map<str, AttrValue>, str> {
+    if !(v is .Object { .. }) {
+        return .Err("Expected JSON object for item/key")
+    }
+    let out: Map<str, AttrValue> = Map.new()
+    let entries = floci_core.json_entries(v)
+    for pair in entries {
+        let av = match attr_from_json(pair.1) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let _ = out.put(pair.0.clone(), move av)
+    }
+    .Ok(out)
+}
+
+/// Writes an `AttrValue` in DynamoDB wire JSON format.
+priv fn write_attr(mut w: std.json.Writer, v: AttrValue) {
+    w.begin_object()
+    match v {
+        .S { val } => w.field_str("S", val),
+        .N { val } => w.field_str("N", val),
+        .B { val } => w.field_str("B", val),
+        .Bool { val } => w.field_bool("BOOL", val),
+        .Null => w.field_bool("NULL", true),
+        .Ss { vals } => {
+            w.key("SS")
+            floci_core.write_str_list(mut w, vals)
+        },
+        .Ns { vals } => {
+            w.key("NS")
+            floci_core.write_str_list(mut w, vals)
+        },
+        .Bs { vals } => {
+            w.key("BS")
+            floci_core.write_str_list(mut w, vals)
+        },
+        .L { vals } => {
+            w.key("L")
+            w.begin_array()
+            for elem in vals {
+                write_attr(mut w, elem)
+            }
+            w.end_array()
+        },
+        .M { vals } => {
+            w.key("M")
+            write_item(mut w, vals)
+        },
+    }
+    w.end_object()
+}
+
+/// Writes a DynamoDB item (`Map<str, AttrValue>`) with sorted attribute names for deterministic output.
+priv fn write_item(mut w: std.json.Writer, item: Map<str, AttrValue>) {
+    let entries = item.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    w.begin_object()
+    for pair in entries {
+        w.key(pair.0)
+        write_attr(mut w, pair.1)
+    }
+    w.end_object()
+}
+
+/// Encodes a single scalar key value (`S`, `N`, `B`) into a canonical string for exact map keying.
+priv fn encode_key_scalar(v: AttrValue, expected_type: str) -> Result<str, str> {
+    match v {
+        .S { val } => {
+            if !expected_type.is_empty() && expected_type != "S" {
+                return .Err("Type mismatch for key attribute: expected $expected_type, got S")
+            }
+            .Ok("S:$val")
+        },
+        .N { val } => {
+            if !expected_type.is_empty() && expected_type != "N" {
+                return .Err("Type mismatch for key attribute: expected $expected_type, got N")
+            }
+            let c = canon_num_str(val)
+            .Ok("N:$c")
+        },
+        .B { val } => {
+            if !expected_type.is_empty() && expected_type != "B" {
+                return .Err("Type mismatch for key attribute: expected $expected_type, got B")
+            }
+            let c = canon_b64(val)
+            .Ok("B:$c")
+        },
+        _ => .Err("Key attribute must be scalar type S, N, or B"),
+    }
+}
+
+/// Parses an `ExpressionAttributeValues` JSON object into `Map<str, AttrValue>`.
+priv fn parse_expr_attr_values(req_json: std.json.Value) -> Result<Map<str, AttrValue>, str> {
+    let out: Map<str, AttrValue> = Map.new()
+    let .Some(node) = floci_core.json_get(req_json, "ExpressionAttributeValues") else { return .Ok(out) }
+    if node.is_null() {
+        return .Ok(out)
+    }
+    item_from_json(node)
+}
+
+/// Parses `ExpressionAttributeNames` JSON object into `Map<str, str>`.
+priv fn parse_expr_attr_names(req_json: std.json.Value) -> Map<str, str> {
+    floci_core.json_str_map(req_json, "ExpressionAttributeNames")
+}
+
+/// Checks if two items have identical attributes and values.
+priv fn items_equal(a: Map<str, AttrValue>, b: Map<str, AttrValue>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let entries = a.entries()
+    for pair in entries {
+        let .Some(vb) = b.get_view_str(pair.0) else { return false }
+        if !attr_eq(pair.1, vb) {
+            return false
+        }
+    }
+    true
+}

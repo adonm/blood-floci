@@ -1,0 +1,190 @@
+/// Maps incoming AWS requests to canonical IAM action names and resource ARNs for policy enforcement.
+namespace floci_gateway
+
+@derive(Eq, Show)
+pub struct IamTarget {
+    pub action: str,
+    pub resource_arn: str,
+    pub s3_bucket: Option<str>,
+    pub sqs_queue_arn: Option<str>,
+}
+
+priv fn split_s3_bucket_key(req: floci_core.AwsRequest, vhost_bucket: Option<str>) -> (Option<str>, Option<str>) {
+    let trimmed = req.path.trim()
+    let clean = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+    if vhost_bucket is .Some(b) {
+        if clean.is_empty() {
+            return (.Some(b.clone()), .None)
+        }
+        return (.Some(b.clone()), .Some(floci_core.percent_decode_str(clean)))
+    }
+    if clean.is_empty() {
+        return (.None, .None)
+    }
+    let slash_opt: Option<u64> = try clean.find("/")
+    let .Some(slash) = slash_opt else { return (.Some(clean.clone()), .None) }
+    let bucket = clean[0..slash].clone()
+    let rest = clean[slash + 1u64..clean.len()].clone()
+    if rest.is_empty() {
+        (.Some(bucket), .None)
+    } else {
+        (.Some(bucket), .Some(floci_core.percent_decode_str(rest)))
+    }
+}
+
+priv fn map_s3_iam_target(req: floci_core.AwsRequest, vhost_bucket: Option<str>) -> IamTarget {
+    let (bucket_opt, key_opt) = split_s3_bucket_key(req, vhost_bucket)
+    let part = req.caller.partition
+    let qp = req.query_params()
+    if bucket_opt is .None {
+        return IamTarget {
+            action: "s3:ListAllMyBuckets",
+            resource_arn: "arn:$part:s3:::*",
+            s3_bucket: .None,
+            sqs_queue_arn: .None,
+        }
+    }
+    let bucket = bucket_opt ?? ""
+    if key_opt is .None {
+        let arn = "arn:$part:s3:::$bucket"
+        let act = match req.method {
+            .Put => if qp.has("policy") { "s3:PutBucketPolicy" }
+                else if qp.has("versioning") { "s3:PutBucketVersioning" }
+                else if qp.has("tagging") { "s3:PutBucketTagging" }
+                else if qp.has("notification") { "s3:PutBucketNotification" }
+                else if qp.has("cors") { "s3:PutBucketCORS" }
+                else { "s3:CreateBucket" },
+            .Delete => if qp.has("policy") { "s3:DeleteBucketPolicy" }
+                else { "s3:DeleteBucket" },
+            .Post => if qp.has("delete") { "s3:DeleteObject" } else { "s3:PutObject" },
+            .Head => "s3:ListBucket",
+            .Get => if qp.has("policy") { "s3:GetBucketPolicy" }
+                else if qp.has("versioning") { "s3:GetBucketVersioning" }
+                else if qp.has("tagging") { "s3:GetBucketTagging" }
+                else if qp.has("location") { "s3:GetBucketLocation" }
+                else if qp.has("versions") { "s3:ListBucketVersions" }
+                else { "s3:ListBucket" },
+            _ => "s3:ListBucket",
+        }
+        return IamTarget {
+            action: act,
+            resource_arn: arn,
+            s3_bucket: .Some(bucket),
+            sqs_queue_arn: .None,
+        }
+    }
+    let key = key_opt ?? ""
+    let arn = "arn:$part:s3:::$bucket/$key"
+    let act = match req.method {
+        .Put => if qp.has("tagging") { "s3:PutObjectTagging" } else { "s3:PutObject" },
+        .Post => "s3:PutObject",
+        .Delete => if qp.has("tagging") { "s3:DeleteObjectTagging" } else { "s3:DeleteObject" },
+        .Get | .Head => if qp.has("tagging") { "s3:GetObjectTagging" } else { "s3:GetObject" },
+        _ => "s3:GetObject",
+    }
+    IamTarget {
+        action: act,
+        resource_arn: arn,
+        s3_bucket: .Some(bucket),
+        sqs_queue_arn: .None,
+    }
+}
+
+priv fn extract_sqs_queue_arn(req: floci_core.AwsRequest) -> Option<str> {
+    let url = if req.content_type_base() == "application/x-www-form-urlencoded" {
+        req.form_params().get("QueueUrl") ?? ""
+    } else if req.content_type_base().contains("json") {
+        let obj = floci_core.parse_json_or_empty(req.body)
+        floci_core.json_str(obj, "QueueUrl") ?? ""
+    } else {
+        req.query_params().get("QueueUrl") ?? ""
+    }
+    let target = if !url.is_empty() { url } else { req.path.clone() }
+    let parts = target.split("/")
+    if parts.len() >= 2u64 {
+        let qname = parts[parts.len() - 1u64].trim()
+        let acct_candidate = parts[parts.len() - 2u64].trim()
+        if !qname.is_empty() && floci_core.is_twelve_digits(acct_candidate) {
+            return .Some(floci_core.build_arn(
+                req.caller.partition,
+                "sqs",
+                req.caller.aws_region,
+                acct_candidate,
+                qname,
+            ))
+        }
+    }
+    .None
+}
+
+priv fn map_lambda_action(req: floci_core.AwsRequest) -> str {
+    if req.path.contains("/invocations") { return "lambda:InvokeFunction" }
+    match req.method {
+        .Post => if req.path.contains("/event-source-mappings") { "lambda:CreateEventSourceMapping" }
+            else if req.path.contains("/aliases") { "lambda:CreateAlias" }
+            else if req.path.contains("/versions") { "lambda:PublishVersion" }
+            else if req.path.contains("/policy") { "lambda:AddPermission" }
+            else if req.path.contains("/url") { "lambda:CreateFunctionUrlConfig" }
+            else { "lambda:CreateFunction" },
+        .Put => if req.path.contains("/code") { "lambda:UpdateFunctionCode" }
+            else if req.path.contains("/configuration") { "lambda:UpdateFunctionConfiguration" }
+            else { "lambda:UpdateFunctionConfiguration" },
+        .Delete => if req.path.contains("/event-source-mappings") { "lambda:DeleteEventSourceMapping" }
+            else if req.path.contains("/policy") { "lambda:RemovePermission" }
+            else { "lambda:DeleteFunction" },
+        .Get => if req.path == "/2015-03-31/functions" { "lambda:ListFunctions" }
+            else { "lambda:GetFunction" },
+        _ => "lambda:GetFunction",
+    }
+}
+
+/// Computes the canonical IAM `(action, resource_arn)` for an incoming AWS request.
+pub fn resolve_iam_target(req: floci_core.AwsRequest, claim: floci_core.ProtocolClaim) -> IamTarget {
+    if claim.service == "s3" {
+        return map_s3_iam_target(req, claim.s3_vhost_bucket)
+    }
+    let part = req.caller.partition
+    let reg = req.caller.aws_region
+    let acct = req.caller.account_id
+    if claim.service == "sqs" {
+        let qarn = extract_sqs_queue_arn(req)
+        let res = match qarn {
+            .Some(q) => q.clone(),
+            .None => floci_core.build_arn(part, "sqs", reg, acct, "*"),
+        }
+        return IamTarget {
+            action: "sqs:${claim.operation}",
+            resource_arn: res,
+            s3_bucket: .None,
+            sqs_queue_arn: qarn,
+        }
+    }
+    if claim.service == "lambda" {
+        let act = map_lambda_action(req)
+        return IamTarget {
+            action: act,
+            resource_arn: floci_core.build_arn(part, "lambda", reg, acct, "function:*"),
+            s3_bucket: .None,
+            sqs_queue_arn: .None,
+        }
+    }
+    let iam_prefix = if claim.service == "logs" {
+        "logs"
+    } else if claim.service == "cloudwatch" {
+        "cloudwatch"
+    } else if claim.service == "events" {
+        "events"
+    } else if claim.service == "dynamodbstreams" {
+        "dynamodb"
+    } else {
+        claim.service.clone()
+    }
+    let arn_svc = if iam_prefix == "events" { "events" } else { iam_prefix.clone() }
+    let op = if claim.operation.is_empty() { "*" } else { claim.operation.clone() }
+    IamTarget {
+        action: "$iam_prefix:$op",
+        resource_arn: floci_core.build_arn(part, arn_svc, reg, acct, "*"),
+        s3_bucket: .None,
+        sqs_queue_arn: .None,
+    }
+}

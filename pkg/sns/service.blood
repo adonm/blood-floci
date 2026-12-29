@@ -1,0 +1,1392 @@
+/// Core AWS SNS emulator service logic: topics, subscriptions, FilterPolicy fanout, FIFO dedup,
+/// structured JSON messages, notification envelopes, tags, permissions, and platform push apps/endpoints.
+namespace floci_sns
+
+priv fn err_invalid(msg: str) -> floci_core.AwsError {
+    floci_core.AwsError.bad_request("InvalidParameter", msg)
+}
+
+priv fn err_not_found(msg: str) -> floci_core.AwsError {
+    floci_core.AwsError.not_found("NotFound", msg)
+}
+
+priv fn has_only_sns_name_chars(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_pending_protocol(protocol: str) -> bool {
+    protocol == "http"
+        || protocol == "https"
+        || protocol == "email"
+        || protocol == "email-json"
+        || protocol == "sms"
+}
+
+priv fn is_supported_protocol(protocol: str) -> bool {
+    protocol == "sqs"
+        || protocol == "lambda"
+        || protocol == "application"
+        || protocol == "firehose"
+        || is_pending_protocol(protocol)
+}
+
+priv fn is_supported_platform(platform: str) -> bool {
+    platform == "APNS"
+        || platform == "APNS_SANDBOX"
+        || platform == "GCM"
+        || platform == "FCM"
+        || platform == "ADM"
+        || platform == "BAIDU"
+        || platform == "WNS"
+        || platform == "MPNS"
+}
+
+priv fn validate_topic_name(name: str, fifo_attr: Option<str>) -> bool fails { floci_core.AwsError } {
+    if name.is_empty() || name.len() > 256u64 {
+        fail err_invalid("Invalid parameter: Topic Name")
+    }
+    let fifo_requested = match fifo_attr {
+        .Some(v) => floci_core.ascii_lower(v.trim()) == "true",
+        .None => false,
+    }
+    let ends_fifo = name.ends_with(".fifo")
+    if fifo_requested && !ends_fifo {
+        fail err_invalid("Fifo Topic names must end with .fifo and must be made up of only uppercase and lowercase ASCII letters, numbers, underscores, and hyphens, and must be between 1 and 256 characters long.")
+    }
+    if ends_fifo && !fifo_requested {
+        fail err_invalid("Invalid parameter: Topic Name")
+    }
+    let stem = if ends_fifo { name[0..name.len() - 5u64].clone() } else { name.clone() }
+    if !has_only_sns_name_chars(stem, 256u64) {
+        fail err_invalid("Invalid parameter: Topic Name")
+    }
+    fifo_requested
+}
+
+priv fn default_topic_policy(topic_arn: str, owner: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Version", "2008-10-17")
+    w.field_str("Id", "__default_policy_ID")
+    w.key("Statement")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("Sid", "__default_statement_ID")
+    w.field_str("Effect", "Allow")
+    w.key("Principal")
+    w.begin_object()
+    w.field_str("AWS", "*")
+    w.end_object()
+    w.key("Action")
+    w.begin_array()
+    w.str("SNS:GetTopicAttributes")
+    w.str("SNS:SetTopicAttributes")
+    w.str("SNS:AddPermission")
+    w.str("SNS:RemovePermission")
+    w.str("SNS:DeleteTopic")
+    w.str("SNS:Subscribe")
+    w.str("SNS:ListSubscriptionsByTopic")
+    w.str("SNS:Publish")
+    w.end_array()
+    w.field_str("Resource", topic_arn)
+    w.key("Condition")
+    w.begin_object()
+    w.key("StringEquals")
+    w.begin_object()
+    w.field_str("AWS:SourceOwner", owner)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn unsubscribe_url(base_url: str, sub_arn: str) -> str {
+    let b = trim_trailing_slashes(base_url)
+    let eff = if b.is_empty() { "http://localhost:4566" } else { b }
+    "$eff/?Action=Unsubscribe&SubscriptionArn=$sub_arn"
+}
+
+// ============================================================================
+// Topic Operations
+// ============================================================================
+
+pub fn SnsState.create_topic(
+    mut s: SnsState,
+    name: str,
+    attributes: Map<str, str>,
+    tags: Map<str, str>,
+    caller: floci_core.CallerContext,
+) -> SnsTopic fails { floci_core.AwsError } {
+    let is_fifo = validate_topic_name(name, attributes.lookup_str("FifoTopic"))?
+    let arn = floci_core.build_arn(caller.partition, "sns", caller.aws_region, caller.account_id, name)
+    if s.topics.lookup_str(arn) is .Some(existing) {
+        return existing
+    }
+    let stored_attrs: Map<str, str> = Map.new()
+    let _ = stored_attrs.put("TopicArn", arn.clone())
+    let _ = stored_attrs.put("Owner", caller.account_id.clone())
+    let _ = stored_attrs.put("DisplayName", "")
+    let _ = stored_attrs.put("DeliveryPolicy", "")
+    let _ = stored_attrs.put("EffectiveDeliveryPolicy", SNS_DEFAULT_DELIVERY_POLICY.clone())
+    let _ = stored_attrs.put("Policy", default_topic_policy(arn, caller.account_id))
+    for pair in attributes.entries() {
+        let _ = stored_attrs.put(pair.0.clone(), pair.1.clone())
+    }
+    if is_fifo {
+        let _ = stored_attrs.put("FifoTopic", "true")
+        let cbd = floci_core.ascii_lower((stored_attrs.lookup_str("ContentBasedDeduplication") ?? "false").trim())
+        let _ = stored_attrs.put("ContentBasedDeduplication", if cbd == "true" { "true" } else { "false" })
+    }
+    let stored_tags: Map<str, str> = Map.new()
+    for pair in tags.entries() {
+        let _ = stored_tags.put(pair.0.clone(), pair.1.clone())
+    }
+    let topic = SnsTopic {
+        name: name.clone(),
+        arn: arn.clone(),
+        aws_region: caller.aws_region.clone(),
+        account_id: caller.account_id.clone(),
+        is_fifo,
+        created_ms: caller.now_epoch_ms,
+        attributes: stored_attrs,
+        tags: stored_tags,
+        dedup_cache: Map.new(),
+        next_sequence: 1u64,
+    }
+    let _ = s.topics.put(arn, topic.clone())
+    topic
+}
+
+pub fn SnsState.delete_topic(mut s: SnsState, topic_arn: str) fails { floci_core.AwsError } {
+    if topic_arn.is_empty() {
+        fail err_invalid("Invalid parameter: TopicArn")
+    }
+    if !s.topics.contains_str(topic_arn) {
+        return
+    }
+    let to_remove: Vec<str> = []
+    for pair in s.subscriptions.entries() {
+        if pair.1.topic_arn == topic_arn {
+            to_remove.push(pair.0.clone())
+        }
+    }
+    for sub_arn in to_remove {
+        let _ = s.subscriptions.remove(sub_arn)
+    }
+    let _ = s.topics.remove(topic_arn)
+}
+
+pub fn SnsState.list_topics(
+    s: SnsState,
+    next_token: Option<str>,
+    caller: floci_core.CallerContext,
+) -> SnsTopicPage fails { floci_core.AwsError } {
+    let matched: Vec<SnsTopic> = []
+    for pair in s.topics.entries() {
+        if pair.1.aws_region == caller.aws_region && pair.1.account_id == caller.account_id {
+            matched.push(pair.1.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.arn.cmp(b.arn) })
+    let offset = parse_offset_token(next_token)?
+    let page_size: u64 = 100u64
+    let end = if offset + page_size < matched.len() { offset + page_size } else { matched.len() }
+    let out: Vec<SnsTopic> = []
+    let i = offset
+    while i < end {
+        out.push(matched[i].clone())
+        i += 1u64
+    }
+    let nt: Option<str> = if end < matched.len() { .Some("$end") } else { .None }
+    SnsTopicPage { topics: out, next_token: nt }
+}
+
+priv fn parse_offset_token(next_token: Option<str>) -> u64 fails { floci_core.AwsError } {
+    let .Some(tok) = next_token else { return 0u64 }
+    if tok.trim().is_empty() {
+        return 0u64
+    }
+    std.num.parse_u64(tok.trim()) catch {
+        _ => fail err_invalid("Invalid NextToken.")
+    }
+}
+
+pub fn SnsState.get_topic_attributes(
+    s: SnsState,
+    topic_arn: str,
+) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    let attrs: Map<str, str> = Map.new()
+    for pair in topic.attributes.entries() {
+        let _ = attrs.put(pair.0.clone(), pair.1.clone())
+    }
+    let confirmed: u64 = 0u64
+    let pending: u64 = 0u64
+    for pair in s.subscriptions.entries() {
+        if pair.1.topic_arn == topic_arn {
+            if pair.1.attributes.lookup_str("PendingConfirmation") == .Some("true") {
+                pending += 1u64
+            } else {
+                confirmed += 1u64
+            }
+        }
+    }
+    let _ = attrs.put("TopicArn", topic.arn.clone())
+    let _ = attrs.put("Owner", topic.account_id.clone())
+    let _ = attrs.put("SubscriptionsConfirmed", "$confirmed")
+    let _ = attrs.put("SubscriptionsPending", "$pending")
+    let _ = attrs.put("SubscriptionsDeleted", "0")
+    if !attrs.contains_str("DisplayName") {
+        let _ = attrs.put("DisplayName", "")
+    }
+    if !attrs.contains_str("DeliveryPolicy") {
+        let _ = attrs.put("DeliveryPolicy", "")
+    }
+    if !attrs.contains_str("EffectiveDeliveryPolicy") {
+        let _ = attrs.put("EffectiveDeliveryPolicy", SNS_DEFAULT_DELIVERY_POLICY.clone())
+    }
+    if (attrs.lookup_str("Policy") ?? "").trim().is_empty() {
+        let _ = attrs.put("Policy", default_topic_policy(topic.arn, topic.account_id))
+    }
+    attrs
+}
+
+pub fn SnsState.set_topic_attributes(
+    mut s: SnsState,
+    topic_arn: str,
+    attr_name: str,
+    attr_value: str,
+) fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    if attr_name.is_empty() {
+        fail err_invalid("Invalid parameter: AttributeName")
+    }
+    if attr_name == "ContentBasedDeduplication" {
+        if !topic.is_fifo {
+            fail err_invalid("Invalid parameter: ContentBasedDeduplication is only valid for FIFO topics.")
+        }
+        let low = floci_core.ascii_lower(attr_value.trim())
+        if low != "true" && low != "false" {
+            fail err_invalid("Invalid parameter: ContentBasedDeduplication")
+        }
+        let _ = topic.attributes.put(attr_name.clone(), low)
+    } else if attr_name == "Policy" {
+        if !attr_value.trim().is_empty() && floci_core.parse_json_str(attr_value) is .None {
+            fail err_invalid("Invalid parameter: Policy")
+        }
+        let _ = topic.attributes.put(attr_name.clone(), attr_value.clone())
+    } else {
+        let _ = topic.attributes.put(attr_name.clone(), attr_value.clone())
+    }
+    let _ = s.topics.put(topic_arn.clone(), move topic)
+}
+
+// ============================================================================
+// Subscription Operations
+// ============================================================================
+
+priv fn validate_subscription_attrs(attrs: Map<str, str>) fails { floci_core.AwsError } {
+    if attrs.lookup_str("FilterPolicy") is .Some(fp) {
+        if !validate_filter_policy_json(fp) {
+            fail err_invalid("Invalid parameter: Attributes Reason: FilterPolicy is not valid JSON.")
+        }
+    }
+    if attrs.lookup_str("FilterPolicyScope") is .Some(scope) {
+        if scope != "MessageAttributes" && scope != "MessageBody" {
+            fail err_invalid("Invalid parameter: Attributes Reason: FilterPolicyScope must be MessageAttributes or MessageBody.")
+        }
+    }
+    if attrs.lookup_str("RawMessageDelivery") is .Some(raw) {
+        let low = floci_core.ascii_lower(raw.trim())
+        if low != "true" && low != "false" {
+            fail err_invalid("Invalid parameter: Attributes Reason: RawMessageDelivery must be true or false.")
+        }
+    }
+}
+
+pub fn SnsState.subscribe(
+    mut s: SnsState,
+    topic_arn: str,
+    protocol: str,
+    endpoint: str,
+    attributes: Map<str, str>,
+    caller: floci_core.CallerContext,
+) -> (SnsSubscription, Vec<SnsDelivery>) fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    let proto = floci_core.ascii_lower(protocol.trim())
+    if !is_supported_protocol(proto) {
+        fail err_invalid("Invalid parameter: Protocol $protocol is not supported.")
+    }
+    validate_subscription_attrs(attributes)?
+
+    // Idempotent check for matching (topic_arn, protocol, endpoint).
+    for pair in s.subscriptions.entries() {
+        let ex = pair.1
+        if ex.topic_arn == topic_arn && ex.protocol == proto && ex.endpoint == endpoint {
+            return (ex.clone(), [])
+        }
+    }
+
+    let sub_arn = "$topic_arn:${s.rng.next_uuid()}"
+    let stored_attrs: Map<str, str> = Map.new()
+    let _ = stored_attrs.put("RawMessageDelivery", "false")
+    let _ = stored_attrs.put("FilterPolicyScope", "MessageAttributes")
+    for pair in attributes.entries() {
+        let _ = stored_attrs.put(pair.0.clone(), pair.1.clone())
+    }
+
+    let deliveries: Vec<SnsDelivery> = []
+    if is_pending_protocol(proto) {
+        let token = "${s.rng.next_hex(32u64)}${s.rng.next_hex(32u64)}"
+        let _ = stored_attrs.put("PendingConfirmation", "true")
+        let _ = stored_attrs.put("ConfirmationToken", token.clone())
+        let _ = stored_attrs.put("ConfirmationWasAuthenticated", "false")
+        let base = trim_trailing_slashes(caller.base_url)
+        let eff_base = if base.is_empty() { "http://localhost:4566" } else { base }
+        let confirm_payload = build_confirmation_envelope(
+            s.rng.next_uuid(),
+            token,
+            topic.arn,
+            eff_base,
+            caller.now_epoch_ms,
+        )
+        deliveries.push(SnsDelivery {
+            subscription_arn: sub_arn.clone(),
+            protocol: proto.clone(),
+            endpoint: endpoint.clone(),
+            payload: confirm_payload,
+            raw: false,
+            message_attributes: Map.new(),
+            subject: .None,
+        })
+    } else {
+        let _ = stored_attrs.put("PendingConfirmation", "false")
+        let _ = stored_attrs.put("ConfirmationWasAuthenticated", "true")
+    }
+
+    let sub = SnsSubscription {
+        subscription_arn: sub_arn.clone(),
+        topic_arn: topic_arn.clone(),
+        protocol: proto,
+        endpoint: endpoint.clone(),
+        owner: caller.account_id.clone(),
+        aws_region: topic.aws_region.clone(),
+        attributes: stored_attrs,
+    }
+    let _ = s.subscriptions.put(sub_arn, sub.clone())
+    (sub, deliveries)
+}
+
+priv fn build_confirmation_envelope(
+    message_id: str,
+    token: str,
+    topic_arn: str,
+    base_url: str,
+    now_ms: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Type", "SubscriptionConfirmation")
+    w.field_str("MessageId", message_id)
+    w.field_str("Token", token)
+    w.field_str("TopicArn", topic_arn)
+    w.field_str("Message", "You have chosen to subscribe to the topic $topic_arn.\nTo confirm the subscription, visit the SubscribeURL included in this message.")
+    w.field_str("SubscribeURL", "$base_url/?Action=ConfirmSubscription&TopicArn=$topic_arn&Token=$token")
+    w.field_str("Timestamp", floci_core.format_iso8601_millis(now_ms))
+    w.end_object()
+    w.finish()
+}
+
+pub fn SnsState.confirm_subscription(
+    mut s: SnsState,
+    topic_arn: str,
+    token: str,
+) -> str fails { floci_core.AwsError } {
+    if !s.topics.contains_str(topic_arn) {
+        fail err_not_found("Topic does not exist.")
+    }
+    for pair in s.subscriptions.entries() {
+        let sub = pair.1
+        if sub.topic_arn == topic_arn && sub.attributes.lookup_str("ConfirmationToken") == .Some(token.clone()) {
+            let updated = sub.clone()
+            let _ = updated.attributes.put("PendingConfirmation", "false")
+            let _ = updated.attributes.put("ConfirmationWasAuthenticated", "true")
+            let _ = updated.attributes.remove("ConfirmationToken")
+            let arn = updated.subscription_arn.clone()
+            let _ = s.subscriptions.put(arn.clone(), move updated)
+            return arn
+        }
+    }
+    fail floci_core.AwsError.new("AuthorizationError", "Token is invalid for this topic.", 403u16)
+}
+
+pub fn SnsState.unsubscribe(mut s: SnsState, subscription_arn: str) fails { floci_core.AwsError } {
+    if subscription_arn.is_empty() {
+        fail err_invalid("Invalid parameter: SubscriptionArn")
+    }
+    let _ = s.subscriptions.remove(subscription_arn)
+}
+
+pub fn SnsState.list_subscriptions(
+    s: SnsState,
+    topic_arn_filter: Option<str>,
+    next_token: Option<str>,
+    caller: floci_core.CallerContext,
+) -> SnsSubscriptionPage fails { floci_core.AwsError } {
+    if topic_arn_filter is .Some(tarn) {
+        if !s.topics.contains_str(tarn) {
+            fail err_not_found("Topic does not exist.")
+        }
+    }
+    let matched: Vec<SnsSubscription> = []
+    for pair in s.subscriptions.entries() {
+        let sub = pair.1
+        let ok = if topic_arn_filter is .Some(tarn) {
+            sub.topic_arn == tarn
+        } else {
+            sub.aws_region == caller.aws_region && sub.owner == caller.account_id
+        }
+        if ok {
+            matched.push(sub.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.subscription_arn.cmp(b.subscription_arn) })
+    let offset = parse_offset_token(next_token)?
+    let page_size: u64 = 100u64
+    let end = if offset + page_size < matched.len() { offset + page_size } else { matched.len() }
+    let out: Vec<SnsSubscription> = []
+    let i = offset
+    while i < end {
+        out.push(matched[i].clone())
+        i += 1u64
+    }
+    let nt: Option<str> = if end < matched.len() { .Some("$end") } else { .None }
+    SnsSubscriptionPage { subscriptions: out, next_token: nt }
+}
+
+pub fn SnsState.get_subscription_attributes(
+    s: SnsState,
+    subscription_arn: str,
+) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(sub) = s.subscriptions.lookup_str(subscription_arn) else {
+        fail err_not_found("Subscription does not exist.")
+    }
+    let attrs: Map<str, str> = Map.new()
+    for pair in sub.attributes.entries() {
+        if pair.0 == "ConfirmationToken" {
+            continue
+        }
+        let _ = attrs.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = attrs.put("SubscriptionArn", sub.subscription_arn.clone())
+    let _ = attrs.put("TopicArn", sub.topic_arn.clone())
+    let _ = attrs.put("Protocol", sub.protocol.clone())
+    let _ = attrs.put("Endpoint", sub.endpoint.clone())
+    let _ = attrs.put("Owner", sub.owner.clone())
+    if !attrs.contains_str("PendingConfirmation") {
+        let _ = attrs.put("PendingConfirmation", "false")
+    }
+    if !attrs.contains_str("RawMessageDelivery") {
+        let _ = attrs.put("RawMessageDelivery", "false")
+    }
+    if !attrs.contains_str("FilterPolicyScope") {
+        let _ = attrs.put("FilterPolicyScope", "MessageAttributes")
+    }
+    attrs
+}
+
+pub fn SnsState.set_subscription_attributes(
+    mut s: SnsState,
+    subscription_arn: str,
+    attr_name: str,
+    attr_value: str,
+) fails { floci_core.AwsError } {
+    let .Some(sub) = s.subscriptions.lookup_str(subscription_arn) else {
+        fail err_not_found("Subscription does not exist.")
+    }
+    let check_map: Map<str, str> = Map.new()
+    let _ = check_map.put(attr_name.clone(), attr_value.clone())
+    validate_subscription_attrs(check_map)?
+    if attr_name == "FilterPolicy" && attr_value.trim().is_empty() {
+        let _ = sub.attributes.remove("FilterPolicy")
+    } else if attr_name == "RawMessageDelivery" {
+        let _ = sub.attributes.put(attr_name.clone(), floci_core.ascii_lower(attr_value.trim()))
+    } else {
+        let _ = sub.attributes.put(attr_name.clone(), attr_value.clone())
+    }
+    let _ = s.subscriptions.put(subscription_arn.clone(), move sub)
+}
+
+// ============================================================================
+// Publishing, Structured Messages, Envelopes, and Fanout
+// ============================================================================
+
+priv fn validate_subject(subject: Option<str>) fails { floci_core.AwsError } {
+    let .Some(subj) = subject else { return }
+    if subj.len() >= 100u64 {
+        fail err_invalid("Invalid parameter: Subject")
+    }
+    for i in 0..subj.len() {
+        let b = subj.byte(i)
+        if b == '\n' || b == '\r' || b == 0u8 {
+            fail err_invalid("Invalid parameter: Subject")
+        }
+    }
+}
+
+priv fn parse_structured_message(message: str) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(doc) = floci_core.parse_json_str(message) else {
+        fail err_invalid("Invalid parameter: Message Structure - JSON message body failed to parse")
+    }
+    if !doc.is_object() {
+        fail err_invalid("Invalid parameter: Message Structure - Failed to parse JSON")
+    }
+    let out: Map<str, str> = Map.new()
+    let has_default = false
+    for pair in floci_core.json_entries(doc) {
+        let k_low = floci_core.ascii_lower(pair.0)
+        if pair.1.as_str() is .Some(s) {
+            if k_low == "default" {
+                has_default = true
+            }
+            let _ = out.put(k_low, s)
+        }
+    }
+    if !has_default {
+        fail err_invalid("Invalid parameter: Message Structure - No default entry in JSON message body")
+    }
+    out
+}
+
+priv fn select_protocol_message(
+    raw_message: str,
+    structured: Option<Map<str, str>>,
+    protocol: str,
+) -> str {
+    let .Some(m) = structured else { return raw_message.clone() }
+    let proto_low = floci_core.ascii_lower(protocol)
+    if m.lookup_str(proto_low) is .Some(v) {
+        return v
+    }
+    m.lookup_str("default") ?? raw_message.clone()
+}
+
+priv fn build_notification_envelope(
+    message_id: str,
+    topic_arn: str,
+    subject: Option<str>,
+    message: str,
+    attrs: Map<str, SnsMessageAttribute>,
+    subscription_arn: str,
+    base_url: str,
+    now_ms: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Type", "Notification")
+    w.field_str("MessageId", message_id)
+    w.field_str("TopicArn", topic_arn)
+    if subject is .Some(subj) {
+        w.field_str("Subject", subj)
+    }
+    w.field_str("Message", message)
+    w.field_str("Timestamp", floci_core.format_iso8601_millis(now_ms))
+    w.field_str("UnsubscribeURL", unsubscribe_url(base_url, subscription_arn))
+    if !attrs.is_empty() {
+        w.key("MessageAttributes")
+        w.begin_object()
+        let entries = attrs.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for pair in entries {
+            w.key(pair.0)
+            w.begin_object()
+            w.field_str("Type", pair.1.data_type)
+            if pair.1.binary_value is .Some(bv) {
+                w.field_str("Value", std.enc.base64_str(bv, .Standard))
+            } else {
+                w.field_str("Value", pair.1.string_value ?? "")
+            }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn prune_topic_dedup(mut topic: SnsTopic, now_ms: i64) {
+    if topic.dedup_cache.is_empty() {
+        return
+    }
+    let fresh: Map<str, SnsDedupEntry> = Map.new()
+    for pair in topic.dedup_cache.entries() {
+        if pair.1.expires_at_ms > now_ms {
+            let _ = fresh.put(pair.0.clone(), pair.1.clone())
+        }
+    }
+    topic.dedup_cache = fresh
+}
+
+priv fn publish_to_topic_core(
+    mut s: SnsState,
+    topic_arn: str,
+    message: str,
+    subject: Option<str>,
+    message_structure: Option<str>,
+    attrs: Map<str, SnsMessageAttribute>,
+    message_group_id: Option<str>,
+    message_deduplication_id: Option<str>,
+    base_url: str,
+    now_ms: i64,
+) -> SnsPublishResult fails { floci_core.AwsError } {
+    if message.is_empty() {
+        fail err_invalid("Invalid parameter: Message")
+    }
+    if message.len() > SNS_MAX_MESSAGE_BYTES {
+        fail err_invalid("Invalid parameter: Message too long")
+    }
+    validate_subject(subject)?
+
+    let structured: Option<Map<str, str>> = if message_structure is .Some(ms) {
+        if ms == "json" {
+            .Some(parse_structured_message(message)?)
+        } else if ms.is_empty() {
+            .None
+        } else {
+            fail err_invalid("Invalid parameter: MessageStructure")
+        }
+    } else {
+        .None
+    }
+
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    prune_topic_dedup(mut topic, now_ms)
+
+    let seq_num: u64 = 0u64
+    let dedup_id_opt: Option<str> = .None
+    if topic.is_fifo {
+        let .Some(gid) = message_group_id else {
+            fail err_invalid("Invalid parameter: The MessageGroupId parameter is required for FIFO topics")
+        }
+        if gid.is_empty() || gid.len() > 128u64 {
+            fail err_invalid("Invalid parameter: MessageGroupId")
+        }
+        let did = if message_deduplication_id is .Some(d) {
+            if d.is_empty() || d.len() > 128u64 {
+                fail err_invalid("Invalid parameter: MessageDeduplicationId")
+            }
+            d.clone()
+        } else {
+            let cbd = floci_core.ascii_lower((topic.attributes.lookup_str("ContentBasedDeduplication") ?? "false").trim())
+            if cbd == "true" {
+                floci_core.sha256_hex(std.bytes.of_str(message))
+            } else {
+                fail err_invalid("Invalid parameter: The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")
+            }
+        }
+        if topic.dedup_cache.lookup_str(did) is .Some(existing_dedup) {
+            if existing_dedup.expires_at_ms > now_ms {
+                let _ = s.topics.put(topic_arn.clone(), move topic)
+                return SnsPublishResult {
+                    message_id: existing_dedup.message_id,
+                    sequence_number: existing_dedup.sequence_number,
+                    deliveries: [],
+                }
+            }
+        }
+        seq_num = topic.next_sequence
+        topic.next_sequence += 1u64
+        dedup_id_opt = .Some(did)
+    }
+
+    let message_id = s.rng.next_uuid()
+    if topic.is_fifo {
+        if dedup_id_opt is .Some(did) {
+            let _ = topic.dedup_cache.put(did, SnsDedupEntry {
+                message_id: message_id.clone(),
+                sequence_number: seq_num,
+                expires_at_ms: now_ms + SNS_DEDUP_WINDOW_MS,
+            })
+        }
+    }
+    let _ = s.topics.put(topic_arn.clone(), move topic)
+
+    // Collect confirmed subscriptions in deterministic order.
+    let subs: Vec<SnsSubscription> = []
+    for pair in s.subscriptions.entries() {
+        if pair.1.topic_arn == topic_arn {
+            if pair.1.attributes.lookup_str("PendingConfirmation") != .Some("true") {
+                subs.push(pair.1.clone())
+            }
+        }
+    }
+    subs.sort_by({ a, b => a.subscription_arn.cmp(b.subscription_arn) })
+
+    let flat_attrs = flatten_sns_message_attrs(attrs)
+    let deliveries: Vec<SnsDelivery> = []
+    for sub in subs {
+        let resolved_msg = select_protocol_message(message, structured, sub.protocol)
+        if sub.attributes.lookup_str("FilterPolicy") is .Some(fp) {
+            let scope = sub.attributes.lookup_str("FilterPolicyScope") ?? "MessageAttributes"
+            if !evaluate_filter_policy(fp, scope, resolved_msg, attrs) {
+                continue
+            }
+        }
+        let is_raw = floci_core.ascii_lower((sub.attributes.lookup_str("RawMessageDelivery") ?? "false").trim()) == "true"
+        let payload = if is_raw {
+            resolved_msg
+        } else {
+            build_notification_envelope(
+                message_id,
+                topic_arn,
+                subject,
+                resolved_msg,
+                attrs,
+                sub.subscription_arn,
+                base_url,
+                now_ms,
+            )
+        }
+        deliveries.push(SnsDelivery {
+            subscription_arn: sub.subscription_arn.clone(),
+            protocol: sub.protocol.clone(),
+            endpoint: sub.endpoint.clone(),
+            payload,
+            raw: is_raw,
+            message_attributes: flat_attrs.clone(),
+            subject: subject.clone(),
+        })
+    }
+
+    SnsPublishResult {
+        message_id,
+        sequence_number: seq_num,
+        deliveries,
+    }
+}
+
+pub fn SnsState.publish(
+    mut s: SnsState,
+    topic_arn: Option<str>,
+    target_arn: Option<str>,
+    phone_number: Option<str>,
+    message: str,
+    subject: Option<str>,
+    message_structure: Option<str>,
+    attrs: Map<str, SnsMessageAttribute>,
+    message_group_id: Option<str>,
+    message_deduplication_id: Option<str>,
+    caller: floci_core.CallerContext,
+) -> SnsPublishResult fails { floci_core.AwsError } {
+    let eff_arn: Option<str> = if topic_arn is .Some(ta) {
+        if !ta.is_empty() { .Some(ta.clone()) } else { .None }
+    } else if target_arn is .Some(tga) {
+        if !tga.is_empty() { .Some(tga.clone()) } else { .None }
+    } else {
+        .None
+    }
+
+    if eff_arn is .Some(arn) {
+        // TargetArn may point to a PlatformEndpoint.
+        if s.platform_endpoints.lookup_str(arn) is .Some(ep) {
+            if floci_core.ascii_lower((ep.attributes.lookup_str("Enabled") ?? "true").trim()) == "false" {
+                fail floci_core.AwsError.bad_request("EndpointDisabled", "Endpoint is disabled.")
+            }
+            if message.is_empty() {
+                fail err_invalid("Invalid parameter: Message")
+            }
+            let structured: Option<Map<str, str>> = if message_structure == .Some("json") {
+                .Some(parse_structured_message(message)?)
+            } else {
+                .None
+            }
+            let platform_name = if floci_core.Arn.parse(ep.platform_application_arn) is .Some(parsed) {
+                let segs = parsed.resource.split("/")
+                if segs.len() >= 2u64 { segs[1].clone() } else { "application" }
+            } else {
+                "application"
+            }
+            let resolved = select_protocol_message(message, structured, platform_name)
+            let mid = s.rng.next_uuid()
+            let delivery = SnsDelivery {
+                subscription_arn: ep.arn.clone(),
+                protocol: "application",
+                endpoint: ep.arn.clone(),
+                payload: resolved,
+                raw: true,
+                message_attributes: flatten_sns_message_attrs(attrs),
+                subject: subject.clone(),
+            }
+            return SnsPublishResult {
+                message_id: mid,
+                sequence_number: 0u64,
+                deliveries: [delivery],
+            }
+        }
+        return publish_to_topic_core(
+            mut s,
+            arn,
+            message,
+            subject,
+            message_structure,
+            attrs,
+            message_group_id,
+            message_deduplication_id,
+            caller.base_url,
+            caller.now_epoch_ms,
+        )?
+    }
+
+    if phone_number is .Some(phone) {
+        if !phone.is_empty() {
+            if message.is_empty() {
+                fail err_invalid("Invalid parameter: Message")
+            }
+            let mid = s.rng.next_uuid()
+            let delivery = SnsDelivery {
+                subscription_arn: "",
+                protocol: "sms",
+                endpoint: phone.clone(),
+                payload: message.clone(),
+                raw: true,
+                message_attributes: flatten_sns_message_attrs(attrs),
+                subject: subject.clone(),
+            }
+            return SnsPublishResult {
+                message_id: mid,
+                sequence_number: 0u64,
+                deliveries: [delivery],
+            }
+        }
+    }
+
+    fail err_invalid("Invalid parameter: TopicArn or TargetArn Reason: no value for required parameter")
+}
+
+/// Internal fanout helper for S3/EventBridge/Lambda -> SNS notifications.
+pub fn SnsState.publish_internal(
+    mut s: SnsState,
+    topic_arn: str,
+    message: str,
+    subject: Option<str>,
+    attrs: Map<str, str>,
+    now_ms: i64,
+) -> Vec<SnsDelivery> {
+    let typed: Map<str, SnsMessageAttribute> = Map.new()
+    for pair in attrs.entries() {
+        let _ = typed.put(pair.0.clone(), SnsMessageAttribute {
+            data_type: "String",
+            string_value: .Some(pair.1.clone()),
+            binary_value: .None,
+        })
+    }
+    let gid: Option<str> = if s.topics.lookup_str(topic_arn) is .Some(t) {
+        if t.is_fifo { .Some(attrs.lookup_str("MessageGroupId") ?? "default") } else { .None }
+    } else {
+        return []
+    }
+    let did: Option<str> = if gid is .Some(_) {
+        if attrs.lookup_str("MessageDeduplicationId") is .Some(d) {
+            .Some(d)
+        } else {
+            .Some(s.rng.next_uuid())
+        }
+    } else {
+        .None
+    }
+    let res = publish_to_topic_core(
+        mut s,
+        topic_arn,
+        message,
+        subject,
+        .None,
+        typed,
+        gid,
+        did,
+        "http://localhost:4566",
+        now_ms,
+    ) catch { floci_core.AwsError { .. } => return [] }
+    res.deliveries
+}
+
+priv fn validate_sns_batch_entries(entries: Vec<SnsPublishBatchEntry>) fails { floci_core.AwsError } {
+    if entries.is_empty() {
+        fail floci_core.AwsError.bad_request(
+            "EmptyBatchRequest",
+            "The batch request doesn't contain any entries.",
+        )
+    }
+    if entries.len() > SNS_MAX_BATCH_ENTRIES {
+        fail floci_core.AwsError.bad_request(
+            "TooManyEntriesInBatchRequest",
+            "The batch request contains more entries than permissible.",
+        )
+    }
+    let seen: Map<str, bool> = Map.new()
+    for e in entries {
+        if !has_only_sns_name_chars(e.id, SNS_MAX_BATCH_ID_LEN) {
+            fail floci_core.AwsError.bad_request(
+                "InvalidBatchEntryId",
+                "A batch entry id can only contain alphanumeric characters, hyphens and underscores. It can be at most 80 letters long.",
+            )
+        }
+        if seen.contains_str(e.id) {
+            fail floci_core.AwsError.bad_request(
+                "BatchEntryIdsNotDistinct",
+                "Two or more batch entries in the request have the same Id.",
+            )
+        }
+        let _ = seen.put(e.id.clone(), true)
+    }
+}
+
+pub fn SnsState.publish_batch(
+    mut s: SnsState,
+    topic_arn: str,
+    entries: Vec<SnsPublishBatchEntry>,
+    caller: floci_core.CallerContext,
+) -> SnsPublishBatchResult fails { floci_core.AwsError } {
+    validate_sns_batch_entries(entries)?
+    if !s.topics.contains_str(topic_arn) {
+        fail err_not_found("Topic does not exist.")
+    }
+    let total_bytes: u64 = 0u64
+    for e in entries {
+        if e.message is .Some(m) {
+            total_bytes += m.len()
+        }
+    }
+    if total_bytes > SNS_MAX_MESSAGE_BYTES {
+        fail floci_core.AwsError.bad_request(
+            "BatchRequestTooLong",
+            "The length of all the messages put together is more than the limit.",
+        )
+    }
+
+    let successful: Vec<SnsBatchSuccess> = []
+    let failed: Vec<SnsBatchFailure> = []
+    let all_deliveries: Vec<SnsDelivery> = []
+
+    for e in entries {
+        let msg = e.message ?? ""
+        let res = publish_to_topic_core(
+            mut s,
+            topic_arn,
+            msg,
+            e.subject,
+            e.message_structure,
+            e.message_attributes,
+            e.message_group_id,
+            e.message_deduplication_id,
+            caller.base_url,
+            caller.now_epoch_ms,
+        ) catch {
+            err => {
+                failed.push(SnsBatchFailure {
+                    id: e.id.clone(),
+                    code: err.code,
+                    message: err.message,
+                    sender_fault: true,
+                })
+                continue
+            }
+        }
+        successful.push(SnsBatchSuccess {
+            id: e.id.clone(),
+            message_id: res.message_id,
+            sequence_number: res.sequence_number,
+        })
+        for d in res.deliveries {
+            all_deliveries.push(d.clone())
+        }
+    }
+
+    SnsPublishBatchResult {
+        successful,
+        failed,
+        deliveries: all_deliveries,
+    }
+}
+
+// ============================================================================
+// Tags & Permissions
+// ============================================================================
+
+pub fn SnsState.tag_resource(
+    mut s: SnsState,
+    resource_arn: str,
+    tags: Map<str, str>,
+) fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(resource_arn) else {
+        fail floci_core.AwsError.not_found("ResourceNotFound", "Resource does not exist.")
+    }
+    for pair in tags.entries() {
+        let _ = topic.tags.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = s.topics.put(resource_arn.clone(), move topic)
+}
+
+pub fn SnsState.untag_resource(
+    mut s: SnsState,
+    resource_arn: str,
+    tag_keys: Vec<str>,
+) fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(resource_arn) else {
+        fail floci_core.AwsError.not_found("ResourceNotFound", "Resource does not exist.")
+    }
+    for k in tag_keys {
+        let _ = topic.tags.remove(k)
+    }
+    let _ = s.topics.put(resource_arn.clone(), move topic)
+}
+
+pub fn SnsState.list_tags_for_resource(
+    s: SnsState,
+    resource_arn: str,
+) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(topic) = s.topics.lookup_str(resource_arn) else {
+        fail floci_core.AwsError.not_found("ResourceNotFound", "Resource does not exist.")
+    }
+    topic.tags
+}
+
+pub fn SnsState.add_permission(
+    mut s: SnsState,
+    topic_arn: str,
+    label: str,
+    account_ids: Vec<str>,
+    actions: Vec<str>,
+    caller: floci_core.CallerContext,
+) fails { floci_core.AwsError } {
+    if label.is_empty() {
+        fail err_invalid("Invalid parameter: Label")
+    }
+    if account_ids.is_empty() {
+        fail err_invalid("Invalid parameter: AWSAccountId")
+    }
+    if actions.is_empty() {
+        fail err_invalid("Invalid parameter: ActionName")
+    }
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    let stmts = load_topic_policy_stmts(topic, true)
+    for st in stmts {
+        if floci_core.json_str(st, "Sid") == .Some(label.clone()) {
+            fail err_invalid("Invalid parameter: Statement already exists")
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Version", "2008-10-17")
+    w.field_str("Id", "__default_policy_ID")
+    w.key("Statement")
+    w.begin_array()
+    for st in stmts {
+        floci_core.write_json_value(mut w, st)
+    }
+    w.begin_object()
+    w.field_str("Sid", label)
+    w.field_str("Effect", "Allow")
+    w.key("Principal")
+    w.begin_object()
+    w.key("AWS")
+    w.begin_array()
+    for acct in account_ids {
+        w.str("arn:${caller.partition}:iam::$acct:root")
+    }
+    w.end_array()
+    w.end_object()
+    w.key("Action")
+    w.begin_array()
+    for act in actions {
+        w.str("SNS:$act")
+    }
+    w.end_array()
+    w.field_str("Resource", topic.arn)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+
+    let _ = topic.attributes.put("Policy", w.finish())
+    let _ = s.topics.put(topic_arn.clone(), move topic)
+}
+
+pub fn SnsState.remove_permission(
+    mut s: SnsState,
+    topic_arn: str,
+    label: str,
+) fails { floci_core.AwsError } {
+    if label.is_empty() {
+        fail err_invalid("Invalid parameter: Label")
+    }
+    let .Some(topic) = s.topics.lookup_str(topic_arn) else {
+        fail err_not_found("Topic does not exist.")
+    }
+    let stmts = load_topic_policy_stmts(topic, false)
+    let kept: Vec<std.json.Value> = []
+    for st in stmts {
+        if floci_core.json_str(st, "Sid") != .Some(label.clone()) {
+            kept.push(st.clone())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Version", "2008-10-17")
+    w.field_str("Id", "__default_policy_ID")
+    w.key("Statement")
+    w.begin_array()
+    for st in kept {
+        floci_core.write_json_value(mut w, st)
+    }
+    w.end_array()
+    w.end_object()
+    let _ = topic.attributes.put("Policy", w.finish())
+    let _ = s.topics.put(topic_arn.clone(), move topic)
+}
+
+priv fn load_topic_policy_stmts(topic: SnsTopic, with_default: bool) -> Vec<std.json.Value> {
+    let raw = match topic.attributes.lookup_str("Policy") {
+        .Some(p) if !p.trim().is_empty() => p,
+        _ => if with_default { default_topic_policy(topic.arn, topic.account_id) } else { return [] },
+    }
+    let .Some(doc) = floci_core.parse_json_str(raw) else { return [] }
+    floci_core.json_list(doc, "Statement")
+}
+
+// ============================================================================
+// Platform Applications & Endpoints
+// ============================================================================
+
+pub fn SnsState.create_platform_application(
+    mut s: SnsState,
+    name: str,
+    platform: str,
+    attributes: Map<str, str>,
+    caller: floci_core.CallerContext,
+) -> SnsPlatformApplication fails { floci_core.AwsError } {
+    if name.is_empty() || name.len() > 256u64 {
+        fail err_invalid("Invalid parameter: Name")
+    }
+    let plat = floci_core.ascii_upper(platform.trim())
+    if !is_supported_platform(plat) {
+        fail err_invalid("Invalid parameter: Platform $platform is not supported.")
+    }
+    let arn = floci_core.build_arn(caller.partition, "sns", caller.aws_region, caller.account_id, "app/$plat/$name")
+    if s.platform_apps.lookup_str(arn) is .Some(existing) {
+        return existing
+    }
+    let stored_attrs: Map<str, str> = Map.new()
+    let _ = stored_attrs.put("Enabled", "true")
+    for pair in attributes.entries() {
+        let _ = stored_attrs.put(pair.0.clone(), pair.1.clone())
+    }
+    let app = SnsPlatformApplication {
+        name: name.clone(),
+        arn: arn.clone(),
+        platform: plat,
+        aws_region: caller.aws_region.clone(),
+        account_id: caller.account_id.clone(),
+        created_ms: caller.now_epoch_ms,
+        attributes: stored_attrs,
+    }
+    let _ = s.platform_apps.put(arn, app.clone())
+    app
+}
+
+pub fn SnsState.delete_platform_application(mut s: SnsState, app_arn: str) {
+    let to_del: Vec<str> = []
+    for pair in s.platform_endpoints.entries() {
+        if pair.1.platform_application_arn == app_arn {
+            to_del.push(pair.0.clone())
+        }
+    }
+    for ep_arn in to_del {
+        let _ = s.platform_endpoints.remove(ep_arn)
+    }
+    let _ = s.platform_apps.remove(app_arn)
+}
+
+pub fn SnsState.get_platform_application_attributes(
+    s: SnsState,
+    app_arn: str,
+) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(app) = s.platform_apps.lookup_str(app_arn) else {
+        fail err_not_found("PlatformApplication does not exist.")
+    }
+    app.attributes
+}
+
+pub fn SnsState.set_platform_application_attributes(
+    mut s: SnsState,
+    app_arn: str,
+    attributes: Map<str, str>,
+) fails { floci_core.AwsError } {
+    let .Some(app) = s.platform_apps.lookup_str(app_arn) else {
+        fail err_not_found("PlatformApplication does not exist.")
+    }
+    for pair in attributes.entries() {
+        let _ = app.attributes.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = s.platform_apps.put(app_arn.clone(), move app)
+}
+
+pub fn SnsState.list_platform_applications(
+    s: SnsState,
+    caller: floci_core.CallerContext,
+) -> Vec<SnsPlatformApplication> {
+    let out: Vec<SnsPlatformApplication> = []
+    for pair in s.platform_apps.entries() {
+        if pair.1.aws_region == caller.aws_region && pair.1.account_id == caller.account_id {
+            out.push(pair.1.clone())
+        }
+    }
+    out.sort_by({ a, b => a.arn.cmp(b.arn) })
+    out
+}
+
+pub fn SnsState.create_platform_endpoint(
+    mut s: SnsState,
+    platform_application_arn: str,
+    token: str,
+    custom_user_data: Option<str>,
+    attributes: Map<str, str>,
+    caller: floci_core.CallerContext,
+) -> SnsPlatformEndpoint fails { floci_core.AwsError } {
+    if token.trim().is_empty() {
+        fail err_invalid("Token is required.")
+    }
+    let .Some(app) = s.platform_apps.lookup_str(platform_application_arn) else {
+        fail err_not_found("PlatformApplication does not exist.")
+    }
+    if floci_core.ascii_lower((app.attributes.lookup_str("Enabled") ?? "true").trim()) == "false" {
+        fail floci_core.AwsError.bad_request("PlatformApplicationDisabled", "Platform application is disabled.")
+    }
+
+    let req_ud = match custom_user_data {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    for pair in s.platform_endpoints.entries() {
+        let ex = pair.1
+        if ex.platform_application_arn == platform_application_arn && ex.token == token {
+            let ex_ud = ex.attributes.lookup_str("CustomUserData") ?? ""
+            if ex_ud == req_ud {
+                let same = for ap in attributes.entries() {
+                    if (ex.attributes.lookup_str(ap.0) ?? "") != ap.1 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if same {
+                    return ex.clone()
+                }
+            }
+            fail err_invalid("Invalid parameter: Token Reason: Endpoint ${ex.arn} already exists with the same Token, but different attributes.")
+        }
+    }
+
+    let ep_arn = floci_core.build_arn(
+        caller.partition,
+        "sns",
+        app.aws_region,
+        app.account_id,
+        "endpoint/${app.platform}/${app.name}/${s.rng.next_uuid()}",
+    )
+    let stored_attrs: Map<str, str> = Map.new()
+    let _ = stored_attrs.put("Token", token.clone())
+    let _ = stored_attrs.put("Enabled", "true")
+    let _ = stored_attrs.put("CustomUserData", req_ud)
+    for pair in attributes.entries() {
+        let _ = stored_attrs.put(pair.0.clone(), pair.1.clone())
+    }
+    let ep = SnsPlatformEndpoint {
+        arn: ep_arn.clone(),
+        platform_application_arn: platform_application_arn.clone(),
+        token: token.clone(),
+        aws_region: app.aws_region.clone(),
+        account_id: app.account_id.clone(),
+        created_ms: caller.now_epoch_ms,
+        attributes: stored_attrs,
+    }
+    let _ = s.platform_endpoints.put(ep_arn, ep.clone())
+    ep
+}
+
+pub fn SnsState.delete_endpoint(mut s: SnsState, endpoint_arn: str) {
+    let _ = s.platform_endpoints.remove(endpoint_arn)
+}
+
+pub fn SnsState.get_endpoint_attributes(
+    s: SnsState,
+    endpoint_arn: str,
+) -> Map<str, str> fails { floci_core.AwsError } {
+    let .Some(ep) = s.platform_endpoints.lookup_str(endpoint_arn) else {
+        fail err_not_found("Endpoint does not exist.")
+    }
+    ep.attributes
+}
+
+pub fn SnsState.set_endpoint_attributes(
+    mut s: SnsState,
+    endpoint_arn: str,
+    attributes: Map<str, str>,
+) fails { floci_core.AwsError } {
+    let .Some(ep) = s.platform_endpoints.lookup_str(endpoint_arn) else {
+        fail err_not_found("Endpoint does not exist.")
+    }
+    for pair in attributes.entries() {
+        let _ = ep.attributes.put(pair.0.clone(), pair.1.clone())
+        if pair.0 == "Token" {
+            ep.token = pair.1.clone()
+        }
+    }
+    let _ = s.platform_endpoints.put(endpoint_arn.clone(), move ep)
+}
+
+pub fn SnsState.list_endpoints_by_platform_application(
+    s: SnsState,
+    platform_application_arn: str,
+) -> Vec<SnsPlatformEndpoint> fails { floci_core.AwsError } {
+    if !s.platform_apps.contains_str(platform_application_arn) {
+        fail err_not_found("PlatformApplication does not exist.")
+    }
+    let out: Vec<SnsPlatformEndpoint> = []
+    for pair in s.platform_endpoints.entries() {
+        if pair.1.platform_application_arn == platform_application_arn {
+            out.push(pair.1.clone())
+        }
+    }
+    out.sort_by({ a, b => a.arn.cmp(b.arn) })
+    out
+}

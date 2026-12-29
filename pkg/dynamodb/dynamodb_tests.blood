@@ -1,0 +1,1146 @@
+/// Comprehensive unit & end-to-end tests for `floci_dynamodb` (DynamoDB + Streams).
+namespace floci_dynamodb
+
+priv fn ddb_req(body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.0")
+        .with_body_str(body)
+}
+
+priv fn resp_json(resp: floci_core.AwsResponse) -> std.json.Value {
+    floci_core.parse_json_or_empty(resp.body)
+}
+
+priv fn resp_body_str(resp: floci_core.AwsResponse) -> str {
+    std.text.from_utf8_slice(resp.body) catch { std.Malformed => "<invalid-utf8>" }
+}
+
+priv fn call_ddb(mut s: DynamoDbState, op: str, body: str) -> floci_core.AwsResponse {
+    s.handle(op, ddb_req(body))
+}
+
+priv fn call_streams(mut s: DynamoDbState, op: str, body: str) -> floci_core.AwsResponse {
+    s.handle_streams(op, ddb_req(body))
+}
+
+priv fn create_simple_table(mut s: DynamoDbState, name: str) -> floci_core.AwsResponse {
+    call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "$name",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    }
+    """)
+}
+
+test "attribute value json roundtrip numeric binary comparison and deep eq" {
+    assert cmp_num_str("1", "1.0") is .Equal
+    assert cmp_num_str("01", "1.000") is .Equal
+    assert cmp_num_str("-0", "0.0") is .Equal
+    assert cmp_num_str("9", "10") is .Less
+    assert cmp_num_str("-10", "-2") is .Less
+    assert cmp_num_str("1.5e2", "150") is .Equal
+    assert cmp_num_str("12345678901234567890123456789012345678", "12345678901234567890123456789012345679") is .Less
+    assert cmp_b64_str("AA==", "AQ==") is .Less
+    assert cmp_b64_str("AQ==", "/w==") is .Less
+
+    let raw = """
+    {
+        "s": {"S": "hello"},
+        "n": {"N": "42.5"},
+        "b": {"B": "AQID"},
+        "flag": {"BOOL": true},
+        "nil": {"NULL": true},
+        "ss": {"SS": ["a", "b"]},
+        "ns": {"NS": ["1", "2.0"]},
+        "bs": {"BS": ["AA==", "AQ=="]},
+        "l": {"L": [{"S": "x"}, {"N": "7"}]},
+        "m": {"M": {"k": {"BOOL": false}}}
+    }
+    """
+    let parsed_json = floci_core.parse_json_str(raw) ?? std.json.object().finish()
+    let .Ok(item1) = item_from_json(parsed_json) else { assert false; return }
+
+    let w = std.json.Writer.new()
+    write_item(mut w, item1)
+    let encoded = w.finish()
+    let reparsed_json = floci_core.parse_json_str(encoded) ?? std.json.object().finish()
+    let .Ok(item2) = item_from_json(reparsed_json) else { assert false; return }
+    assert items_equal(item1, item2)
+
+    // Order-independent set equality + numeric equality in NS
+    let j_a = floci_core.parse_json_str("{\"NS\": [\"1\", \"2.0\"]}") ?? std.json.object().finish()
+    let j_b = floci_core.parse_json_str("{\"NS\": [\"2\", \"01.0\"]}") ?? std.json.object().finish()
+    let .Ok(av_a) = attr_from_json(j_a) else { assert false; return }
+    let .Ok(av_b) = attr_from_json(j_b) else { assert false; return }
+    assert attr_eq(av_a, av_b)
+}
+
+test "table crud gsi lsi update ttl tags backups endpoints and limits" {
+    let s = DynamoDbState.new(42u64)
+
+    // CreateTable with GSI, LSI, StreamSpecification, Tags
+    let r_create = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "orders",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "gsi_pk", "AttributeType": "S"},
+            {"AttributeName": "lsi_sk", "AttributeType": "N"}
+        ],
+        "ProvisionedThroughput": {"ReadCapacityUnits": 10, "WriteCapacityUnits": 10},
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "by_status",
+            "KeySchema": [{"AttributeName": "gsi_pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["total"]},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+        }],
+        "LocalSecondaryIndexes": [{
+            "IndexName": "by_amount",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "lsi_sk", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+        "Tags": [{"Key": "env", "Value": "test"}]
+    }
+    """)
+    assert r_create.status == 200u16
+    let cj = resp_json(r_create)
+    let .Some(td) = floci_core.json_get(cj, "TableDescription") else { assert false; return }
+    assert floci_core.json_str_or(td, "TableStatus", "") == "ACTIVE"
+    let table_arn = floci_core.json_str_or(td, "TableArn", "")
+    assert table_arn == "arn:aws:dynamodb:us-east-1:000000000000:table/orders"
+    assert !floci_core.json_str_or(td, "TableId", "").is_empty()
+    assert floci_core.json_str(td, "LatestStreamArn") is .Some(_)
+    assert floci_core.json_str(td, "LatestStreamLabel") is .Some(_)
+
+    // Duplicate CreateTable -> 400 ResourceInUseException
+    let r_dup = call_ddb(mut s, "DynamoDB_20120810.CreateTable", """
+    {
+        "TableName": "orders",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+    }
+    """)
+    assert r_dup.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_dup), "__type", "") == "ResourceInUseException"
+
+    // DescribeTable
+    let r_desc = call_ddb(mut s, "DescribeTable", "{\"TableName\": \"orders\"}")
+    assert r_desc.status == 200u16
+    let .Some(dt) = floci_core.json_get(resp_json(r_desc), "Table") else { assert false; return }
+    assert floci_core.json_str_or(dt, "TableName", "") == "orders"
+    assert floci_core.json_list(dt, "GlobalSecondaryIndexes").len() == 1u64
+    assert floci_core.json_list(dt, "LocalSecondaryIndexes").len() == 1u64
+
+    // ListTables with pagination
+    let _ = create_simple_table(mut s, "alpha")
+    let _ = create_simple_table(mut s, "zeta")
+    let r_list1 = call_ddb(mut s, "ListTables", "{\"Limit\": 2}")
+    assert r_list1.status == 200u16
+    let lj1 = resp_json(r_list1)
+    let names1 = floci_core.json_str_list(lj1, "TableNames")
+    assert names1.len() == 2u64
+    assert names1[0u64] == "alpha"
+    assert names1[1u64] == "orders"
+    assert floci_core.json_str(lj1, "LastEvaluatedTableName") == .Some("orders")
+
+    let r_list2 = call_ddb(mut s, "ListTables", "{\"Limit\": 2, \"ExclusiveStartTableName\": \"orders\"}")
+    let lj2 = resp_json(r_list2)
+    let names2 = floci_core.json_str_list(lj2, "TableNames")
+    assert names2.len() == 1u64
+    assert names2[0u64] == "zeta"
+    assert floci_core.json_str(lj2, "LastEvaluatedTableName") is .None
+
+    // UpdateTable: throughput + GSI Create/Update/Delete
+    let r_upd = call_ddb(mut s, "UpdateTable", """
+    {
+        "TableName": "orders",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 8, "WriteCapacityUnits": 12},
+        "AttributeDefinitions": [{"AttributeName": "email", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [
+            {"Create": {
+                "IndexName": "by_email",
+                "KeySchema": [{"AttributeName": "email", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 3}
+            }},
+            {"Update": {
+                "IndexName": "by_status",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 20, "WriteCapacityUnits": 15}
+            }}
+        ]
+    }
+    """)
+    assert r_upd.status == 200u16
+    let .Some(utd) = floci_core.json_get(resp_json(r_upd), "TableDescription") else { assert false; return }
+    assert floci_core.json_list(utd, "GlobalSecondaryIndexes").len() == 2u64
+    let r_del_gsi = call_ddb(mut s, "UpdateTable", """
+    {
+        "TableName": "orders",
+        "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by_email"}}]
+    }
+    """)
+    assert r_del_gsi.status == 200u16
+    let .Some(utd2) = floci_core.json_get(resp_json(r_del_gsi), "TableDescription") else { assert false; return }
+    assert floci_core.json_list(utd2, "GlobalSecondaryIndexes").len() == 1u64
+
+    // TTL
+    let r_ttl0 = call_ddb(mut s, "DescribeTimeToLive", "{\"TableName\": \"orders\"}")
+    let .Some(ttld0) = floci_core.json_get(resp_json(r_ttl0), "TimeToLiveDescription") else { assert false; return }
+    assert floci_core.json_str_or(ttld0, "TimeToLiveStatus", "") == "DISABLED"
+    let r_ttl_set = call_ddb(mut s, "UpdateTimeToLive", """
+    {"TableName": "orders", "TimeToLiveSpecification": {"AttributeName": "expiresAt", "Enabled": true}}
+    """)
+    assert r_ttl_set.status == 200u16
+    let r_ttl1 = call_ddb(mut s, "DescribeTimeToLive", "{\"TableName\": \"orders\"}")
+    let .Some(ttld1) = floci_core.json_get(resp_json(r_ttl1), "TimeToLiveDescription") else { assert false; return }
+    assert floci_core.json_str_or(ttld1, "TimeToLiveStatus", "") == "ENABLED"
+    assert floci_core.json_str_or(ttld1, "AttributeName", "") == "expiresAt"
+
+    // Tags
+    let r_tag = call_ddb(mut s, "TagResource", """
+    {"ResourceArn": "$table_arn", "Tags": [{"Key": "team", "Value": "core"}]}
+    """)
+    assert r_tag.status == 200u16
+    let r_tags1 = call_ddb(mut s, "ListTagsOfResource", "{\"ResourceArn\": \"$table_arn\"}")
+    assert floci_core.json_list(resp_json(r_tags1), "Tags").len() == 2u64
+    let r_untag = call_ddb(mut s, "UntagResource", """
+    {"ResourceArn": "$table_arn", "TagKeys": ["env"]}
+    """)
+    assert r_untag.status == 200u16
+    let r_tags2 = call_ddb(mut s, "ListTagsOfResource", "{\"ResourceArn\": \"$table_arn\"}")
+    let rem_tags = floci_core.json_list(resp_json(r_tags2), "Tags")
+    assert rem_tags.len() == 1u64
+    assert floci_core.json_str_or(rem_tags[0u64], "Key", "") == "team"
+
+    // Continuous Backups
+    let r_cb0 = call_ddb(mut s, "DescribeContinuousBackups", "{\"TableName\": \"orders\"}")
+    assert r_cb0.status == 200u16
+    let r_cb_upd = call_ddb(mut s, "UpdateContinuousBackups", """
+    {"TableName": "orders", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 14}}
+    """)
+    assert r_cb_upd.status == 200u16
+    let .Some(cbd) = floci_core.json_get(resp_json(r_cb_upd), "ContinuousBackupsDescription") else { assert false; return }
+    let .Some(pitr) = floci_core.json_get(cbd, "PointInTimeRecoveryDescription") else { assert false; return }
+    assert floci_core.json_str_or(pitr, "PointInTimeRecoveryStatus", "") == "ENABLED"
+    assert floci_core.json_i64(pitr, "RecoveryPeriodInDays") == .Some(14i64)
+
+    // DescribeEndpoints & DescribeLimits
+    let r_ep = call_ddb(mut s, "DescribeEndpoints", "{}")
+    assert r_ep.status == 200u16
+    assert floci_core.json_list(resp_json(r_ep), "Endpoints").len() == 1u64
+    let r_lim = call_ddb(mut s, "DescribeLimits", "{}")
+    assert r_lim.status == 200u16
+    assert floci_core.json_i64(resp_json(r_lim), "AccountMaxReadCapacityUnits") == .Some(80000i64)
+
+    // DeleteTable + missing DescribeTable -> 400 ResourceNotFoundException
+    let r_del = call_ddb(mut s, "DeleteTable", "{\"TableName\": \"alpha\"}")
+    assert r_del.status == 200u16
+    let r_miss = call_ddb(mut s, "DescribeTable", "{\"TableName\": \"alpha\"}")
+    assert r_miss.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_miss), "__type", "") == "ResourceNotFoundException"
+}
+
+test "put get delete with conditions expected projection and return values" {
+    let s = DynamoDbState.new(1u64)
+    let _ = create_simple_table(mut s, "users")
+
+    // Conditional PutItem with attribute_not_exists(pk)
+    let r1 = call_ddb(mut s, "PutItem", """
+    {
+        "TableName": "users",
+        "Item": {
+            "pk": {"S": "u1"},
+            "name": {"S": "Alice"},
+            "meta": {"M": {"role": {"S": "admin"}, "secret": {"S": "hidden"}}},
+            "tags": {"L": [{"S": "t0"}, {"S": "t1"}, {"S": "t2"}]}
+        },
+        "ConditionExpression": "attribute_not_exists(pk)"
+    }
+    """)
+    assert r1.status == 200u16
+
+    // Second PutItem fails condition -> 400 ConditionalCheckFailedException
+    let r2 = call_ddb(mut s, "PutItem", """
+    {
+        "TableName": "users",
+        "Item": {"pk": {"S": "u1"}, "name": {"S": "Mallory"}},
+        "ConditionExpression": "attribute_not_exists(pk)"
+    }
+    """)
+    assert r2.status == 400u16
+    assert floci_core.json_str_or(resp_json(r2), "__type", "") == "ConditionalCheckFailedException"
+
+    // GetItem with ProjectionExpression (nested map + compacted list indices + #alias)
+    let r_get = call_ddb(mut s, "GetItem", """
+    {
+        "TableName": "users",
+        "Key": {"pk": {"S": "u1"}},
+        "ProjectionExpression": "#n, meta.role, tags[2], tags[0]",
+        "ExpressionAttributeNames": {"#n": "name"}
+    }
+    """)
+    assert r_get.status == 200u16
+    let body = resp_body_str(r_get)
+    assert body.contains("\"Alice\"")
+    assert body.contains("\"admin\"")
+    assert !body.contains("hidden")
+    // Projected list compacts in ascending source index order: t0 then t2
+    let t0_pos = body.find("\"t0\"") catch { NotFound => 9999u64 }
+    let t2_pos = body.find("\"t2\"") catch { NotFound => 0u64 }
+    assert t0_pos < t2_pos
+    assert !body.contains("\"t1\"")
+
+    // PutItem overwrite with ALL_OLD + legacy Expected
+    let r3 = call_ddb(mut s, "PutItem", """
+    {
+        "TableName": "users",
+        "Item": {"pk": {"S": "u1"}, "name": {"S": "Alice2"}},
+        "Expected": {"name": {"Value": {"S": "Alice"}}},
+        "ReturnValues": "ALL_OLD"
+    }
+    """)
+    assert r3.status == 200u16
+    assert resp_body_str(r3).contains("\"Alice\"")
+
+    // DeleteItem failing condition then succeeding with ALL_OLD
+    let r_dfail = call_ddb(mut s, "DeleteItem", """
+    {
+        "TableName": "users",
+        "Key": {"pk": {"S": "u1"}},
+        "ConditionExpression": "#n = :wrong",
+        "ExpressionAttributeNames": {"#n": "name"},
+        "ExpressionAttributeValues": {":wrong": {"S": "Bob"}}
+    }
+    """)
+    assert r_dfail.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_dfail), "__type", "") == "ConditionalCheckFailedException"
+
+    let r_dok = call_ddb(mut s, "DeleteItem", """
+    {
+        "TableName": "users",
+        "Key": {"pk": {"S": "u1"}},
+        "ConditionExpression": "#n = :ok",
+        "ExpressionAttributeNames": {"#n": "name"},
+        "ExpressionAttributeValues": {":ok": {"S": "Alice2"}},
+        "ReturnValues": "ALL_OLD"
+    }
+    """)
+    assert r_dok.status == 200u16
+    assert resp_body_str(r_dok).contains("\"Alice2\"")
+
+    // Gone now
+    let r_gone = call_ddb(mut s, "GetItem", "{\"TableName\": \"users\", \"Key\": {\"pk\": {\"S\": \"u1\"}}}")
+    assert r_gone.status == 200u16
+    assert floci_core.json_get(resp_json(r_gone), "Item") is .None
+}
+
+test "update expression set arithmetic if_not_exists list_append nested path remove add delete" {
+    let s = DynamoDbState.new(2u64)
+    let _ = create_simple_table(mut s, "profiles")
+
+    // Upsert on non-existent item with if_not_exists + ADD + SET
+    let r1 = call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "profiles",
+        "Key": {"pk": {"S": "p1"}},
+        "UpdateExpression": "SET score = if_not_exists(score, :zero) + :ten, info = :info, items = :items ADD visits :one, roles :init_roles",
+        "ExpressionAttributeValues": {
+            ":zero": {"N": "0"},
+            ":ten": {"N": "10"},
+            ":one": {"N": "1"},
+            ":info": {"M": {"city": {"S": "NYC"}, "temp": {"S": "dropme"}}},
+            ":items": {"L": [{"S": "a"}, {"S": "b"}, {"S": "c"}, {"S": "d"}]},
+            ":init_roles": {"SS": ["viewer", "editor"]}
+        },
+        "ReturnValues": "ALL_NEW"
+    }
+    """)
+    assert r1.status == 200u16
+    let b1 = resp_body_str(r1)
+    assert b1.contains("\"score\":{\"N\":\"10\"}")
+    assert b1.contains("\"visits\":{\"N\":\"1\"}")
+
+    // Multi-clause UpdateExpression in non-standard order:
+    // REMOVE nested map key + multiple list indices, ADD number & set union, DELETE from set,
+    // SET arithmetic (-), if_not_exists (keeps existing), list_append, nested map path!
+    let r2 = call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "profiles",
+        "Key": {"pk": {"S": "p1"}},
+        "UpdateExpression": "REMOVE info.temp, items[0], items[2] DELETE roles :drop_role ADD visits :five, roles :new_role SET score = score - :three, kept = if_not_exists(score, :zero), info.#c = :sf, log = list_append(if_not_exists(log, :empty_l), :entry)",
+        "ExpressionAttributeNames": {"#c": "city"},
+        "ExpressionAttributeValues": {
+            ":drop_role": {"SS": ["viewer"]},
+            ":new_role": {"SS": ["admin", "editor"]},
+            ":five": {"N": "5"},
+            ":three": {"N": "3"},
+            ":zero": {"N": "0"},
+            ":sf": {"S": "SF"},
+            ":empty_l": {"L": []},
+            ":entry": {"L": [{"S": "ev1"}]}
+        },
+        "ReturnValues": "ALL_NEW"
+    }
+    """)
+    assert r2.status == 200u16
+    let b2 = resp_body_str(r2)
+    assert b2.contains("\"score\":{\"N\":\"7\"}")
+    assert b2.contains("\"kept\":{\"N\":\"10\"}")
+    assert b2.contains("\"visits\":{\"N\":\"6\"}")
+    assert b2.contains("\"city\":{\"S\":\"SF\"}")
+    assert !b2.contains("dropme")
+    // items originally ["a","b","c","d"], removed [0] and [2] -> ["b","d"]
+    assert b2.contains("\"items\":{\"L\":[{\"S\":\"b\"},{\"S\":\"d\"}]}")
+    // roles: started {viewer, editor}, added {admin, editor}, deleted {viewer} -> {editor, admin}
+    assert b2.contains("\"admin\"")
+    assert b2.contains("\"editor\"")
+    assert !b2.contains("\"viewer\"")
+    assert b2.contains("\"log\":{\"L\":[{\"S\":\"ev1\"}]}")
+
+    // DELETE last remaining elements from set -> attribute removed completely, verify UPDATED_OLD / UPDATED_NEW
+    let r3 = call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "profiles",
+        "Key": {"pk": {"S": "p1"}},
+        "UpdateExpression": "DELETE roles :all_roles SET log = list_append(log, :ev2)",
+        "ExpressionAttributeValues": {
+            ":all_roles": {"SS": ["editor", "admin"]},
+            ":ev2": {"L": [{"S": "ev2"}]}
+        },
+        "ReturnValues": "UPDATED_NEW"
+    }
+    """)
+    assert r3.status == 200u16
+    let b3 = resp_body_str(r3)
+    assert !b3.contains("\"roles\"")
+    assert b3.contains("\"ev1\"")
+    assert b3.contains("\"ev2\"")
+    assert !b3.contains("\"score\"")
+}
+
+test "query key conditions scan index forward gsi lsi pagination and select count" {
+    let s = DynamoDbState.new(3u64)
+    let _ = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "events",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "cat", "AttributeType": "S"},
+            {"AttributeName": "ts", "AttributeType": "N"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "by_cat_ts",
+            "KeySchema": [
+                {"AttributeName": "cat", "KeyType": "HASH"},
+                {"AttributeName": "ts", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    }
+    """)
+
+    let items_json: Vec<str> = [
+        "{\"pk\":{\"S\":\"u1\"},\"sk\":{\"S\":\"ord#001\"},\"cat\":{\"S\":\"books\"},\"ts\":{\"N\":\"2\"},\"amt\":{\"N\":\"15\"}}",
+        "{\"pk\":{\"S\":\"u1\"},\"sk\":{\"S\":\"ord#002\"},\"cat\":{\"S\":\"books\"},\"ts\":{\"N\":\"10\"},\"amt\":{\"N\":\"50\"}}",
+        "{\"pk\":{\"S\":\"u1\"},\"sk\":{\"S\":\"ord#003\"},\"cat\":{\"S\":\"books\"},\"ts\":{\"N\":\"100\"},\"amt\":{\"N\":\"5\"}}",
+        "{\"pk\":{\"S\":\"u1\"},\"sk\":{\"S\":\"msg#001\"},\"amt\":{\"N\":\"99\"}}",
+        "{\"pk\":{\"S\":\"u2\"},\"sk\":{\"S\":\"ord#001\"},\"cat\":{\"S\":\"books\"},\"ts\":{\"N\":\"25\"},\"amt\":{\"N\":\"30\"}}",
+    ]
+    for it in items_json {
+        let r = call_ddb(mut s, "PutItem", "{\"TableName\": \"events\", \"Item\": $it}")
+        assert r.status == 200u16
+    }
+
+    // begins_with on sort key + ScanIndexForward: false
+    let r_bw = call_ddb(mut s, "Query", """
+    {
+        "TableName": "events",
+        "KeyConditionExpression": "pk = :p AND begins_with(sk, :pfx)",
+        "ExpressionAttributeValues": {":p": {"S": "u1"}, ":pfx": {"S": "ord#"}},
+        "ScanIndexForward": false
+    }
+    """)
+    assert r_bw.status == 200u16
+    let j_bw = resp_json(r_bw)
+    assert floci_core.json_u64(j_bw, "Count") == .Some(3u64)
+    let bw_items = floci_core.json_list(j_bw, "Items")
+    let bw_body = resp_body_str(r_bw)
+    let p_003 = bw_body.find("ord#003") catch { NotFound => 9999u64 }
+    let p_001 = bw_body.find("ord#001") catch { NotFound => 0u64 }
+    assert p_003 < p_001
+    assert bw_items.len() == 3u64
+
+    // BETWEEN + FilterExpression + Select COUNT
+    let r_bet = call_ddb(mut s, "Query", """
+    {
+        "TableName": "events",
+        "KeyConditionExpression": "pk = :p AND sk BETWEEN :a AND :b",
+        "FilterExpression": "amt >= :min",
+        "ExpressionAttributeValues": {
+            ":p": {"S": "u1"},
+            ":a": {"S": "ord#001"},
+            ":b": {"S": "ord#003"},
+            ":min": {"N": "15"}
+        },
+        "Select": "COUNT"
+    }
+    """)
+    let j_bet = resp_json(r_bet)
+    assert floci_core.json_u64(j_bet, "Count") == .Some(2u64)
+    assert floci_core.json_u64(j_bet, "ScannedCount") == .Some(3u64)
+    assert floci_core.json_get(j_bet, "Items") is .None
+
+    // GSI query with numeric sort key (< 50): verifies numerical order 2 < 10 < 25 (NOT lexicographic "10" < "2"!)
+    // AND sparse index excludes msg#001 (missing cat/ts)!
+    let r_gsi = call_ddb(mut s, "Query", """
+    {
+        "TableName": "events",
+        "IndexName": "by_cat_ts",
+        "KeyConditionExpression": "cat = :c AND ts < :hi",
+        "ExpressionAttributeValues": {":c": {"S": "books"}, ":hi": {"N": "50"}}
+    }
+    """)
+    assert r_gsi.status == 200u16
+    let gsi_body = resp_body_str(r_gsi)
+    assert floci_core.json_u64(resp_json(r_gsi), "Count") == .Some(3u64)
+    let p2 = gsi_body.find("\"ts\":{\"N\":\"2\"}") catch { NotFound => 9999u64 }
+    let p10 = gsi_body.find("\"ts\":{\"N\":\"10\"}") catch { NotFound => 9999u64 }
+    let p25 = gsi_body.find("\"ts\":{\"N\":\"25\"}") catch { NotFound => 9999u64 }
+    assert p2 < p10 && p10 < p25
+
+    // Paginated GSI query with Limit: 2 + ExclusiveStartKey
+    let r_p1 = call_ddb(mut s, "Query", """
+    {
+        "TableName": "events",
+        "IndexName": "by_cat_ts",
+        "KeyConditionExpression": "cat = :c",
+        "ExpressionAttributeValues": {":c": {"S": "books"}},
+        "Limit": 2
+    }
+    """)
+    let jp1 = resp_json(r_p1)
+    assert floci_core.json_u64(jp1, "Count") == .Some(2u64)
+    let .Some(lek) = floci_core.json_get(jp1, "LastEvaluatedKey") else { assert false; return }
+    let lek_json = lek.encode()
+    let r_p2 = call_ddb(mut s, "Query", """
+    {
+        "TableName": "events",
+        "IndexName": "by_cat_ts",
+        "KeyConditionExpression": "cat = :c",
+        "ExpressionAttributeValues": {":c": {"S": "books"}},
+        "Limit": 2,
+        "ExclusiveStartKey": $lek_json
+    }
+    """)
+    let jp2 = resp_json(r_p2)
+    assert floci_core.json_u64(jp2, "Count") == .Some(2u64)
+    assert floci_core.json_get(jp2, "LastEvaluatedKey") is .None
+}
+
+test "scan filter expression functions projection pagination and parallel segments" {
+    let s = DynamoDbState.new(4u64)
+    let _ = create_simple_table(mut s, "catalog")
+
+    let rows: Vec<str> = [
+        "{\"pk\":{\"S\":\"p1\"},\"title\":{\"S\":\"Rust Book\"},\"price\":{\"N\":\"30\"},\"tags\":{\"SS\":[\"tech\",\"book\"]},\"status\":{\"S\":\"active\"}}",
+        "{\"pk\":{\"S\":\"p2\"},\"title\":{\"S\":\"Blood Guide\"},\"price\":{\"N\":\"45\"},\"tags\":{\"SS\":[\"tech\",\"lang\"]},\"status\":{\"S\":\"active\"}}",
+        "{\"pk\":{\"S\":\"p3\"},\"title\":{\"S\":\"Tea Cup\"},\"price\":{\"N\":\"12\"},\"tags\":{\"SS\":[\"home\"]},\"status\":{\"S\":\"archived\"}}",
+        "{\"pk\":{\"S\":\"p4\"},\"title\":{\"S\":\"Desk Lamp\"},\"price\":{\"N\":\"60\"},\"tags\":{\"SS\":[\"home\",\"tech\"]},\"status\":{\"S\":\"active\"}}",
+        "{\"pk\":{\"S\":\"p5\"},\"title\":{\"S\":\"Notebook\"},\"price\":{\"N\":\"8\"},\"tags\":{\"SS\":[\"office\"]}}",
+    ]
+    for row in rows {
+        assert call_ddb(mut s, "PutItem", "{\"TableName\": \"catalog\", \"Item\": $row}").status == 200u16
+    }
+
+    // Complex FilterExpression testing: contains, IN, attribute_type, size, NOT, OR, <> on missing attr
+    let r_scan = call_ddb(mut s, "Scan", """
+    {
+        "TableName": "catalog",
+        "FilterExpression": "(contains(tags, :tech) AND size(title) >= :minlen AND attribute_type(price, :ntype)) OR (#st <> :active AND attribute_not_exists(#st))",
+        "ProjectionExpression": "pk, title",
+        "ExpressionAttributeNames": {"#st": "status"},
+        "ExpressionAttributeValues": {
+            ":tech": {"S": "tech"},
+            ":minlen": {"N": "9"},
+            ":ntype": {"S": "N"},
+            ":active": {"S": "active"}
+        }
+    }
+    """)
+    assert r_scan.status == 200u16
+    let sj = resp_json(r_scan)
+    // p1 (tech, len 9), p2 (tech, len 11), p4 (tech, len 9), p5 (missing status -> <> true AND attribute_not_exists true) = 4 items
+    assert floci_core.json_u64(sj, "Count") == .Some(4u64)
+    assert floci_core.json_u64(sj, "ScannedCount") == .Some(5u64)
+    let sb = resp_body_str(r_scan)
+    assert !sb.contains("\"price\"")
+    assert sb.contains("\"Blood Guide\"")
+    assert sb.contains("\"Notebook\"")
+    assert !sb.contains("\"Tea Cup\"")
+
+    // Parallel Scan across 3 segments sums to all 5 items
+    let total_found: u64 = 0u64
+    for seg in 0u64..3u64 {
+        let r_seg = call_ddb(mut s, "Scan", """
+        {"TableName": "catalog", "Segment": $seg, "TotalSegments": 3, "Select": "COUNT"}
+        """)
+        assert r_seg.status == 200u16
+        total_found += floci_core.json_u64(resp_json(r_seg), "Count") ?? 0u64
+    }
+    assert total_found == 5u64
+}
+
+test "batch get batch write and atomic transact write rollback and transact get" {
+    let s = DynamoDbState.new(5u64)
+    let _ = create_simple_table(mut s, "accounts")
+    let _ = create_simple_table(mut s, "ledger")
+
+    // BatchWriteItem across two tables
+    let r_bw = call_ddb(mut s, "BatchWriteItem", """
+    {
+        "RequestItems": {
+            "accounts": [
+                {"PutRequest": {"Item": {"pk": {"S": "alice"}, "balance": {"N": "100"}}}},
+                {"PutRequest": {"Item": {"pk": {"S": "bob"}, "balance": {"N": "50"}}}},
+                {"PutRequest": {"Item": {"pk": {"S": "temp"}, "balance": {"N": "1"}}}}
+            ],
+            "ledger": [
+                {"PutRequest": {"Item": {"pk": {"S": "tx0"}, "note": {"S": "init"}}}}
+            ]
+        }
+    }
+    """)
+    assert r_bw.status == 200u16
+
+    // BatchWriteItem DeleteRequest
+    let r_bd = call_ddb(mut s, "BatchWriteItem", """
+    {"RequestItems": {"accounts": [{"DeleteRequest": {"Key": {"pk": {"S": "temp"}}}}]}}
+    """)
+    assert r_bd.status == 200u16
+
+    // BatchGetItem across both tables with ProjectionExpression
+    let r_bg = call_ddb(mut s, "BatchGetItem", """
+    {
+        "RequestItems": {
+            "accounts": {
+                "Keys": [{"pk": {"S": "alice"}}, {"pk": {"S": "temp"}}],
+                "ProjectionExpression": "pk, balance"
+            },
+            "ledger": {
+                "Keys": [{"pk": {"S": "tx0"}}]
+            }
+        }
+    }
+    """)
+    assert r_bg.status == 200u16
+    let .Some(bg_resps) = floci_core.json_get(resp_json(r_bg), "Responses") else { assert false; return }
+    assert floci_core.json_list(bg_resps, "accounts").len() == 1u64
+    assert floci_core.json_list(bg_resps, "ledger").len() == 1u64
+
+    // TransactWriteItems: failing ConditionCheck MUST roll back Put + Update atomically!
+    let r_tx_fail = call_ddb(mut s, "TransactWriteItems", """
+    {
+        "TransactItems": [
+            {
+                "Update": {
+                    "TableName": "accounts",
+                    "Key": {"pk": {"S": "alice"}},
+                    "UpdateExpression": "SET balance = balance - :amt",
+                    "ExpressionAttributeValues": {":amt": {"N": "200"}}
+                }
+            },
+            {
+                "ConditionCheck": {
+                    "TableName": "accounts",
+                    "Key": {"pk": {"S": "bob"}},
+                    "ConditionExpression": "balance >= :need",
+                    "ExpressionAttributeValues": {":need": {"N": "999"}},
+                    "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+                }
+            },
+            {
+                "Put": {
+                    "TableName": "ledger",
+                    "Item": {"pk": {"S": "tx1"}, "note": {"S": "should-not-exist"}}
+                }
+            }
+        ]
+    }
+    """)
+    assert r_tx_fail.status == 400u16
+    let txf_json = resp_json(r_tx_fail)
+    assert floci_core.json_str_or(txf_json, "__type", "") == "TransactionCanceledException"
+    let reasons = floci_core.json_list(txf_json, "CancellationReasons")
+    assert reasons.len() == 3u64
+    assert floci_core.json_str_or(reasons[0u64], "Code", "") == "None"
+    assert floci_core.json_str_or(reasons[1u64], "Code", "") == "ConditionalCheckFailed"
+    assert floci_core.json_get(reasons[1u64], "Item") is .Some(_)
+    assert floci_core.json_str_or(reasons[2u64], "Code", "") == "None"
+
+    // Verify rollback: alice still has 100, ledger tx1 does NOT exist!
+    let r_alice = call_ddb(mut s, "GetItem", "{\"TableName\": \"accounts\", \"Key\": {\"pk\": {\"S\": \"alice\"}}}")
+    assert resp_body_str(r_alice).contains("\"balance\":{\"N\":\"100\"}")
+    let r_tx1 = call_ddb(mut s, "GetItem", "{\"TableName\": \"ledger\", \"Key\": {\"pk\": {\"S\": \"tx1\"}}}")
+    assert floci_core.json_get(resp_json(r_tx1), "Item") is .None
+
+    // Successful atomic transfer: alice -30, bob +30, ledger put tx1, delete tx0
+    let r_tx_ok = call_ddb(mut s, "TransactWriteItems", """
+    {
+        "TransactItems": [
+            {
+                "Update": {
+                    "TableName": "accounts",
+                    "Key": {"pk": {"S": "alice"}},
+                    "UpdateExpression": "SET balance = balance - :amt",
+                    "ConditionExpression": "balance >= :amt",
+                    "ExpressionAttributeValues": {":amt": {"N": "30"}}
+                }
+            },
+            {
+                "Update": {
+                    "TableName": "accounts",
+                    "Key": {"pk": {"S": "bob"}},
+                    "UpdateExpression": "SET balance = balance + :amt",
+                    "ExpressionAttributeValues": {":amt": {"N": "30"}}
+                }
+            },
+            {
+                "Put": {
+                    "TableName": "ledger",
+                    "Item": {"pk": {"S": "tx1"}, "note": {"S": "transfer"}}
+                }
+            },
+            {
+                "Delete": {
+                    "TableName": "ledger",
+                    "Key": {"pk": {"S": "tx0"}}
+                }
+            }
+        ]
+    }
+    """)
+    assert r_tx_ok.status == 200u16
+
+    // TransactGetItems verifies all 3 items + 1 missing slot
+    let r_tg = call_ddb(mut s, "TransactGetItems", """
+    {
+        "TransactItems": [
+            {"Get": {"TableName": "accounts", "Key": {"pk": {"S": "alice"}}}},
+            {"Get": {"TableName": "accounts", "Key": {"pk": {"S": "bob"}}}},
+            {"Get": {"TableName": "ledger", "Key": {"pk": {"S": "tx1"}}}},
+            {"Get": {"TableName": "ledger", "Key": {"pk": {"S": "tx0"}}}}
+        ]
+    }
+    """)
+    assert r_tg.status == 200u16
+    let tg_resps = floci_core.json_list(resp_json(r_tg), "Responses")
+    assert tg_resps.len() == 4u64
+    assert resp_body_str(r_tg).contains("\"balance\":{\"N\":\"70\"}")
+    assert resp_body_str(r_tg).contains("\"balance\":{\"N\":\"80\"}")
+    assert floci_core.json_get(tg_resps[2u64], "Item") is .Some(_)
+    assert floci_core.json_get(tg_resps[3u64], "Item") is .None
+}
+
+test "dynamodb streams end to end list describe iterator get records and snapshot roundtrip" {
+    let s = DynamoDbState.new(99u64)
+    let r_ct = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "streamed",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"}
+    }
+    """)
+    assert r_ct.status == 200u16
+    let .Some(td) = floci_core.json_get(resp_json(r_ct), "TableDescription") else { assert false; return }
+    let stream_arn = floci_core.json_str_or(td, "LatestStreamArn", "")
+    assert !stream_arn.is_empty()
+
+    // Perform INSERT, MODIFY, REMOVE mutations
+    assert call_ddb(mut s, "PutItem", """
+    {"TableName": "streamed", "Item": {"pk": {"S": "k1"}, "val": {"N": "1"}}}
+    """).status == 200u16
+    assert call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "streamed",
+        "Key": {"pk": {"S": "k1"}},
+        "UpdateExpression": "SET val = val + :one",
+        "ExpressionAttributeValues": {":one": {"N": "1"}}
+    }
+    """).status == 200u16
+    assert call_ddb(mut s, "DeleteItem", """
+    {"TableName": "streamed", "Key": {"pk": {"S": "k1"}}}
+    """).status == 200u16
+
+    // ListStreams
+    let r_ls = call_streams(mut s, "DynamoDBStreams_20120810.ListStreams", "{\"TableName\": \"streamed\"}")
+    assert r_ls.status == 200u16
+    let slist = floci_core.json_list(resp_json(r_ls), "Streams")
+    assert slist.len() == 1u64
+    assert floci_core.json_str_or(slist[0u64], "StreamArn", "") == stream_arn
+
+    // DescribeStream
+    let r_ds = call_streams(mut s, "DescribeStream", "{\"StreamArn\": \"$stream_arn\"}")
+    assert r_ds.status == 200u16
+    let .Some(sdesc) = floci_core.json_get(resp_json(r_ds), "StreamDescription") else { assert false; return }
+    assert floci_core.json_str_or(sdesc, "StreamStatus", "") == "ENABLED"
+    let shards = floci_core.json_list(sdesc, "Shards")
+    assert shards.len() == 1u64
+    let shard_id = floci_core.json_str_or(shards[0u64], "ShardId", "")
+
+    // GetShardIterator (TRIM_HORIZON) + GetRecords paginated (Limit: 2 then next)
+    let r_it1 = call_streams(mut s, "GetShardIterator", """
+    {"StreamArn": "$stream_arn", "ShardId": "$shard_id", "ShardIteratorType": "TRIM_HORIZON"}
+    """)
+    assert r_it1.status == 200u16
+    let iter1 = floci_core.json_str_or(resp_json(r_it1), "ShardIterator", "")
+
+    let r_rec1 = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$iter1\", \"Limit\": 2}")
+    assert r_rec1.status == 200u16
+    let recj1 = resp_json(r_rec1)
+    let recs1 = floci_core.json_list(recj1, "Records")
+    assert recs1.len() == 2u64
+    assert floci_core.json_str_or(recs1[0u64], "eventName", "") == "INSERT"
+    assert floci_core.json_str_or(recs1[1u64], "eventName", "") == "MODIFY"
+    let .Some(ddb1) = floci_core.json_get(recs1[1u64], "dynamodb") else { assert false; return }
+    assert floci_core.json_get(ddb1, "OldImage") is .Some(_)
+    assert floci_core.json_get(ddb1, "NewImage") is .Some(_)
+    let seq1 = floci_core.json_str_or(ddb1, "SequenceNumber", "")
+
+    let iter2 = floci_core.json_str_or(recj1, "NextShardIterator", "")
+    let r_rec2 = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$iter2\"}")
+    assert r_rec2.status == 200u16
+    let recs2 = floci_core.json_list(resp_json(r_rec2), "Records")
+    assert recs2.len() == 1u64
+    assert floci_core.json_str_or(recs2[0u64], "eventName", "") == "REMOVE"
+
+    // AFTER_SEQUENCE_NUMBER from seq1 (record 2) should yield only record 3 (REMOVE)
+    let r_after = call_streams(mut s, "GetShardIterator", """
+    {"StreamArn": "$stream_arn", "ShardId": "$shard_id", "ShardIteratorType": "AFTER_SEQUENCE_NUMBER", "SequenceNumber": "$seq1"}
+    """)
+    let after_iter = floci_core.json_str_or(resp_json(r_after), "ShardIterator", "")
+    let r_after_recs = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$after_iter\"}")
+    let after_list = floci_core.json_list(resp_json(r_after_recs), "Records")
+    assert after_list.len() == 1u64
+    assert floci_core.json_str_or(after_list[0u64], "eventName", "") == "REMOVE"
+
+    // Export / Import roundtrip into fresh state
+    assert call_ddb(mut s, "PutItem", """
+    {"TableName": "streamed", "Item": {"pk": {"S": "k2"}, "label": {"S": "persisted"}}}
+    """).status == 200u16
+    let snap = s.export_json()
+    let s2 = DynamoDbState.new(1u64)
+    s2.import_json(snap)
+
+    let r_get2 = call_ddb(mut s2, "GetItem", "{\"TableName\": \"streamed\", \"Key\": {\"pk\": {\"S\": \"k2\"}}}")
+    assert r_get2.status == 200u16
+    assert resp_body_str(r_get2).contains("\"persisted\"")
+
+    let r_it_snap = call_streams(mut s2, "GetShardIterator", """
+    {"StreamArn": "$stream_arn", "ShardId": "$shard_id", "ShardIteratorType": "TRIM_HORIZON"}
+    """)
+    let snap_iter = floci_core.json_str_or(resp_json(r_it_snap), "ShardIterator", "")
+    let r_recs_snap = call_streams(mut s2, "GetRecords", "{\"ShardIterator\": \"$snap_iter\"}")
+    assert floci_core.json_list(resp_json(r_recs_snap), "Records").len() == 4u64
+
+    // Clear resets everything
+    s2.clear()
+    let r_empty = call_ddb(mut s2, "ListTables", "{}")
+    assert floci_core.json_str_list(resp_json(r_empty), "TableNames").is_empty()
+}
+test "expression engine compact parens IN BETWEEN binary begins_with list contains legacy updates and key conditions" {
+    let s = DynamoDbState.new(11u64)
+    let _ = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "expr_tbl",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "N"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST"
+    }
+    """)
+
+    // Put items with binary, list, sets, decimal numbers
+    assert call_ddb(mut s, "PutItem", """
+    {
+        "TableName": "expr_tbl",
+        "Item": {
+            "pk": {"S": "g1"},
+            "sk": {"N": "10"},
+            "bin": {"B": "AQIDBA=="},
+            "arr": {"L": [{"S": "x"}, {"N": "42"}]},
+            "nums": {"NS": ["10", "20"]},
+            "price": {"N": "12.5"},
+            "tier": {"S": "gold"}
+        }
+    }
+    """).status == 200u16
+
+    // Compact expression without spaces around AND + IN + BETWEEN + begins_with(B) + contains(L)
+    let r_q = call_ddb(mut s, "Query", """
+    {
+        "TableName": "expr_tbl",
+        "KeyConditionExpression": "(#p = :p)AND(#s BETWEEN :lo AND :hi)",
+        "FilterExpression": "tier IN (:t1, :t2) AND begins_with(bin, :bpfx) AND contains(arr, :n42) AND NOT (price > :cap)",
+        "ExpressionAttributeNames": {"#p": "pk", "#s": "sk"},
+        "ExpressionAttributeValues": {
+            ":p": {"S": "g1"},
+            ":lo": {"N": "5"},
+            ":hi": {"N": "20"},
+            ":t1": {"S": "silver"},
+            ":t2": {"S": "gold"},
+            ":bpfx": {"B": "AQID"},
+            ":n42": {"N": "42.0"},
+            ":cap": {"N": "50"}
+        }
+    }
+    """)
+    assert r_q.status == 200u16
+    assert floci_core.json_u64(resp_json(r_q), "Count") == .Some(1u64)
+
+    // Legacy KeyConditions on Query
+    let r_leg_q = call_ddb(mut s, "Query", """
+    {
+        "TableName": "expr_tbl",
+        "KeyConditions": {
+            "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "g1"}]},
+            "sk": {"ComparisonOperator": "GE", "AttributeValueList": [{"N": "10"}]}
+        }
+    }
+    """)
+    assert r_leg_q.status == 200u16
+    assert floci_core.json_u64(resp_json(r_leg_q), "Count") == .Some(1u64)
+
+    // Decimal float arithmetic + list element set & out-of-bounds append + NS ADD/DELETE + UPDATED_OLD
+    let r_upd = call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "expr_tbl",
+        "Key": {"pk": {"S": "g1"}, "sk": {"N": "10"}},
+        "UpdateExpression": "SET price = price + :delta, arr[0] = :first, arr[99] = :tail ADD nums :add_n DELETE nums :del_n",
+        "ExpressionAttributeValues": {
+            ":delta": {"N": "2.25"},
+            ":first": {"S": "replaced"},
+            ":tail": {"S": "appended"},
+            ":add_n": {"NS": ["30", "20"]},
+            ":del_n": {"NS": ["10.0"]}
+        },
+        "ReturnValues": "ALL_NEW"
+    }
+    """)
+    assert r_upd.status == 200u16
+    let b_upd = resp_body_str(r_upd)
+    assert b_upd.contains("\"price\":{\"N\":\"14.75\"}")
+    assert b_upd.contains("\"replaced\"")
+    assert b_upd.contains("\"appended\"")
+    let .Some(u_attrs) = floci_core.json_get(resp_json(r_upd), "Attributes") else { assert false; return }
+    let .Some(u_nums) = floci_core.json_get(u_attrs, "nums") else { assert false; return }
+    let nums_list = floci_core.json_str_list(u_nums, "NS")
+    assert nums_list.len() == 2u64
+    assert str_set_contains(nums_list, "20")
+    assert str_set_contains(nums_list, "30")
+    assert !str_set_contains(nums_list, "10")
+
+    // Legacy AttributeUpdates (PUT, ADD, DELETE)
+    let r_leg_u = call_ddb(mut s, "UpdateItem", """
+    {
+        "TableName": "expr_tbl",
+        "Key": {"pk": {"S": "g1"}, "sk": {"N": "10"}},
+        "AttributeUpdates": {
+            "tier": {"Action": "PUT", "Value": {"S": "platinum"}},
+            "counter": {"Action": "ADD", "Value": {"N": "7"}},
+            "bin": {"Action": "DELETE"}
+        },
+        "ReturnValues": "ALL_NEW"
+    }
+    """)
+    assert r_leg_u.status == 200u16
+    let b_lu = resp_body_str(r_leg_u)
+    assert b_lu.contains("\"platinum\"")
+    assert b_lu.contains("\"counter\":{\"N\":\"7\"}")
+    assert !b_lu.contains("\"bin\"")
+}
+
+test "stream view types keys_only latest at_sequence_number disable closes shard and error paths" {
+    let s = DynamoDbState.new(77u64)
+    let r_ct = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "keys_stream",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}
+    }
+    """)
+    let .Some(td) = floci_core.json_get(resp_json(r_ct), "TableDescription") else { assert false; return }
+    let sarn = floci_core.json_str_or(td, "LatestStreamArn", "")
+
+    assert call_ddb(mut s, "PutItem", "{\"TableName\": \"keys_stream\", \"Item\": {\"pk\": {\"S\": \"a\"}, \"v\": {\"S\": \"1\"}}}").status == 200u16
+    let r_ds = call_streams(mut s, "DescribeStream", "{\"StreamArn\": \"$sarn\"}")
+    let .Some(sdesc) = floci_core.json_get(resp_json(r_ds), "StreamDescription") else { assert false; return }
+    let shard_id = floci_core.json_str_or(floci_core.json_list(sdesc, "Shards")[0u64], "ShardId", "")
+
+    // LATEST iterator starts after existing record
+    let r_lat = call_streams(mut s, "GetShardIterator", """
+    {"StreamArn": "$sarn", "ShardId": "$shard_id", "ShardIteratorType": "LATEST"}
+    """)
+    let lat_iter = floci_core.json_str_or(resp_json(r_lat), "ShardIterator", "")
+    let r_empty_recs = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$lat_iter\"}")
+    assert floci_core.json_list(resp_json(r_empty_recs), "Records").is_empty()
+
+    // Write a second item, read from LATEST iterator -> sees KEYS_ONLY (no NewImage/OldImage)
+    assert call_ddb(mut s, "PutItem", "{\"TableName\": \"keys_stream\", \"Item\": {\"pk\": {\"S\": \"b\"}, \"v\": {\"S\": \"2\"}}}").status == 200u16
+    let r_lat2 = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$lat_iter\"}")
+    let recs = floci_core.json_list(resp_json(r_lat2), "Records")
+    assert recs.len() == 1u64
+    let .Some(ddb) = floci_core.json_get(recs[0u64], "dynamodb") else { assert false; return }
+    assert floci_core.json_get(ddb, "Keys") is .Some(_)
+    assert floci_core.json_get(ddb, "NewImage") is .None
+    assert floci_core.json_get(ddb, "OldImage") is .None
+    let seq2 = floci_core.json_str_or(ddb, "SequenceNumber", "")
+
+    // AT_SEQUENCE_NUMBER returns record starting at seq2
+    let r_at = call_streams(mut s, "GetShardIterator", """
+    {"StreamArn": "$sarn", "ShardId": "$shard_id", "ShardIteratorType": "AT_SEQUENCE_NUMBER", "SequenceNumber": "$seq2"}
+    """)
+    let at_iter = floci_core.json_str_or(resp_json(r_at), "ShardIterator", "")
+    let r_at_recs = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$at_iter\"}")
+    assert floci_core.json_list(resp_json(r_at_recs), "Records").len() == 1u64
+
+    // Disable stream -> StreamStatus DISABLED, EndingSequenceNumber set, GetRecords omits NextShardIterator once drained
+    assert call_ddb(mut s, "UpdateTable", """
+    {"TableName": "keys_stream", "StreamSpecification": {"StreamEnabled": false}}
+    """).status == 200u16
+    let r_ds2 = call_streams(mut s, "DescribeStream", "{\"StreamArn\": \"$sarn\"}")
+    let .Some(sdesc2) = floci_core.json_get(resp_json(r_ds2), "StreamDescription") else { assert false; return }
+    assert floci_core.json_str_or(sdesc2, "StreamStatus", "") == "DISABLED"
+    let r_drained = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"$at_iter\"}")
+    assert floci_core.json_str(resp_json(r_drained), "NextShardIterator") is .None
+
+    // Error paths: unknown op, bad shard iterator, duplicate key in BatchWriteItem, duplicate op in TransactWriteItems
+    let r_unk = call_ddb(mut s, "BogusOperation", "{}")
+    assert r_unk.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_unk), "__type", "") == "UnknownOperationException"
+
+    let r_bad_it = call_streams(mut s, "GetRecords", "{\"ShardIterator\": \"not-valid-b64!!!\"}")
+    assert r_bad_it.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_bad_it), "__type", "") == "ExpiredIteratorException"
+
+    let r_dup_bw = call_ddb(mut s, "BatchWriteItem", """
+    {"RequestItems": {"keys_stream": [
+        {"PutRequest": {"Item": {"pk": {"S": "dup"}}}},
+        {"PutRequest": {"Item": {"pk": {"S": "dup"}}}}
+    ]}}
+    """)
+    assert r_dup_bw.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_dup_bw), "__type", "") == "ValidationException"
+
+    let r_dup_tx = call_ddb(mut s, "TransactWriteItems", """
+    {"TransactItems": [
+        {"Put": {"TableName": "keys_stream", "Item": {"pk": {"S": "x"}}}},
+        {"Delete": {"TableName": "keys_stream", "Key": {"pk": {"S": "x"}}}}
+    ]}
+    """)
+    assert r_dup_tx.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_dup_tx), "__type", "") == "ValidationException"
+}
+
+test "lsi query gsi include projection and region isolation" {
+    let s = DynamoDbState.new(13u64)
+    let _ = call_ddb(mut s, "CreateTable", """
+    {
+        "TableName": "docs",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "rank", "AttributeType": "N"},
+            {"AttributeName": "org", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "LocalSecondaryIndexes": [{
+            "IndexName": "by_rank",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "rank", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "by_org",
+            "KeySchema": [{"AttributeName": "org", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["title"]}
+        }]
+    }
+    """)
+    assert call_ddb(mut s, "PutItem", """
+    {"TableName": "docs", "Item": {"pk": {"S": "d1"}, "sk": {"S": "v1"}, "rank": {"N": "20"}, "org": {"S": "acme"}, "title": {"S": "Spec"}, "secret": {"S": "s1"}}}
+    """).status == 200u16
+    assert call_ddb(mut s, "PutItem", """
+    {"TableName": "docs", "Item": {"pk": {"S": "d1"}, "sk": {"S": "v2"}, "rank": {"N": "5"}, "org": {"S": "acme"}, "title": {"S": "Draft"}, "secret": {"S": "s2"}}}
+    """).status == 200u16
+
+    // LSI query orders by numeric rank (5 then 20)
+    let r_lsi = call_ddb(mut s, "Query", """
+    {
+        "TableName": "docs",
+        "IndexName": "by_rank",
+        "KeyConditionExpression": "pk = :p AND rank <= :r",
+        "ExpressionAttributeValues": {":p": {"S": "d1"}, ":r": {"N": "25"}}
+    }
+    """)
+    assert r_lsi.status == 200u16
+    let lb = resp_body_str(r_lsi)
+    let p5 = lb.find("\"rank\":{\"N\":\"5\"}") catch { NotFound => 9999u64 }
+    let p20 = lb.find("\"rank\":{\"N\":\"20\"}") catch { NotFound => 0u64 }
+    assert p5 < p20
+
+    // GSI INCLUDE projection includes keys + title, excludes secret
+    let r_gsi = call_ddb(mut s, "Query", """
+    {
+        "TableName": "docs",
+        "IndexName": "by_org",
+        "KeyConditionExpression": "org = :o",
+        "ExpressionAttributeValues": {":o": {"S": "acme"}}
+    }
+    """)
+    assert r_gsi.status == 200u16
+    let gb = resp_body_str(r_gsi)
+    assert gb.contains("\"Spec\"")
+    assert gb.contains("\"Draft\"")
+    assert !gb.contains("\"secret\"")
+
+    // Cross-region isolation: eu-west-1 does not see us-east-1 table
+    let eu_req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.0")
+        .with_caller(floci_core.CallerContext.default().with_region("eu-west-1"))
+        .with_body_str("{\"TableName\": \"docs\"}")
+    let r_eu = s.handle("DescribeTable", eu_req)
+    assert r_eu.status == 400u16
+    assert floci_core.json_str_or(resp_json(r_eu), "__type", "") == "ResourceNotFoundException"
+}

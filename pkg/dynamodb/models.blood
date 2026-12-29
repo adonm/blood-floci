@@ -1,0 +1,704 @@
+/// Core DynamoDB + Streams state structures, table/stream metadata serialization,
+/// and snapshot export/import helpers.
+namespace floci_dynamodb
+
+priv struct KeySchemaElem {
+    priv attribute_name: str,
+    priv key_type: str,
+}
+
+priv struct AttrDef {
+    priv attribute_name: str,
+    priv attribute_type: str,
+}
+
+priv struct ProjectionSpec {
+    priv projection_type: str,
+    priv non_key_attributes: Vec<str>,
+}
+
+@derive(Copy)
+priv struct ThroughputSpec {
+    priv read_capacity_units: i64,
+    priv write_capacity_units: i64,
+    priv number_of_decreases_today: i64,
+}
+
+priv struct GsiDef {
+    priv index_name: str,
+    priv index_arn: str,
+    priv key_schema: Vec<KeySchemaElem>,
+    priv projection: ProjectionSpec,
+    priv provisioned_throughput: ThroughputSpec,
+}
+
+priv struct LsiDef {
+    priv index_name: str,
+    priv index_arn: str,
+    priv key_schema: Vec<KeySchemaElem>,
+    priv projection: ProjectionSpec,
+}
+
+priv struct StreamSpec {
+    priv enabled: bool,
+    priv view_type: str,
+}
+
+priv struct TtlConfig {
+    priv enabled: bool,
+    priv attribute_name: str,
+}
+
+@derive(Copy)
+priv struct PitrConfig {
+    priv enabled: bool,
+    priv recovery_period_days: i64,
+    priv earliest_epoch_ms: i64,
+}
+
+priv struct TableData {
+    priv name: str,
+    priv table_id: str,
+    priv table_arn: str,
+    priv aws_region: str,
+    priv account_id: str,
+    priv creation_epoch_ms: i64,
+    priv billing_mode: str,
+    priv key_schema: Vec<KeySchemaElem>,
+    priv attribute_definitions: Vec<AttrDef>,
+    priv provisioned_throughput: ThroughputSpec,
+    priv gsis: Vec<GsiDef>,
+    priv lsis: Vec<LsiDef>,
+    priv stream_spec: StreamSpec,
+    priv latest_stream_arn: Option<str>,
+    priv latest_stream_label: Option<str>,
+    priv ttl: TtlConfig,
+    priv pitr: PitrConfig,
+    priv tags: Map<str, str>,
+    priv items: Map<str, Map<str, AttrValue>>,
+}
+
+priv struct StreamRecord {
+    priv event_id: str,
+    priv event_name: str,
+    priv aws_region: str,
+    priv sequence_number: str,
+    priv approx_creation_secs: i64,
+    priv stream_view_type: str,
+    priv keys: Map<str, AttrValue>,
+    priv new_image: Option<Map<str, AttrValue>>,
+    priv old_image: Option<Map<str, AttrValue>>,
+    priv size_bytes: u64,
+}
+
+priv struct StreamData {
+    priv stream_arn: str,
+    priv stream_label: str,
+    priv table_name: str,
+    priv aws_region: str,
+    priv account_id: str,
+    priv status: str,
+    priv view_type: str,
+    priv creation_epoch_ms: i64,
+    priv key_schema: Vec<KeySchemaElem>,
+    priv shard_id: str,
+    priv starting_seq: str,
+    priv ending_seq: Option<str>,
+    priv next_seq_num: u64,
+    priv records: Vec<StreamRecord>,
+}
+
+/// Complete in-memory state for AWS DynamoDB and DynamoDB Streams.
+pub struct DynamoDbState {
+    priv tables: Map<str, TableData>,
+    priv streams: Map<str, StreamData>,
+    priv rng: floci_core.Rng64,
+    priv stream_gen: u64,
+}
+
+priv fn table_map_key(account_id: str, aws_region: str, table_name: str) -> str {
+    "$account_id:$aws_region:$table_name"
+}
+
+priv fn lookup_table_by_name(s: DynamoDbState, raw_name: str, caller: floci_core.CallerContext) -> Result<(str, TableData), floci_core.AwsError> {
+    let (table_name, account_id, aws_region) = resolve_table_target(raw_name, caller)
+    let mk = table_map_key(account_id, aws_region, table_name)
+    let .Some(table) = s.tables.lookup_str(mk) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Requested resource not found: Table: $table_name not found",
+        ))
+    }
+    .Ok((mk, table))
+}
+
+priv fn lookup_table_req(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> Result<(str, TableData), floci_core.AwsError> {
+    let raw_name = floci_core.json_str_or(body, "TableName", "")
+    lookup_table_by_name(s, raw_name, req.caller)
+}
+
+/// Resolves a table name or full table ARN into `(table_name, account_id, aws_region)`.
+priv fn resolve_table_target(raw_name: str, caller: floci_core.CallerContext) -> (str, str, str) {
+    if raw_name.starts_with("arn:") {
+        if floci_core.Arn.parse(raw_name) is .Some(arn) {
+            if arn.resource.starts_with("table/") {
+                let tn = arn.resource[6u64..arn.resource.len()].clone()
+                let acc = if arn.account_id.is_empty() { caller.account_id.clone() } else { arn.account_id }
+                let reg = if arn.aws_region.is_empty() { caller.aws_region.clone() } else { arn.aws_region }
+                return (tn, acc, reg)
+            }
+        }
+    }
+    (raw_name.clone(), caller.account_id.clone(), caller.aws_region.clone())
+}
+
+priv fn find_key_schema_attr(schema: Vec<KeySchemaElem>, key_type: str) -> Option<str> {
+    for ks in schema {
+        if ks.key_type == key_type {
+            return .Some(ks.attribute_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn attr_def_type(defs: Vec<AttrDef>, attr_name: str) -> str {
+    for ad in defs {
+        if ad.attribute_name == attr_name {
+            return ad.attribute_type.clone()
+        }
+    }
+    ""
+}
+
+/// Builds the canonical storage map key for an item or key object against a table's primary key schema.
+priv fn build_primary_key_str(table: TableData, obj: Map<str, AttrValue>) -> Result<str, str> {
+    let .Some(pk_name) = find_key_schema_attr(table.key_schema, "HASH") else {
+        return .Err("Table has no HASH key defined")
+    }
+    let .Some(pk_val) = obj.get_view_str(pk_name) else {
+        return .Err("One or more parameter values were invalid: Missing the key $pk_name in the item")
+    }
+    let pk_type = attr_def_type(table.attribute_definitions, pk_name)
+    let pk_enc = match encode_key_scalar(pk_val, pk_type) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let len_str = ""
+    std.text.push_u64(mut len_str, pk_enc.len())
+    if find_key_schema_attr(table.key_schema, "RANGE") is .Some(sk_name) {
+        let .Some(sk_val) = obj.get_view_str(sk_name) else {
+            return .Err("One or more parameter values were invalid: Missing the key $sk_name in the item")
+        }
+        let sk_type = attr_def_type(table.attribute_definitions, sk_name)
+        let sk_enc = match encode_key_scalar(sk_val, sk_type) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok("$len_str:$pk_enc|$sk_enc")
+    }
+    .Ok("$len_str:$pk_enc")
+}
+
+/// Extracts only the primary key attributes (`HASH` and optional `RANGE`) from an item.
+priv fn extract_primary_key(table: TableData, item: Map<str, AttrValue>) -> Map<str, AttrValue> {
+    let out: Map<str, AttrValue> = Map.new()
+    for ks in table.key_schema {
+        if item.lookup_str(ks.attribute_name) is .Some(v) {
+            let _ = out.put(ks.attribute_name.clone(), move v)
+        }
+    }
+    out
+}
+
+/// Extracts the key attributes required for `LastEvaluatedKey` on either the table or an index.
+priv fn extract_eval_key(table: TableData, index_schema: Option<Vec<KeySchemaElem>>, item: Map<str, AttrValue>) -> Map<str, AttrValue> {
+    let out = extract_primary_key(table, item)
+    if index_schema is .Some(schema) {
+        for ks in schema {
+            if item.lookup_str(ks.attribute_name) is .Some(v) {
+                let _ = out.put(ks.attribute_name.clone(), move v)
+            }
+        }
+    }
+    out
+}
+
+priv fn table_total_bytes(table: TableData) -> u64 {
+    let sum: u64 = 0u64
+    let vals = table.items.values_view()
+    for i in 0..vals.len() {
+        sum += item_byte_size(vals[i])
+    }
+    sum
+}
+
+priv fn write_key_schema(mut w: std.json.Writer, schema: Vec<KeySchemaElem>) {
+    w.begin_array()
+    for ks in schema {
+        w.begin_object()
+        w.field_str("AttributeName", ks.attribute_name)
+        w.field_str("KeyType", ks.key_type)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_projection(mut w: std.json.Writer, proj: ProjectionSpec) {
+    w.begin_object()
+    w.field_str("ProjectionType", proj.projection_type)
+    if proj.projection_type == "INCLUDE" && !proj.non_key_attributes.is_empty() {
+        w.key("NonKeyAttributes")
+        floci_core.write_str_list(mut w, proj.non_key_attributes)
+    }
+    w.end_object()
+}
+
+priv fn write_throughput(mut w: std.json.Writer, tp: ThroughputSpec) {
+    w.begin_object()
+    w.field_i64("NumberOfDecreasesToday", tp.number_of_decreases_today)
+    w.field_i64("ReadCapacityUnits", tp.read_capacity_units)
+    w.field_i64("WriteCapacityUnits", tp.write_capacity_units)
+    w.end_object()
+}
+
+/// Writes an AWS `TableDescription` JSON object matching Floci / DynamoDB wire format.
+priv fn write_table_description(mut w: std.json.Writer, table: TableData) {
+    w.begin_object()
+    w.field_str("TableName", table.name)
+    w.field_str("TableId", table.table_id)
+    w.field_str("TableStatus", "ACTIVE")
+    w.field_str("TableArn", table.table_arn)
+    w.field_f64("CreationDateTime", table.creation_epoch_ms.to_f64() / 1000.0)
+    w.field_u64("ItemCount", table.items.len())
+    w.field_u64("TableSizeBytes", table_total_bytes(table))
+    w.field_bool("DeletionProtectionEnabled", false)
+
+    if table.billing_mode == "PAY_PER_REQUEST" {
+        w.key("BillingModeSummary")
+        w.begin_object()
+        w.field_str("BillingMode", "PAY_PER_REQUEST")
+        w.field_f64("LastUpdateToPayPerRequestDateTime", table.creation_epoch_ms.to_f64() / 1000.0)
+        w.end_object()
+    }
+
+    w.key("TableClassSummary")
+    w.begin_object()
+    w.field_str("TableClass", "STANDARD")
+    w.end_object()
+
+    w.key("KeySchema")
+    write_key_schema(mut w, table.key_schema)
+
+    w.key("AttributeDefinitions")
+    w.begin_array()
+    for ad in table.attribute_definitions {
+        w.begin_object()
+        w.field_str("AttributeName", ad.attribute_name)
+        w.field_str("AttributeType", ad.attribute_type)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("ProvisionedThroughput")
+    write_throughput(mut w, table.provisioned_throughput)
+
+    if !table.gsis.is_empty() {
+        w.key("GlobalSecondaryIndexes")
+        w.begin_array()
+        for gsi in table.gsis {
+            w.begin_object()
+            w.field_str("IndexName", gsi.index_name)
+            w.field_str("IndexArn", gsi.index_arn)
+            w.field_str("IndexStatus", "ACTIVE")
+            w.key("KeySchema")
+            write_key_schema(mut w, gsi.key_schema)
+            w.key("Projection")
+            write_projection(mut w, gsi.projection)
+            w.key("ProvisionedThroughput")
+            write_throughput(mut w, gsi.provisioned_throughput)
+            w.field_u64("IndexSizeBytes", 0u64)
+            w.field_u64("ItemCount", 0u64)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if !table.lsis.is_empty() {
+        w.key("LocalSecondaryIndexes")
+        w.begin_array()
+        for lsi in table.lsis {
+            w.begin_object()
+            w.field_str("IndexName", lsi.index_name)
+            w.field_str("IndexArn", lsi.index_arn)
+            w.key("KeySchema")
+            write_key_schema(mut w, lsi.key_schema)
+            w.key("Projection")
+            write_projection(mut w, lsi.projection)
+            w.field_u64("IndexSizeBytes", 0u64)
+            w.field_u64("ItemCount", 0u64)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if table.stream_spec.enabled {
+        w.key("StreamSpecification")
+        w.begin_object()
+        w.field_bool("StreamEnabled", true)
+        w.field_str("StreamViewType", table.stream_spec.view_type)
+        w.end_object()
+    }
+    if table.latest_stream_arn is .Some(arn) {
+        w.field_str("LatestStreamArn", arn)
+    }
+    if table.latest_stream_label is .Some(lbl) {
+        w.field_str("LatestStreamLabel", lbl)
+    }
+
+    w.end_object()
+}
+
+/// Parses `KeySchema` array from JSON.
+priv fn parse_key_schema(v: std.json.Value, field: str) -> Vec<KeySchemaElem> {
+    let items = floci_core.json_list(v, field)
+    let out: Vec<KeySchemaElem> = []
+    for item in items {
+        let name = floci_core.json_str_or(item, "AttributeName", "")
+        let kt = floci_core.json_str_or(item, "KeyType", "")
+        if !name.is_empty() && !kt.is_empty() {
+            out.push(KeySchemaElem { attribute_name: name, key_type: kt })
+        }
+    }
+    out
+}
+
+priv fn parse_attr_defs(v: std.json.Value, field: str) -> Vec<AttrDef> {
+    let items = floci_core.json_list(v, field)
+    let out: Vec<AttrDef> = []
+    for item in items {
+        let name = floci_core.json_str_or(item, "AttributeName", "")
+        let at = floci_core.json_str_or(item, "AttributeType", "")
+        if !name.is_empty() && !at.is_empty() {
+            out.push(AttrDef { attribute_name: name, attribute_type: at })
+        }
+    }
+    out
+}
+
+priv fn parse_projection(v: std.json.Value) -> ProjectionSpec {
+    let .Some(p) = floci_core.json_get(v, "Projection") else {
+        return ProjectionSpec { projection_type: "ALL", non_key_attributes: [] }
+    }
+    let pt = floci_core.json_str_or(p, "ProjectionType", "ALL")
+    let non_keys = floci_core.json_str_list(p, "NonKeyAttributes")
+    ProjectionSpec { projection_type: pt, non_key_attributes: non_keys }
+}
+
+priv fn parse_throughput(v: std.json.Value, billing_mode: str) -> ThroughputSpec {
+    let .Some(pt) = floci_core.json_get(v, "ProvisionedThroughput") else {
+        let def_units = if billing_mode == "PAY_PER_REQUEST" { 0i64 } else { 5i64 }
+        return ThroughputSpec {
+            read_capacity_units: def_units,
+            write_capacity_units: def_units,
+            number_of_decreases_today: 0i64,
+        }
+    }
+    ThroughputSpec {
+        read_capacity_units: floci_core.json_i64(pt, "ReadCapacityUnits") ?? 0i64,
+        write_capacity_units: floci_core.json_i64(pt, "WriteCapacityUnits") ?? 0i64,
+        number_of_decreases_today: floci_core.json_i64(pt, "NumberOfDecreasesToday") ?? 0i64,
+    }
+}
+
+/// Applies an index's projection specification (`ALL`, `KEYS_ONLY`, `INCLUDE`) to an item.
+priv fn apply_index_projection(table: TableData, index_schema: Vec<KeySchemaElem>, proj: ProjectionSpec, item: Map<str, AttrValue>) -> Map<str, AttrValue> {
+    if proj.projection_type == "ALL" {
+        return item.clone()
+    }
+    let out = extract_eval_key(table, .Some(index_schema.clone()), item)
+    if proj.projection_type == "INCLUDE" {
+        for name in proj.non_key_attributes {
+            if item.lookup_str(name) is .Some(v) {
+                let _ = out.put(name.clone(), move v)
+            }
+        }
+    }
+    out
+}
+
+/// Serializes the full `DynamoDbState` to JSON for persistence/snapshots.
+priv fn state_export_json(s: DynamoDbState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("rng_state", s.rng.state)
+    w.field_u64("stream_gen", s.stream_gen)
+
+    w.key("tables")
+    w.begin_array()
+    let t_entries = s.tables.entries()
+    t_entries.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in t_entries {
+        let t = pair.1
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("table_id", t.table_id)
+        w.field_str("table_arn", t.table_arn)
+        w.field_str("aws_region", t.aws_region)
+        w.field_str("account_id", t.account_id)
+        w.field_i64("creation_epoch_ms", t.creation_epoch_ms)
+        w.field_str("billing_mode", t.billing_mode)
+        w.key("KeySchema")
+        write_key_schema(mut w, t.key_schema)
+        w.key("AttributeDefinitions")
+        w.begin_array()
+        for ad in t.attribute_definitions {
+            w.begin_object()
+            w.field_str("AttributeName", ad.attribute_name)
+            w.field_str("AttributeType", ad.attribute_type)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("ProvisionedThroughput")
+        write_throughput(mut w, t.provisioned_throughput)
+
+        w.key("gsis")
+        w.begin_array()
+        for g in t.gsis {
+            w.begin_object()
+            w.field_str("IndexName", g.index_name)
+            w.field_str("IndexArn", g.index_arn)
+            w.key("KeySchema")
+            write_key_schema(mut w, g.key_schema)
+            w.key("Projection")
+            write_projection(mut w, g.projection)
+            w.key("ProvisionedThroughput")
+            write_throughput(mut w, g.provisioned_throughput)
+            w.end_object()
+        }
+        w.end_array()
+
+        w.key("lsis")
+        w.begin_array()
+        for l in t.lsis {
+            w.begin_object()
+            w.field_str("IndexName", l.index_name)
+            w.field_str("IndexArn", l.index_arn)
+            w.key("KeySchema")
+            write_key_schema(mut w, l.key_schema)
+            w.key("Projection")
+            write_projection(mut w, l.projection)
+            w.end_object()
+        }
+        w.end_array()
+
+        w.field_bool("stream_enabled", t.stream_spec.enabled)
+        w.field_str("stream_view_type", t.stream_spec.view_type)
+        if t.latest_stream_arn is .Some(arn) {
+            w.field_str("latest_stream_arn", arn)
+        }
+        if t.latest_stream_label is .Some(lbl) {
+            w.field_str("latest_stream_label", lbl)
+        }
+        w.field_bool("ttl_enabled", t.ttl.enabled)
+        w.field_str("ttl_attr", t.ttl.attribute_name)
+        w.field_bool("pitr_enabled", t.pitr.enabled)
+        w.field_i64("pitr_days", t.pitr.recovery_period_days)
+        w.field_i64("pitr_earliest_ms", t.pitr.earliest_epoch_ms)
+        w.key("tags")
+        floci_core.write_str_map(mut w, t.tags)
+
+        w.key("items")
+        w.begin_array()
+        let i_entries = t.items.entries()
+        i_entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for ip in i_entries {
+            write_item(mut w, ip.1)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("streams")
+    w.begin_array()
+    let s_entries = s.streams.entries()
+    s_entries.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in s_entries {
+        let st = pair.1
+        w.begin_object()
+        w.field_str("stream_arn", st.stream_arn)
+        w.field_str("stream_label", st.stream_label)
+        w.field_str("table_name", st.table_name)
+        w.field_str("aws_region", st.aws_region)
+        w.field_str("account_id", st.account_id)
+        w.field_str("status", st.status)
+        w.field_str("view_type", st.view_type)
+        w.field_i64("creation_epoch_ms", st.creation_epoch_ms)
+        w.key("KeySchema")
+        write_key_schema(mut w, st.key_schema)
+        w.field_str("shard_id", st.shard_id)
+        w.field_str("starting_seq", st.starting_seq)
+        if st.ending_seq is .Some(es) {
+            w.field_str("ending_seq", es)
+        }
+        w.field_u64("next_seq_num", st.next_seq_num)
+        w.key("records")
+        w.begin_array()
+        for rec in st.records {
+            w.begin_object()
+            w.field_str("event_id", rec.event_id)
+            w.field_str("event_name", rec.event_name)
+            w.field_str("aws_region", rec.aws_region)
+            w.field_str("sequence_number", rec.sequence_number)
+            w.field_i64("approx_creation_secs", rec.approx_creation_secs)
+            w.field_str("stream_view_type", rec.stream_view_type)
+            w.key("keys")
+            write_item(mut w, rec.keys)
+            if rec.new_image is .Some(ni) {
+                w.key("new_image")
+                write_item(mut w, ni)
+            }
+            if rec.old_image is .Some(oi) {
+                w.key("old_image")
+                write_item(mut w, oi)
+            }
+            w.field_u64("size_bytes", rec.size_bytes)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Restores `DynamoDbState` from a JSON snapshot previously created by `export_json`.
+priv fn state_import_json(mut s: DynamoDbState, data: str) {
+    let .Some(root) = floci_core.parse_json_str(data) else { return }
+    s.tables.clear()
+    s.streams.clear()
+    if floci_core.json_u64(root, "rng_state") is .Some(rs) {
+        s.rng = floci_core.Rng64 { state: rs }
+    }
+    if floci_core.json_u64(root, "stream_gen") is .Some(sg) {
+        s.stream_gen = sg
+    }
+
+    let tables_list = floci_core.json_list(root, "tables")
+    for tv in tables_list {
+        let name = floci_core.json_str_or(tv, "name", "")
+        let aws_region = floci_core.json_str_or(tv, "aws_region", "us-east-1")
+        let account_id = floci_core.json_str_or(tv, "account_id", "000000000000")
+        let billing_mode = floci_core.json_str_or(tv, "billing_mode", "PROVISIONED")
+        let gsis: Vec<GsiDef> = []
+        for gv in floci_core.json_list(tv, "gsis") {
+            gsis.push(GsiDef {
+                index_name: floci_core.json_str_or(gv, "IndexName", ""),
+                index_arn: floci_core.json_str_or(gv, "IndexArn", ""),
+                key_schema: parse_key_schema(gv, "KeySchema"),
+                projection: parse_projection(gv),
+                provisioned_throughput: parse_throughput(gv, billing_mode),
+            })
+        }
+        let lsis: Vec<LsiDef> = []
+        for lv in floci_core.json_list(tv, "lsis") {
+            lsis.push(LsiDef {
+                index_name: floci_core.json_str_or(lv, "IndexName", ""),
+                index_arn: floci_core.json_str_or(lv, "IndexArn", ""),
+                key_schema: parse_key_schema(lv, "KeySchema"),
+                projection: parse_projection(lv),
+            })
+        }
+        let td = TableData {
+            name: name.clone(),
+            table_id: floci_core.json_str_or(tv, "table_id", ""),
+            table_arn: floci_core.json_str_or(tv, "table_arn", ""),
+            aws_region: aws_region.clone(),
+            account_id: account_id.clone(),
+            creation_epoch_ms: floci_core.json_i64(tv, "creation_epoch_ms") ?? 0i64,
+            billing_mode: billing_mode.clone(),
+            key_schema: parse_key_schema(tv, "KeySchema"),
+            attribute_definitions: parse_attr_defs(tv, "AttributeDefinitions"),
+            provisioned_throughput: parse_throughput(tv, billing_mode),
+            gsis,
+            lsis,
+            stream_spec: StreamSpec {
+                enabled: floci_core.json_bool(tv, "stream_enabled") ?? false,
+                view_type: floci_core.json_str_or(tv, "stream_view_type", "NEW_AND_OLD_IMAGES"),
+            },
+            latest_stream_arn: floci_core.json_str(tv, "latest_stream_arn"),
+            latest_stream_label: floci_core.json_str(tv, "latest_stream_label"),
+            ttl: TtlConfig {
+                enabled: floci_core.json_bool(tv, "ttl_enabled") ?? false,
+                attribute_name: floci_core.json_str_or(tv, "ttl_attr", ""),
+            },
+            pitr: PitrConfig {
+                enabled: floci_core.json_bool(tv, "pitr_enabled") ?? false,
+                recovery_period_days: floci_core.json_i64(tv, "pitr_days") ?? 35i64,
+                earliest_epoch_ms: floci_core.json_i64(tv, "pitr_earliest_ms") ?? 0i64,
+            },
+            tags: floci_core.json_str_map(tv, "tags"),
+            items: Map.new(),
+        }
+        for iv in floci_core.json_list(tv, "items") {
+            if item_from_json(iv) is .Ok(it) {
+                if build_primary_key_str(td, it) is .Ok(k) {
+                    let _ = td.items.put(k, move it)
+                }
+            }
+        }
+        let mk = table_map_key(account_id, aws_region, name)
+        let _ = s.tables.put(mk, move td)
+    }
+
+    let streams_list = floci_core.json_list(root, "streams")
+    for sv in streams_list {
+        let recs: Vec<StreamRecord> = []
+        for rv in floci_core.json_list(sv, "records") {
+            let keys = match floci_core.json_get(rv, "keys") {
+                .Some(kv) => match item_from_json(kv) { .Ok(m) => m, .Err(_) => Map.new() },
+                .None => Map.new(),
+            }
+            let new_img: Option<Map<str, AttrValue>> = match floci_core.json_get(rv, "new_image") {
+                .Some(nv) => match item_from_json(nv) { .Ok(m) => .Some(m), .Err(_) => .None },
+                .None => .None,
+            }
+            let old_img: Option<Map<str, AttrValue>> = match floci_core.json_get(rv, "old_image") {
+                .Some(ov) => match item_from_json(ov) { .Ok(m) => .Some(m), .Err(_) => .None },
+                .None => .None,
+            }
+            recs.push(StreamRecord {
+                event_id: floci_core.json_str_or(rv, "event_id", ""),
+                event_name: floci_core.json_str_or(rv, "event_name", "INSERT"),
+                aws_region: floci_core.json_str_or(rv, "aws_region", "us-east-1"),
+                sequence_number: floci_core.json_str_or(rv, "sequence_number", "000000000000000000001"),
+                approx_creation_secs: floci_core.json_i64(rv, "approx_creation_secs") ?? 0i64,
+                stream_view_type: floci_core.json_str_or(rv, "stream_view_type", "NEW_AND_OLD_IMAGES"),
+                keys,
+                new_image: new_img,
+                old_image: old_img,
+                size_bytes: floci_core.json_u64(rv, "size_bytes") ?? 100u64,
+            })
+        }
+        let sarn = floci_core.json_str_or(sv, "stream_arn", "")
+        let sd = StreamData {
+            stream_arn: sarn.clone(),
+            stream_label: floci_core.json_str_or(sv, "stream_label", ""),
+            table_name: floci_core.json_str_or(sv, "table_name", ""),
+            aws_region: floci_core.json_str_or(sv, "aws_region", "us-east-1"),
+            account_id: floci_core.json_str_or(sv, "account_id", "000000000000"),
+            status: floci_core.json_str_or(sv, "status", "ENABLED"),
+            view_type: floci_core.json_str_or(sv, "view_type", "NEW_AND_OLD_IMAGES"),
+            creation_epoch_ms: floci_core.json_i64(sv, "creation_epoch_ms") ?? 0i64,
+            key_schema: parse_key_schema(sv, "KeySchema"),
+            shard_id: floci_core.json_str_or(sv, "shard_id", "shardId-0000000001-00000000001"),
+            starting_seq: floci_core.json_str_or(sv, "starting_seq", "000000000000000000001"),
+            ending_seq: floci_core.json_str(sv, "ending_seq"),
+            next_seq_num: floci_core.json_u64(sv, "next_seq_num") ?? 1u64,
+            records: recs,
+        }
+        let _ = s.streams.put(sarn, move sd)
+    }
+}
