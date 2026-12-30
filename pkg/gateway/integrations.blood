@@ -261,7 +261,7 @@ priv fn execute_sfn_single_task(
         w.begin_object()
         w.key("Payload")
         if floci_core.parse_json_str(raw_out) is .Some(pv) {
-            w.raw(pv.encode()) catch { _ => w.str(raw_out) }
+            w.raw(pv.encode()) catch { std.json.Bad { .. } => w.str(raw_out) }
         } else {
             w.str(raw_out)
         }
@@ -388,6 +388,69 @@ fn FlociGateway.drain_sfn_tasks(
 }
 
 /// Resolves a pending API Gateway downstream call (Lambda proxy or direct AWS service integration).
+/// Runs any configured API Gateway v1 Lambda authorizer before executing the target integration.
+fn FlociGateway.execute_apigw_with_auth(
+    mut g: FlociGateway,
+    api_id: str,
+    stage: str,
+    exec_path: str,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let auth_ctx: Option<Map<str, str>> = .None
+    if g.apigateway.prepare_v1_authorizer(api_id, stage, exec_path, req) is .Some(auth_call) {
+        let outcome = g.invoke_lambda_and_side_effects(
+            req.caller.account_id,
+            req.caller.aws_region,
+            auth_call.function_arn,
+            auth_call.payload_json,
+            "RequestResponse",
+            now_ms,
+        )
+        if outcome.function_error is .Some(_) || outcome.status_code >= 500u16 {
+            return floci_core.AwsResponse.json(500u16, "{\"message\":\"Internal server error\"}")
+                .with_request_id(req.caller.request_id)
+        }
+        let parsed = floci_core.parse_json_or_empty(outcome.payload)
+        let allowed = false
+        let denied = false
+        if floci_core.json_get(parsed, "policyDocument") is .Some(pd) {
+            for stmt in floci_core.json_list(pd, "Statement") {
+                let eff = floci_core.ascii_lower(floci_core.json_str_or(stmt, "Effect", ""))
+                if eff == "deny" {
+                    denied = true
+                } else if eff == "allow" {
+                    allowed = true
+                }
+            }
+        }
+        if denied || !allowed {
+            return floci_core.AwsResponse.json(
+                403u16,
+                "{\"Message\":\"User is not authorized to access this resource with an explicit deny\"}",
+            ).with_request_id(req.caller.request_id)
+        }
+        let ctx_map: Map<str, str> = Map.new()
+        if floci_core.json_str(parsed, "principalId") is .Some(pid) {
+            let _ = ctx_map.put("principalId", pid)
+        }
+        if floci_core.json_get(parsed, "context") is .Some(ctx_node) {
+            for pair in floci_core.json_entries(ctx_node) {
+                let val_str = match pair.1 {
+                    .Str { value } => value.clone(),
+                    .Bool { value } => if value { "true" } else { "false" },
+                    .Number { .. } => std.json.encode(pair.1),
+                    _ => std.json.encode(pair.1),
+                }
+                let _ = ctx_map.put(pair.0.clone(), val_str)
+            }
+        }
+        auth_ctx = .Some(ctx_map)
+    }
+    let res = g.apigateway.handle_execute_api_with_authorizer(api_id, stage, exec_path, req, auth_ctx)
+    g.complete_apigw_result(api_id, res, req, now_ms)
+}
+
 fn FlociGateway.complete_apigw_result(
     mut g: FlociGateway,
     api_id: str,
@@ -624,7 +687,7 @@ fn FlociGateway.execute_cfn_actions(
                     w.field_str("TableName", tname)
                     for pair in floci_core.json_entries(props) {
                         w.key(pair.0)
-                        w.raw(pair.1.encode()) catch { _ => w.null() }
+                        w.raw(pair.1.encode()) catch { std.json.Bad { .. } => w.null() }
                     }
                     w.end_object()
                     w.finish()
@@ -1182,7 +1245,7 @@ priv fn pipe_message_matches_filters(
     w.begin_object()
     w.key("body")
     if floci_core.parse_json_str(msg.body) is .Some(bv) {
-        w.raw(bv.encode()) catch { _ => w.str(msg.body) }
+        w.raw(bv.encode()) catch { std.json.Bad { .. } => w.str(msg.body) }
     } else {
         w.str(msg.body)
     }
@@ -1254,7 +1317,7 @@ fn FlociGateway.pump_pipes(
                 w.begin_array()
                 for b in matched_bodies {
                     if floci_core.parse_json_str(b) is .Some(bv) {
-                        w.raw(bv.encode()) catch { _ => w.str(b) }
+                        w.raw(bv.encode()) catch { std.json.Bad { .. } => w.str(b) }
                     } else {
                         w.str(b)
                     }
@@ -1491,6 +1554,35 @@ fn FlociGateway.handle_cloudcontrol_slr(
     .None
 }
 /// Dispatches matched enabled IoT topic rule SQS actions when a message is published via `iot-data`.
+priv fn write_json_as_ddb_attr(mut w: std.json.Writer, v: std.json.Value) {
+    w.begin_object()
+    match v {
+        .Null => w.field_bool("NULL", true),
+        .Bool { value } => w.field_bool("BOOL", value),
+        .Number { .. } => w.field_str("N", std.json.encode(v)),
+        .Str { value } => w.field_str("S", value),
+        .List { items } => {
+            w.key("L")
+            w.begin_array()
+            for i in 0..items.len() {
+                write_json_as_ddb_attr(mut w, items[i])
+            }
+            w.end_array()
+        },
+        .Object { keys, values } => {
+            w.key("M")
+            w.begin_object()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                w.key(keys[i])
+                write_json_as_ddb_attr(mut w, values[i])
+            }
+            w.end_object()
+        },
+    }
+    w.end_object()
+}
+
 fn FlociGateway.dispatch_iot_topic_rules(
     mut g: FlociGateway,
     req: floci_core.AwsRequest,
@@ -1512,37 +1604,83 @@ fn FlociGateway.dispatch_iot_topic_rules(
         if i > 0u64 { topic = "$topic/" }
         topic = "$topic${topic_parts[i]}"
     }
-    let actions = g.platform.matching_iot_rule_sqs_actions(req.caller.account_id, req.caller.aws_region, topic)
+    let actions = g.platform.matching_iot_rule_actions(req.caller.account_id, req.caller.aws_region, topic)
     if actions.is_empty() {
-        return ()
+        return
     }
     let raw_body_str = req.body_str()
     let b64_body_str = std.enc.base64_str(req.body, std.enc.Base64.Standard)
-    let touched = false
+    let sqs_touched = false
+    let s3_touched = false
+    let kin_touched = false
+    let ddb_touched = false
     for act in actions {
-        let qurl = act.0
-        let use_b64 = act.1
-        let qsegs = floci_core.raw_path_segments(qurl)
-        let qname = if !qsegs.is_empty() {
-            qsegs[qsegs.len() - 1u64].clone()
-        } else {
-            ""
-        }
-        if !qname.is_empty() {
-            let qarn = floci_core.build_arn(req.caller.partition, "sqs", req.caller.aws_region, req.caller.account_id, qname)
-            let empty: Map<str, str> = Map.new()
-            let msg_body = if use_b64 { b64_body_str.clone() } else { raw_body_str.clone() }
-            if g.sqs.enqueue_by_arn(qarn, msg_body, empty, now_ms) is .Some(_) {
-                touched = true
-            }
+        match act {
+            .Sqs { queue_url, use_base64 } => {
+                let qsegs = floci_core.raw_path_segments(queue_url)
+                let qname = if !qsegs.is_empty() { qsegs[qsegs.len() - 1u64].clone() } else { "" }
+                if !qname.is_empty() {
+                    let qarn = floci_core.build_arn(req.caller.partition, "sqs", req.caller.aws_region, req.caller.account_id, qname)
+                    let empty: Map<str, str> = Map.new()
+                    let delivered = if use_base64 {
+                        g.sqs.enqueue_by_arn(qarn, b64_body_str, empty, now_ms)
+                    } else {
+                        g.sqs.enqueue_by_arn(qarn, raw_body_str, empty, now_ms)
+                    }
+                    if delivered is .Some(_) {
+                        sqs_touched = true
+                    }
+                }
+            },
+            .S3 { bucket_name, key } => {
+                let s3_req = floci_core.AwsRequest.new(.Put, "/$bucket_name/$key")
+                    .with_body(req.body.clone())
+                s3_req.caller = req.caller.clone()
+                let _ = g.s3.handle(s3_req, .None)
+                s3_touched = true
+            },
+            .Kinesis { stream_name, partition_key } => {
+                let kw = std.json.Writer.new()
+                kw.begin_object()
+                kw.field_str("StreamName", stream_name)
+                kw.field_str("PartitionKey", partition_key)
+                kw.field_str("Data", b64_body_str)
+                kw.end_object()
+                let kreq = floci_core.AwsRequest.new(.Post, "/")
+                    .with_body_str(kw.finish())
+                kreq.caller = req.caller.clone()
+                let _ = g.streaming.handle_kinesis("PutRecord", kreq)
+                kin_touched = true
+            },
+            .DynamoDbV2 { table_name } => {
+                let parsed = floci_core.parse_json_or_empty(req.body)
+                let entries = floci_core.json_entries(parsed)
+                if !entries.is_empty() {
+                    let dw = std.json.Writer.new()
+                    dw.begin_object()
+                    dw.field_str("TableName", table_name)
+                    dw.key("Item")
+                    dw.begin_object()
+                    for kv in entries {
+                        dw.key(kv.0)
+                        write_json_as_ddb_attr(mut dw, kv.1)
+                    }
+                    dw.end_object()
+                    dw.end_object()
+                    let dreq = floci_core.AwsRequest.new(.Post, "/")
+                        .with_body_str(dw.finish())
+                    dreq.caller = req.caller.clone()
+                    let _ = g.dynamodb.handle("PutItem", dreq)
+                    ddb_touched = true
+                }
+            },
         }
     }
-    if touched {
-        g.persist_service("sqs")
-    }
+    if sqs_touched { g.persist_service("sqs") }
+    if s3_touched { g.persist_service("s3") }
+    if kin_touched { g.persist_service("kinesis") }
+    if ddb_touched { g.persist_service("dynamodb") }
 }
-
-/// Syncs EC2 capacity reservation resource group membership after Resource Groups mutations.
 fn FlociGateway.sync_resource_group_ec2(
     mut g: FlociGateway,
     req: floci_core.AwsRequest,

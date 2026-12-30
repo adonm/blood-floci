@@ -150,6 +150,11 @@ priv fn FlociGateway.restore_all(mut g: FlociGateway) needs { std.sys.Fs } {
     if load_snap_str(mut g.store, "_snap/edge") is .Some(d) { g.edge.import_json(d) }
     if load_snap_str(mut g.store, "_snap/platform") is .Some(d) { g.platform.import_json(d) }
     if load_snap_str(mut g.store, "_snap/universal") is .Some(d) { g.universal.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/mqtt") is .Some(d) {
+        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
+            b.import_json(d)
+        })
+    }
 }
 
 /// Persists snapshots of all service domains to `StateStore` (no-op in `.Memory` mode).
@@ -177,6 +182,10 @@ pub fn FlociGateway.persist_all(mut g: FlociGateway) needs { std.sys.Fs } {
     let _ = try g.store.put_str("_snap/edge", g.edge.export_json())
     let _ = try g.store.put_str("_snap/platform", g.platform.export_json())
     let _ = try g.store.put_str("_snap/universal", g.universal.export_json())
+    let mqtt_snap = std.sync.Shared.with_mutex<MqttGatewayBridge, str>(g.mqtt_bridge, { mut b =>
+        b.export_json()
+    })
+    let _ = try g.store.put_str("_snap/mqtt", mqtt_snap)
 }
 
 fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { std.sys.Fs } {
@@ -248,6 +257,9 @@ pub fn FlociGateway.reset_state(mut g: FlociGateway) needs { std.sys.Fs } {
     g.edge.clear()
     g.platform.clear()
     g.universal.clear()
+    std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
+        b.clear()
+    })
     let _ = try g.store.clear_all()
 }
 
@@ -752,8 +764,13 @@ pub fn FlociGateway.handle_aws_request(
 ) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     // 1. Control-plane endpoints (/health, /_floci/*, /_localstack/*)
     if floci_core.is_control_plane_path(raw_req.path) {
-        let ses_json = if raw_req.path.ends_with("/ses/messages") {
-            g.edge.sent_emails_json()
+        let ses_json = if raw_req.path.ends_with("/ses/messages") || raw_req.path == "/_aws/ses" {
+            if raw_req.method is .Delete {
+                g.edge.clear_sent_emails()
+                "{\"messages\":[]}"
+            } else {
+                g.edge.sent_emails_json()
+            }
         } else {
             "{\"messages\":[]}"
         }
@@ -792,11 +809,35 @@ pub fn FlociGateway.handle_aws_request(
         } else {
             .None
         }
-        let dec = g.iam.authorize_request(req.caller, target.action, target.resource_arn, res_policy)
+        let extra_conds: Map<str, str> = Map.new()
+        if claim.service == "dynamodb" && (claim.operation == "Query" || claim.operation == "Scan") {
+            let ddb_body = floci_core.parse_json_or_empty(req.body)
+            let ddb_select = if floci_core.json_str(ddb_body, "Select") is .Some(sv) && !sv.is_empty() {
+                sv
+            } else if (floci_core.json_str(ddb_body, "ProjectionExpression") is .Some(pe) && !pe.trim().is_empty())
+                || !floci_core.json_str_list(ddb_body, "AttributesToGet").is_empty()
+            {
+                "SPECIFIC_ATTRIBUTES"
+            } else if floci_core.json_str(ddb_body, "IndexName") is .Some(iname) && !iname.is_empty() {
+                "ALL_PROJECTED_ATTRIBUTES"
+            } else {
+                "ALL_ATTRIBUTES"
+            }
+            let _ = extra_conds.put("dynamodb:Select", ddb_select)
+        }
+        let dec = g.iam.authorize_request_with_conditions(req.caller, target.action, target.resource_arn, res_policy, extra_conds)
         if !(dec is .Allowed) {
             let reason = if dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
             let msg = "User: ${req.caller.arn} is not authorized to perform: ${target.action} on resource: ${target.resource_arn} because $reason"
             return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+        }
+    }
+
+    // 5b. Generic Smithy rpc-v2-cbor request decoding for non-CloudWatch JSON services (e.g. ResourceGroupsTaggingAPI)
+    let wrap_cbor_resp = (claim.protocol is .RpcV2Cbor) && claim.service != "cloudwatch"
+    if wrap_cbor_resp && !req.body.is_empty() {
+        if floci_core.decode_cbor_to_json_bytes(req.body) is .Some(json_bytes) {
+            req.body = json_bytes
         }
     }
 
@@ -954,6 +995,19 @@ pub fn FlociGateway.handle_aws_request(
             g.cognito.handle_idp(claim.operation, req)
         }
         if res.handled {
+            if res.response.status >= 200u16 && res.response.status < 300u16 {
+                let cbody = floci_core.parse_json_or_empty(req.body)
+                if g.cognito.verification_email_for_op(claim.operation, cbody) is .Some((to_email, code)) {
+                    g.edge.record_synthetic_email(
+                        req.caller.aws_region,
+                        to_email,
+                        "Your verification code",
+                        "Your verification code is $code",
+                        now_ms,
+                    )
+                    g.persist_service("ses")
+                }
+            }
             g.persist_service("cognito")
             if !res.triggers.is_empty() {
                 g.dispatch_cognito_triggers(req.caller.account_id, req.caller.aws_region, res.triggers, now_ms)
@@ -1028,10 +1082,30 @@ pub fn FlociGateway.handle_aws_request(
             g.dispatch_universal_or_unsupported(claim, req)
         }
     } else if claim.service == "apigateway" || claim.service == "apigatewayv2" {
+        let exec_segs = floci_core.raw_path_segments(req.path)
         if floci_core.extract_execute_api_host_id(req.host) is .Some(host_api_id) {
             let (stage, exec_path) = split_host_execute_api_path(req.path)
-            let res = g.apigateway.handle_execute_api(host_api_id, stage, exec_path, req)
-            g.complete_apigw_result(host_api_id, res, req, now_ms)
+            g.execute_apigw_with_auth(host_api_id, stage, exec_path, req, now_ms)
+        } else if exec_segs.len() >= 3u64 && exec_segs[0] == "execute-api" {
+            let api_id = exec_segs[1].clone()
+            let stage = exec_segs[2].clone()
+            let tail_buf = std.bytes.Bytes.new()
+            for ti in 3u64..exec_segs.len() {
+                tail_buf.push_byte('/')
+                tail_buf.push_str(exec_segs[ti])
+            }
+            let exec_path = if tail_buf.is_empty() { "/" } else { tail_buf.into_str_lossy() }
+            g.execute_apigw_with_auth(api_id, stage, exec_path, req, now_ms)
+        } else if exec_segs.len() >= 4u64 && exec_segs[0] == "restapis" && exec_segs[3] == "_user_request_" {
+            let api_id = exec_segs[1].clone()
+            let stage = exec_segs[2].clone()
+            let tail_buf = std.bytes.Bytes.new()
+            for ti in 4u64..exec_segs.len() {
+                tail_buf.push_byte('/')
+                tail_buf.push_str(exec_segs[ti])
+            }
+            let exec_path = if tail_buf.is_empty() { "/" } else { tail_buf.into_str_lossy() }
+            g.execute_apigw_with_auth(api_id, stage, exec_path, req, now_ms)
         } else {
             let res = if claim.service == "apigatewayv2" {
                 g.apigateway.handle_v2(req)
@@ -1135,12 +1209,92 @@ pub fn FlociGateway.handle_aws_request(
             g.dispatch_universal_or_unsupported(claim, req)
         }
     } else if is_platform_service(claim.service) {
+        if (claim.service == "iotdata" || claim.service == "iot-data") && req.path.starts_with("/connections/") {
+            let csegs = floci_core.raw_path_segments(req.path)
+            if csegs.len() == 2u64 && (req.method is .Get) {
+                let qcid = floci_core.percent_decode_str(csegs[1u64])
+                let status_pair: (bool, bool) = std.sync.Shared.with_mutex<MqttGatewayBridge, (bool, bool)>(g.mqtt_bridge, { b =>
+                    let is_conn = b.connected_clients.lookup_str(qcid) ?? false
+                    let known = is_conn || b.persisted_sessions.contains_str(qcid)
+                    (known, is_conn)
+                })
+                if !status_pair.0 {
+                    let nf = floci_core.AwsError.not_found("ResourceNotFoundException", "Connection '$qcid' not found.")
+                    return nf.to_rest_json_response(req.caller.request_id)
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("clientId", qcid)
+                w.field_bool("connected", status_pair.1)
+                w.field_str("sourceIp", "127.0.0.1")
+                w.end_object()
+                return floci_core.AwsResponse.json(200u16, w.finish()).with_request_id(req.caller.request_id)
+            }
+            if csegs.len() == 3u64 && csegs[2u64] == "subscriptions" && (req.method is .Get) {
+                let qcid = floci_core.percent_decode_str(csegs[1u64])
+                let subs: Vec<(str, u8)> = std.sync.Shared.with_mutex<MqttGatewayBridge, Vec<(str, u8)>>(g.mqtt_bridge, { b =>
+                    b.subscriptions.lookup_str(qcid) ?? []
+                })
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("subscriptions")
+                w.begin_array()
+                for sub in subs {
+                    w.begin_object()
+                    w.field_str("topicFilter", sub.0)
+                    w.field_u64("qos", sub.1.to_u64())
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+                return floci_core.AwsResponse.json(200u16, w.finish()).with_request_id(req.caller.request_id)
+            }
+            if csegs.len() == 3u64 && csegs[2u64] == "messages" && (req.method is .Post) {
+                let qcid = floci_core.percent_decode_str(csegs[1u64])
+                let qp = req.query_params()
+                let topic = qp.get("topic") ?? ""
+                let known: bool = std.sync.Shared.with_mutex<MqttGatewayBridge, bool>(g.mqtt_bridge, { b =>
+                    let is_conn = b.connected_clients.lookup_str(qcid) ?? false
+                    if is_conn && !topic.is_empty() {
+                        b.pending_cmds.push(MqttBridgeCmd.Publish {
+                            topic: topic.clone(),
+                            payload: req.body.clone(),
+                            retain: false,
+                            qos: 0u8,
+                        })
+                    }
+                    is_conn
+                })
+                if !known {
+                    let nf = floci_core.AwsError.not_found("ResourceNotFoundException", "Connection '$qcid' not found.")
+                    return nf.to_rest_json_response(req.caller.request_id)
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("traceId", req.caller.request_id)
+                w.end_object()
+                return floci_core.AwsResponse.json(200u16, w.finish()).with_request_id(req.caller.request_id)
+            }
+        }
         let res = g.platform.handle(claim.service, claim.operation, req)
         if res.handled {
             if claim.service == "sagemaker" && claim.operation == "CreateTrainingJob" && res.response.status < 300u16 {
                 g.maybe_write_sagemaker_artifact(req, now_ms)
             }
             if (claim.service == "iotdata" || claim.service == "iot-data") && res.response.status < 300u16 {
+                if (req.method is .Delete) && req.path.starts_with("/connections/") {
+                    let csegs = floci_core.raw_path_segments(req.path)
+                    if csegs.len() >= 2u64 {
+                        let dcid = floci_core.percent_decode_str(csegs[1u64])
+                        let known: bool = std.sync.Shared.with_mutex<MqttGatewayBridge, bool>(g.mqtt_bridge, { b =>
+                            b.connected_clients.contains_str(dcid) || b.persisted_sessions.contains_str(dcid)
+                        })
+                        if !known {
+                            let nf = floci_core.AwsError.not_found("ResourceNotFoundException", "Connection '$dcid' not found.")
+                            return nf.to_rest_json_response(req.caller.request_id)
+                        }
+                    }
+                }
                 g.dispatch_iot_topic_rules(req, now_ms)
                 g.dispatch_iot_mqtt_side_effects(req)
             }
@@ -1166,6 +1320,15 @@ pub fn FlociGateway.handle_aws_request(
         }
     } else {
         g.dispatch_universal_or_unsupported(claim, req)
+    }
+
+    if wrap_cbor_resp {
+        let ct = floci_core.ascii_lower(resp.header("content-type") ?? "")
+        if !ct.contains("cbor") {
+            let parsed_json = floci_core.parse_json_or_empty(resp.body)
+            let cbor_bytes = floci_core.encode_json_to_cbor(parsed_json)
+            resp = floci_core.AwsResponse.cbor(resp.status, move cbor_bytes)
+        }
     }
 
     ensure_request_id_header(mut resp, req_id)

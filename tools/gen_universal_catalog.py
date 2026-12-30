@@ -398,11 +398,12 @@ def classify_field(name: str, shape, noun: str):
     nl = name.lower()
 
     if t == "timestamp":
+        ts_fmt = "iso" if shape.serialization.get("timestampFormat") == "iso8601" else None
         if any(k in nl for k in ("modif", "updat", "complet", "last")):
-            return "u", None, 16
+            return "u", ts_fmt, 16
         if any(k in nl for k in ("creat", "start", "submit", "request", "join", "publish", "init")):
-            return "t", None, 14
-        return "t", None, 28
+            return "t", ts_fmt, 14
+        return "t", ts_fmt, 28
     if t == "boolean":
         return "b", None, 36
     if t in ("integer", "long", "float", "double"):
@@ -432,6 +433,8 @@ def classify_field(name: str, shape, noun: str):
         return "i", None, 2
     if (nl.endswith("id") or nl.endswith("identifier")) and noun and noun in nl and not is_secondary_ref(nl, noun):
         return "i", None, 7
+    if nl.endswith("id") and len(nl) >= 5 and noun and noun.endswith(nl[:-2]) and not is_secondary_ref(nl, noun):
+        return "i", None, 8
 
     if nl == "name" or nl == f"{noun}name":
         return "n", None, 4
@@ -498,6 +501,8 @@ def encode_struct_fields(struct_shape, noun: str, max_fields: int = 8) -> str:
         hdr = f"{mname};{xml_name}" if xml_name else mname
         if eff_code == "s" and default_val and default_val != "ACTIVE":
             chosen.append(f"{hdr}:s={default_val}")
+        elif eff_code in ("t", "u") and default_val:
+            chosen.append(f"{hdr}:{eff_code}={default_val}")
         elif eff_code == "K":
             elem = msh.member
             ename = elem.serialization.get("name", "member")

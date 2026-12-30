@@ -759,3 +759,125 @@ test "e2e live mqtt 3.1.1 and 5.0 broker pubsub and shadow topics" {
         assert got_pub == pub_pkt
     }
 }
+test "e2e mqtt retained messages and persistent sessions survive wal restart" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("floci-mqtt-wal")?
+        defer td.close_quiet()
+        let now = 1_700_000_000_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.host = "127.0.0.1"
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = td.path().clone()
+
+        // Phase 1: publish retained message and queue offline QoS 1 message for persistent client, then shut down
+        {
+            let gw1 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw1.close()
+            let mh1_opt = start_mqtt_broker("127.0.0.1", 19884u16, gw1.mqtt_bridge, "000000000000", "us-east-1")
+            let .Some(mh1) = move mh1_opt else { assert false; return }
+            let port = mh1.port
+            defer mh1.stop_and_join()
+
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            // Watcher subscribes to wsub presence disconnect so we synchronize deterministically without sleep
+            let w_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(wf) = move w_res else { assert false; return }
+            defer { match try std.sys.Net.close(move wf) { .Ok(_) => (), .Err(_) => () } }
+            let c_w: Vec<u8> = [
+                0x10u8, 15u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x02u8, 0x00u8, 60u8, 0x00u8, 0x03u8, 'w', 't', 'c',
+            ]
+            assert (try std.sys.Net.send(wf, c_w)) is .Ok(_)
+            assert mqtt_test_recv_exact(wf, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+            let disc_topic = "$$aws/events/presence/disconnected/wsub"
+            let disc_bytes = std.bytes.of_str(disc_topic)
+            let sub_w: Vec<u8> = [0x82u8, (disc_bytes.len() + 5u64).to_u8(), 0x00u8, 0x09u8, 0x00u8, disc_bytes.len().to_u8()]
+            for b in disc_bytes { sub_w.push(b) }
+            sub_w.push(0x00u8)
+            assert (try std.sys.Net.send(wf, sub_w)) is .Ok(_)
+            assert mqtt_test_recv_exact(wf, 5u64) == [0x90u8, 0x03u8, 0x00u8, 0x09u8, 0x00u8]
+
+            // Persistent subscriber connects with clean_session = false, subscribes to "wal/q" QoS 1, then disconnects cleanly
+            let ps_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(ps) = move ps_res else { assert false; return }
+            let c_ps: Vec<u8> = [
+                0x10u8, 16u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x00u8, 0x00u8, 60u8, 0x00u8, 0x04u8, 'w', 's', 'u', 'b',
+            ]
+            assert (try std.sys.Net.send(ps, c_ps)) is .Ok(_)
+            assert mqtt_test_recv_exact(ps, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+            let sub_q: Vec<u8> = [
+                0x82u8, 10u8, 0x00u8, 0x01u8,
+                0x00u8, 0x05u8, 'w', 'a', 'l', '/', 'q', 0x01u8,
+            ]
+            assert (try std.sys.Net.send(ps, sub_q)) is .Ok(_)
+            assert mqtt_test_recv_exact(ps, 5u64) == [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8]
+            assert (try std.sys.Net.send(ps, [0xE0u8, 0x00u8])) is .Ok(_)
+            match try std.sys.Net.close(move ps) { .Ok(_) => (), .Err(_) => () }
+
+            // Wait deterministically for disconnect presence event from broker
+            let hdr_w = mqtt_test_recv_exact(wf, 2u64)
+            assert hdr_w.len() == 2u64 && hdr_w[0u64] == 0x30u8
+            let _ = mqtt_test_recv_exact(wf, hdr_w[1u64].to_u64())
+
+            // Publisher sends retained message on "wal/ret" and QoS 1 message on "wal/q"
+            let pub_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(pf) = move pub_res else { assert false; return }
+            defer { match try std.sys.Net.close(move pf) { .Ok(_) => (), .Err(_) => () } }
+            let c_pub: Vec<u8> = [
+                0x10u8, 16u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x02u8, 0x00u8, 60u8, 0x00u8, 0x04u8, 'w', 'p', 'u', 'b',
+            ]
+            assert (try std.sys.Net.send(pf, c_pub)) is .Ok(_)
+            assert mqtt_test_recv_exact(pf, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+            let ret_pkt = floci_platform.mqtt_encode_publish(4u8, "wal/ret", std.bytes.of_str("saved"), 0u8, true, 0u16)
+            assert (try std.sys.Net.send(pf, ret_pkt)) is .Ok(_)
+            let q1_pkt = floci_platform.mqtt_encode_publish(4u8, "wal/q", std.bytes.of_str("queued"), 1u8, false, 7u16)
+            assert (try std.sys.Net.send(pf, q1_pkt)) is .Ok(_)
+            assert mqtt_test_recv_exact(pf, 4u64) == [0x40u8, 0x02u8, 0x00u8, 0x07u8]
+        }
+
+        // Phase 2: Reopen WAL gateway & restart MQTT broker; verify retained msg + persistent session queue survived!
+        {
+            let gw2 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw2.close()
+            let mh2_opt = start_mqtt_broker("127.0.0.1", 19885u16, gw2.mqtt_bridge, "000000000000", "us-east-1")
+            let .Some(mh2) = move mh2_opt else { assert false; return }
+            let port = mh2.port
+            defer mh2.stop_and_join()
+
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            // 2a. Reconnect persistent client -> session_present=1 and receives queued QoS 1 message!
+            let ps2_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(ps2) = move ps2_res else { assert false; return }
+            defer { match try std.sys.Net.close(move ps2) { .Ok(_) => (), .Err(_) => () } }
+            let c_ps2: Vec<u8> = [
+                0x10u8, 16u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x00u8, 0x00u8, 60u8, 0x00u8, 0x04u8, 'w', 's', 'u', 'b',
+            ]
+            assert (try std.sys.Net.send(ps2, c_ps2)) is .Ok(_)
+            assert mqtt_test_recv_exact(ps2, 4u64) == [0x20u8, 0x02u8, 0x01u8, 0x00u8]
+            let expected_q = floci_platform.mqtt_encode_publish(4u8, "wal/q", std.bytes.of_str("queued"), 1u8, false, 1u16)
+            assert mqtt_test_recv_exact(ps2, expected_q.len()) == expected_q
+
+            // 2b. Fresh client subscribes to "wal/ret" -> receives retained "saved" message!
+            let rs_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(rs) = move rs_res else { assert false; return }
+            defer { match try std.sys.Net.close(move rs) { .Ok(_) => (), .Err(_) => () } }
+            let c_rs: Vec<u8> = [
+                0x10u8, 16u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x02u8, 0x00u8, 60u8, 0x00u8, 0x04u8, 'r', 's', 'u', 'b',
+            ]
+            assert (try std.sys.Net.send(rs, c_rs)) is .Ok(_)
+            assert mqtt_test_recv_exact(rs, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+            let sub_r: Vec<u8> = [
+                0x82u8, 12u8, 0x00u8, 0x02u8,
+                0x00u8, 0x07u8, 'w', 'a', 'l', '/', 'r', 'e', 't', 0x00u8,
+            ]
+            assert (try std.sys.Net.send(rs, sub_r)) is .Ok(_)
+            assert mqtt_test_recv_exact(rs, 5u64) == [0x90u8, 0x03u8, 0x00u8, 0x02u8, 0x00u8]
+            let expected_ret = floci_platform.mqtt_encode_publish(4u8, "wal/ret", std.bytes.of_str("saved"), 0u8, true, 0u16)
+            assert mqtt_test_recv_exact(rs, expected_ret.len()) == expected_ret
+        }
+    }
+}

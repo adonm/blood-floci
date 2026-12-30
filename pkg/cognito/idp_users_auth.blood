@@ -240,7 +240,7 @@ priv fn build_mfa_challenge(
     mut user: CognitoUser,
     now_secs: i64,
 ) -> str {
-    let challenge_name = if pool.software_token_mfa_enabled { "SOFTWARE_TOKEN_MFA" } else { "SMS_MFA" }
+    let challenge_name = if pool.software_token_mfa_enabled == .Some(true) { "SOFTWARE_TOKEN_MFA" } else { "SMS_MFA" }
     let code = next_six_digit_code(mut s.rng)
     user.mfa_code = .Some(code.clone())
     s.users.insert(user_storage_key(pool.id, user.username), user.clone())
@@ -1312,6 +1312,81 @@ priv fn op_respond_to_auth_challenge_common(
     .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Unsupported ChallengeName: $challenge_name"))
 }
 
+priv fn op_get_tokens_from_refresh_token(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    mut triggers: Vec<CognitoLambdaTrigger>,
+) -> Result<str, floci_core.AwsError> {
+    let client_id = floci_core.json_str_or(body, "ClientId", "")
+    let refresh_tok = floci_core.json_str_or(body, "RefreshToken", "")
+    if client_id.is_empty() {
+        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "ClientId is required"))
+    }
+    if refresh_tok.is_empty() {
+        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "RefreshToken is required"))
+    }
+    let client = require_client(s, client_id)?
+    if client.client_secret is .Some(sec) && !sec.is_empty() {
+        let given = floci_core.json_str_or(body, "ClientSecret", "")
+        if !std.crypto.ct_eq(std.bytes.of_str(sec), std.bytes.of_str(given)) {
+            return .Err(floci_core.AwsError.bad_request(
+                "NotAuthorizedException",
+                "Client secret does not match for the client: ${client.client_id}",
+            ))
+        }
+    }
+    let pool = require_pool(s, client.user_pool_id)?
+    let .Some(claims) = verify_jwt_with_seed(refresh_tok, pool.signing_key_seed, pool.signing_kid) else {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
+    }
+    if floci_core.json_str_or(claims, "token_use", "") != "refresh" {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
+    }
+    let tok_client = floci_core.json_str_or(claims, "client_id", "")
+    if tok_client != client.client_id {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has different Client"))
+    }
+    let now_secs = caller.now_epoch_secs()
+    let exp = floci_core.json_i64(claims, "exp") ?? 0i64
+    if exp > 0i64 && now_secs >= exp {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has expired"))
+    }
+    let jti = floci_core.json_str_or(claims, "jti", "")
+    let origin_jti = floci_core.json_str_or(claims, "origin_jti", "")
+    if (!jti.is_empty() && s.revoked_jtis.contains_str(jti))
+        || (!origin_jti.is_empty() && s.revoked_jtis.contains_str(origin_jti))
+    {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has been revoked"))
+    }
+    let username = floci_core.json_str_or(claims, "username", "")
+    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, username)) else {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
+    }
+    if !user.enabled {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User is disabled."))
+    }
+    if parse_jti_seq(jti) < user.min_token_seq {
+        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has been revoked"))
+    }
+    let orig_auth_time = floci_core.json_i64(claims, "auth_time") ?? now_secs
+    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
+    let json = issue_auth_tokens_json(
+        mut s,
+        pool,
+        client,
+        user,
+        caller,
+        false,
+        .Some(origin_jti),
+        orig_auth_time,
+        "TokenGeneration_RefreshTokens",
+        client_metadata,
+        mut triggers,
+    )
+    .Ok(json)
+}
+
 priv fn op_global_sign_out(
     mut s: CognitoState,
     body: std.json.Value,
@@ -1404,6 +1479,25 @@ priv fn op_revoke_token(
 // Public IDP & Well-Known Dispatchers
 // ---------------------------------------------------------------------------
 
+/// Looks up the active verification/reset code and email address for a Cognito code-emitting operation.
+pub fn CognitoState.verification_email_for_op(
+    s: CognitoState,
+    operation: str,
+    body: std.json.Value,
+) -> Option<(str, str)> {
+    if operation != "SignUp" && operation != "ResendConfirmationCode" && operation != "ForgotPassword" {
+        return .None
+    }
+    let client_id = floci_core.json_str_or(body, "ClientId", "")
+    let .Some(client) = s.clients.lookup_str(client_id) else { return .None }
+    let username = floci_core.json_str_or(body, "Username", "")
+    let .Some(user) = resolve_user_in_pool(s, client.user_pool_id, username) else { return .None }
+    let .Some(email) = user.attributes.lookup_str("email") else { return .None }
+    let code_opt = if operation == "ForgotPassword" { user.reset_code } else { user.confirmation_code }
+    let .Some(code) = code_opt else { return .None }
+    .Some((email, code))
+}
+
 /// Dispatches a Cognito User Pools (`AWSCognitoIdentityProviderService.*`, JSON 1.1) operation.
 pub fn CognitoState.handle_idp(
     mut s: CognitoState,
@@ -1491,6 +1585,7 @@ pub fn CognitoState.handle_idp(
         "AdminInitiateAuth" => op_initiate_auth_common(mut s, body, caller, true, mut triggers),
         "RespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, false, mut triggers),
         "AdminRespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, true, mut triggers),
+        "GetTokensFromRefreshToken" => op_get_tokens_from_refresh_token(mut s, body, caller, mut triggers),
         "GlobalSignOut" => op_global_sign_out(mut s, body, caller),
         "AdminUserGlobalSignOut" => op_admin_user_global_sign_out(mut s, body, caller),
         "RevokeToken" => op_revoke_token(mut s, body, caller),
@@ -1514,11 +1609,317 @@ pub fn CognitoState.handle_idp(
     }
 }
 
-/// Handles `GET /{poolId}/.well-known/jwks.json` and `GET /{poolId}/.well-known/openid-configuration`.
-pub fn CognitoState.handle_well_known(
-    s: CognitoState,
+priv fn oauth2_error_result(
+    status: u16,
+    error_code: str,
+    description: str,
+    request_id: str,
+) -> CognitoDispatchResult {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", error_code)
+    if !description.is_empty() {
+        w.field_str("error_description", description)
+    }
+    w.end_object()
+    let resp = floci_core.AwsResponse.json(status, w.finish())
+        .with_header("cache-control", "no-store")
+        .with_header("pragma", "no-cache")
+        .with_request_id(request_id)
+    CognitoDispatchResult {
+        response: move resp,
+        triggers: [],
+        handled: true,
+    }
+}
+
+priv fn oauth2_param(
+    form: floci_core.QueryParams,
+    query: floci_core.QueryParams,
+    key: str,
+) -> Option<str> {
+    if form.get(key) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if query.get(key) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn extract_oauth2_token_pool(path: str) -> Option<Option<str>> {
+    if path == "/oauth2/token" || path == "/cognito-idp/oauth2/token" {
+        return .Some(.None)
+    }
+    let suffix = "/oauth2/token"
+    if !path.ends_with(suffix) {
+        return .None
+    }
+    let prefix = "${path[0u64..(path.len() - suffix.len())]}"
+    let pool_id = if prefix.starts_with("/") {
+        "${prefix[1u64..prefix.len()]}"
+    } else {
+        prefix
+    }
+    if pool_id.is_empty() || pool_id.contains("/") || !pool_id.contains("_") {
+        return .None
+    }
+    .Some(.Some(pool_id))
+}
+
+priv fn decode_base64_standard_lenient(raw: str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let first: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(bytes, .Standard)?) } catch { std.Malformed => .None }
+    if first is .Some(v) {
+        return .Some(move v)
+    }
+    let second: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(bytes, .StandardNoPad)?) } catch { std.Malformed => .None }
+    second
+}
+
+priv fn parse_basic_auth_header(auth_raw: str) -> Result<Option<(str, str)>, str> {
+    let trimmed = auth_raw.trim()
+    if trimmed.is_empty() {
+        return .Ok(.None)
+    }
+    if trimmed.len() < 6u64 {
+        return .Err("Invalid Authorization header")
+    }
+    let scheme = "${trimmed[0u64..6u64]}"
+    if !floci_core.eq_ascii_ci(scheme, "Basic ") {
+        return .Ok(.None)
+    }
+    let encoded = "${trimmed[6u64..trimmed.len()]}".trim()
+    let .Some(decoded_bytes) = decode_base64_standard_lenient(encoded) else {
+        return .Err("Invalid Basic Authorization header")
+    }
+    let decoded_str = std.text.from_utf8(decoded_bytes) catch {
+        std.Malformed => return .Err("Invalid Basic Authorization header"),
+    }
+    let colon = decoded_str.find(":") catch {
+        std.NotFound => return .Err("Invalid Basic Authorization header"),
+    }
+    let cid = "${decoded_str[0u64..colon]}"
+    let csec = "${decoded_str[(colon + 1u64)..decoded_str.len()]}"
+    if cid.is_empty() {
+        return .Err("Invalid Basic Authorization header")
+    }
+    .Ok(.Some((cid, csec)))
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn split_oauth_scopes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push("${raw[start..i]}")
+        }
+    }
+    out
+}
+
+priv fn is_builtin_oauth_scope(scope: str) -> bool {
+    scope == "phone"
+        || scope == "email"
+        || scope == "openid"
+        || scope == "profile"
+        || scope == "aws.cognito.signin.user.admin"
+}
+
+/// Handles OAuth 2.0 token requests (`POST /oauth2/token`, `POST /cognito-idp/oauth2/token`, `POST /{poolId}/oauth2/token`).
+pub fn CognitoState.handle_oauth2_token(
+    mut s: CognitoState,
     req: floci_core.AwsRequest,
 ) -> CognitoDispatchResult {
+    let .Some(required_pool_id) = extract_oauth2_token_pool(req.path) else {
+        return CognitoDispatchResult {
+            response: floci_core.AwsResponse.empty(404u16),
+            triggers: [],
+            handled: false,
+        }
+    }
+    let req_id = req.caller.request_id
+    if req.method != .Post {
+        return oauth2_error_result(405u16, "invalid_request", "Method not allowed", req_id)
+    }
+
+    let form = req.form_params()
+    let query = req.query_params()
+    let .Some(grant_type) = oauth2_param(form, query, "grant_type") else {
+        return oauth2_error_result(400u16, "invalid_request", "grant_type is required", req_id)
+    }
+
+    let basic_opt: Option<(str, str)> = match req.header("authorization") {
+        .Some(h) => match parse_basic_auth_header(h) {
+            .Ok(creds) => creds,
+            .Err(msg) => return oauth2_error_result(400u16, "invalid_request", msg, req_id),
+        },
+        .None => .None,
+    }
+    let body_cid = oauth2_param(form, query, "client_id")
+    let body_csec = oauth2_param(form, query, "client_secret")
+    let basic_cid: Option<str> = .None
+    let basic_csec: Option<str> = .None
+    if basic_opt is .Some((c, sec)) {
+        basic_cid = .Some(c.clone())
+        if !sec.is_empty() {
+            basic_csec = .Some(sec.clone())
+        }
+    }
+
+    if body_cid is .Some(bc) && basic_cid is .Some(ac) && bc != ac {
+        return oauth2_error_result(400u16, "invalid_request", "client_id does not match Authorization header", req_id)
+    }
+    if body_csec is .Some(bs) && basic_csec is .Some(asec) && !std.crypto.ct_eq(std.bytes.of_str(bs), std.bytes.of_str(asec)) {
+        return oauth2_error_result(400u16, "invalid_request", "client_secret does not match Authorization header", req_id)
+    }
+
+    let client_id_opt: Option<str> = if body_cid is .Some(v) { .Some(v) } else { basic_cid }
+    let .Some(client_id) = client_id_opt else {
+        return oauth2_error_result(400u16, "invalid_request", "client_id is required", req_id)
+    }
+    let client_secret: Option<str> = if body_csec is .Some(v) { .Some(v) } else { basic_csec }
+
+    if grant_type != "client_credentials" {
+        return oauth2_error_result(
+            400u16,
+            "unsupported_grant_type",
+            "Only client_credentials is supported on /oauth2/token",
+            req_id,
+        )
+    }
+
+    let .Some(client) = s.clients.lookup_str(client_id) else {
+        return oauth2_error_result(400u16, "invalid_client", "Client not found", req_id)
+    }
+    if required_pool_id is .Some(pid) && client.user_pool_id != pid {
+        return oauth2_error_result(400u16, "invalid_client", "Client not found in user pool", req_id)
+    }
+    let .Some(pool) = s.pools.lookup_str(client.user_pool_id) else {
+        return oauth2_error_result(400u16, "invalid_client", "User pool not found", req_id)
+    }
+
+    if !client.allowed_oauth_flows_user_pool_client {
+        return oauth2_error_result(400u16, "unauthorized_client", "Client is not enabled for OAuth flows", req_id)
+    }
+    if !client.allowed_oauth_flows.contains("client_credentials") {
+        return oauth2_error_result(400u16, "unauthorized_client", "Client is not allowed to use client_credentials", req_id)
+    }
+
+    // client_credentials requires a confidential client with a matching secret
+    let .Some(expected_secret) = client.client_secret else {
+        return oauth2_error_result(400u16, "invalid_client", "Client must have a secret for client_credentials", req_id)
+    }
+    if expected_secret.is_empty() {
+        return oauth2_error_result(400u16, "invalid_client", "Client must have a secret for client_credentials", req_id)
+    }
+    let .Some(supplied_secret) = client_secret else {
+        return oauth2_error_result(400u16, "invalid_client", "Client secret is required", req_id)
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(expected_secret), std.bytes.of_str(supplied_secret)) {
+        return oauth2_error_result(400u16, "invalid_client", "Client secret is invalid", req_id)
+    }
+
+    // Validate requested scopes against client's allowed scopes and pool's resource servers
+    let allowed_scopes: Vec<str> = []
+    for sc in client.allowed_oauth_scopes {
+        let t = sc.trim()
+        if !t.is_empty() {
+            allowed_scopes.push(t)
+        }
+    }
+    if allowed_scopes.is_empty() {
+        return oauth2_error_result(400u16, "invalid_scope", "Client has no allowed OAuth scopes", req_id)
+    }
+
+    let effective_scopes: Vec<str> = match oauth2_param(form, query, "scope") {
+        .Some(raw_scope) => {
+            let requested = split_oauth_scopes(raw_scope)
+            if requested.is_empty() {
+                allowed_scopes.clone()
+            } else {
+                for sc in requested {
+                    if !allowed_scopes.contains(sc) {
+                        return oauth2_error_result(
+                            400u16,
+                            "invalid_scope",
+                            "Scope is not allowed for this client: $sc",
+                            req_id,
+                        )
+                    }
+                }
+                requested
+            }
+        },
+        .None => allowed_scopes.clone(),
+    }
+
+    let valid_custom_scopes: Vec<str> = []
+    for rs in s.resource_servers.values() {
+        if rs.user_pool_id == pool.id {
+            for rsc in rs.scopes {
+                valid_custom_scopes.push("${rs.identifier}/${rsc.scope_name}")
+            }
+        }
+    }
+    for sc in effective_scopes {
+        if !is_builtin_oauth_scope(sc) && !valid_custom_scopes.contains(sc) {
+            return oauth2_error_result(400u16, "invalid_scope", "Scope is invalid: $sc", req_id)
+        }
+    }
+
+    let scope_str = std.text.join(effective_scopes, " ")
+    let now_secs = req.caller.now_epoch_secs()
+    s.token_seq += 1u64
+    let jti = format_jti(s.token_seq, s.rng.next_uuid())
+    let access_tok = mint_client_credentials_access_token(pool, client, req.caller, scope_str, jti, now_secs)
+    let expires_in = client.access_token_validity * 3600i64
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("access_token", access_tok)
+    w.field_str("token_type", "Bearer")
+    w.field_i64("expires_in", expires_in)
+    w.end_object()
+    let resp = floci_core.AwsResponse.json(200u16, w.finish())
+        .with_header("cache-control", "no-store")
+        .with_header("pragma", "no-cache")
+        .with_request_id(req_id)
+    CognitoDispatchResult {
+        response: move resp,
+        triggers: [],
+        handled: true,
+    }
+}
+
+/// Handles `GET /{poolId}/.well-known/jwks.json`, `GET /{poolId}/.well-known/openid-configuration`,
+/// and OAuth 2.0 token requests (`POST /{poolId}/oauth2/token`, `POST /oauth2/token`, `POST /cognito-idp/oauth2/token`).
+pub fn CognitoState.handle_well_known(
+    mut s: CognitoState,
+    req: floci_core.AwsRequest,
+) -> CognitoDispatchResult {
+    if extract_oauth2_token_pool(req.path) is .Some(_) {
+        return s.handle_oauth2_token(req)
+    }
     if req.method != .Get {
         return CognitoDispatchResult {
             response: floci_core.AwsResponse.empty(404u16),

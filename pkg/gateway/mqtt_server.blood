@@ -31,11 +31,15 @@ pub enum MqttBridgeCmd {
 /// Shared state synchronized between the HTTP gateway and the MQTT TCP broker thread.
 pub struct MqttGatewayBridge {
     pub stop: bool,
+    pub reset_requested: bool,
     pub next_cmd_id: u64,
     pub pending_cmds: Vec<MqttBridgeCmd>,
     pub completed_cmds: Vec<u64>,
     pub shadows: Map<str, floci_platform.IotShadow>,
     pub subscriptions: Map<str, Vec<(str, u8)>>,
+    pub connected_clients: Map<str, bool>,
+    pub persisted_sessions: Map<str, MqttPersistentSession>,
+    pub persisted_retained: Map<str, MqttRetainedEntry>,
     pub default_account_id: str,
     pub default_region: str,
 }
@@ -43,13 +47,116 @@ pub struct MqttGatewayBridge {
 pub fn MqttGatewayBridge.new(account_id: str, aws_region: str) -> MqttGatewayBridge {
     MqttGatewayBridge {
         stop: false,
+        reset_requested: false,
         next_cmd_id: 1u64,
         pending_cmds: [],
         completed_cmds: [],
         shadows: Map.new(),
         subscriptions: Map.new(),
+        connected_clients: Map.new(),
+        persisted_sessions: Map.new(),
+        persisted_retained: Map.new(),
         default_account_id: account_id.clone(),
         default_region: aws_region.clone(),
+    }
+}
+
+pub fn MqttGatewayBridge.clear(mut b: MqttGatewayBridge) {
+    b.pending_cmds.clear()
+    b.completed_cmds.clear()
+    b.shadows.clear()
+    b.subscriptions.clear()
+    b.connected_clients.clear()
+    b.persisted_sessions.clear()
+    b.persisted_retained.clear()
+    b.reset_requested = true
+}
+
+/// Serializes persisted MQTT retained messages and persistent sessions as JSON for WAL snapshots.
+pub fn MqttGatewayBridge.export_json(b: MqttGatewayBridge) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("retained")
+    w.begin_array()
+    for pair in b.persisted_retained.entries() {
+        let entry = pair.1
+        w.begin_object()
+        w.field_str("topic", entry.topic)
+        w.field_str("payload_b64", std.enc.base64_str(entry.payload, .Standard))
+        w.field_u64("qos", entry.qos.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("sessions")
+    w.begin_array()
+    for pair in b.persisted_sessions.entries() {
+        let cid = pair.0
+        let sess = pair.1
+        w.begin_object()
+        w.field_str("client_id", cid)
+        w.key("subs")
+        w.begin_array()
+        for sub in sess.subs {
+            w.begin_object()
+            w.field_str("filter", sub.0)
+            w.field_u64("qos", sub.1.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+        w.key("offline_queue")
+        w.begin_array()
+        for msg in sess.offline_queue {
+            w.begin_object()
+            w.field_str("topic", msg.topic)
+            w.field_str("payload_b64", std.enc.base64_str(msg.payload, .Standard))
+            w.field_u64("qos", msg.qos.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Restores persisted MQTT retained messages and persistent sessions from a JSON WAL snapshot.
+pub fn MqttGatewayBridge.import_json(mut b: MqttGatewayBridge, data: str) {
+    let root = floci_core.parse_json_or_empty(std.bytes.of_str(data))
+    b.persisted_retained.clear()
+    b.persisted_sessions.clear()
+    for rv in floci_core.json_list(root, "retained") {
+        let topic = floci_core.json_str_or(rv, "topic", "")
+        if topic.is_empty() { continue }
+        let b64 = floci_core.json_str_or(rv, "payload_b64", "")
+        let payload = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+            std.Malformed { .. } => [],
+        }
+        let qos = (floci_core.json_i64(rv, "qos") ?? 0i64).to_u64().to_u8()
+        let _ = b.persisted_retained.put(topic.clone(), MqttRetainedEntry { topic, payload, qos })
+    }
+    for sv in floci_core.json_list(root, "sessions") {
+        let cid = floci_core.json_str_or(sv, "client_id", "")
+        if cid.is_empty() { continue }
+        let subs: Vec<(str, u8)> = []
+        for sub_v in floci_core.json_list(sv, "subs") {
+            let flt = floci_core.json_str_or(sub_v, "filter", "")
+            if flt.is_empty() { continue }
+            let sq = (floci_core.json_i64(sub_v, "qos") ?? 0i64).to_u64().to_u8()
+            subs.push((flt, sq))
+        }
+        let q: Vec<MqttQueuedMsg> = []
+        for mv in floci_core.json_list(sv, "offline_queue") {
+            let mt = floci_core.json_str_or(mv, "topic", "")
+            if mt.is_empty() { continue }
+            let mb64 = floci_core.json_str_or(mv, "payload_b64", "")
+            let mp = std.enc.base64_decode_vec(std.bytes.of_str(mb64), .Standard) catch {
+                std.Malformed { .. } => [],
+            }
+            let mq = (floci_core.json_i64(mv, "qos") ?? 1i64).to_u64().to_u8()
+            q.push(MqttQueuedMsg { topic: mt, payload: mp, qos: mq })
+        }
+        let _ = b.persisted_sessions.put(cid, MqttPersistentSession { subs, offline_queue: q })
     }
 }
 
@@ -70,21 +177,21 @@ pub fn MqttServerHandle.stop_and_join(move h: MqttServerHandle) {
     std.sync.Shared.release_mutex<MqttGatewayBridge>(move bridge)
 }
 
-priv struct MqttQueuedMsg {
-    priv topic: str,
-    priv payload: Vec<u8>,
-    priv qos: u8,
+pub struct MqttQueuedMsg {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: u8,
 }
 
-priv struct MqttPersistentSession {
-    priv subs: Vec<(str, u8)>,
-    priv offline_queue: Vec<MqttQueuedMsg>,
+pub struct MqttPersistentSession {
+    pub subs: Vec<(str, u8)>,
+    pub offline_queue: Vec<MqttQueuedMsg>,
 }
 
-priv struct MqttRetainedEntry {
-    priv topic: str,
-    priv payload: Vec<u8>,
-    priv qos: u8,
+pub struct MqttRetainedEntry {
+    pub topic: str,
+    pub payload: Vec<u8>,
+    pub qos: u8,
 }
 
 priv linear struct MqttConn {
@@ -194,8 +301,10 @@ priv fn sync_client_subs_to_bridge(
     std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
         if remove_entry {
             let _ = b.subscriptions.remove(client_id)
+            let _ = b.connected_clients.remove(client_id)
         } else {
             let _ = b.subscriptions.put(client_id.clone(), subs.clone())
+            let _ = b.connected_clients.put(client_id.clone(), true)
         }
     })
 }
@@ -780,17 +889,34 @@ priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys
     ) { .Ok(_) => (), .Err(_) => () }
 
     let st = MqttBrokerState.new(account_id, aws_region)
+    let (init_sessions, init_retained): (Map<str, MqttPersistentSession>, Map<str, MqttRetainedEntry>) =
+        std.sync.Shared.with_mutex<MqttGatewayBridge, (Map<str, MqttPersistentSession>, Map<str, MqttRetainedEntry>)>(
+            bridge,
+            { mut b =>
+                b.stop = false
+                (b.persisted_sessions.clone(), b.persisted_retained.clone())
+            },
+        )
+    st.sessions = init_sessions
+    st.retained = init_retained
     let events: Vec<std.sys.PollEvent> = []
 
     loop {
-        let (should_stop, cmds): (bool, Vec<MqttBridgeCmd>) =
-            std.sync.Shared.with_mutex<MqttGatewayBridge, (bool, Vec<MqttBridgeCmd>)>(bridge, { mut b =>
+        let (should_stop, should_reset, cmds): (bool, bool, Vec<MqttBridgeCmd>) =
+            std.sync.Shared.with_mutex<MqttGatewayBridge, (bool, bool, Vec<MqttBridgeCmd>)>(bridge, { mut b =>
                 let taken = std.mem.take(mut b.pending_cmds)
-                (b.stop, taken)
+                let rst = b.reset_requested
+                if rst { b.reset_requested = false }
+                (b.stop, rst, taken)
             })
+        if should_reset {
+            st.sessions.clear()
+            st.retained.clear()
+        }
         if should_stop {
             break
         }
+        let had_activity = !cmds.is_empty()
         for cmd in cmds {
             handle_bridge_cmd(mut st, mut poller, bridge, cmd)
         }
@@ -798,6 +924,9 @@ priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys
 
         events.clear()
         match try std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000u64)) { .Ok(_) => (), .Err(_) => () }
+        if !events.is_empty() {
+            had_activity = true
+        }
         for ev in events {
             if ev.token.raw == 0u64 {
                 accept_pending_mqtt(listener, mut st, mut poller)
@@ -813,8 +942,22 @@ priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys
             }
         }
         flush_all_tx(mut st, mut poller, bridge)
+        if had_activity {
+            let sess_snap = st.sessions.clone()
+            let ret_snap = st.retained.clone()
+            std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
+                b.persisted_sessions = sess_snap.clone()
+                b.persisted_retained = ret_snap.clone()
+            })
+        }
     }
 
+    let final_sessions = st.sessions.clone()
+    let final_retained = st.retained.clone()
+    std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
+        b.persisted_sessions = final_sessions.clone()
+        b.persisted_retained = final_retained.clone()
+    })
     st.close_all(mut poller)
     match try std.sys.Poll.deregister_fd(mut poller, listener.borrow()) { .Ok(_) => (), .Err(_) => () }
     match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }

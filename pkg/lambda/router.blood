@@ -727,24 +727,44 @@ priv fn LambdaState.handle_delete_function(
     }
 
     if ref_in.qualifier is .Some(qual) {
-        if qual != LATEST_VERSION {
-            let list = s.versions.lookup_str(key) ?? []
-            let kept: Vec<LambdaFunction> = []
-            let found = false
-            for v in list {
-                if v.version == qual {
-                    found = true
-                } else {
-                    kept.push(v.clone())
+        if qual == LATEST_VERSION {
+            return err_resp(
+                "InvalidParameterValueException",
+                "$$LATEST cannot be deleted without deleting the function",
+                400u16,
+                req_id,
+            )
+        }
+        if s.aliases.lookup_str(key) is .Some(alias_map) {
+            for pair in alias_map.entries() {
+                let al = pair.1
+                if al.function_version == qual || al.routing_weights.contains_str(qual) {
+                    return err_resp(
+                        "ResourceConflictException",
+                        "Version $qual cannot be deleted because one or more aliases reference it",
+                        400u16,
+                        req_id,
+                    )
                 }
             }
-            if !found {
-                return err_resp("ResourceNotFoundException", "Version not found: $qual", 404u16, req_id)
+        }
+        let list = s.versions.lookup_str(key) ?? []
+        let kept: Vec<LambdaFunction> = []
+        let found = false
+        for v in list {
+            if v.version == qual {
+                found = true
+            } else {
+                kept.push(v.clone())
             }
-            let _ = s.versions.put(key.clone(), move kept)
-            let _ = s.provisioned_concurrency.remove("$key:$qual")
+        }
+        if !found {
+            // AWS DeleteFunction with a non-existent numeric version qualifier is a 204 no-op.
             return no_content_resp(req_id)
         }
+        let _ = s.versions.put(key.clone(), move kept)
+        let _ = s.provisioned_concurrency.remove("$key:$qual")
+        return no_content_resp(req_id)
     }
 
     let _ = s.functions.remove(key)
@@ -1720,7 +1740,8 @@ priv fn LambdaState.route_layers(
     if n == 5u64 && segs[3u64] == "versions" {
         let layer_name = decode_path_segment(segs[2u64])
         let ver_u64 = std.num.parse_u64(segs[4u64]) catch {
-            _ => return err_resp("InvalidParameterValueException", "Invalid layer version: ${segs[4u64]}", 400u16, req_id),
+            std.Malformed { .. } => return err_resp("InvalidParameterValueException", "Invalid layer version: ${segs[4u64]}", 400u16, req_id),
+            std.Overflow { .. } => return err_resp("InvalidParameterValueException", "Invalid layer version: ${segs[4u64]}", 400u16, req_id),
         }
         return match req.method {
             .Get => s.handle_get_layer_version(req, layer_name, ver_u64),
@@ -1809,6 +1830,38 @@ priv fn LambdaState.handle_get_layer_version(
     err_resp("ResourceNotFoundException", "Layer version not found: $layer_name:$version", 404u16, req_id)
 }
 
+priv fn is_known_lambda_runtime(rt: str) -> bool {
+    rt == "nodejs" || rt == "nodejs4.3" || rt == "nodejs6.10" || rt == "nodejs8.10"
+        || rt == "nodejs10.x" || rt == "nodejs12.x" || rt == "nodejs14.x" || rt == "nodejs16.x"
+        || rt == "nodejs18.x" || rt == "nodejs20.x" || rt == "nodejs22.x" || rt == "nodejs24.x"
+        || rt == "python2.7" || rt == "python3.6" || rt == "python3.7" || rt == "python3.8"
+        || rt == "python3.9" || rt == "python3.10" || rt == "python3.11" || rt == "python3.12"
+        || rt == "python3.13" || rt == "python3.14"
+        || rt == "java8" || rt == "java8.al2" || rt == "java11" || rt == "java17" || rt == "java21" || rt == "java25"
+        || rt == "dotnetcore1.0" || rt == "dotnetcore2.0" || rt == "dotnetcore2.1" || rt == "dotnetcore3.1"
+        || rt == "dotnet6" || rt == "dotnet8" || rt == "dotnet9"
+        || rt == "go1.x" || rt == "ruby2.5" || rt == "ruby2.7" || rt == "ruby3.2" || rt == "ruby3.3" || rt == "ruby3.4"
+        || rt == "provided" || rt == "provided.al2" || rt == "provided.al2023"
+}
+
+priv fn layer_version_matches_filters(
+    lv: LayerVersion,
+    filter_rt: Option<str>,
+    filter_arch: Option<str>,
+) -> bool {
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !lv.compatible_runtimes.contains(rt) {
+            return false
+        }
+    }
+    if filter_arch is .Some(arch) {
+        if !arch.is_empty() && !lv.compatible_architectures.contains(arch) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn LambdaState.handle_delete_layer_version(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
@@ -1818,19 +1871,14 @@ priv fn LambdaState.handle_delete_layer_version(
     let req_id = req.caller.request_id.clone()
     let lkey = layer_store_key(req.caller.account_id, req.caller.aws_region, layer_name)
     let .Some(vers) = s.layers.lookup_str(lkey) else {
-        return err_resp("ResourceNotFoundException", "Layer version not found: $layer_name:$version", 404u16, req_id)
+        // AWS DeleteLayerVersion returns 204 even when the layer or version does not exist.
+        return no_content_resp(req_id)
     }
     let kept: Vec<LayerVersion> = []
-    let found = false
     for lv in vers {
-        if lv.version == version {
-            found = true
-        } else {
+        if lv.version != version {
             kept.push(lv.clone())
         }
-    }
-    if !found {
-        return err_resp("ResourceNotFoundException", "Layer version not found: $layer_name:$version", 404u16, req_id)
     }
     if kept.is_empty() {
         let _ = s.layers.remove(lkey)
@@ -1848,21 +1896,20 @@ priv fn LambdaState.handle_list_layer_versions(
     let req_id = req.caller.request_id.clone()
     let q = req.query_params()
     let filter_rt = q.get("CompatibleRuntime")
+    let filter_arch = q.get("CompatibleArchitecture")
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !is_known_lambda_runtime(rt) {
+            return err_resp("ValidationException", "Value '$rt' at 'compatibleRuntime' failed to satisfy constraint", 400u16, req_id)
+        }
+    }
     let lkey = layer_store_key(req.caller.account_id, req.caller.aws_region, layer_name)
 
     let list: Vec<LayerVersion> = []
     if s.layers.lookup_str(lkey) is .Some(vers) {
-        // AWS returns layer versions in descending version order.
-        let i = vers.len()
-        while i > 0u64 {
-            i -= 1u64
-            let lv = vers[i]
-            if filter_rt is .Some(rt) {
-                if !rt.is_empty() && !lv.compatible_runtimes.is_empty() && !lv.compatible_runtimes.contains(rt) {
-                    continue
-                }
+        for lv in vers {
+            if layer_version_matches_filters(lv, filter_rt, filter_arch) {
+                list.push(lv.clone())
             }
-            list.push(lv.clone())
         }
     }
 
@@ -1889,6 +1936,12 @@ priv fn LambdaState.handle_list_layers(
     let req_id = req.caller.request_id.clone()
     let q = req.query_params()
     let filter_rt = q.get("CompatibleRuntime")
+    let filter_arch = q.get("CompatibleArchitecture")
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !is_known_lambda_runtime(rt) {
+            return err_resp("ValidationException", "Value '$rt' at 'compatibleRuntime' failed to satisfy constraint", 400u16, req_id)
+        }
+    }
     let prefix = "${req.caller.account_id}:${req.caller.aws_region}:"
 
     let entries = s.layers.entries()
@@ -1903,10 +1956,8 @@ priv fn LambdaState.handle_list_layers(
         while i > 0u64 {
             i -= 1u64
             let lv = p.1[i]
-            if filter_rt is .Some(rt) {
-                if !rt.is_empty() && !lv.compatible_runtimes.is_empty() && !lv.compatible_runtimes.contains(rt) {
-                    continue
-                }
+            if !layer_version_matches_filters(lv, filter_rt, filter_arch) {
+                continue
             }
             latest_list.push(lv.clone())
             break

@@ -108,10 +108,17 @@ priv struct StreamData {
     priv records: Vec<StreamRecord>,
 }
 
+priv struct TxIdempotencyEntry {
+    priv fingerprint: str,
+    priv inserted_at_ms: i64,
+    priv response_json: str,
+}
+
 /// Complete in-memory state for AWS DynamoDB and DynamoDB Streams.
 pub struct DynamoDbState {
     priv tables: Map<str, TableData>,
     priv streams: Map<str, StreamData>,
+    priv tx_tokens: Map<str, TxIdempotencyEntry>,
     priv rng: floci_core.Rng64,
     priv stream_gen: u64,
 }
@@ -120,7 +127,114 @@ priv fn table_map_key(account_id: str, aws_region: str, table_name: str) -> str 
     "$account_id:$aws_region:$table_name"
 }
 
+priv fn is_table_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn is_valid_short_table_name(name: str) -> bool {
+    let n = name.len()
+    if n < 3u64 || n > 255u64 {
+        return false
+    }
+    for i in 0..n {
+        if !is_table_name_char(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_aws_partition(p: str) -> bool {
+    p == "aws"
+        || p == "aws-cn"
+        || p == "aws-us-gov"
+        || p == "aws-iso"
+        || p == "aws-iso-b"
+        || p == "aws-iso-e"
+        || p == "aws-iso-f"
+        || p == "aws-eusc"
+}
+
+priv fn is_valid_region_chars(r: str) -> bool {
+    if r.is_empty() {
+        return false
+    }
+    for i in 0..r.len() {
+        let b = r.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a DynamoDB table ARN of the form `arn:<partition>:dynamodb:<region>:<12-digits>:table/<name>`.
+priv fn is_valid_ddb_table_arn(raw: str) -> bool {
+    let .Some(arn) = floci_core.Arn.parse(raw) else { return false }
+    if !is_valid_aws_partition(arn.partition) {
+        return false
+    }
+    if arn.service != "dynamodb" {
+        return false
+    }
+    if !is_valid_region_chars(arn.aws_region) {
+        return false
+    }
+    if !floci_core.is_twelve_digits(arn.account_id) {
+        return false
+    }
+    if !arn.resource.starts_with("table/") {
+        return false
+    }
+    let tn = arn.resource[6u64..arn.resource.len()].clone()
+    if tn.is_empty() || tn.len() > 255u64 {
+        return false
+    }
+    for i in 0..tn.len() {
+        if !is_table_name_char(tn.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a `TableName` parameter (short table name or full table ARN) before table lookup.
+priv fn validate_table_name_input(raw_name: str) -> Result<(), floci_core.AwsError> {
+    if raw_name.is_empty() {
+        return .Err(floci_core.AwsError.validation(
+            "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3",
+        ))
+    }
+    if raw_name.starts_with("arn:") {
+        if !is_valid_ddb_table_arn(raw_name) {
+            return .Err(floci_core.AwsError.validation("Invalid TableName ARN: $raw_name"))
+        }
+        if floci_core.Arn.parse(raw_name) is .Some(arn) {
+            let tn = arn.resource[6u64..arn.resource.len()].clone()
+            if !is_valid_short_table_name(tn) {
+                return .Err(floci_core.AwsError.validation("Invalid TableName ARN: $raw_name"))
+            }
+        }
+        return .Ok(())
+    }
+    if !is_valid_short_table_name(raw_name) {
+        return .Err(floci_core.AwsError.validation(
+            "1 validation error detected: Value '$raw_name' at 'tableName' failed to satisfy constraint: Member must have length between 3 and 255 and satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ))
+    }
+    .Ok(())
+}
+
 priv fn lookup_table_by_name(s: DynamoDbState, raw_name: str, caller: floci_core.CallerContext) -> Result<(str, TableData), floci_core.AwsError> {
+    let _ = match validate_table_name_input(raw_name) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
     let (table_name, account_id, aws_region) = resolve_table_target(raw_name, caller)
     let mk = table_map_key(account_id, aws_region, table_name)
     let .Some(table) = s.tables.lookup_str(mk) else {
@@ -179,7 +293,7 @@ priv fn build_primary_key_str(table: TableData, obj: Map<str, AttrValue>) -> Res
         return .Err("One or more parameter values were invalid: Missing the key $pk_name in the item")
     }
     let pk_type = attr_def_type(table.attribute_definitions, pk_name)
-    let pk_enc = match encode_key_scalar(pk_val, pk_type) {
+    let pk_enc = match encode_key_scalar(pk_val, pk_type, pk_name) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -190,13 +304,40 @@ priv fn build_primary_key_str(table: TableData, obj: Map<str, AttrValue>) -> Res
             return .Err("One or more parameter values were invalid: Missing the key $sk_name in the item")
         }
         let sk_type = attr_def_type(table.attribute_definitions, sk_name)
-        let sk_enc = match encode_key_scalar(sk_val, sk_type) {
+        let sk_enc = match encode_key_scalar(sk_val, sk_type, sk_name) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
         return .Ok("$len_str:$pk_enc|$sk_enc")
     }
     .Ok("$len_str:$pk_enc")
+}
+
+/// Validates that any secondary index key attributes present on an item do not hold empty S/B values.
+priv fn validate_secondary_index_keys(table: TableData, item: Map<str, AttrValue>) -> Result<(), str> {
+    for gsi in table.gsis {
+        for ks in gsi.key_schema {
+            if item.get_view_str(ks.attribute_name) is .Some(v) {
+                let expected = attr_def_type(table.attribute_definitions, ks.attribute_name)
+                let _ = match encode_key_scalar(v, expected, ks.attribute_name) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    for lsi in table.lsis {
+        for ks in lsi.key_schema {
+            if item.get_view_str(ks.attribute_name) is .Some(v) {
+                let expected = attr_def_type(table.attribute_definitions, ks.attribute_name)
+                let _ = match encode_key_scalar(v, expected, ks.attribute_name) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 /// Extracts only the primary key attributes (`HASH` and optional `RANGE`) from an item.
@@ -262,6 +403,39 @@ priv fn write_throughput(mut w: std.json.Writer, tp: ThroughputSpec) {
 }
 
 /// Writes an AWS `TableDescription` JSON object matching Floci / DynamoDB wire format.
+priv fn is_legacy_ddb_2011(req: floci_core.AwsRequest) -> bool {
+    (req.header("x-amz-target") ?? "").starts_with("DynamoDB_20111205.")
+}
+
+priv fn write_legacy_table_description(mut w: std.json.Writer, table: TableData) {
+    w.begin_object()
+    w.field_str("TableName", table.name)
+    w.field_str("TableStatus", "ACTIVE")
+    w.field_f64("CreationDateTime", table.creation_epoch_ms.to_f64() / 1000.0)
+    w.field_u64("ItemCount", table.items.len())
+    w.field_u64("TableSizeBytes", table_total_bytes(table))
+    w.key("KeySchema")
+    w.begin_object()
+    if find_key_schema_attr(table.key_schema, "HASH") is .Some(hk) {
+        w.key("HashKeyElement")
+        w.begin_object()
+        w.field_str("AttributeName", hk)
+        w.field_str("AttributeType", attr_def_type(table.attribute_definitions, hk))
+        w.end_object()
+    }
+    if find_key_schema_attr(table.key_schema, "RANGE") is .Some(rk) {
+        w.key("RangeKeyElement")
+        w.begin_object()
+        w.field_str("AttributeName", rk)
+        w.field_str("AttributeType", attr_def_type(table.attribute_definitions, rk))
+        w.end_object()
+    }
+    w.end_object()
+    w.key("ProvisionedThroughput")
+    write_throughput(mut w, table.provisioned_throughput)
+    w.end_object()
+}
+
 priv fn write_table_description(mut w: std.json.Writer, table: TableData) {
     w.begin_object()
     w.field_str("TableName", table.name)
@@ -579,6 +753,7 @@ priv fn state_import_json(mut s: DynamoDbState, data: str) {
     let .Some(root) = floci_core.parse_json_str(data) else { return }
     s.tables.clear()
     s.streams.clear()
+    s.tx_tokens.clear()
     if floci_core.json_u64(root, "rng_state") is .Some(rs) {
         s.rng = floci_core.Rng64 { state: rs }
     }
