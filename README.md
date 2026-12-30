@@ -6,7 +6,7 @@
 
 <p align="center">
   A pure-<a href="https://github.com/anomalyco/blood">Blood</a> drop-in local AWS cloud emulator modeled on <a href="https://github.com/floci-io/floci">Floci</a>.<br />
-  <strong>19 MiB</strong> single native binary · <strong>17 ms</strong> cold start · <strong>38 MiB</strong> peak RAM · <strong>152</strong> AWS services · embedded <strong>MQTT 3.1.1 / 5.0</strong> · zero JVM · zero C/FFI.
+  <strong>25.5 MiB</strong> single native binary · <strong>15 ms</strong> cold start · <strong>40 MiB</strong> peak RAM · <strong>152</strong> AWS services · embedded <strong>MQTT 3.1.1 / 5.0</strong> · live <strong>PostgreSQL v3 TLS 1.3</strong> (embedded <code>bsqlite</code> or Docker/Podman PostGIS) · <strong>S3 Tables / Iceberg REST</strong> · zero JVM · zero C/FFI.
 </p>
 
 <p align="center">
@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#rds-aurora-postgresql--postgis">RDS &amp; PostGIS</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#compatibility">Compatibility</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -31,7 +32,7 @@
 
 ## Install
 
-Prebuilt binaries ship for `linux-x86_64`, `linux-arm64`, and `macos-arm64` (~8.6 MiB tarball) with `SHA256SUMS.txt` and Sigstore provenance attestations.
+Prebuilt binaries ship for `linux-x86_64`, `linux-arm64`, and `macos-arm64` (~11.8 MiB tarball) with `SHA256SUMS.txt` and Sigstore provenance attestations. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ### mise (recommended)
 
@@ -43,7 +44,7 @@ Or pin in your project's `mise.toml`:
 
 ```toml
 [tools]
-"github:adonm/blood-floci" = "0.1.0"
+"github:adonm/blood-floci" = "0.2.0"
 ```
 
 ### curl (Linux & macOS)
@@ -56,7 +57,7 @@ Optional flags:
 
 ```sh
 # Pin a specific version
-curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.1.0 sh
+curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.2.0 sh
 
 # Also create a `floci-aws` drop-in symlink
 curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh -s -- --alias-floci
@@ -72,10 +73,11 @@ Swap the image in `compose.yaml` — ports, `FLOCI_*` env vars, LocalStack env v
 ```yaml
 services:
   floci:
-    image: ghcr.io/adonm/blood-floci:latest # or :minimal (~45 MiB, no Python)
+    image: ghcr.io/adonm/blood-floci:latest # or :minimal (~52 MiB, no Python)
     ports:
-      - "4566:4566" # AWS HTTP / TLS
-      - "1883:1883" # IoT MQTT 3.1.1 / 5.0
+      - "4566:4566"           # AWS HTTP / TLS 1.3
+      - "1883:1883"           # IoT MQTT 3.1.1 / 5.0
+      - "7000-7010:7000-7010" # Optional RDS / Aurora PostgreSQL v3 TLS 1.3 listeners
 ```
 
 ## Quick Start
@@ -106,10 +108,42 @@ Persistent crash-safe storage (pure-Blood `KvDb` LSM WAL), native TLS 1.3, and I
 blood-floci --storage persistent --data-dir ./floci-data --tls --iam-enforcement
 ```
 
+## RDS, Aurora PostgreSQL & PostGIS
+
+<p align="center">
+  <img src="assets/rds-pg-architecture.svg" alt="Pure-Blood PostgreSQL v3 TLS 1.3 and Dual-Backend RDS Pipeline" width="960" />
+</p>
+
+Every PostgreSQL RDS DB instance or Aurora cluster exposes a live TCP + TLS 1.3 PostgreSQL v3 wire listener (`:7000–7099`) enforcing `rds.force_ssl`, SigV4 `rds-db` IAM auth tokens, `rds_iam` PAM rules, and AWS RDS Data API (`ExecuteStatement`, `BatchExecuteStatement`, ACID transactions):
+
+- **Default (`--rds-backend bsqlite`):** Zero external dependencies, ~15 ms cold start, backed by embedded pure-Blood `bsqlite` with PG catalog emulation — ideal for fast CI & offline tests.
+- **Live Docker / Podman PostgreSQL (`--rds-backend docker` or `auto`):** Spawns real PostgreSQL containers via pure-Blood `pkg/docker` (auto-detects rootless Podman `$XDG_RUNTIME_DIR/podman/podman.sock` and `/var/run/docker.sock`), authenticates with pure-Blood RFC 7677 SCRAM-SHA-256, and splices full-duplex TLS 1.3 traffic directly to Postgres — unlocking **PostGIS**, **declarative partitioning**, **logical replication**, real `pg_dump` snapshots, and deterministic `SIGTERM` container cleanup.
+
+```sh
+# Start with real PostGIS via local Docker or rootless Podman:
+blood-floci --rds-backend docker --rds-postgres-image postgis/postgis:17-3.5
+
+# Create an RDS PostgreSQL instance and connect over TLS 1.3 (verify-full):
+eval "$(blood-floci env)"
+curl -fsS http://localhost:4566/_floci/ca.pem -o /tmp/floci-ca.pem
+aws rds create-db-instance \
+  --db-instance-identifier geodb \
+  --db-instance-class db.t4g.medium \
+  --engine postgres \
+  --master-username geo \
+  --master-user-password 'GeoPass123!' \
+  --db-name geodb \
+  --enable-iam-database-authentication
+
+PGPASSWORD='GeoPass123!' psql \
+  "host=localhost port=7000 user=geo dbname=geodb sslmode=verify-full sslrootcert=/tmp/floci-ca.pem" \
+  -c "CREATE EXTENSION IF NOT EXISTS postgis; SELECT PostGIS_Version();"
+```
+
 ## Benchmarks
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="blood-floci vs Upstream Floci v2.7.0 Benchmarks" width="960" />
+  <img src="assets/benchmarks.svg" alt="blood-floci v0.2.0 vs Upstream Floci v2.7.0 Benchmarks" width="960" />
 </p>
 
 Measured on the same Linux x86-64 host (`benchmarks/bench_vs_floci.py --ops 400 --concurrency 4 --cold-runs 5`, in-memory storage, `boto3`) against the official upstream Quarkus GraalVM native binary (`floci-aws-linux-amd64` v2.7.0).
@@ -117,18 +151,18 @@ Measured on the same Linux x86-64 host (`benchmarks/bench_vs_floci.py --ops 400 
 <details>
 <summary>Full benchmark tables &amp; core Blood microbenchmarks (<code>blood bench -O3</code>)</summary>
 
-| Metric | `blood-floci` | Upstream Floci v2.7.0 | Delta |
+| Metric | `blood-floci` v0.2.0 | Upstream Floci v2.7.0 | Delta |
 | --- | ---: | ---: | ---: |
-| Binary size | **18.72 MiB** | 393.63 MiB | **21.0× smaller** |
-| Cold start (median of 5) | **17.43 ms** | 74.92 ms | **4.3× faster** |
-| Idle RSS | **30.66 MiB** | 196.56 MiB | **6.4× less RAM** |
-| Peak RSS (VmHWM under load) | **37.51 MiB** | 261.59 MiB | **7.0× less RAM** |
-| DynamoDB `GetItem` (4t) | **2,311.9 ops/s** (p50 1.64 ms) | 2,153.2 ops/s (p50 1.77 ms) | **+7.4%** |
-| DynamoDB `PutItem` (4t) | **2,089.9 ops/s** (p50 1.81 ms) | 2,044.3 ops/s (p50 1.74 ms) | **+2.2%** |
-| SQS `Send+Receive` (4t) | **1,201.9 ops/s** (p50 3.20 ms) | 1,140.2 ops/s (p50 3.40 ms) | **+5.4%** |
-| S3 `PutObject` 1 KiB (4t) | **1,433.4 ops/s** (p50 2.75 ms) | 1,435.2 ops/s (p50 2.60 ms) | **parity** |
-| S3 `GetObject` 1 KiB (4t) | **1,593.1 ops/s** (p50 2.21 ms) | 1,681.0 ops/s (p50 2.05 ms) | **0.95×** |
-| MQTT 3.1.1 Pub/Sub RTT | **42,710.4 msg/s** (p50 **21 µs**, p99 **34 µs**) | — | native broker |
+| Binary size | **25.51 MiB** | 393.63 MiB | **15.4× smaller** |
+| Cold start (median of 5) | **15.33 ms** | 77.26 ms | **5.0× faster** |
+| Idle RSS | **32.75 MiB** | 196.62 MiB | **6.0× less RAM** |
+| Peak RSS (VmHWM under load) | **40.25 MiB** | 261.68 MiB | **6.5× less RAM** |
+| DynamoDB `PutItem` (4t) | **2,211.6 ops/s** (p50 1.71 ms) | 2,002.3 ops/s (p50 1.78 ms) | **+10.5%** |
+| DynamoDB `GetItem` (4t) | **2,190.8 ops/s** (p50 1.76 ms) | 2,130.1 ops/s (p50 1.81 ms) | **+2.8%** |
+| S3 `GetObject` 1 KiB (4t) | **1,765.9 ops/s** (p50 1.86 ms) | 1,653.5 ops/s (p50 2.15 ms) | **+6.8%** |
+| S3 `PutObject` 1 KiB (4t) | **1,602.1 ops/s** (p50 2.46 ms) | 1,427.9 ops/s (p50 2.57 ms) | **+12.2%** |
+| SQS `Send+Receive` (4t) | **1,182.3 ops/s** (p50 3.21 ms) | 1,082.1 ops/s (p50 3.60 ms) | **+9.3%** |
+| MQTT 3.1.1 Pub/Sub RTT | **44,077.3 msg/s** (p50 **22 µs**, p99 **33 µs**) | — | native broker |
 
 | Core Microbenchmark (`blood bench -O3`) | Median | p95 | Peak RSS |
 | --- | ---: | ---: | ---: |
@@ -142,16 +176,17 @@ Measured on the same Linux x86-64 host (`benchmarks/bench_vs_floci.py --ops 400 
 
 ## Compatibility
 
-Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `compatibility-tests/`:
+Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `compatibility-tests/` and live PostgreSQL 18.4 + PostGIS 3.6.4:
 
 | Suite | Result | Coverage Notes |
 | --- | --- | --- |
-| **Python (`sdk-test-python`)** | **718 / 718 (100%)** | Full suite including all 14 live MQTT 3.1.1/5.0, Shadow, QoS 1 offline queue & LWT tests |
-| **Python IAM & Legacy** | **8 / 8 (100%)** | 4/4 IAM enforcement (`--iam-enforcement`) + 4/4 legacy `DynamoDB_20111205` wire protocol |
-| **Go (`sdk-test-go`)** | **33 / 34 suites (97.1%)** | Non-RDS suites incl. `TestIoT` (13/13), `TestS3*` (8/8), `TestGlue` (CBOR), `TestCognito*`, `TestLambda*`, `TestPipes`; remaining: HTTP/2 `SubscribeToShard` & backing-Postgres RDS |
-| **Node.js (`sdk-test-node`)** | **33 / 37 files (93.7% tests)** | 459/490 executed — 100% of HTTP/1.1 & `--tls` suites pass (DynamoDB conformance 17/17, Cognito RS256/JWKS/OAuth2, APIGW v1 authorizers, CloudWatch, S3/S3Tables, Lambda); remaining: WebSocket data plane (3) & HTTP/2 Kinesis (1) |
-| **Java (`sdk-test-java`)** | **490 / 490 classes run** | 0 crashes; baseline 1,096/2,971 (100% ACM/S3Vectors/SageMaker, 96% Scheduler, 93% Pipes, 87% SecretsManager, 85% SQS) plus universal `iso8601` timestamp, `AppSync.apiId`, and SESv2 `SigningHostedZone` fixes |
-| **Blood Workspace** | **240 / 240 (100%)** | 210 pure VM tests (`BLOOD_TEST_VM=1`) + 30 native I/O tests; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 errors) |
+| **Java (`sdk-test-java`, v0.2.0 parity wave)** | **263 / 263 (100%)** | All 36 target classes in `bsqlite` mode: S3 Tables & Iceberg Metadata, RDS/Aurora/DocDB/Neptune (Control Plane, JDBC, ForceSSL, IAM Token, Logical Replication, Member Creds, Storage/Subnets/Autoscaling, Zero-ETL, AWS Advanced JDBC Wrapper), CFN RDS Dynamic Refs & DDB Policies, and all 15 DynamoDB suites (PartiQL, PITR, Import/Export, Streams, Kinesis Streaming, Global Tables, Enhanced Client, Concurrency) |
+| **Java Live Postgres (`--rds-backend docker`)** | **15 / 15 (100%)** | `RdsJdbcCompatTest`, `RdsForceSslCompatTest`, `RdsIamTokenCompatTest`, and `RdsLogicalReplicationTest` verified against live rootless Podman PostgreSQL 18.4 + PostGIS 3.6.4 with 0 leaked containers |
+| **Live PostGIS 3.6.4 & PG 18.4 E2E (`psql`)** | **100% pass** | TLS 1.3 `verify-full`, PostGIS GiST / `ST_DWithin` / `ST_Distance` / `ST_Transform` / `ST_AsMVT`, declarative `PARTITION BY RANGE` + partition pruning, SigV4 IAM auth + PAM rejection, logical replication `IDENTIFY_SYSTEM`, RDS Data API parameterized PostGIS + ACID rollback, `CreateDBSnapshot`/`RestoreDBInstanceFromDBSnapshot`, and `SIGTERM` cleanup |
+| **Python (`sdk-test-python`)** | **718 / 718 (100%)** | Full suite including all 14 live MQTT 3.1.1/5.0, Shadow, QoS 1 offline queue & LWT tests + 8/8 IAM enforcement & legacy `DynamoDB_20111205` |
+| **Node.js (`sdk-test-node`)** | **117 / 117 (v0.2.0)** | 11/11 suites (Neptune, S3 Tables, DynamoDB + conformance, CloudFormation, Secrets Manager, SSM, KMS, IAM, STS); 459/490 across full HTTP/1.1 & `--tls` suite |
+| **Go (`sdk-test-go`)** | **33 / 34 suites (97.1%)** | `TestIoT` (13/13), `TestS3*` (8/8), `TestGlue` (CBOR), `TestCognito*`, `TestLambda*`, `TestPipes`; remaining: HTTP/2 `SubscribeToShard` |
+| **Blood Workspace** | **271 / 271 (100%)** | 228 pure VM tests (21 `caps: []` packages) + 43 native I/O tests (5 native packages); `blood check`, `blood lint` (0 warnings), `bandage audit` (0 errors) |
 
 ## Architecture
 
@@ -159,36 +194,39 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
   <img src="assets/architecture.svg" alt="blood-floci Capability-Isolated Architecture" width="960" />
 </p>
 
-23 packages enforced by [bandage.toml](bandage.toml) separate pure service logic (`caps: []`, runnable on Blood's fast VM test lane) from I/O boundaries (`pkg/gateway`, `pkg/storage`, `pkg/lambda`).
+26 packages enforced by [bandage.toml](bandage.toml) separate 21 pure service packages (`caps: []`, runnable on Blood's fast VM test lane) from 5 capability-isolated I/O packages (`pkg/gateway`, `pkg/storage`, `pkg/rds`, `pkg/lambda`, `pkg/docker`).
 
 <details>
-<summary>All 23 packages &amp; capabilities</summary>
+<summary>All 26 packages &amp; capabilities</summary>
 
 | Package | Caps | Responsibility |
 | --- | --- | --- |
 | `pkg/core` | `[]` | 6-protocol classifier (JSON 1.0/1.1, Query XML, REST-XML, REST-JSON, Smithy `rpc-v2-cbor`), JSON↔CBOR bridge, SigV4/SigV2, XML/JSON/Query codecs, SHA-256/MD5/CRC32 |
 | `pkg/iam` | `[]` | STS (`GetCallerIdentity`, `AssumeRole*`, `GetSessionToken`), IAM CRUD, pre-seeded AWS managed policies, Policy Evaluation & Simulation |
 | `pkg/s3` | `[]` | Path & virtual-hosted routing, `aws-chunked`, byte ranges, ETags, versioning/delete markers, multipart uploads + checksums, CORS, Bucket Notifications |
+| `pkg/s3tables` | `[]` | S3 Tables control plane (table buckets, namespaces, tables, policies, maintenance, encryption) + full Apache Iceberg REST Catalog (`/iceberg/v1/*`, snapshots, schemas, partition specs, sort orders, commit conflict detection) |
 | `pkg/sqs` | `[]` | Dual-protocol (JSON 1.0 + Query XML), binary `MD5OfMessageAttributes`, FIFO dedup/ordering, visibility timeout, delay, DLQ redrive |
 | `pkg/sns` | `[]` | Topics/subscriptions (standard & `.fifo`), full `FilterPolicy` engine, `RawMessageDelivery` vs JSON envelope, `PublishBatch` |
-| `pkg/dynamodb` | `[]` | DynamoDB + legacy `20111205` + Streams, full expression parser/evaluator + reserved-word validation, GSI/LSI, parallel Scan, two-phase `TransactWriteItems` |
+| `pkg/dynamodb` | `[]` | Full DynamoDB + legacy `20111205`: GSIs/LSIs, expressions, `Transact*`, PartiQL (`SELECT`/`INSERT`/`UPDATE`/`DELETE`/`BatchExecuteStatement`), PITR & Backups, S3 Import/Export, Streams, Kinesis Streaming Destinations, Global Tables, Resource Policies, Vector Search |
 | `pkg/kms` | `[]` | `std.crypto` AES-256-GCM (AAD `EncryptionContext`), HMAC, pure-Blood RSA-2048/3072/4096, ECDSA P-256/P-384/secp256k1, Ed25519, External Key Store / ESD |
 | `pkg/ssm` | `[]` | Parameter Store (`String`, `StringList`, `SecureString`), versions/labels, regex `AllowedPattern`, `/aws/reference/secretsmanager/*` |
-| `pkg/secretsmanager` | `[]` | Lifecycle, staging labels (`AWSCURRENT`/`AWSPREVIOUS`), soft-delete/restore, `GetRandomPassword`, `BatchGetSecretValue`, resource policies |
+| `pkg/secretsmanager` | `[]` | Lifecycle, staging labels (`AWSCURRENT`/`AWSPREVIOUS`), soft-delete/restore, `GetRandomPassword`, `BatchGetSecretValue`, resource policies, RDS managed master secrets |
 | `pkg/cloudwatch` | `[]` | Metrics (Query XML, JSON 1.0, Smithy CBOR) + Logs (`LogGroups`, `LogStreams`, `FilterLogEvents`, `MetricFilters`, `SubscriptionFilters`), alarms, dashboards |
 | `pkg/eventbridge` | `[]` | Buses, rules, pattern matcher (`prefix`/`suffix`/`numeric`/`exists`/`anything-but`/`cidr`), input transformers, Scheduler, EventBridge Pipes |
 | `pkg/cognito` | `[]` | User & Identity Pools, pure-Blood RSA-2048 RS256 JWTs, JWKS & OIDC discovery, `/oauth2/token`, federated IDPs, MFA, SES verification codes |
 | `pkg/streaming` | `[]` | Kinesis Data Streams (shards, iterators, `PutRecord`/`PutRecords`, `GetRecords`, fan-out consumers), Firehose, Kinesis Analytics v2 |
 | `pkg/stepfunctions` | `[]` | STANDARD & EXPRESS state machines, ASL executor (`Pass`, `Task`, `Choice`, `Wait`, `Parallel`, `Map`, `Succeed`, `Fail`, `Retry`/`Catch`, JSONPath & JSONata) |
-| `pkg/cloudformation` | `[]` | YAML/JSON template parser, intrinsics (`Ref`, `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`, `Fn::If`, `Fn::FindInMap`, `Fn::ImportValue`), change sets, stack sets |
+| `pkg/cloudformation` | `[]` | YAML/JSON template parser, intrinsics (`Ref`, `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`, `Fn::If`, `Fn::FindInMap`, `Fn::ImportValue`), dynamic `{{resolve:secretsmanager:...}}` refs, change sets, stack sets |
 | `pkg/apigateway` | `[]` | REST v1 (stages, deployments, models, API keys, `MOCK`/`AWS_PROXY`/`AWS`/`HTTP`, `REQUEST`/`TOKEN` Lambda authorizers) + HTTP/WebSocket v2 |
 | `pkg/ec2` | `[]` | VPCs, subnets, route tables, SGs, IGWs/NATs, instances, AMIs, EBS, ENIs, launch templates, Auto Scaling, ELBv2, ECR, ECS, EKS |
 | `pkg/edge` | `[]` | ACM (X.509 issue/import/export), Route 53 & Resolver, CloudFront & KeyValueStore, SES v1 (Query XML) + SES v2 (REST-JSON) |
-| `pkg/platform` | `[]` | IoT Core + Data Plane (things, certs, policies, shadows, retained msgs, topic rules), S3 Tables, S3 Vectors, Glue, Resource Groups, SageMaker, MQTT codec |
+| `pkg/platform` | `[]` | IoT Core + Data Plane (things, certs, policies, shadows, retained msgs, topic rules), S3 Vectors, Glue, Resource Groups, SageMaker, MQTT codec |
 | `pkg/universal` | `[]` | Botocore-compiled universal engine covering all **152 AWS services** and **10,186 operations** across all 6 wire protocols |
+| `pkg/docker` | `[Net]` | Pure-Blood Docker & rootless Podman Engine HTTP/1.1 client over `AF_UNIX` & TCP (`inspect`, `exec`, `pull`, `restart`, `logs`, auto socket discovery; restricted to `pkg/lambda` and `pkg/rds`) |
 | `pkg/storage` | `[Fs, Clock]` | In-memory & crash-safe persistent storage backed by pure-Blood `kv.KvDb` LSM WAL |
+| `pkg/rds` | `[Clock, Fs, Net, Stdio]` | RDS, Aurora, DocumentDB & Neptune control planes, RDS Data API, PG v3 wire/SCRAM-SHA-256 client, embedded `bsqlite` SQL engine, and live Docker/Podman PostgreSQL backend |
 | `pkg/lambda` | `[Fs, Process, Clock, Random, Net]` | ZIP extraction, native process runner (Python, Node.js, shell/custom) & optional Docker/Podman runner, Runtime API, async destinations |
-| `pkg/gateway` | `[Fs, Net, Process, Clock, Random, Env, Stdio]` | HTTP/1.1 + native TLS 1.3 server, live TCP MQTT 3.1.1/5.0 broker with WAL persistence, IAM enforcement, cross-service orchestrator, control plane |
+| `pkg/gateway` | `[Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]` | HTTP/1.1 + native TLS 1.3 server, multi-port PG v3 TCP/TLS 1.3 server & full-duplex relay proxy, live MQTT 3.1.1/5.0 broker, IAM enforcement, cross-service orchestrator, control plane |
 
 </details>
 
@@ -208,6 +246,9 @@ Precedence: **CLI flags** > **`FLOCI_*` env vars** > **LocalStack env vars** (`E
 | `--data-dir` | `FLOCI_STORAGE_PERSISTENT_PATH` | `./floci-data` | KvDb WAL directory |
 | `--services` | `FLOCI_SERVICES` | all 152 | Comma-separated service allowlist |
 | `--lambda-executor` | `FLOCI_LAMBDA_EXECUTOR` | `process` | `process` \| `docker` \| `mock` |
+| `--docker-socket` | `FLOCI_DOCKER_SOCKET` / `DOCKER_HOST` | auto-detect | Docker/Podman socket path or `tcp://` URL (auto-detects rootless Podman) |
+| `--rds-backend` | `FLOCI_RDS_BACKEND` | `bsqlite` | `bsqlite` (embedded) \| `docker` (`podman`) \| `auto` |
+| `--rds-postgres-image` | `FLOCI_RDS_POSTGRES_IMAGE` | `postgres:17` | PostgreSQL container image for RDS `docker`/`auto` mode (e.g. `postgis/postgis:17-3.5`) |
 | `--tls` | `FLOCI_TLS_ENABLED` | `false` | Enable HTTPS TLS 1.3 with pure-Blood local CA |
 | `--iam-enforcement` | `FLOCI_IAM_ENFORCEMENT` | `false` | Enforce IAM policies (alias: `--iam-enforce`) |
 
@@ -221,8 +262,8 @@ Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) (auto-installed vi
 mise run check   # blood check --all-errors
 mise run lint    # blood lint (0 warnings/errors)
 mise run audit   # bandage audit (0 errors)
-mise run test    # 210 pure VM tests + 30 native I/O tests
-mise run build   # build/blood-floci (~19 MiB)
+mise run test    # 228 pure VM tests + 43 native I/O tests
+mise run build   # build/blood-floci (~25.5 MiB)
 mise run oci     # build OCI image with bpack (no Docker daemon)
 ```
 
