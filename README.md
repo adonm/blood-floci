@@ -44,7 +44,7 @@ Or pin in your project's `mise.toml`:
 
 ```toml
 [tools]
-"github:adonm/blood-floci" = "0.3.0"
+"github:adonm/blood-floci" = "0.3.1"
 ```
 
 ### curl (Linux & macOS)
@@ -57,7 +57,7 @@ Optional flags:
 
 ```sh
 # Pin a specific version
-curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.3.0 sh
+curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.3.1 sh
 
 # Also create a `floci-aws` drop-in symlink
 curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh -s -- --alias-floci

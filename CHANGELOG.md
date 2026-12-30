@@ -2,6 +2,26 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.3.1] - 2026-12-30
+
+### Added
+- **Pure-Blood Formal Verification, Property Testing, Mutation Gates, & VM Fuzzing (`verify` v0.0.26)**:
+  - Wired `verify` into 13 workspace packages (`core`, `storage`, `s3`, `sqs`, `dynamodb`, `iam`, `kms`, `ssm`, `sns`, `eventbridge`, `stepfunctions`, `platform`, `gateway`) with property-based tests, `@budget` allocation contracts, and **12 coverage-guided VM fuzz roots** (`mise run test-fuzz`).
+  - Added exhaustive stateful `verify.Model`/`Sut` exploration, conformance, and `verify.breaks` fail-first mutation gates for **Storage** (27 states, Memory-vs-WAL `MemFs` differential), **S3** (59 states), **SQS** (43 states), **DynamoDB** (17 states, atomic `TransactWriteItems` rollback), **IAM** (16 states, Explicit Deny > Allow + PermissionsBoundary), and **IoT Core** (27 states).
+- **Gateway Differential Verification & Cross-SDK Wire Compatibility Suite**:
+  - Added randomized Memory-vs-WAL `FlociGateway` differential verification (`pkg/gateway/verify_tests.blood`) with midpoint flush/close/reopen on `std.sys.MemFs`.
+  - Ported 7 SigV4 & live loopback TCP/MQTT/PGv3 cross-SDK wire compatibility suites (`pkg/gateway/sdk_compat_tests.blood`).
+- **Pure-Blood Benchmark Runner (`pkg/bench`, `floci_bench`) & Microbenchmarks**:
+  - Replaced Python `benchmarks/bench_vs_floci.py` with the 27th workspace package `pkg/bench` (`floci_bench`), implementing persistent HTTP/1.1 keep-alive + SigV4 + MQTT 3.1.1 concurrent workloads, cold-start timing, `/proc/<pid>/status` RSS/HWM reporting, and 12 native unit/mock-server tests.
+  - Added 15 new `-O3` microbenchmarks across `storage`, `s3`, `sqs`, `dynamodb`, and `iam` (**20** total across 7 packages via `mise run bench-micro`).
+
+### Fixed
+- **EventBridge Pattern Suffix Matching (`pkg/eventbridge/pattern.blood`)**: Fixed a UTF-8 char-boundary slicing panic in `ends_with_ascii_ci` on multi-byte inputs uncovered by coverage-guided VM fuzzing.
+
+### Changed
+- Upgraded `pkg/docker`, `pkg/lambda`, and `pkg/gateway` tests to capability fake layers (`MemFs`, `Clock.Test`, `Env.Test`, `Stdio.Capture`, `Process.Test`, `Random.Fixed`), linear `TempDir`, and a pure-Blood `AF_UNIX` mock server thread (removing `.Process` from `floci_docker` `test_caps`).
+- Split native tests into fast (`--skip-tag slow`: 68 tests) and full (84 tests, 16 `@tag("slow")`) lanes; expanded workspace suite to **366/366 tests** (282 pure VM + 84 native I/O) with Bandage `floci_bench` boundary enforcement and CI fuzzing/benchmark checks.
+
 ## [v0.3.0] - 2026-12-30
 
 ### Added
