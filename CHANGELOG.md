@@ -2,6 +2,14 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Kinesis `SubscribeToShard` Binary Event Stream (`pkg/streaming`)**: Added `SubscribeToShard` with CRC32-verified AWS binary event-stream framing (`initial-response` + `SubscribeToShardEvent`), records/continuation sequence numbers, child shards, and empty-shard support, completing the upstream Go SDK compatibility suite.
+
+### Fixed
+- **RDS Data API Go SDK Compatibility (`pkg/rds`)**: Matched upstream Floci behavior — Data API execution no longer requires the `EnableHttpEndpoint` metadata flag, empty `parameterSets` execute nothing, MySQL `generatedFields` only report columns with `AUTO_INCREMENT`/`SERIAL`, timestamps trim trailing fractional zeros, and unsupported PostgreSQL result types (`INTERVAL`, `MONEY`, geometric types) return `UnsupportedResultException`.
+
 ## [v0.3.1] - 2026-12-30
 
 ### Added

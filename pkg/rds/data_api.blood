@@ -164,6 +164,11 @@ pub fn handle_rds_data(
     let parsed_sql = parse_named_sql_params(sql_text)
 
     if is_batch {
+        let param_sets = floci_core.json_list(root, "parameterSets")
+        if param_sets.is_empty() {
+            // AWS executes a batch statement once per parameter set; zero sets execute nothing.
+            return RdsDispatchResult.ok(floci_core.AwsResponse.ok_json("{\"updateResults\":[]}").with_request_id(req.caller.request_id))
+        }
         if is_read_only_select_sql(parsed_sql.sql) {
             return RdsDispatchResult.ok(data_api_error(
                 400u16,
@@ -172,57 +177,32 @@ pub fn handle_rds_data(
                 req.caller.request_id,
             ))
         }
-        let param_sets = floci_core.json_list(root, "parameterSets")
         let update_results_gen: Vec<Vec<SqlValue>> = []
-        if param_sets.is_empty() {
-            if !parsed_sql.parameter_order.is_empty() {
-                return RdsDispatchResult.ok(data_api_error(
-                    400u16,
-                    "BadRequestException",
-                    "Missing parameter :${parsed_sql.parameter_order[0]}.",
-                    req.caller.request_id,
-                ))
+        let batch_auto_inc = is_mysql_engine(target.engine) && rt.table_has_auto_increment(target.db_key, parsed_sql.sql)
+        for set_val in param_sets {
+            if !set_val.is_array() {
+                return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "parameterSets must be an array of SqlParameter arrays.", req.caller.request_id))
             }
-            let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, [], secret.username, eff_db)
+            let set_items: Vec<std.json.Value> = []
+            for idx in 0u64..set_val.len() {
+                if set_val.at_view(idx) is .Some(item_v) {
+                    set_items.push(item_v.to_owned())
+                }
+            }
+            let bound = match bind_named_parameters(parsed_sql.parameter_order, set_items) {
+                .Ok(b) => b,
+                .Err(err_msg) => return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", err_msg, req.caller.request_id)),
+            }
+            let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, bound, secret.username, eff_db)
             match exec_res {
                 .Ok(r) => {
-                    if r.returns_rows {
-                        return RdsDispatchResult.ok(data_api_error(
-                            400u16,
-                            "BadRequestException",
-                            "BatchExecuteStatement does not support a SQL statement that returns a result set. Use ExecuteStatement instead.",
-                            req.caller.request_id,
-                        ))
+                    let gen: Vec<SqlValue> = []
+                    if batch_auto_inc && r.last_insert_rowid > 0i64 && r.command_tag.starts_with("INSERT") {
+                        gen.push(.Int(r.last_insert_rowid))
                     }
+                    update_results_gen.push(gen)
                 },
                 .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
-            }
-        } else {
-            for set_val in param_sets {
-                if !set_val.is_array() {
-                    return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "parameterSets must be an array of SqlParameter arrays.", req.caller.request_id))
-                }
-                let set_items: Vec<std.json.Value> = []
-                for idx in 0u64..set_val.len() {
-                    if set_val.at_view(idx) is .Some(item_v) {
-                        set_items.push(item_v.to_owned())
-                    }
-                }
-                let bound = match bind_named_parameters(parsed_sql.parameter_order, set_items) {
-                    .Ok(b) => b,
-                    .Err(err_msg) => return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", err_msg, req.caller.request_id)),
-                }
-                let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, bound, secret.username, eff_db)
-                match exec_res {
-                    .Ok(r) => {
-                        let gen: Vec<SqlValue> = []
-                        if is_mysql_engine(target.engine) && r.last_insert_rowid > 0i64 && r.command_tag.starts_with("INSERT") {
-                            gen.push(.Int(r.last_insert_rowid))
-                        }
-                        update_results_gen.push(gen)
-                    },
-                    .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
-                }
             }
         }
         let w = std.json.Writer.new()
@@ -251,6 +231,7 @@ pub fn handle_rds_data(
         .Err(err_msg) => return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", err_msg, req.caller.request_id)),
     }
 
+    let stmt_auto_inc = rt.table_has_auto_increment(target.db_key, parsed_sql.sql)
     let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, bound_params, secret.username, eff_db)
     let result = match exec_res {
         .Ok(r) => r,
@@ -292,12 +273,20 @@ pub fn handle_rds_data(
                 }
                 w.end_array()
             }
+            let col_types: Vec<SqlColumnType> = []
+            for col in result.columns {
+                col_types.push(col.col_type)
+            }
             w.key("records")
             w.begin_array()
             for row in result.rows {
                 w.begin_array()
+                let ci: u64 = 0u64
                 for cell in row {
-                    write_data_api_field(mut w, cell)
+                    let ctype: SqlColumnType = if ci < col_types.len() { col_types[ci] } else { .Unknown }
+                    let out_cell = normalize_data_api_cell(cell, ctype)
+                    write_data_api_field(mut w, out_cell)
+                    ci += 1u64
                 }
                 w.end_array()
             }
@@ -308,7 +297,7 @@ pub fn handle_rds_data(
         w.field_i64("numberOfRecordsUpdated", result.rows_affected)
         w.key("generatedFields")
         w.begin_array()
-        if result.last_insert_rowid > 0i64 && result.command_tag.starts_with("INSERT") {
+        if stmt_auto_inc && result.last_insert_rowid > 0i64 && result.command_tag.starts_with("INSERT") {
             write_data_api_field(mut w, .Int(result.last_insert_rowid))
         }
         w.end_array()
@@ -336,9 +325,6 @@ priv fn resolve_data_api_target(s: RdsState, resource_arn: str, req_region: str)
         let key = scoped_key(arn.account_id, arn.aws_region, cid)
         let .Some(c) = s.clusters.get_view(key) else {
             return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
-        }
-        if !c.http_endpoint_enabled {
-            return .Err(floci_core.AwsError.bad_request("BadRequestException", "HttpEndpoint is not enabled for DB cluster ${c.id}."))
         }
         return .Ok(DataApiTarget {
             db_key: c.db_key.clone(),
@@ -798,6 +784,35 @@ priv fn is_valid_uuid(s: str) -> bool {
     true
 }
 
+priv fn normalize_timestamp_text(s: str) -> str {
+    let dot_opt: Option<u64> = try s.find(".")
+    let .Some(dot) = dot_opt else { return s.clone() }
+    let digit_end = dot + 1u64
+    while digit_end < s.len() && s.byte(digit_end) >= '0' && s.byte(digit_end) <= '9' {
+        digit_end += 1u64
+    }
+    if digit_end == dot + 1u64 {
+        return s.clone()
+    }
+    let cut = digit_end
+    while cut > dot + 1u64 && s.byte(cut - 1u64) == '0' {
+        cut -= 1u64
+    }
+    if cut == dot + 1u64 {
+        return "${s[0u64..dot]}${s[digit_end..s.len()]}"
+    }
+    "${s[0u64..cut]}${s[digit_end..s.len()]}"
+}
+
+priv fn normalize_data_api_cell(cell: SqlValue, ctype: SqlColumnType) -> SqlValue {
+    if ctype == .Timestamp || ctype == .Timestamptz {
+        if cell is .Text(s) {
+            return .Text(normalize_timestamp_text(s))
+        }
+    }
+    cell.clone()
+}
+
 priv fn write_data_api_field(mut w: std.json.Writer, val: SqlValue) {
     w.begin_object()
     match val {
@@ -935,6 +950,7 @@ priv fn format_records_as_json(cols: Vec<SqlColMeta>, rows: Vec<Vec<SqlValue>>) 
 }
 
 priv fn write_formatted_json_cell(mut w: std.json.Writer, val: SqlValue, col_type: SqlColumnType) {
+    let val = normalize_data_api_cell(val, col_type)
     match val {
         .Null => w.null(),
         .Bool(b) => w.bool(b),

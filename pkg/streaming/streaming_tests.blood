@@ -733,3 +733,130 @@ test "pagination, stream arn resolution, split/merge error validation, and unhan
     assert !s.handle_pipes(rest_req(.Get, "/unknown/path", "", "", t0)).handled
     assert !s.handle_scheduler(rest_req(.Get, "/unknown/path", "", "", t0)).handled
 }
+priv fn be_u32_at(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+priv fn eventstream_headers_at(frame: [u8], start: u64, hlen: u64) -> Map<str, str> fails { std.Malformed } {
+    let out: Map<str, str> = Map.new()
+    let pos = start
+    let end = start + hlen
+    while pos < end {
+        let nlen = frame[pos].to_u64()
+        pos += 1u64
+        let name = std.text.from_utf8_slice(frame[pos..pos + nlen])?
+        pos += nlen
+        pos += 1u64 // header value type (7 = string)
+        let vlen = (frame[pos].to_u64() << 8u64) | frame[pos + 1u64].to_u64()
+        pos += 2u64
+        let value = std.text.from_utf8_slice(frame[pos..pos + vlen])?
+        pos += vlen
+        let _ = out.put(name, value)
+    }
+    out
+}
+
+test "kinesis SubscribeToShard eventstream frames records, continuation, and empty shard" {
+    let s = StreamingState.new(909u64)
+    let t0 = 1_767_052_800_000i64
+
+    let _ = s.handle_kinesis("CreateStream", rpc_req("{\"StreamName\":\"efo-stream\",\"ShardCount\":1}", t0))
+    let payload_b64 = b64_encode(std.bytes.of_str("hello efo"))
+    let _ = s.handle_kinesis(
+        "PutRecord",
+        rpc_req("{\"StreamName\":\"efo-stream\",\"Data\":\"$payload_b64\",\"PartitionKey\":\"pk-efo\"}", t0 + 1000i64),
+    )
+    let stream_arn = "arn:aws:kinesis:us-east-1:000000000000:stream/efo-stream"
+    let reg = parse_resp(s.handle_kinesis(
+        "RegisterStreamConsumer",
+        rpc_req("{\"StreamARN\":\"$stream_arn\",\"ConsumerName\":\"efo-c\"}", t0 + 2000i64),
+    ))
+    let c_obj = floci_core.json_get(reg, "Consumer") ?? std.json.object().finish()
+    let consumer_arn = floci_core.json_str_or(c_obj, "ConsumerARN", "")
+    assert !consumer_arn.is_empty()
+
+    let sub = s.handle_kinesis(
+        "SubscribeToShard",
+        rpc_req(
+            "{\"ConsumerARN\":\"$consumer_arn\",\"ShardId\":\"shardId-000000000000\",\"StartingPosition\":{\"Type\":\"TRIM_HORIZON\"}}",
+            t0 + 3000i64,
+        ),
+    )
+    assert sub.handled && sub.response.status == 200u16
+    assert sub.response.header("Content-Type") == .Some("application/vnd.amazon.eventstream")
+    let wire = sub.response.body
+    assert wire.len() > 32u64
+
+    // Decode first frame: initial-response "{}"
+    let len1 = be_u32_at(wire, 0u64)
+    let hlen1 = be_u32_at(wire, 4u64)
+    assert be_u32_at(wire, 8u64) == floci_core.crc32_u32(wire[0u64..8u64])
+    assert be_u32_at(wire, len1.to_u64() - 4u64) == floci_core.crc32_u32(wire[0u64..len1.to_u64() - 4u64])
+    let h1 = eventstream_headers_at(wire, 12u64, hlen1.to_u64())?
+    assert h1.get_cloned(":message-type") == .Some("event")
+    assert h1.get_cloned(":event-type") == .Some("initial-response")
+    let payload1_start = 12u64 + hlen1.to_u64()
+    let payload1 = std.text.from_utf8_slice(wire[payload1_start..len1.to_u64() - 4u64])?
+    assert payload1 == "{}"
+
+    // Decode second frame: SubscribeToShardEvent with the stored record
+    let off2 = len1.to_u64()
+    let len2 = be_u32_at(wire, off2)
+    let hlen2 = be_u32_at(wire, off2 + 4u64)
+    assert be_u32_at(wire, off2 + 8u64) == floci_core.crc32_u32(wire[off2..off2 + 8u64])
+    assert be_u32_at(wire, off2 + len2.to_u64() - 4u64) == floci_core.crc32_u32(wire[off2..off2 + len2.to_u64() - 4u64])
+    let h2 = eventstream_headers_at(wire, off2 + 12u64, hlen2.to_u64())?
+    assert h2.get_cloned(":message-type") == .Some("event")
+    assert h2.get_cloned(":event-type") == .Some("SubscribeToShardEvent")
+    let payload2_start = off2 + 12u64 + hlen2.to_u64()
+    let payload2 = std.text.from_utf8_slice(wire[payload2_start..off2 + len2.to_u64() - 4u64])?
+    let ev = floci_core.parse_json_str(payload2) ?? std.json.object().finish()
+    let recs = floci_core.json_list(ev, "Records")
+    assert recs.len() == 1u64
+    assert floci_core.json_str_or(recs[0u64], "PartitionKey", "") == "pk-efo"
+    assert floci_core.json_str_or(recs[0u64], "Data", "") == payload_b64
+    assert floci_core.json_str_or(ev, "ContinuationSequenceNumber", "") == floci_core.json_str_or(recs[0u64], "SequenceNumber", "")
+    assert floci_core.json_i64(ev, "MillisBehindLatest") == .Some(0i64)
+
+    // Unknown consumer fails with ResourceNotFoundException JSON error
+    let bad = s.handle_kinesis(
+        "SubscribeToShard",
+        rpc_req(
+            "{\"ConsumerARN\":\"arn:aws:kinesis:us-east-1:000000000000:stream/efo-stream/consumer/nope:1\",\"ShardId\":\"shardId-000000000000\",\"StartingPosition\":{\"Type\":\"TRIM_HORIZON\"}}",
+            t0 + 4000i64,
+        ),
+    )
+    assert bad.response.status == 400u16
+    assert bad.response.body_str().contains("ResourceNotFoundException")
+
+    // Empty shard returns an event with zero records and no ContinuationSequenceNumber
+    let _ = s.handle_kinesis("CreateStream", rpc_req("{\"StreamName\":\"efo-empty\",\"ShardCount\":1}", t0))
+    let empty_arn = "arn:aws:kinesis:us-east-1:000000000000:stream/efo-empty"
+    let reg_e = parse_resp(s.handle_kinesis(
+        "RegisterStreamConsumer",
+        rpc_req("{\"StreamARN\":\"$empty_arn\",\"ConsumerName\":\"empty-c\"}", t0),
+    ))
+    let ce = floci_core.json_get(reg_e, "Consumer") ?? std.json.object().finish()
+    let empty_consumer = floci_core.json_str_or(ce, "ConsumerARN", "")
+    let sub_e = s.handle_kinesis(
+        "SubscribeToShard",
+        rpc_req(
+            "{\"ConsumerARN\":\"$empty_consumer\",\"ShardId\":\"shardId-000000000000\",\"StartingPosition\":{\"Type\":\"TRIM_HORIZON\"}}",
+            t0,
+        ),
+    )
+    assert sub_e.response.status == 200u16
+    let wire_e = sub_e.response.body
+    let e_len1 = be_u32_at(wire_e, 0u64)
+    let e_off2 = e_len1.to_u64()
+    let e_len2 = be_u32_at(wire_e, e_off2)
+    let e_hlen2 = be_u32_at(wire_e, e_off2 + 4u64)
+    let e_payload_start = e_off2 + 12u64 + e_hlen2.to_u64()
+    let e_payload = std.text.from_utf8_slice(wire_e[e_payload_start..e_off2 + e_len2.to_u64() - 4u64])?
+    let ev_e = floci_core.parse_json_str(e_payload) ?? std.json.object().finish()
+    assert floci_core.json_list(ev_e, "Records").is_empty()
+    assert floci_core.json_get(ev_e, "ContinuationSequenceNumber") is .None
+}

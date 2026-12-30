@@ -812,6 +812,19 @@ pub fn RdsSqlRuntime.check_pg_auth(
     .PasswordFailed { message: "password authentication failed for user \"$user\"" }
 }
 
+/// Returns true when the table targeted by `sql` declares an AUTO_INCREMENT / SERIAL column.
+pub fn RdsSqlRuntime.table_has_auto_increment(rt: RdsSqlRuntime, db_key: str, sql: str) -> bool {
+    let .Some(idx) = find_slot_index(rt, db_key) else { return false }
+    let table = floci_core.ascii_lower(extract_primary_table_name(sql))
+    let .Some(cols) = rt.slots[idx].tables.lookup_str(table) else { return false }
+    for pair in cols.entries() {
+        if pair.1.auto_increment {
+            return true
+        }
+    }
+    false
+}
+
 /// Checks if a DB has a live slot.
 pub fn RdsSqlRuntime.has_db(rt: RdsSqlRuntime, db_key: str) -> bool {
     find_slot_index(rt, db_key) is .Some(_) || rt.docker_slots.contains(db_key)
@@ -3026,8 +3039,33 @@ priv fn translate_decode_and_unhex(sql: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Matches `point(x, y)` or `point(x, y)::text` and returns the replacement and end offset.
+priv fn match_point_expr(sql: str, i: u64) -> Option<(str, u64)> {
+    let n = sql.len()
+    if i + 6u64 > n || !floci_core.starts_with_ascii_ci(sql[i..n], "point(") {
+        return .None
+    }
+    let close = find_matching_paren(sql, i + 5u64)
+    if close >= n {
+        return .None
+    }
+    let inner = sql[(i + 6u64)..close].trim()
+    let args = split_top_level_commas(inner)
+    if args.len() != 2u64 {
+        return .None
+    }
+    let x_expr = args[0].trim()
+    let y_expr = args[1].trim()
+    let after_close = close + 1u64
+    if after_close + 6u64 <= n && floci_core.starts_with_ascii_ci(sql[after_close..n], "::text") {
+        return .Some(("('(' || ($x_expr) || ',' || ($y_expr) || ')')", after_close + 6u64))
+    }
+    .Some(("'__FLOCI_UNSUPPORTED_TYPE__:point'", close + 1u64))
+}
+
 /// Translates PostgreSQL `point(x, y)::text` to `'(' || (x) || ',' || (y) || ')'`
 /// and raw `point(x, y)` to a tagged unsupported-type sentinel `'__FLOCI_UNSUPPORTED_TYPE__:point'`.
+/// Also tags unsupported result types (INTERVAL, MONEY, geometric types) as sentinels.
 priv fn translate_point_exprs(sql: str) -> str {
     let n = sql.len()
     let out = std.bytes.Bytes.with_capacity(n + 32u64)
@@ -3055,33 +3093,104 @@ priv fn translate_point_exprs(sql: str) -> str {
             continue
         }
         let prev_ok = i == 0u64 || !is_sql_ident_char(sql.byte(i - 1u64))
-        if prev_ok && floci_core.starts_with_ascii_ci(sql[i..n], "point(") {
-            let close = find_matching_paren(sql, i + 5u64)
-            if close < n {
-                let inner = sql[(i + 6u64)..close].trim()
-                let args = split_top_level_commas(inner)
-                if args.len() == 2u64 {
-                    let after_close = close + 1u64
-                    if after_close + 6u64 <= n && floci_core.starts_with_ascii_ci(sql[after_close..n], "::text") {
-                        out.push_str("('(' || (")
-                        out.push_str(args[0].trim())
-                        out.push_str(") || ',' || (")
-                        out.push_str(args[1].trim())
-                        out.push_str(") || ')')")
-                        i = after_close + 6u64
-                        continue
-                    } else {
-                        out.push_str("'__FLOCI_UNSUPPORTED_TYPE__:point'")
-                        i = close + 1u64
-                        continue
-                    }
-                }
+        if prev_ok {
+            if match_point_expr(sql, i) is .Some((replacement, end_pos)) {
+                out.push_str(replacement)
+                i = end_pos
+                continue
+            }
+            if match_unsupported_pg_type(sql, i) is .Some((tname, end_pos)) {
+                out.push_str("'__FLOCI_UNSUPPORTED_TYPE__:")
+                out.push_str(tname)
+                out.push_byte('\'')
+                i = end_pos
+                continue
             }
         }
         out.push_byte(b)
         i += 1u64
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Matches `<keyword> '<literal>'` and returns the position just past the closing quote.
+priv fn match_unsupported_typed_literal(sql: str, i: u64, keyword: str) -> Option<u64> {
+    let n = sql.len()
+    let klen = keyword.len()
+    if i + klen > n || !floci_core.starts_with_ascii_ci(sql[i..n], keyword) {
+        return .None
+    }
+    let j = i + klen
+    if j < n && is_sql_ident_char(sql.byte(j)) {
+        return .None
+    }
+    while j < n && is_space(sql.byte(j)) {
+        j += 1u64
+    }
+    if j >= n || sql.byte(j) != '\'' {
+        return .None
+    }
+    j += 1u64
+    while j < n {
+        if sql.byte(j) == '\'' {
+            if j + 1u64 < n && sql.byte(j + 1u64) == '\'' {
+                j += 2u64
+                continue
+            }
+            return .Some(j + 1u64)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Matches an unsupported PostgreSQL typed literal or a numeric `::money` cast at `i`.
+priv fn match_unsupported_pg_type(sql: str, i: u64) -> Option<(str, u64)> {
+    let names: Vec<str> = ["interval", "box", "circle", "line", "lseg", "path", "polygon"]
+    for name in names {
+        if match_unsupported_typed_literal(sql, i, name) is .Some(end_pos) {
+            return .Some((name.clone(), end_pos))
+        }
+    }
+    let n = sql.len()
+    let b = sql.byte(i)
+    let is_num_start = b == '-' || b == '+' || (b >= '0' && b <= '9')
+    if !is_num_start {
+        return .None
+    }
+    let j = i
+    if sql.byte(j) == '-' || sql.byte(j) == '+' {
+        j += 1u64
+    }
+    let saw_digit = false
+    while j < n && ((sql.byte(j) >= '0' && sql.byte(j) <= '9') || sql.byte(j) == '.') {
+        if sql.byte(j) != '.' {
+            saw_digit = true
+        }
+        j += 1u64
+    }
+    if !saw_digit {
+        return .None
+    }
+    let k = j
+    while k < n && is_space(sql.byte(k)) {
+        k += 1u64
+    }
+    if k + 2u64 > n || sql.byte(k) != ':' || sql.byte(k + 1u64) != ':' {
+        return .None
+    }
+    k += 2u64
+    while k < n && is_space(sql.byte(k)) {
+        k += 1u64
+    }
+    if k + 5u64 > n || !floci_core.starts_with_ascii_ci(sql[k..n], "money") {
+        return .None
+    }
+    let after = k + 5u64
+    if after < n && is_sql_ident_char(sql.byte(after)) {
+        return .None
+    }
+    .Some(("money", after))
 }
 
 /// Translates PostgreSQL `ARRAY[e1, e2, ...]` literals into JSON-encoded array strings.
