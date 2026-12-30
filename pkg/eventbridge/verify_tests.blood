@@ -1,0 +1,242 @@
+/// Property-based and fuzz verification suite for `floci_eventbridge` event pattern matcher.
+namespace floci_eventbridge
+
+priv fn eb_v_word(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(1u64, max_len)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let alpha = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    for _ in 0u64..n {
+        buf.push_byte(alpha[t.pick(alpha.len())])
+    }
+    buf.to_str() catch { std.Malformed { .. } => "x" }
+}
+
+priv fn eb_v_event_json(src: str, dtype: str, code: str, amount: i64, active: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", src)
+    w.field_str("detail-type", dtype)
+    w.key("detail")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_i64("amount", amount)
+    w.field_bool("active", active)
+    w.key("nested")
+    w.begin_object()
+    w.field_str("tag", "$src/$code")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "verify eventbridge pattern determinism, reflexivity, and nested path matching" {
+    verify.property(name: "eb_pattern_determinism_and_reflexivity", seed: 4001u64, trials: 60u64, shrink_replays: 128u64) { mut t =>
+        let src = eb_v_word(mut t, 8u64)
+        let dtype = eb_v_word(mut t, 8u64)
+        let code = eb_v_word(mut t, 8u64)
+        let amount = t.int_span(-500i64, 500i64)
+        let active = t.bool()
+        let ev = eb_v_event_json(src, dtype, code, amount, active)
+
+        // Exact nested pattern must match reflexively and validate cleanly
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("source")
+        w.begin_array()
+        w.str(src)
+        w.end_array()
+        w.key("detail")
+        w.begin_object()
+        w.key("code")
+        w.begin_array()
+        w.str(code)
+        w.end_array()
+        w.key("amount")
+        w.begin_array()
+        w.i64(amount)
+        w.end_array()
+        w.key("active")
+        w.begin_array()
+        w.bool(active)
+        w.end_array()
+        w.key("nested")
+        w.begin_object()
+        w.key("tag")
+        w.begin_array()
+        w.str("$src/$code")
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.end_object()
+        let exact_pat = w.finish()
+
+        if validate_event_pattern(exact_pat) is .Some(_) {
+            return false
+        }
+        let m1 = matches_event_pattern(exact_pat, ev)
+        let m2 = matches_event_pattern(exact_pat, ev)
+        if !m1 || m1 != m2 {
+            return false
+        }
+
+        // Perturbing the nested field value must reject
+        let w_miss = std.json.Writer.new()
+        w_miss.begin_object()
+        w_miss.key("detail")
+        w_miss.begin_object()
+        w_miss.key("nested")
+        w_miss.begin_object()
+        w_miss.key("tag")
+        w_miss.begin_array()
+        w_miss.str("$src/${code}_wrong")
+        w_miss.end_array()
+        w_miss.end_object()
+        w_miss.end_object()
+        w_miss.end_object()
+        !matches_event_pattern(w_miss.finish(), ev)
+    }
+}
+
+test "verify eventbridge prefix, suffix, wildcard, exists, numeric, anything-but, and $or soundness" {
+    verify.property(name: "eb_pattern_operators_soundness", seed: 4002u64, trials: 60u64, shrink_replays: 128u64) { mut t =>
+        let pfx = eb_v_word(mut t, 4u64)
+        let mid = eb_v_word(mut t, 4u64)
+        let sfx = eb_v_word(mut t, 4u64)
+        let code = "${pfx}-${mid}-${sfx}"
+        let amount = t.int_span(-100i64, 100i64)
+        let lo = t.int_span(-120i64, 60i64)
+        let hi = lo + t.int_span(0i64, 80i64)
+        let ev = eb_v_event_json("app.core", "Order", code, amount, true)
+
+        // 1. Prefix & Suffix soundness
+        let p_pfx = "{\"detail\":{\"code\":[{\"prefix\":\"$pfx-\"}]}}"
+        let p_sfx = "{\"detail\":{\"code\":[{\"suffix\":\"-$sfx\"}]}}"
+        let p_sfx_ci = "{\"detail\":{\"code\":[{\"suffix\":{\"equals-ignore-case\":\"-${floci_core.ascii_lower(sfx)}\"}}]}}"
+        if !matches_event_pattern(p_pfx, ev) { return false }
+        if !matches_event_pattern(p_sfx, ev) { return false }
+        if !matches_event_pattern(p_sfx_ci, ev) { return false }
+        // Multi-byte UTF-8 regression: ASCII-CI suffix on non-ASCII char boundary must never trap
+        let utf8_ev = r#"{"detail":{"code":"café"}}"#
+        if matches_event_pattern(r#"{"detail":{"code":[{"suffix":{"equals-ignore-case":"a"}}]}}"#, utf8_ev) {
+            return false
+        }
+
+        // 2. Wildcard soundness (`*` matches middle; `?` is literal)
+        let p_wc = "{\"detail\":{\"code\":[{\"wildcard\":\"$pfx-*-!\"}]}}"
+        let p_wc_ok = "{\"detail\":{\"code\":[{\"wildcard\":\"$pfx-*-$sfx\"}]}}"
+        if matches_event_pattern(p_wc, ev) { return false }
+        if !matches_event_pattern(p_wc_ok, ev) { return false }
+
+        // 3. Exists complementarity (present field vs missing field)
+        let p_ex_present_t = "{\"detail\":{\"code\":[{\"exists\":true}]}}"
+        let p_ex_present_f = "{\"detail\":{\"code\":[{\"exists\":false}]}}"
+        let p_ex_missing_t = "{\"detail\":{\"nope\":[{\"exists\":true}]}}"
+        let p_ex_missing_f = "{\"detail\":{\"nope\":[{\"exists\":false}]}}"
+        if !matches_event_pattern(p_ex_present_t, ev) { return false }
+        if matches_event_pattern(p_ex_present_f, ev) { return false }
+        if matches_event_pattern(p_ex_missing_t, ev) { return false }
+        if !matches_event_pattern(p_ex_missing_f, ev) { return false }
+
+        // 4. Numeric range soundness (and non-numeric field rejected)
+        let p_num = "{\"detail\":{\"amount\":[{\"numeric\":[\">=\",$lo,\"<=\",$hi]}]}}"
+        if matches_event_pattern(p_num, ev) != (amount >= lo && amount <= hi) { return false }
+        let p_num_on_str = "{\"detail\":{\"code\":[{\"numeric\":[\">=\",0]}]}}"
+        if matches_event_pattern(p_num_on_str, ev) { return false }
+
+        // 5. Anything-but soundness (scalar and prefix negation)
+        let p_ab_reject = "{\"detail\":{\"code\":[{\"anything-but\":\"$code\"}]}}"
+        let p_ab_accept = "{\"detail\":{\"code\":[{\"anything-but\":\"${code}_other\"}]}}"
+        let p_ab_pfx = "{\"detail\":{\"code\":[{\"anything-but\":{\"prefix\":\"$pfx-\"}}]}}"
+        if matches_event_pattern(p_ab_reject, ev) { return false }
+        if !matches_event_pattern(p_ab_accept, ev) { return false }
+        if matches_event_pattern(p_ab_pfx, ev) { return false }
+
+        // 6. $or disjunction soundness
+        let left_val = if t.bool() { "app.core" } else { "app.other" }
+        let right_val = if t.bool() { code.clone() } else { "${code}_miss" }
+        let p_left = "{\"source\":[\"$left_val\"]}"
+        let p_right = "{\"detail\":{\"code\":[\"$right_val\"]}}"
+        let p_or = "{\"$$or\":[$p_left,$p_right]}"
+        let want_or = matches_event_pattern(p_left, ev) || matches_event_pattern(p_right, ev)
+        matches_event_pattern(p_or, ev) == want_or
+    }
+}
+
+test "fuzz eventbridge pattern validator and matcher on arbitrary inputs" (seed: u64, mut t: std.Tape) {
+    let st = EventBridgeState.new(seed ^ 0x4242u64)
+
+    // 1. Arbitrary UTF-8 strings directly through validate_event_pattern & matches_event_pattern
+    let raw_pat = t.utf8(128u64)
+    let raw_ev = t.utf8(128u64)
+    let v1 = validate_event_pattern(raw_pat)
+    let v2 = validate_event_pattern(raw_pat)
+    assert v1 == v2
+    let m1 = matches_event_pattern(raw_pat, raw_ev)
+    let m2 = matches_event_pattern(raw_pat, raw_ev)
+    assert m1 == m2
+
+    // 2. Structured UTF-8 strings exercising suffix/prefix/wildcard/equals-ignore-case (including multi-byte UTF-8)
+    let text = t.utf8(32u64)
+    let needle = t.utf8(24u64)
+    let w_ev = std.json.Writer.new()
+    w_ev.begin_object()
+    w_ev.key("detail")
+    w_ev.begin_object()
+    w_ev.field_str("s", text)
+    w_ev.field_i64("n", t.int_span(-1000i64, 1000i64))
+    w_ev.end_object()
+    w_ev.end_object()
+    let ev_json = w_ev.finish()
+
+    let mode = t.pick(6u64)
+    let w_p = std.json.Writer.new()
+    w_p.begin_object()
+    w_p.key("detail")
+    w_p.begin_object()
+    w_p.key("s")
+    w_p.begin_array()
+    w_p.begin_object()
+    if mode == 0u64 {
+        w_p.field_str("prefix", needle)
+    } else if mode == 1u64 {
+        w_p.field_str("suffix", needle)
+    } else if mode == 2u64 {
+        w_p.key("suffix")
+        w_p.begin_object()
+        w_p.field_str("equals-ignore-case", needle)
+        w_p.end_object()
+    } else if mode == 3u64 {
+        w_p.key("prefix")
+        w_p.begin_object()
+        w_p.field_str("equals-ignore-case", needle)
+        w_p.end_object()
+    } else if mode == 4u64 {
+        w_p.field_str("wildcard", needle)
+    } else {
+        w_p.key("anything-but")
+        w_p.begin_object()
+        w_p.field_str("wildcard", needle)
+        w_p.end_object()
+    }
+    w_p.end_object()
+    w_p.end_array()
+    w_p.end_object()
+    w_p.end_object()
+    let pat_json = w_p.finish()
+
+    let r1 = matches_event_pattern(pat_json, ev_json)
+    let r2 = matches_event_pattern(pat_json, ev_json)
+    assert r1 == r2
+
+    // 3. Also exercise TestEventPattern handler API without panicking
+    let w_api = std.json.Writer.new()
+    w_api.begin_object()
+    w_api.field_str("EventPattern", pat_json)
+    w_api.field_str("Event", ev_json)
+    w_api.end_object()
+    let req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_body_str(w_api.finish())
+    let _ = st.handle("TestEventPattern", req)
+}

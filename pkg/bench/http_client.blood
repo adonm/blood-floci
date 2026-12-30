@@ -1,0 +1,665 @@
+/// High-speed HTTP/1.1 keep-alive client with AWS SigV4 request signing over raw `std.sys.Net`.
+namespace floci_bench
+
+priv const SIGV4_DATE: str = "20261230"
+priv const SIGV4_AMZ_DATE: str = "20261230T000000Z"
+priv const SIGV4_REGION: str = "us-east-1"
+priv const SIGV4_ACCESS_KEY: str = "test"
+priv const SIGV4_SECRET_KEY: str = "test"
+
+/// Parsed HTTP/1.1 response returned by `parse_http_response` and `HttpClient`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub close_requested: bool,
+}
+
+/// Looks up the first header matching `name` (ASCII case-insensitive).
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    for h in r.headers {
+        if floci_core.eq_ascii_ci(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Incremental state returned while parsing a buffered HTTP/1.1 response.
+@derive(Eq, Show)
+pub enum HttpParseState {
+    Incomplete,
+    Complete { response: HttpResponse, consumed: u64 },
+    Malformed(str),
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < 2u64 || from + 1u64 >= buf.len() {
+        return .None
+    }
+    let i = from
+    let limit = buf.len() - 1u64
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit = buf.len() - 3u64
+    while i < limit {
+        if buf[i] == '\r'
+            && buf[i + 1u64] == '\n'
+            && buf[i + 2u64] == '\r'
+            && buf[i + 3u64] == '\n'
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    let folded = b | 0x20u8
+    if folded >= 'a' && folded <= 'f' {
+        return .Some((folded - 'a').to_u64() + 10u64)
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let raw = std.bytes.of_str(s.trim())
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..raw.len() {
+        let .Some(digit) = hex_nibble(raw[i]) else {
+            return .None
+        }
+        if acc > (std.u64.MAX >> 4u64) {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+priv enum ChunkDecodeState {
+    NeedMore,
+    Done { body: Vec<u8>, next_pos: u64 },
+    Bad(str),
+}
+
+priv fn decode_chunked_body(buf: [u8], body_start: u64) -> ChunkDecodeState {
+    let out: Vec<u8> = []
+    let pos = body_start
+    loop {
+        let .Some(line_end) = find_crlf(buf, pos) else {
+            return .NeedMore
+        }
+        let line = std.text.from_utf8_slice(buf[pos..line_end]) catch {
+            std.Malformed { .. } => return .Bad("invalid UTF-8 in chunk size line"),
+        }
+        let size_part = match try line.find(";") {
+            .Ok(semi) => line[0..semi].trim(),
+            .Err(_) => line.trim(),
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_part) else {
+            return .Bad("invalid hex chunk length: '$size_part'")
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Consume optional trailer headers up to the terminating empty CRLF line
+            loop {
+                let .Some(tr_end) = find_crlf(buf, pos) else {
+                    return .NeedMore
+                }
+                if tr_end == pos {
+                    return .Done { body: out, next_pos: pos + 2u64 }
+                }
+                pos = tr_end + 2u64
+            }
+        }
+        if pos + chunk_len + 2u64 > buf.len() {
+            return .NeedMore
+        }
+        for i in 0..chunk_len {
+            out.push(buf[pos + i])
+        }
+        if buf[pos + chunk_len] != '\r' || buf[pos + chunk_len + 1u64] != '\n' {
+            return .Bad("missing CRLF after chunk payload")
+        }
+        pos = pos + chunk_len + 2u64
+    }
+}
+
+priv fn status_has_no_body(status: u16) -> bool {
+    (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+}
+
+priv struct ParsedResponseHead {
+    status: u16,
+    headers: Vec<(str, str)>,
+    is_chunked: bool,
+    content_length: Option<u64>,
+    close_requested: bool,
+}
+
+priv fn slice_to_vec(buf: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(buf[start + i])
+    }
+    out
+}
+
+priv fn parse_status_line(raw_line: str) -> Result<(str, u16), str> {
+    let status_line = raw_line.trim()
+    let sp1 = status_line.find(" ") catch {
+        std.NotFound { .. } => return .Err("malformed HTTP status line: '$status_line'"),
+    }
+    let proto = status_line[0..sp1].clone()
+    let after_proto = status_line[sp1 + 1u64..status_line.len()].trim()
+    let code_str = match try after_proto.find(" ") {
+        .Ok(sp2) => after_proto[0..sp2].clone(),
+        .Err(_) => after_proto.clone(),
+    }
+    let status_u64 = std.text.parse_u64(code_str) catch {
+        std.Malformed { .. } => return .Err("invalid HTTP status code: '$code_str'"),
+        std.Overflow => return .Err("overflow in HTTP status code: '$code_str'"),
+    }
+    if status_u64 > 999u64 {
+        return .Err("out-of-range HTTP status code: $status_u64")
+    }
+    .Ok((proto, status_u64.to_u16()))
+}
+
+priv fn apply_response_header(
+    name: str,
+    val: str,
+    mut head: ParsedResponseHead,
+    mut close_explicit: bool,
+    mut keep_alive_explicit: bool,
+) -> Result<(), str> {
+    head.headers.push((name.clone(), val.clone()))
+    if floci_core.eq_ascii_ci(name, "transfer-encoding") {
+        if floci_core.ascii_lower(val).contains("chunked") {
+            head.is_chunked = true
+        }
+    } else if floci_core.eq_ascii_ci(name, "content-length") {
+        let cl = std.text.parse_u64(val) catch {
+            std.Malformed { .. } => return .Err("invalid Content-Length header: '$val'"),
+            std.Overflow => return .Err("invalid Content-Length header: '$val'"),
+        }
+        head.content_length = .Some(cl)
+    } else if floci_core.eq_ascii_ci(name, "connection") {
+        let low = floci_core.ascii_lower(val)
+        if low.contains("close") {
+            close_explicit = true
+        } else if low.contains("keep-alive") {
+            keep_alive_explicit = true
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_response_headers(lines: Vec<str>, proto: str, status: u16) -> Result<ParsedResponseHead, str> {
+    let head = ParsedResponseHead {
+        status,
+        headers: [],
+        is_chunked: false,
+        content_length: .None,
+        close_requested: false,
+    }
+    let close_explicit = false
+    let keep_alive_explicit = false
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        li += 1u64
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        let name = line[0..colon].trim()
+        let val = line[colon + 1u64..line.len()].trim()
+        if apply_response_header(name, val, mut head, mut close_explicit, mut keep_alive_explicit) is .Err(msg) {
+            return .Err(msg)
+        }
+    }
+    head.close_requested = close_explicit || (proto == "HTTP/1.0" && !keep_alive_explicit)
+    .Ok(head)
+}
+
+/// Parses an HTTP/1.1 response from `buf`, supporting `Content-Length`, `Transfer-Encoding: chunked`,
+/// and close-delimited bodies when `eof` is true.
+pub fn parse_http_response_eof(buf: [u8], eof: bool) -> HttpParseState {
+    let .Some(hdr_end) = find_header_end(buf) else {
+        return .Incomplete
+    }
+    let head_str = std.text.from_utf8_slice(buf[0..hdr_end]) catch {
+        std.Malformed { .. } => return .Malformed("invalid UTF-8 in HTTP response headers"),
+    }
+    let lines = head_str.lines()
+    if lines.is_empty() {
+        return .Malformed("empty HTTP status line")
+    }
+    let (proto, status) = match parse_status_line(lines[0]) {
+        .Ok(v) => v,
+        .Err(msg) => return .Malformed(msg),
+    }
+    let head = match parse_response_headers(lines, proto, status) {
+        .Ok(h) => h,
+        .Err(msg) => return .Malformed(msg),
+    }
+
+    let body_start = hdr_end + 4u64
+    if status_has_no_body(head.status) {
+        return .Complete {
+            response: HttpResponse { status: head.status, headers: head.headers, body: [], close_requested: head.close_requested },
+            consumed: body_start,
+        }
+    }
+    if head.is_chunked {
+        return match decode_chunked_body(buf, body_start) {
+            .NeedMore => .Incomplete,
+            .Done { body, next_pos } => .Complete {
+                response: HttpResponse { status: head.status, headers: head.headers, body, close_requested: head.close_requested },
+                consumed: next_pos,
+            },
+            .Bad(msg) => .Malformed(msg),
+        }
+    }
+    if head.content_length is .Some(cl) {
+        if body_start + cl > buf.len() {
+            return .Incomplete
+        }
+        let body = slice_to_vec(buf, body_start, cl)
+        return .Complete {
+            response: HttpResponse { status: head.status, headers: head.headers, body, close_requested: head.close_requested },
+            consumed: body_start + cl,
+        }
+    }
+    if eof {
+        let body = slice_to_vec(buf, body_start, buf.len() - body_start)
+        return .Complete {
+            response: HttpResponse { status: head.status, headers: head.headers, body, close_requested: true },
+            consumed: buf.len(),
+        }
+    }
+    .Incomplete
+}
+
+/// Parses a complete HTTP/1.1 response frame from an in-progress keep-alive buffer.
+pub fn parse_http_response(buf: [u8]) -> HttpParseState {
+    parse_http_response_eof(buf, false)
+}
+
+/// Structured parameters for signing an HTTP/1.1 AWS request with SigV4.
+@derive(Eq, Show)
+pub struct SigV4Request {
+    pub method: str,
+    pub path: str,
+    pub host_header: str,
+    pub service: str,
+    pub amz_target: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub sign_payload: bool = true,
+}
+
+/// Builds a complete HTTP/1.1 keep-alive request signed with AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+pub fn build_sigv4_request(req: SigV4Request, body: [u8]) -> Vec<u8> {
+    let payload_hash = if req.sign_payload {
+        floci_core.sha256_hex(body)
+    } else {
+        "UNSIGNED-PAYLOAD"
+    }
+
+    // Build canonical headers in strict alphabetical order by lowercase name.
+    let canon = std.bytes.Bytes.with_capacity(256u64)
+    canon.push_str(req.method)
+    canon.push_byte('\n')
+    canon.push_str(req.path)
+    canon.push_str("\n\nhost:")
+    canon.push_str(req.host_header)
+    canon.push_byte('\n')
+
+    let signed_headers: str = if !req.sign_payload {
+        canon.push_str("x-amz-content-sha256:")
+        canon.push_str(payload_hash)
+        canon.push_str("\nx-amz-date:")
+        canon.push_str(SIGV4_AMZ_DATE)
+        canon.push_byte('\n')
+        if req.amz_target is .Some(target) {
+            canon.push_str("x-amz-target:")
+            canon.push_str(target)
+            canon.push_byte('\n')
+            "host;x-amz-content-sha256;x-amz-date;x-amz-target"
+        } else {
+            "host;x-amz-content-sha256;x-amz-date"
+        }
+    } else {
+        canon.push_str("x-amz-date:")
+        canon.push_str(SIGV4_AMZ_DATE)
+        canon.push_byte('\n')
+        if req.amz_target is .Some(target) {
+            canon.push_str("x-amz-target:")
+            canon.push_str(target)
+            canon.push_byte('\n')
+            "host;x-amz-date;x-amz-target"
+        } else {
+            "host;x-amz-date"
+        }
+    }
+    canon.push_byte('\n')
+    canon.push_str(signed_headers)
+    canon.push_byte('\n')
+    canon.push_str(payload_hash)
+
+    let canon_hash = floci_core.sha256_hex(canon.view_of())
+    let scope = "$SIGV4_DATE/$SIGV4_REGION/${req.service}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$SIGV4_AMZ_DATE\n$scope\n$canon_hash"
+    let signature = floci_core.compute_sigv4_signature(
+        SIGV4_SECRET_KEY,
+        SIGV4_DATE,
+        SIGV4_REGION,
+        req.service,
+        string_to_sign,
+    )
+
+    let out = std.bytes.Bytes.with_capacity(512u64 + body.len())
+    out.push_str(req.method)
+    out.push_byte(' ')
+    out.push_str(req.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(req.host_header)
+    out.push_str("\r\nConnection: keep-alive\r\nX-Amz-Date: ")
+    out.push_str(SIGV4_AMZ_DATE)
+    out.push_str("\r\n")
+    if !req.sign_payload {
+        out.push_str("X-Amz-Content-Sha256: ")
+        out.push_str(payload_hash)
+        out.push_str("\r\n")
+    }
+    if req.amz_target is .Some(target) {
+        out.push_str("X-Amz-Target: ")
+        out.push_str(target)
+        out.push_str("\r\n")
+    }
+    if req.content_type is .Some(ct) {
+        out.push_str("Content-Type: ")
+        out.push_str(ct)
+        out.push_str("\r\n")
+    }
+    out.push_str("Authorization: AWS4-HMAC-SHA256 Credential=")
+    out.push_str(SIGV4_ACCESS_KEY)
+    out.push_byte('/')
+    out.push_str(scope)
+    out.push_str(", SignedHeaders=")
+    out.push_str(signed_headers)
+    out.push_str(", Signature=")
+    out.push_str(signature)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Persistent HTTP/1.1 keep-alive client over raw loopback TCP with transparent reconnect.
+pub linear struct HttpClient {
+    pub host_header: str,
+    priv port: u16,
+    priv fd: Option<std.os.Fd>,
+    priv rx: std.bytes.Bytes,
+}
+
+/// Creates a disconnected keep-alive HTTP client targeting `127.0.0.1:<port>`.
+pub fn HttpClient.new(port: u16) -> HttpClient {
+    HttpClient {
+        host_header: "127.0.0.1:$port",
+        port,
+        fd: .None,
+        rx: std.bytes.Bytes.with_capacity(65536u64),
+    }
+}
+
+/// Closes any open TCP socket held by this client.
+pub fn HttpClient.close(move c: HttpClient) needs { std.sys.Net } {
+    let HttpClient { host_header: _, port: _, fd, rx: _ } = move c
+    match move fd {
+        .Some(sock) => std.sys.Net.close_quiet(move sock),
+        .None => (),
+    }
+}
+
+priv fn HttpClient.drop_connection(mut c: HttpClient) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut c.fd, .None)
+    match move prev {
+        .Some(sock) => std.sys.Net.close_quiet(move sock),
+        .None => (),
+    }
+    c.rx.clear()
+}
+
+priv fn HttpClient.stash_socket(mut c: HttpClient, move sock: std.os.Fd) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut c.fd, .Some(move sock))
+    match move prev {
+        .Some(s) => std.sys.Net.close_quiet(move s),
+        .None => (),
+    }
+}
+
+priv fn HttpClient.connect_fresh(mut c: HttpClient) needs { std.sys.Net } fails { Error } {
+    c.drop_connection()
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: c.port,
+    }
+    let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let sock = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        e => fail Error.Http("connect to 127.0.0.1:${c.port} failed: $e")
+    }
+    c.stash_socket(move sock)
+}
+
+priv fn compact_rx(mut rx: std.bytes.Bytes, consumed: u64) {
+    if consumed >= rx.len() {
+        rx.clear()
+        return
+    }
+    let next = std.bytes.Bytes.with_capacity(65536u64)
+    let view_bytes = rx.view_of()
+    next.push_bytes(view_bytes[consumed..rx.len()])
+    rx = next
+}
+
+priv enum ExchangeOutcome {
+    Response(HttpResponse),
+    RetryConnection,
+}
+
+priv enum RecvStep {
+    Bytes(u64),
+    Eof,
+    Retry,
+    Failed(str),
+}
+
+priv fn HttpClient.recv_more(
+    mut c: HttpClient,
+    sock: std.os.Fd,
+    reused: bool,
+) -> RecvStep needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(sock, mut c.rx, 65536u64) catch {
+        e => {
+            let was_empty = c.rx.is_empty()
+            c.rx.clear()
+            if reused && was_empty {
+                return .Retry
+            }
+            return .Failed("HTTP recv failed: $e")
+        }
+    }
+    if n == 0u64 { .Eof } else { .Bytes(n) }
+}
+
+priv fn finish_eof_response(mut rx: std.bytes.Bytes, reused: bool) -> ExchangeOutcome fails { Error } {
+    if rx.is_empty() && reused {
+        return .RetryConnection
+    }
+    let parsed = parse_http_response_eof(rx.view_of(), true)
+    rx.clear()
+    match parsed {
+        .Complete { response, consumed: _ } => .Response(response),
+        .Incomplete => fail Error.Http("unexpected EOF while reading HTTP response"),
+        .Malformed(msg) => fail Error.Http("malformed HTTP response at EOF: $msg"),
+    }
+}
+
+priv fn HttpClient.exchange_once(
+    mut c: HttpClient,
+    req_bytes: [u8],
+    reused: bool,
+) -> ExchangeOutcome needs { std.sys.Net } fails { Error } {
+    let sock = match std.mem.replace(mut c.fd, .None) {
+        .Some(s) => move s,
+        .None => fail Error.Http("internal error: missing socket"),
+    }
+
+    let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(sock, req_bytes)
+    if send_res is .Err(e) {
+        std.sys.Net.close_quiet(move sock)
+        c.rx.clear()
+        if reused {
+            return .RetryConnection
+        }
+        fail Error.Http("HTTP send failed: $e")
+    }
+
+    loop {
+        match parse_http_response(c.rx.view_of()) {
+            .Complete { response, consumed } => {
+                compact_rx(mut c.rx, consumed)
+                if response.close_requested {
+                    std.sys.Net.close_quiet(move sock)
+                    c.rx.clear()
+                } else {
+                    c.stash_socket(move sock)
+                }
+                return .Response(response)
+            },
+            .Malformed(msg) => {
+                std.sys.Net.close_quiet(move sock)
+                c.rx.clear()
+                fail Error.Http("malformed HTTP response: $msg")
+            },
+            .Incomplete => {
+                match c.recv_more(sock, reused) {
+                    .Bytes(_) => (),
+                    .Retry => {
+                        std.sys.Net.close_quiet(move sock)
+                        return .RetryConnection
+                    },
+                    .Eof => {
+                        std.sys.Net.close_quiet(move sock)
+                        return finish_eof_response(mut c.rx, reused)?
+                    },
+                    .Failed(msg) => {
+                        std.sys.Net.close_quiet(move sock)
+                        fail Error.Http(msg.clone())
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Sends a pre-encoded HTTP/1.1 request, automatically reconnecting once if a keep-alive socket closed.
+pub fn HttpClient.send_raw(mut c: HttpClient, req_bytes: [u8]) -> HttpResponse needs { std.sys.Net } fails { Error } {
+    let reused = c.fd is .Some(_)
+    if !reused {
+        c.connect_fresh()?
+    }
+    match c.exchange_once(req_bytes, reused)? {
+        .Response(resp) => resp,
+        .RetryConnection => {
+            c.connect_fresh()?
+            match c.exchange_once(req_bytes, false)? {
+                .Response(resp) => resp,
+                .RetryConnection => fail Error.Http("HTTP reconnect failed"),
+            }
+        },
+    }
+}
+
+/// Performs a single one-shot `GET /_floci/health` check on `127.0.0.1:<port>`.
+pub fn probe_health(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port,
+    }
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }
+    let sock_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(timeout))
+    let sock = match move sock_res {
+        .Ok(s) => move s,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let req = "GET /_floci/health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(sock, std.bytes.of_str(req))
+    if send_res is .Err(_) {
+        return false
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match parse_http_response(rx.view_of()) {
+            .Complete { response, consumed: _ } => return response.status == 200u16,
+            .Malformed(_) => return false,
+            .Incomplete => {
+                let n = std.sys.Net.recv_upto(sock, mut rx, 4096u64) catch {
+                    std.sys.IoError { .. } => return false,
+                }
+                if n == 0u64 {
+                    return match parse_http_response_eof(rx.view_of(), true) {
+                        .Complete { response, consumed: _ } => response.status == 200u16,
+                        _ => false,
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Polls `GET /_floci/health` every 2ms until HTTP 200, returning elapsed cold-start milliseconds.
+pub fn wait_health(port: u16, timeout_ms: u64) -> f64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let t0 = std.time.Instant { ns: std.sys.Clock.now() }
+    let timeout_ns = timeout_ms * 1_000_000u64
+    loop {
+        if probe_health(port) {
+            let now = std.time.Instant { ns: std.sys.Clock.now() }
+            let elapsed_ns = std.time.since(t0, now).ns
+            return elapsed_ns.to_f64() / 1_000_000.0
+        }
+        let now = std.time.Instant { ns: std.sys.Clock.now() }
+        let elapsed_ns = std.time.since(t0, now).ns
+        if elapsed_ns >= 0i64 && elapsed_ns.to_u64() >= timeout_ns {
+            fail Error.Timeout("server on port $port did not become healthy within ${timeout_ms}ms")
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}

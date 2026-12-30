@@ -1,0 +1,572 @@
+/// Formal model checking, conformance, mutation gates, property tests, fuzzing,
+/// and allocation budgets for `floci_dynamodb`.
+namespace floci_dynamodb
+
+// =============================================================================
+// 1. Stateful Model + Conformance + Mutation Gate
+//    (Table / Item / ConditionExpression / UpdateExpression / TransactWriteItems)
+// =============================================================================
+
+// Balance slot for keys "a" and "b": 0 = Absent, 1..=3 = balance N
+@derive(Copy, Eq, Hash)
+priv struct DdbTxState {
+    pub table_exists: bool,
+    pub a_bal: u8,
+    pub b_bal: u8,
+}
+
+@derive(Copy, Eq)
+priv enum DdbAct {
+    CreateTable,
+    PutCond { key: u8, val: u8 },
+    UpdateInc { key: u8 },
+    DeleteItem { key: u8 },
+    TransactTransfer,
+    TransactPutBIfAThree,
+}
+
+@derive(Copy)
+priv struct DdbTxModel {
+    pub max_bal: u8,
+}
+
+priv fn ddb_key_name(key: u8) -> str {
+    if key == 0u8 { "a" } else { "b" }
+}
+
+impl verify.Model<DdbTxState, DdbAct> for DdbTxModel {
+    fn init(_m: Self, mut out: Vec<DdbTxState>) {
+        out.push(DdbTxState { table_exists: false, a_bal: 0u8, b_bal: 0u8 })
+    }
+
+    fn actions(_m: Self, s: DdbTxState, mut out: Vec<DdbAct>) {
+        if !s.table_exists {
+            out.push(.CreateTable)
+            return
+        }
+        for k in 0u8..2u8 {
+            out.push(.PutCond { key: k, val: 1u8 })
+            out.push(.PutCond { key: k, val: 2u8 })
+            out.push(.UpdateInc { key: k })
+            out.push(.DeleteItem { key: k })
+        }
+        out.push(.TransactTransfer)
+        out.push(.TransactPutBIfAThree)
+    }
+
+    fn step(m: Self, s: DdbTxState, a: DdbAct) -> Option<DdbTxState> {
+        match a {
+            .CreateTable => {
+                if s.table_exists { return .None }
+                .Some(DdbTxState { table_exists: true, a_bal: 0u8, b_bal: 0u8 })
+            },
+            .PutCond { key, val } => {
+                if !s.table_exists { return .None }
+                if key == 0u8 {
+                    // ConditionExpression: attribute_not_exists(pk)
+                    if s.a_bal != 0u8 { return .Some(s) }
+                    .Some(DdbTxState { table_exists: true, a_bal: val, b_bal: s.b_bal })
+                } else {
+                    if s.b_bal != 0u8 { return .Some(s) }
+                    .Some(DdbTxState { table_exists: true, a_bal: s.a_bal, b_bal: val })
+                }
+            },
+            .UpdateInc { key } => {
+                if !s.table_exists { return .None }
+                if key == 0u8 {
+                    // ConditionExpression: attribute_exists(pk) AND bal < :max
+                    if s.a_bal == 0u8 || s.a_bal >= m.max_bal { return .Some(s) }
+                    .Some(DdbTxState { table_exists: true, a_bal: s.a_bal + 1u8, b_bal: s.b_bal })
+                } else {
+                    if s.b_bal == 0u8 || s.b_bal >= m.max_bal { return .Some(s) }
+                    .Some(DdbTxState { table_exists: true, a_bal: s.a_bal, b_bal: s.b_bal + 1u8 })
+                }
+            },
+            .DeleteItem { key } => {
+                if !s.table_exists { return .None }
+                if key == 0u8 {
+                    .Some(DdbTxState { table_exists: true, a_bal: 0u8, b_bal: s.b_bal })
+                } else {
+                    .Some(DdbTxState { table_exists: true, a_bal: s.a_bal, b_bal: 0u8 })
+                }
+            },
+            .TransactTransfer => {
+                if !s.table_exists { return .None }
+                // Atomic transfer of 1 from a -> b: requires a >= 2 AND 1 <= b < max_bal.
+                // If EITHER fails, ENTIRE transaction rolls back (both a and b unchanged!).
+                if s.a_bal >= 2u8 && s.b_bal >= 1u8 && s.b_bal < m.max_bal {
+                    .Some(DdbTxState {
+                        table_exists: true,
+                        a_bal: s.a_bal - 1u8,
+                        b_bal: s.b_bal + 1u8,
+                    })
+                } else {
+                    .Some(s)
+                }
+            },
+            .TransactPutBIfAThree => {
+                if !s.table_exists { return .None }
+                // Atomic Put(b=1, attribute_not_exists) + ConditionCheck(a.bal = 3)
+                if s.b_bal == 0u8 && s.a_bal == 3u8 {
+                    .Some(DdbTxState { table_exists: true, a_bal: s.a_bal, b_bal: 1u8 })
+                } else {
+                    .Some(s)
+                }
+            },
+        }
+    }
+
+    fn check(m: Self, s: DdbTxState, mut broken: Vec<verify.FailureId>) {
+        if !s.table_exists && (s.a_bal != 0u8 || s.b_bal != 0u8) {
+            broken.push(verify.FailureId.invariant("table", .Custom("item_without_table")))
+        }
+        if s.a_bal > m.max_bal || s.b_bal > m.max_bal {
+            broken.push(verify.FailureId.invariant("update", .Custom("balance_overflow")))
+        }
+    }
+}
+
+impl verify.Named<DdbAct> for DdbTxModel {
+    fn action_name(_m: Self, a: DdbAct) -> str {
+        match a {
+            .CreateTable => "CreateTable",
+            .PutCond { .. } => "PutItemCond",
+            .UpdateInc { .. } => "UpdateItemInc",
+            .DeleteItem { .. } => "DeleteItem",
+            .TransactTransfer => "TransactTransfer",
+            .TransactPutBIfAThree => "TransactPutBIfAThree",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DdbSutFault {
+    None,
+    NonAtomicTx,
+    IgnorePutCondition,
+    IgnoreUpdateCap,
+}
+
+priv struct DdbTxSut {
+    pub state: DynamoDbState,
+    pub fault: DdbSutFault,
+}
+
+
+
+priv fn ddb_observe_bal(s: DynamoDbState, pk: str) -> u8 {
+    let body_str = "{\"TableName\":\"tx_ledger\",\"Key\":{\"pk\":{\"S\":\"$pk\"}}}"
+    let req = ddb_req(body_str)
+    let resp = handle_get_item(s, req, floci_core.parse_json_or_empty(req.body))
+    if resp.status != 200u16 {
+        return 255u8
+    }
+    let root = floci_core.parse_json_or_empty(resp.body)
+    let .Some(item) = floci_core.json_get(root, "Item") else { return 0u8 }
+    let .Some(bal_obj) = floci_core.json_get(item, "bal") else { return 255u8 }
+    let bal_str = floci_core.json_str_or(bal_obj, "N", "")
+    if bal_str == "1" { 1u8 }
+    else if bal_str == "2" { 2u8 }
+    else if bal_str == "3" { 3u8 }
+    else if bal_str == "4" { 4u8 }
+    else { 255u8 }
+}
+
+impl verify.Sut<DdbTxState, DdbAct> for DdbTxSut {
+    fn reset(mut sut: Self) {
+        sut.state = DynamoDbState.new(21u64)
+    }
+
+    fn apply(mut sut: Self, a: DdbAct) fails { verify.Refused } {
+        match a {
+            .CreateTable => {
+                let r = sut.state.handle(
+                    "CreateTable",
+                    ddb_req("{\"TableName\":\"tx_ledger\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}"),
+                )
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+            .PutCond { key, val } => {
+                let pk = ddb_key_name(key)
+                let body = if sut.fault is .IgnorePutCondition {
+                    "{\"TableName\":\"tx_ledger\",\"Item\":{\"pk\":{\"S\":\"$pk\"},\"bal\":{\"N\":\"$val\"}}}"
+                } else {
+                    "{\"TableName\":\"tx_ledger\",\"Item\":{\"pk\":{\"S\":\"$pk\"},\"bal\":{\"N\":\"$val\"}},\"ConditionExpression\":\"attribute_not_exists(pk)\"}"
+                }
+                let r = sut.state.handle("PutItem", ddb_req(body))
+                if r.status != 200u16 {
+                    let et = floci_core.json_str_or(floci_core.parse_json_or_empty(r.body), "__type", "")
+                    if et != "ConditionalCheckFailedException" { fail verify.Refused {} }
+                }
+            },
+            .UpdateInc { key } => {
+                let pk = ddb_key_name(key)
+                let cond = if sut.fault is .IgnoreUpdateCap {
+                    "attribute_exists(pk)"
+                } else {
+                    "attribute_exists(pk) AND bal < :max"
+                }
+                let body = "{\"TableName\":\"tx_ledger\",\"Key\":{\"pk\":{\"S\":\"$pk\"}},\"UpdateExpression\":\"SET bal = bal + :one\",\"ConditionExpression\":\"$cond\",\"ExpressionAttributeValues\":{\":one\":{\"N\":\"1\"},\":max\":{\"N\":\"3\"}}}"
+                let r = sut.state.handle("UpdateItem", ddb_req(body))
+                if r.status != 200u16 {
+                    let et = floci_core.json_str_or(floci_core.parse_json_or_empty(r.body), "__type", "")
+                    if et != "ConditionalCheckFailedException" { fail verify.Refused {} }
+                }
+            },
+            .DeleteItem { key } => {
+                let pk = ddb_key_name(key)
+                let r = sut.state.handle(
+                    "DeleteItem",
+                    ddb_req("{\"TableName\":\"tx_ledger\",\"Key\":{\"pk\":{\"S\":\"$pk\"}}}"),
+                )
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+            .TransactTransfer => {
+                if sut.fault is .NonAtomicTx {
+                    // Buggy non-atomic sequence: mutates b first, does not roll back if a fails!
+                    let _ = sut.state.handle(
+                        "UpdateItem",
+                        ddb_req("{\"TableName\":\"tx_ledger\",\"Key\":{\"pk\":{\"S\":\"b\"}},\"UpdateExpression\":\"SET bal = bal + :one\",\"ConditionExpression\":\"attribute_exists(pk) AND bal < :max\",\"ExpressionAttributeValues\":{\":one\":{\"N\":\"1\"},\":max\":{\"N\":\"3\"}}}"),
+                    )
+                    let _ = sut.state.handle(
+                        "UpdateItem",
+                        ddb_req("{\"TableName\":\"tx_ledger\",\"Key\":{\"pk\":{\"S\":\"a\"}},\"UpdateExpression\":\"SET bal = bal - :one\",\"ConditionExpression\":\"attribute_exists(pk) AND bal >= :two\",\"ExpressionAttributeValues\":{\":one\":{\"N\":\"1\"},\":two\":{\"N\":\"2\"}}}"),
+                    )
+                    return
+                }
+                // Real atomic TransactWriteItems: b Update listed BEFORE a's debit+condition!
+                let body = """
+                {
+                    "TransactItems": [
+                        {
+                            "Update": {
+                                "TableName": "tx_ledger",
+                                "Key": {"pk": {"S": "b"}},
+                                "UpdateExpression": "SET bal = bal + :one",
+                                "ConditionExpression": "attribute_exists(pk) AND bal < :max",
+                                "ExpressionAttributeValues": {":one": {"N": "1"}, ":max": {"N": "3"}}
+                            }
+                        },
+                        {
+                            "Update": {
+                                "TableName": "tx_ledger",
+                                "Key": {"pk": {"S": "a"}},
+                                "UpdateExpression": "SET bal = bal - :one",
+                                "ConditionExpression": "attribute_exists(pk) AND bal >= :two",
+                                "ExpressionAttributeValues": {":one": {"N": "1"}, ":two": {"N": "2"}}
+                            }
+                        }
+                    ]
+                }
+                """
+                let r = sut.state.handle("TransactWriteItems", ddb_req(body))
+                if r.status != 200u16 {
+                    let et = floci_core.json_str_or(floci_core.parse_json_or_empty(r.body), "__type", "")
+                    if et != "TransactionCanceledException" { fail verify.Refused {} }
+                }
+            },
+            .TransactPutBIfAThree => {
+                let body = """
+                {
+                    "TransactItems": [
+                        {
+                            "Put": {
+                                "TableName": "tx_ledger",
+                                "Item": {"pk": {"S": "b"}, "bal": {"N": "1"}},
+                                "ConditionExpression": "attribute_not_exists(pk)"
+                            }
+                        },
+                        {
+                            "ConditionCheck": {
+                                "TableName": "tx_ledger",
+                                "Key": {"pk": {"S": "a"}},
+                                "ConditionExpression": "bal = :three",
+                                "ExpressionAttributeValues": {":three": {"N": "3"}}
+                            }
+                        }
+                    ]
+                }
+                """
+                let r = sut.state.handle("TransactWriteItems", ddb_req(body))
+                if r.status != 200u16 {
+                    let et = floci_core.json_str_or(floci_core.parse_json_or_empty(r.body), "__type", "")
+                    if et != "TransactionCanceledException" { fail verify.Refused {} }
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DdbTxState {
+        let req = ddb_req("{\"TableName\":\"tx_ledger\"}")
+        let desc = handle_describe_table(sut.state, req, floci_core.parse_json_or_empty(req.body))
+        if desc.status != 200u16 {
+            return DdbTxState { table_exists: false, a_bal: 0u8, b_bal: 0u8 }
+        }
+        let a_bal = ddb_observe_bal(sut.state, "a")
+        let b_bal = ddb_observe_bal(sut.state, "b")
+        DdbTxState { table_exists: true, a_bal, b_bal }
+    }
+}
+
+test "dynamodb verify model explore conform and transact rollback mutation gate" {
+    let sp = verify.spec<DdbTxModel, DdbTxState, DdbAct>(DdbTxModel { max_bal: 3u8 })
+    let explored = sp.try_explore(.{ name: "ddb_tx_atomicity" })
+    explored.verdict.assert_proved()
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == 17u64,
+        _ => false,
+    }
+
+    let sut = DdbTxSut { state: DynamoDbState.new(21u64), fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "ddb_tx_conform" })
+
+    // Mutation gate: prove conformance catches non-atomic tx, broken Put condition, and broken Update cap
+    let m_tx = DdbTxSut { state: DynamoDbState.new(21u64), fault: .NonAtomicTx }
+    let m_put = DdbTxSut { state: DynamoDbState.new(21u64), fault: .IgnorePutCondition }
+    let m_cap = DdbTxSut { state: DynamoDbState.new(21u64), fault: .IgnoreUpdateCap }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "non_atomic_transact_write",
+            sp.try_conform(explored.space, mut m_tx, .{ name: "ddb_mut_tx" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "ignore_put_condition_expression",
+            sp.try_conform(explored.space, mut m_put, .{ name: "ddb_mut_put" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "ignore_update_condition_cap",
+            sp.try_conform(explored.space, mut m_cap, .{ name: "ddb_mut_cap" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// =============================================================================
+// 2. Property-Based Tests (Put/Get/Query + Filter/Projection/Condition/Update)
+// =============================================================================
+
+priv fn ddb_create_pk_sk_table(mut s: DynamoDbState, name: str) -> bool {
+    let r = s.handle(
+        "CreateTable",
+        ddb_req("{\"TableName\":\"$name\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"sk\",\"KeyType\":\"RANGE\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"},{\"AttributeName\":\"sk\",\"AttributeType\":\"N\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}"),
+    )
+    r.status == 200u16
+}
+
+test "dynamodb property put get query filter projection and sort order roundtrip" {
+    verify.property(name: "ddb_query_roundtrip", seed: 73u64, trials: 36u64) { mut t =>
+        let s = DynamoDbState.new(13u64)
+        if !ddb_create_pk_sk_table(mut s, "scores") { return false }
+
+        let n = t.uint_span(1u64, 7u64)
+        let ref_scores: Map<u64, u64> = Map.new()
+        for _ in 0u64..n {
+            let sk = t.uint_span(1u64, 20u64)
+            let score = t.uint_span(0u64, 100u64)
+            let pr = s.handle(
+                "PutItem",
+                ddb_req("{\"TableName\":\"scores\",\"Item\":{\"pk\":{\"S\":\"p1\"},\"sk\":{\"N\":\"$sk\"},\"score\":{\"N\":\"$score\"},\"secret\":{\"S\":\"hide\"}}}"),
+            )
+            if pr.status != 200u16 { return false }
+            let _ = ref_scores.put(sk, score)
+
+            // Immediate GetItem round-trip check
+            let gr = s.handle(
+                "GetItem",
+                ddb_req("{\"TableName\":\"scores\",\"Key\":{\"pk\":{\"S\":\"p1\"},\"sk\":{\"N\":\"$sk\"}}}"),
+            )
+            if gr.status != 200u16 { return false }
+            let .Some(item) = floci_core.json_get(floci_core.parse_json_or_empty(gr.body), "Item") else { return false }
+            let .Some(sc_obj) = floci_core.json_get(item, "score") else { return false }
+            if floci_core.json_str_or(sc_obj, "N", "") != "$score" { return false }
+        }
+
+        let lo = t.uint_span(1u64, 12u64)
+        let hi = t.uint_span(lo, 20u64)
+        let min_score = t.uint_span(0u64, 80u64)
+        let fwd = t.bool()
+        let fwd_str = if fwd { "true" } else { "false" }
+
+        let qr = s.handle(
+            "Query",
+            ddb_req("{\"TableName\":\"scores\",\"KeyConditionExpression\":\"pk = :p AND sk BETWEEN :lo AND :hi\",\"FilterExpression\":\"score >= :ms\",\"ProjectionExpression\":\"pk, sk, score\",\"ScanIndexForward\":$fwd_str,\"ExpressionAttributeValues\":{\":p\":{\"S\":\"p1\"},\":lo\":{\"N\":\"$lo\"},\":hi\":{\"N\":\"$hi\"},\":ms\":{\"N\":\"$min_score\"}}}"),
+        )
+        if qr.status != 200u16 { return false }
+        let items = floci_core.json_list(floci_core.parse_json_or_empty(qr.body), "Items")
+
+        // Reference expected sort keys
+        let expected_sks: Vec<u64> = []
+        for (sk, score) in ref_scores.entries() {
+            if sk >= lo && sk <= hi && score >= min_score {
+                expected_sks.push(sk)
+            }
+        }
+        if fwd {
+            expected_sks.sort_by({ a, b => a.cmp(b) })
+        } else {
+            expected_sks.sort_by({ a, b => b.cmp(a) })
+        }
+
+        if items.len() != expected_sks.len() { return false }
+        for i in 0u64..items.len() {
+            // ProjectionExpression must exclude unprojected `secret` attribute!
+            if floci_core.json_get(items[i], "secret") is .Some(_) { return false }
+            let .Some(sk_obj) = floci_core.json_get(items[i], "sk") else { return false }
+            if floci_core.json_str_or(sk_obj, "N", "") != "${expected_sks[i]}" { return false }
+        }
+        true
+    }
+}
+
+test "dynamodb property condition and update expression arithmetic laws" {
+    verify.property(name: "ddb_cond_update_laws", seed: 89u64, trials: 48u64) { mut t =>
+        let init_v = t.uint_span(0u64, 50u64)
+        let delta = t.uint_span(1u64, 25u64)
+        let thresh = t.uint_span(0u64, 60u64)
+
+        let item: Map<str, AttrValue> = Map.new()
+        let _ = item.put("pk", .S { val: "u1" })
+        let _ = item.put("cnt", .N { val: "$init_v" })
+
+        let names: Map<str, str> = Map.new()
+        let _ = names.put("#c", "cnt")
+        let _ = names.put("#lbl", "label")
+
+        let vals: Map<str, AttrValue> = Map.new()
+        let _ = vals.put(":th", .N { val: "$thresh" })
+        let _ = vals.put(":d", .N { val: "$delta" })
+        let _ = vals.put(":def", .S { val: "init" })
+
+        let cond_ast = match parse_cond_expr("attribute_exists(pk) AND #c >= :th", names) {
+            .Ok(ast) => ast,
+            .Err(_) => return false,
+        }
+        let cond_ok = match eval_cond(cond_ast, item, vals) {
+            .Ok(b) => b,
+            .Err(_) => return false,
+        }
+        if cond_ok != (init_v >= thresh) { return false }
+
+        let applied = apply_update_expression(
+            mut item,
+            "SET #c = #c + :d, #lbl = if_not_exists(#lbl, :def)",
+            names,
+            vals,
+        )
+        if applied is .Err(_) { return false }
+        let want_cnt = "${init_v + delta}"
+        let got_cnt = match item.lookup_str("cnt") {
+            .Some(.N { val }) => val,
+            _ => "",
+        }
+        let got_lbl = match item.lookup_str("label") {
+            .Some(.S { val }) => val,
+            _ => "",
+        }
+        got_cnt == want_cnt && got_lbl == "init"
+    }
+}
+
+// =============================================================================
+// 3. Fuzzable Tape Test Root (Expression Parsers & Evaluators)
+// =============================================================================
+
+test "dynamodb fuzz expression parsers and evaluators handle arbitrary inputs without panic" (seed: u64, mut t: std.Tape) {
+    let item: Map<str, AttrValue> = Map.new()
+    let _ = item.put("pk", .S { val: "k$seed" })
+    let _ = item.put("n", .N { val: "${t.uint_span(0u64, 100u64)}" })
+    let _ = item.put("tag", .S { val: "alpha" })
+
+    let names: Map<str, str> = Map.new()
+    let _ = names.put("#n", "n")
+    let _ = names.put("#t", "tag")
+
+    let vals: Map<str, AttrValue> = Map.new()
+    let _ = vals.put(":v", .N { val: "${t.uint_span(0u64, 100u64)}" })
+    let _ = vals.put(":s", .S { val: "al" })
+
+    // 1. Structured valid Condition / Filter / Projection / Update expressions
+    let cond_templates = [
+        "#n >= :v AND begins_with(#t, :s)",
+        "attribute_exists(pk) OR NOT (#n = :v)",
+        "#n BETWEEN :v AND :v",
+        "attribute_type(#t, :s) AND contains(#t, :s)",
+        "(#n < :v) AND attribute_not_exists(absent_attr)",
+    ]
+    let c_expr = cond_templates[t.pick(cond_templates.len())]
+    if parse_cond_expr(c_expr, names) is .Ok(ast) {
+        let _ = eval_cond(ast, item, vals)
+    }
+
+    let proj_templates = ["pk, #n", "#t, pk", "pk", "absent_attr, #n"]
+    let p_expr = proj_templates[t.pick(proj_templates.len())]
+    let proj_res = project_item(item, .Some(p_expr.clone()), [], names)
+    assert proj_res is .Ok(_)
+
+    // 2. Arbitrary malformed/random ASCII expressions must return Err cleanly, never trap
+    let tokens = [
+        "#n", ":v", "pk", "AND", "OR", "NOT", "BETWEEN", "IN", "SET", "REMOVE", "ADD", "DELETE",
+        "=", "<>", "<=", ">=", "+", "-", "(", ")", ",", ".", "[", "0", "]", "attribute_exists",
+        "begins_with", "size", "if_not_exists", " ", "???",
+    ]
+    let tok_count = t.uint_span(1u64, 10u64)
+    let raw_expr = ""
+    for i in 0u64..tok_count {
+        if i > 0u64 { raw_expr.push(" ") }
+        raw_expr.push(tokens[t.pick(tokens.len())])
+    }
+    let _ = parse_cond_expr(raw_expr, names)
+    let _ = parse_update_expr(raw_expr, names)
+    let _ = parse_projection_trie(raw_expr, names)
+
+    // 3. Random pure ASCII bytes through all 3 parsers
+    let ascii_expr = t.ascii(28u64)
+    let _ = parse_cond_expr(ascii_expr, names)
+    let _ = parse_update_expr(ascii_expr, names)
+    let _ = parse_projection_trie(ascii_expr, names)
+}
+
+// =============================================================================
+// 4. Allocation Budget Wrapper on Hot DynamoDB Lookup & Expression Eval Path
+// =============================================================================
+
+@budget(max_heap_allocs: 4)
+priv fn ddb_budget_eval_path_hit(item: Map<str, AttrValue>, steps: Vec<PathStep>) -> bool {
+    eval_path(item, steps) is .Some(_)
+}
+
+@budget(max_heap_allocs: 12)
+priv fn ddb_budget_eval_cond_cached(
+    ast: CondExpr,
+    item: Map<str, AttrValue>,
+    vals: Map<str, AttrValue>,
+) -> bool {
+    match eval_cond(ast, item, vals) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+test "dynamodb hot item lookup and expression eval obey allocation budgets" {
+    let item: Map<str, AttrValue> = Map.new()
+    let _ = item.put("pk", .S { val: "acct-1" })
+    let _ = item.put("bal", .N { val: "250" })
+
+    let steps: Vec<PathStep> = [.Attr { name: "bal" }]
+    assert ddb_budget_eval_path_hit(item, steps)
+
+    let vals: Map<str, AttrValue> = Map.new()
+    let _ = vals.put(":min", .N { val: "100" })
+    let ast = match parse_cond_expr("bal >= :min", Map.new()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ddb_budget_eval_cond_cached(ast, item, vals)
+}

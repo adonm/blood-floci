@@ -1,0 +1,352 @@
+/// Property-based and fuzz verification suite for `floci_ssm`.
+namespace floci_ssm
+
+priv fn ssm_v_call(mut s: SsmState, op: str, body_json: str) -> (u16, std.json.Value) {
+    let req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.1")
+        .with_body_str(body_json)
+    let resp = s.handle(op, req)
+    let doc = floci_core.parse_json_or_empty(resp.body)
+    (resp.status, doc)
+}
+
+priv fn ssm_v_seg(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(1u64, max_len)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789_-"
+    for _ in 0u64..n {
+        buf.push_byte(alpha[t.pick(alpha.len())])
+    }
+    buf.to_str() catch { std.Malformed { .. } => "p" }
+}
+
+priv fn ssm_v_path(mut t: std.Tape, min_depth: u64, max_depth: u64) -> str {
+    let depth = t.uint_span(min_depth, max_depth)
+    let out = ""
+    for _ in 0u64..depth {
+        out.push("/")
+        out.push(ssm_v_seg(mut t, 5u64))
+    }
+    out
+}
+
+priv fn ssm_v_put_body(name: str, value: str, ptype: str, overwrite: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Name", name)
+    w.field_str("Value", value)
+    w.field_str("Type", ptype)
+    w.field_bool("Overwrite", overwrite)
+    w.end_object()
+    w.finish()
+}
+
+priv fn ssm_v_get_body(name: str, decrypt: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Name", name)
+    w.field_bool("WithDecryption", decrypt)
+    w.end_object()
+    w.finish()
+}
+
+priv fn ssm_v_by_path_names(mut s: SsmState, path: str, recursive: bool) -> Option<Vec<str>> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Path", path)
+    w.field_bool("Recursive", recursive)
+    w.field_u64("MaxResults", 50u64)
+    w.end_object()
+    let (st, doc) = ssm_v_call(mut s, "GetParametersByPath", w.finish())
+    if st != 200u16 {
+        return .None
+    }
+    let items = floci_core.json_list(doc, "Parameters")
+    let names: Vec<str> = []
+    for item in items {
+        names.push(floci_core.json_str_or(item, "Name", ""))
+    }
+    names.sort()
+    .Some(names)
+}
+
+test "verify ssm hierarchical put overwrite and monotonic version increments" {
+    verify.property(name: "ssm_put_overwrite_monotonic_versions", seed: 2001u64, trials: 50u64, shrink_replays: 128u64) { mut t =>
+        let s = SsmState.new(t.uint_span(1u64, 100_000u64))
+        let name = ssm_v_path(mut t, 1u64, 4u64)
+        let is_secure = t.bool()
+        let ptype = if is_secure { "SecureString" } else { "String" }
+
+        let v1_val = t.ascii(32u64)
+        let (st1, doc1) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(name, v1_val, ptype, false))
+        if st1 != 200u16 || (floci_core.json_u64(doc1, "Version") ?? 0u64) != 1u64 {
+            return false
+        }
+
+        // Put without Overwrite MUST reject with ParameterAlreadyExists and preserve v1
+        let blocked_val = "${v1_val}_blocked"
+        let (st_dup, doc_dup) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(name, blocked_val, ptype, false))
+        if st_dup != 400u16 || floci_core.json_str_or(doc_dup, "__type", "") != "ParameterAlreadyExists" {
+            return false
+        }
+
+        let history: Vec<str> = [v1_val.clone()]
+        let updates = t.uint_span(1u64, 4u64)
+        let expected_ver: u64 = 1u64
+        for _ in 0u64..updates {
+            let next_val = t.ascii(32u64)
+            let (st_up, doc_up) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(name, next_val, ptype, true))
+            expected_ver += 1u64
+            if st_up != 200u16 || (floci_core.json_u64(doc_up, "Version") ?? 0u64) != expected_ver {
+                return false
+            }
+            history.push(next_val)
+        }
+
+        // Latest GetParameter reflects final version and value
+        let (g_st, g_doc) = ssm_v_call(mut s, "GetParameter", ssm_v_get_body(name, true))
+        if g_st != 200u16 {
+            return false
+        }
+        let .Some(pobj) = floci_core.json_get(g_doc, "Parameter") else { return false }
+        let latest_val = history[history.len() - 1u64]
+        if floci_core.json_str_or(pobj, "Value", "") != latest_val {
+            return false
+        }
+        if (floci_core.json_u64(pobj, "Version") ?? 0u64) != expected_ver {
+            return false
+        }
+
+        // SecureString hides plaintext when WithDecryption=false
+        if is_secure {
+            let (ge_st, ge_doc) = ssm_v_call(mut s, "GetParameter", ssm_v_get_body(name, false))
+            if ge_st != 200u16 {
+                return false
+            }
+            let .Some(ep) = floci_core.json_get(ge_doc, "Parameter") else { return false }
+            if floci_core.json_str_or(ep, "Value", "") == latest_val {
+                return false
+            }
+        }
+
+        // Every historical version remains addressable via `:version` selector
+        for idx in 0u64..history.len() {
+            let ver_num = idx + 1u64
+            let (gv_st, gv_doc) = ssm_v_call(mut s, "GetParameter", ssm_v_get_body("$name:$ver_num", true))
+            if gv_st != 200u16 {
+                return false
+            }
+            let .Some(vp) = floci_core.json_get(gv_doc, "Parameter") else { return false }
+            if floci_core.json_str_or(vp, "Value", "") != history[idx] {
+                return false
+            }
+            if (floci_core.json_u64(vp, "Version") ?? 0u64) != ver_num {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "verify ssm get parameters by path recursive vs non-recursive isolation" {
+    verify.property(name: "ssm_get_parameters_by_path_isolation", seed: 2002u64, trials: 50u64, shrink_replays: 128u64) { mut t =>
+        let s = SsmState.new(t.uint_span(1u64, 100_000u64))
+        let root = ssm_v_seg(mut t, 5u64)
+        let sub = ssm_v_seg(mut t, 5u64)
+        let deep = ssm_v_seg(mut t, 5u64)
+        // Sibling root shares string prefix `/$root` without a `/` boundary
+        let sib = "${root}x"
+
+        let direct1 = "/$root/a_${ssm_v_seg(mut t, 4u64)}"
+        let direct2 = "/$root/b_${ssm_v_seg(mut t, 4u64)}"
+        let nested1 = "/$root/$sub/n_${ssm_v_seg(mut t, 4u64)}"
+        let nested2 = "/$root/$sub/$deep/d_${ssm_v_seg(mut t, 4u64)}"
+        let sibling1 = "/$sib/s_${ssm_v_seg(mut t, 4u64)}"
+        let sibling2 = "/$sib/$sub/s2_${ssm_v_seg(mut t, 4u64)}"
+
+        let all_puts: Vec<str> = [
+            direct1.clone(),
+            direct2.clone(),
+            nested1.clone(),
+            nested2.clone(),
+            sibling1.clone(),
+            sibling2.clone(),
+        ]
+        for p in all_puts {
+            let (st, _) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(p, "val", "String", true))
+            if st != 200u16 {
+                return false
+            }
+        }
+
+        let want_direct: Vec<str> = [direct1.clone(), direct2.clone()]
+        want_direct.sort()
+        let want_rec: Vec<str> = [direct1, direct2, nested1, nested2]
+        want_rec.sort()
+
+        let .Some(got_nonrec) = ssm_v_by_path_names(mut s, "/$root", false) else { return false }
+        let .Some(got_nonrec_slash) = ssm_v_by_path_names(mut s, "/$root/", false) else { return false }
+        let .Some(got_rec) = ssm_v_by_path_names(mut s, "/$root", true) else { return false }
+        let .Some(got_rec_slash) = ssm_v_by_path_names(mut s, "/$root/", true) else { return false }
+
+        got_nonrec == want_direct
+            && got_nonrec_slash == want_direct
+            && got_rec == want_rec
+            && got_rec_slash == want_rec
+    }
+}
+
+test "verify ssm delete parameter removes from reads and resets version" {
+    verify.property(name: "ssm_delete_removes_from_reads", seed: 2003u64, trials: 50u64, shrink_replays: 128u64) { mut t =>
+        let s = SsmState.new(t.uint_span(1u64, 100_000u64))
+        let prefix = "/${ssm_v_seg(mut t, 5u64)}"
+        let count = t.uint_span(2u64, 5u64)
+        let names: Vec<str> = []
+        for i in 0u64..count {
+            let p = "$prefix/k${i}_${ssm_v_seg(mut t, 4u64)}"
+            let (st1, _) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(p, "v1", "String", false))
+            let (st2, _) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(p, "v2", "String", true))
+            if st1 != 200u16 || st2 != 200u16 {
+                return false
+            }
+            names.push(p)
+        }
+
+        let del_idx = t.pick(names.len())
+        let target = names[del_idx].clone()
+
+        let w_del = std.json.Writer.new()
+        w_del.begin_object()
+        w_del.field_str("Name", target)
+        w_del.end_object()
+        let del_body = w_del.finish()
+
+        let (del_st, _) = ssm_v_call(mut s, "DeleteParameter", del_body)
+        if del_st != 200u16 {
+            return false
+        }
+
+        // Subsequent GetParameter and second DeleteParameter must return ParameterNotFound
+        let (get_st, get_doc) = ssm_v_call(mut s, "GetParameter", ssm_v_get_body(target, true))
+        if get_st != 400u16 || floci_core.json_str_or(get_doc, "__type", "") != "ParameterNotFound" {
+            return false
+        }
+        let (del2_st, del2_doc) = ssm_v_call(mut s, "DeleteParameter", del_body)
+        if del2_st != 400u16 || floci_core.json_str_or(del2_doc, "__type", "") != "ParameterNotFound" {
+            return false
+        }
+
+        // Path query omits deleted param while keeping all remaining params
+        let expected_left: Vec<str> = []
+        for i in 0u64..names.len() {
+            if i != del_idx {
+                expected_left.push(names[i].clone())
+            }
+        }
+        expected_left.sort()
+        let .Some(got_left) = ssm_v_by_path_names(mut s, prefix, true) else { return false }
+        if got_left != expected_left {
+            return false
+        }
+
+        // Recreating with Overwrite=false succeeds cleanly at Version 1
+        let (re_st, re_doc) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(target, "reborn", "String", false))
+        re_st == 200u16 && (floci_core.json_u64(re_doc, "Version") ?? 0u64) == 1u64
+    }
+}
+
+test "fuzz ssm parameter crud and path queries" (seed: u64, mut t: std.Tape) {
+    let s = SsmState.new(seed ^ 0xA5A5u64)
+    let pool: Vec<str> = [
+        "/app/a",
+        "/app/b",
+        "/app/db/host",
+        "/app/db/port",
+        "/app2/a",
+        "/ops/env/prod",
+    ]
+    let model_val: Map<str, str> = Map.new()
+    let model_ver: Map<str, u64> = Map.new()
+
+    let steps = t.uint_span(4u64, 18u64)
+    for _ in 0u64..steps {
+        let op = t.pick(5u64)
+        let pname = pool[t.pick(pool.len())].clone()
+        if op == 0u64 {
+            // PutParameter
+            let overwrite = t.bool()
+            let val = t.ascii(20u64)
+            let ptype = if t.bool() { "SecureString" } else { "String" }
+            let (st, doc) = ssm_v_call(mut s, "PutParameter", ssm_v_put_body(pname, val, ptype, overwrite))
+            let existed = model_val.contains_str(pname)
+            if existed && !overwrite {
+                assert st == 400u16
+            } else {
+                assert st == 200u16
+                let next_v = (model_ver.lookup_str(pname) ?? 0u64) + 1u64
+                assert (floci_core.json_u64(doc, "Version") ?? 0u64) == next_v
+                let _ = model_val.put(pname.clone(), val)
+                let _ = model_ver.put(pname, next_v)
+            }
+        } else if op == 1u64 {
+            // GetParameter
+            let (st, doc) = ssm_v_call(mut s, "GetParameter", ssm_v_get_body(pname, true))
+            if model_val.lookup_str(pname) is .Some(want_v) {
+                assert st == 200u16
+                let .Some(pobj) = floci_core.json_get(doc, "Parameter") else { assert false; return }
+                assert floci_core.json_str_or(pobj, "Value", "") == want_v
+                assert (floci_core.json_u64(pobj, "Version") ?? 0u64) == (model_ver.lookup_str(pname) ?? 0u64)
+            } else {
+                assert st == 400u16
+            }
+        } else if op == 2u64 {
+            // DeleteParameter
+            let w_del = std.json.Writer.new()
+            w_del.begin_object()
+            w_del.field_str("Name", pname)
+            w_del.end_object()
+            let (st, _) = ssm_v_call(mut s, "DeleteParameter", w_del.finish())
+            if model_val.contains_str(pname) {
+                assert st == 200u16
+                let _ = model_val.remove(pname)
+                let _ = model_ver.remove(pname)
+            } else {
+                assert st == 400u16
+            }
+        } else if op == 3u64 {
+            // GetParametersByPath vs reference map
+            let prefixes: Vec<str> = ["/app", "/app/db", "/app2", "/ops"]
+            let pfx = prefixes[t.pick(prefixes.len())].clone()
+            let recursive = t.bool()
+            let .Some(got) = ssm_v_by_path_names(mut s, pfx, recursive) else { assert false; return }
+            let want: Vec<str> = []
+            for pair in model_val.entries() {
+                if is_under_path(pair.0, pfx, recursive) {
+                    want.push(pair.0.clone())
+                }
+            }
+            want.sort()
+            assert got == want
+        } else {
+            // Malformed/arbitrary request payloads must never panic
+            let raw = t.utf8(64u64)
+            let _ = ssm_v_call(mut s, "PutParameter", raw)
+            let _ = ssm_v_call(mut s, "GetParameter", raw)
+            let _ = ssm_v_call(mut s, "GetParametersByPath", raw)
+            let _ = ssm_v_call(mut s, "DeleteParameter", raw)
+            let _ = ssm_v_call(mut s, "LabelParameterVersion", raw)
+        }
+    }
+
+    // Unconditional final state reconciliation against reference model
+    let .Some(final_all) = ssm_v_by_path_names(mut s, "/", true) else {
+        assert false
+        return
+    }
+    let want_all: Vec<str> = []
+    for pair in model_val.entries() {
+        want_all.push(pair.0.clone())
+    }
+    want_all.sort()
+    assert final_all == want_all
+}

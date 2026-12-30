@@ -146,7 +146,7 @@ PGPASSWORD='GeoPass123!' psql \
   <img src="assets/benchmarks.svg" alt="blood-floci v0.2.0 vs Upstream Floci v2.7.0 Benchmarks" width="960" />
 </p>
 
-Measured on the same Linux x86-64 host (`benchmarks/bench_vs_floci.py --ops 400 --concurrency 4 --cold-runs 5`, in-memory storage, `boto3`) against the official upstream Quarkus GraalVM native binary (`floci-aws-linux-amd64` v2.7.0).
+Head-to-head chart measured on the same Linux x86-64 host (`--ops 400 --concurrency 4 --cold-runs 5`, in-memory storage) against the official upstream Quarkus GraalVM native binary (`floci-aws-linux-amd64` v2.7.0). Re-run anytime with the pure-Blood benchmark runner (`mise run bench` / `./build/floci-bench --blood-bin build/blood-floci [--floci-bin PATH]`).
 
 <details>
 <summary>Full benchmark tables &amp; core Blood microbenchmarks (<code>blood bench -O3</code>)</summary>
@@ -186,7 +186,7 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
 | **Python (`sdk-test-python`)** | **718 / 718 (100%)** | Full suite including all 14 live MQTT 3.1.1/5.0, Shadow, QoS 1 offline queue & LWT tests + 8/8 IAM enforcement & legacy `DynamoDB_20111205` |
 | **Node.js (`sdk-test-node`)** | **117 / 117 (v0.2.0)** | 11/11 suites (Neptune, S3 Tables, DynamoDB + conformance, CloudFormation, Secrets Manager, SSM, KMS, IAM, STS); 459/490 across full HTTP/1.1 & `--tls` suite |
 | **Go (`sdk-test-go`)** | **33 / 34 suites (97.1%)** | `TestIoT` (13/13), `TestS3*` (8/8), `TestGlue` (CBOR), `TestCognito*`, `TestLambda*`, `TestPipes`; remaining: HTTP/2 `SubscribeToShard` |
-| **Blood Workspace** | **271 / 271 (100%)** | 228 pure VM tests (21 `caps: []` packages) + 43 native I/O tests (5 native packages); `blood check`, `blood lint` (0 warnings), `bandage audit` (0 errors) |
+| **Blood Workspace** | **366 / 366 (100%)** | 282 pure VM tests (21 `caps: []` packages: unit, `verify` PBT/stateful models/mutation gates, `@budget`, 12 VM fuzz roots) + 84 native tests (6 native packages: 68 fast fake-layer/Memory-vs-WAL/SDK-compat + 16 `@tag("slow")` live TCP/subprocess/Podman); 20 `-O3` microbenchmarks; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 new findings) |
 
 ## Architecture
 
@@ -194,10 +194,10 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
   <img src="assets/architecture.svg" alt="blood-floci Capability-Isolated Architecture" width="960" />
 </p>
 
-26 packages enforced by [bandage.toml](bandage.toml) separate 21 pure service packages (`caps: []`, runnable on Blood's fast VM test lane) from 5 capability-isolated I/O packages (`pkg/gateway`, `pkg/storage`, `pkg/rds`, `pkg/lambda`, `pkg/docker`).
+27 packages enforced by [bandage.toml](bandage.toml) separate 21 pure service packages (`caps: []`, runnable on Blood's fast VM test lane) from 6 capability-isolated I/O packages (`pkg/gateway`, `pkg/storage`, `pkg/rds`, `pkg/lambda`, `pkg/docker`, `pkg/bench`).
 
 <details>
-<summary>All 26 packages &amp; capabilities</summary>
+<summary>All 27 packages &amp; capabilities</summary>
 
 | Package | Caps | Responsibility |
 | --- | --- | --- |
@@ -227,6 +227,7 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
 | `pkg/rds` | `[Clock, Fs, Net, Stdio]` | RDS, Aurora, DocumentDB & Neptune control planes, RDS Data API, PG v3 wire/SCRAM-SHA-256 client, embedded `bsqlite` SQL engine, and live Docker/Podman Postgres/MySQL/MariaDB/Mongo/Gremlin backends |
 | `pkg/lambda` | `[Fs, Process, Clock, Random, Net]` | ZIP extraction, native process runner (Python, Node.js, shell/custom) & opt-in Docker/Podman warm RIE pool + pure-Blood Runtime Interface API, async destinations |
 | `pkg/gateway` | `[Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]` | HTTP/1.1 + native TLS 1.3 server with lock-free `WorkerPool` offload, multi-port PG v3 & raw TCP/TLS relay proxy, live MQTT 3.1.1/5.0 broker, opt-in container manager (ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, Athena), IAM enforcement, control plane |
+| `pkg/bench` | `[Clock, Env, Fs, Net, Process, Scheduler, Stdio]` | Pure-Blood `floci-bench` runner: HTTP/1.1 keep-alive + SigV4 + MQTT 3.1.1 concurrent workloads, cold-start & `/proc/<pid>/status` RSS/HWM reporting |
 
 </details>
 
@@ -264,12 +265,16 @@ Precedence: **CLI flags** > **`FLOCI_*` env vars** > **LocalStack env vars** (`E
 Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) (auto-installed via [mise.toml](mise.toml)):
 
 ```sh
-mise run check   # blood check --all-errors
-mise run lint    # blood lint (0 warnings/errors)
-mise run audit   # bandage audit (0 errors)
-mise run test    # 228 pure VM tests + 56 native I/O tests
-mise run build   # build/blood-floci
-mise run oci     # build OCI image with bpack (no Docker daemon)
+mise run check       # blood check --all-errors
+mise run lint        # blood lint (0 warnings/errors)
+mise run audit       # bandage audit (0 new findings)
+mise run test-fast   # 282 pure VM tests + 68 fast native tests (--skip-tag slow)
+mise run test        # 282 pure VM tests + 84 native I/O & integration tests
+mise run test-fuzz   # 12 VM fuzz roots (--seeds 16 + --fuzz 2s)
+mise run bench-micro # 20 Blood -O3 microbenchmarks across 7 packages
+mise run build       # build/blood-floci
+mise run bench       # build & run pure-Blood floci-bench suite
+mise run oci         # build OCI image with bpack (no Docker daemon)
 ```
 
 ## License

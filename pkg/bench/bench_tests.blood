@@ -1,0 +1,860 @@
+/// Unit tests for `floci_bench`: CLI parsing, `/proc` memory parsing, latency stats, HTTP/1.1 & MQTT codecs, and JSON report schema.
+namespace floci_bench
+
+test "cli defaults overrides equals syntax help and errors" {
+    match parse_cli([]) {
+        .Run { config } => {
+            assert config.blood_bin == "build/blood-floci"
+            assert config.floci_bin == ""
+            assert config.ops == 400u64
+            assert config.concurrency == 4u64
+            assert config.cold_runs == 5u64
+            assert config.out_path == ""
+        },
+        _ => assert false,
+    }
+
+    let custom_args: Vec<str> = [
+        "--blood-bin", "/opt/blood-floci",
+        "--floci-bin=/opt/floci-aws",
+        "--ops", "120",
+        "--concurrency=8",
+        "--cold-runs", "3",
+        "--out", "/tmp/report.json",
+    ]
+    match parse_cli(custom_args) {
+        .Run { config } => {
+            assert config.blood_bin == "/opt/blood-floci"
+            assert config.floci_bin == "/opt/floci-aws"
+            assert config.ops == 120u64
+            assert config.concurrency == 8u64
+            assert config.cold_runs == 3u64
+            assert config.out_path == "/tmp/report.json"
+        },
+        _ => assert false,
+    }
+
+    assert parse_cli(["--help"]) == .ShowHelp
+    assert parse_cli(["-h"]) == .ShowHelp
+
+    match parse_cli(["--bogus"]) {
+        .Invalid { message } => assert message.contains("--bogus"),
+        _ => assert false,
+    }
+    match parse_cli(["--ops"]) {
+        .Invalid { message } => assert message.contains("--ops"),
+        _ => assert false,
+    }
+    match parse_cli(["--ops", "abc"]) {
+        .Invalid { message } => assert message.contains("--ops"),
+        _ => assert false,
+    }
+    match parse_cli(["--concurrency", "0"]) {
+        .Invalid { message } => assert message.contains("--concurrency"),
+        _ => assert false,
+    }
+    match parse_cli(["--cold-runs", "0"]) {
+        .Invalid { message } => assert message.contains("--cold-runs"),
+        _ => assert false,
+    }
+}
+
+test "cli help and invalid flag dispatch with Env.Test and Stdio.Capture" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("--help")
+        match parse_env_or_exit() {
+            .Ok(.None) => (),
+            _ => assert false,
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("USAGE:")
+        assert out.contains("--blood-bin")
+        assert out.contains("--cold-runs")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        std.sys.Env.Test.clear_args()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        std.sys.Env.Test.push_arg("--unknown-flag")
+        match parse_env_or_exit() {
+            .Err(code) => assert code == 2u8,
+            _ => assert false,
+        }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("--unknown-flag")
+        assert err.contains("--help")
+    }
+}
+
+test "proc status parser and MemFs read_proc_memory" {
+    let fixture = "Name:\tblood-floci\nUmask:\t0022\nState:\tS (sleeping)\nPid:\t4242\nVmPeak:\t  120400 kB\nVmSize:\t  118200 kB\nVmHWM:\t   28416 kB\nVmRSS:\t   15360 kB\nRssAnon:\t   10240 kB\nThreads:\t6\n"
+    let parsed = parse_proc_status(fixture)
+    assert parsed.rss_kb == 15360u64
+    assert parsed.hwm_kb == 28416u64
+
+    let empty_parsed = parse_proc_status("Name:\tkthread\nThreads:\t1\n")
+    assert empty_parsed.rss_kb == 0u64
+    assert empty_parsed.hwm_kb == 0u64
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/proc")?
+        std.sys.Fs.create_dir("/proc/4242")?
+        std.sys.Fs.write("/proc/4242/status", std.bytes.of_str(fixture))?
+
+        let live = read_proc_memory(4242u32)
+        assert live.rss_kb == 15360u64
+        assert live.hwm_kb == 28416u64
+
+        // Missing process returns zeros gracefully
+        let missing = read_proc_memory(99999u32)
+        assert missing.rss_kb == 0u64
+        assert missing.hwm_kb == 0u64
+    }
+}
+
+test "latency percentiles median and decimal formatting" {
+    // 100 unsorted samples: 1.0 .. 100.0 ms over 0.5s => 200.0 ops/sec
+    let samples: Vec<f64> = []
+    let i: u64 = 100u64
+    while i > 0u64 {
+        samples.push(i.to_f64())
+        i -= 1u64
+    }
+    let summary = summarize_latencies(samples, 0.5)
+    assert summary.ops == 100u64
+    assert summary.ops_per_sec == 200.0
+    // idx50 = (99*50)/100 = 49 -> value 50.0
+    assert summary.p50_ms == 50.0
+    // idx95 = (99*95)/100 = 94 -> value 95.0
+    assert summary.p95_ms == 95.0
+    // idx99 = (99*99)/100 = 98 -> value 99.0
+    assert summary.p99_ms == 99.0
+    assert summary.mean_ms == 50.5
+
+    // Odd and even medians
+    let odd: [f64; 5] = [14.2, 10.1, 12.5, 11.0, 19.9]
+    assert round_places(median_f64(odd), 2u64) == 12.5
+    let even: [f64; 4] = [10.0, 20.0, 12.0, 14.0]
+    assert round_places(median_f64(even), 2u64) == 13.0
+
+    // Empty safety
+    let empty_sum = summarize_latencies([], 0.0)
+    assert empty_sum.ops == 0u64
+    assert empty_sum.ops_per_sec == 0.0
+
+    // Clean decimal formatting
+    assert format_decimal(12.346, 2u64) == "12.35"
+    assert format_decimal(12.300, 2u64) == "12.3"
+    assert format_decimal(12.0, 2u64) == "12.0"
+    assert format_decimal(0.004, 3u64) == "0.004"
+    assert format_decimal(0.0, 1u64) == "0.0"
+}
+
+test "http response parser content-length chunked partial and close" {
+    // 1. Standard Content-Length response with pipelined trailing bytes
+    let raw_cl = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\":true}!!NEXT"
+    match parse_http_response(std.bytes.of_str(raw_cl)) {
+        .Complete { response, consumed } => {
+            assert response.status == 200u16
+            assert !response.close_requested
+            assert response.header("content-type") == .Some("application/json")
+            assert std.text.from_utf8(response.body)? == "{\"ok\":true}!!"
+            assert consumed == raw_cl.len() - 4u64
+        },
+        _ => assert false,
+    }
+
+    // 2. Partial Content-Length response returns Incomplete
+    let raw_partial = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"
+    assert parse_http_response(std.bytes.of_str(raw_partial)) == .Incomplete
+
+    // 3. Transfer-Encoding: chunked with extensions and trailers
+    let raw_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n"
+    match parse_http_response(std.bytes.of_str(raw_chunked)) {
+        .Complete { response, consumed } => {
+            assert response.status == 200u16
+            assert response.close_requested
+            assert std.text.from_utf8(response.body)? == "hello world"
+            assert consumed == raw_chunked.len()
+        },
+        _ => assert false,
+    }
+
+    // 4. Incomplete chunked response
+    let raw_chunk_partial = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+    assert parse_http_response(std.bytes.of_str(raw_chunk_partial)) == .Incomplete
+
+    // 5. 204 No Content without Content-Length
+    let raw_204 = "HTTP/1.1 204 No Content\r\nServer: blood-floci\r\n\r\n"
+    match parse_http_response(std.bytes.of_str(raw_204)) {
+        .Complete { response, consumed } => {
+            assert response.status == 204u16
+            assert response.body.is_empty()
+            assert consumed == raw_204.len()
+        },
+        _ => assert false,
+    }
+
+    // 6. SigV4 request builder emits valid headers and deterministic signature
+    let ddb_req = build_sigv4_request(
+        SigV4Request {
+            method: "POST",
+            path: "/",
+            host_header: "127.0.0.1:4566",
+            service: "dynamodb",
+            amz_target: .Some("DynamoDB_20120810.GetItem"),
+            content_type: .Some("application/x-amz-json-1.0"),
+            sign_payload: true,
+        },
+        std.bytes.of_str("{\"TableName\":\"bench-tbl\"}"),
+    )
+    let ddb_str = std.text.from_utf8(ddb_req)?
+    assert ddb_str.starts_with("POST / HTTP/1.1\r\n")
+    assert ddb_str.contains("Connection: keep-alive\r\n")
+    assert ddb_str.contains("X-Amz-Target: DynamoDB_20120810.GetItem\r\n")
+    assert ddb_str.contains("Authorization: AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-date;x-amz-target, Signature=")
+}
+
+test "mqtt 3.1.1 remaining length and packet codec" {
+    // Remaining length encode/decode round-trip across 1, 2, 3, and 4 byte boundaries
+    let cases: [u64; 8] = [0u64, 1u64, 127u64, 128u64, 16383u64, 16384u64, 2097151u64, 2097152u64]
+    let expected_lens: [u64; 8] = [1u64, 1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64]
+    for i in 0..cases.len() {
+        let buf = std.bytes.Bytes.new()
+        mqtt_encode_remaining_length(mut buf, cases[i])
+        assert buf.len() == expected_lens[i]
+        let .Some((decoded, consumed)) = mqtt_decode_remaining_length(buf.view_of(), 0u64) else {
+            assert false
+            return
+        }
+        assert decoded == cases[i]
+        assert consumed == expected_lens[i]
+    }
+
+    // CONNECT packet wire parity
+    let conn = mqtt_build_connect("bench-sub")
+    assert conn[0] == 0x10u8
+    let .Some((parsed_conn, c_len)) = mqtt_parse_packet(conn) else {
+        assert false
+        return
+    }
+    assert c_len == conn.len()
+    assert parsed_conn == conn
+
+    // SUBSCRIBE packet wire parity
+    let sub = mqtt_build_subscribe(1u16, "bench/topic")
+    assert sub[0] == 0x82u8
+    assert sub[sub.len() - 1u64] == 0x00u8
+    assert mqtt_parse_packet(sub) is .Some(_)
+
+    // PUBLISH packet + back-to-back framing + incomplete detection
+    let payload = Vec.filled<u8>(64u64, 'm')
+    let pub_pkt = mqtt_build_publish("bench/topic", payload)
+    assert pub_pkt[0] == 0x30u8
+    // Truncated packet returns None
+    assert mqtt_parse_packet(pub_pkt[0..pub_pkt.len() - 1u64]) is .None
+
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(pub_pkt)
+    combined.push_bytes([0x20u8, 0x02u8, 0x00u8, 0x00u8])
+    let .Some((first, n1)) = mqtt_parse_packet(combined.view_of()) else {
+        assert false
+        return
+    }
+    assert first == pub_pkt
+    assert n1 == pub_pkt.len()
+    let rem_view = combined.view_of()
+    let .Some((second, n2)) = mqtt_parse_packet(rem_view[n1..rem_view.len()]) else {
+        assert false
+        return
+    }
+    assert n2 == 4u64
+    assert second[0] == 0x20u8
+}
+
+test "server command builder for blood-floci and upstream-floci" {
+    let base: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("QUARKUS_HTTP_PORT", "9999"),
+        ("HOME", "/home/test"),
+    ]
+    let cmd_blood = build_server_command(.BloodFloci, "build/blood-floci", 14566u16, 11883u16, base)
+    assert cmd_blood.program == "build/blood-floci"
+    assert cmd_blood.args.len() == 8u64
+    assert cmd_blood.args[0] == "--host"
+    assert cmd_blood.args[1] == "127.0.0.1"
+    assert cmd_blood.args[2] == "--port"
+    assert cmd_blood.args[3] == "14566"
+    assert cmd_blood.args[4] == "--mqtt-port"
+    assert cmd_blood.args[5] == "11883"
+    assert cmd_blood.args[6] == "--storage"
+    assert cmd_blood.args[7] == "memory"
+    assert cmd_blood.env is .None
+
+    let cmd_up = build_server_command(.UpstreamFloci, "/usr/local/bin/floci", 14567u16, 0u16, base)
+    assert cmd_up.program == "/usr/local/bin/floci"
+    assert cmd_up.args.is_empty()
+    let .Some(env_entries) = cmd_up.env else {
+        assert false
+        return
+    }
+    assert env_entries.contains("PATH=/usr/bin")
+    assert env_entries.contains("HOME=/home/test")
+    assert !env_entries.contains("QUARKUS_HTTP_PORT=9999")
+    assert env_entries.contains("QUARKUS_HTTP_HOST=127.0.0.1")
+    assert env_entries.contains("QUARKUS_HTTP_PORT=14567")
+    assert env_entries.contains("FLOCI_STORAGE_MODE=memory")
+    assert env_entries.contains("FLOCI_SERVICES_IOT_MQTT_ENABLED=false")
+    assert env_entries.contains("QUARKUS_LOG_LEVEL=ERROR")
+}
+
+test "json report serialization matches Floci benchmark schema" {
+    let sample_sum = LatencySummary {
+        ops: 20u64,
+        ops_per_sec: 1234.5,
+        p50_ms: 0.412,
+        p95_ms: 0.891,
+        p99_ms: 1.205,
+        mean_ms: 0.456,
+    }
+    let report = BenchReport {
+        ops: 20u64,
+        concurrency: 2u64,
+        cold_runs: 2u64,
+        blood_floci: TargetReport {
+            kind: "blood-floci",
+            binary: "build/blood-floci",
+            binary_size_mib: 26.15,
+            cold_start_ms_samples: [12.34, 11.86],
+            cold_start_ms_median: 12.1,
+            idle_rss_mib: 14.5,
+            load_rss_mib: 22.75,
+            peak_hwm_mib: 24.0,
+            workloads: [
+                ("s3_put_1k", sample_sum),
+                ("mqtt_pubsub_rtt", sample_sum),
+            ],
+        },
+        upstream_floci: .Some(TargetReport {
+            kind: "upstream-floci",
+            binary: "/opt/floci",
+            binary_size_mib: 95.4,
+            cold_start_ms_samples: [42.0, 44.0],
+            cold_start_ms_median: 43.0,
+            idle_rss_mib: 45.0,
+            load_rss_mib: 88.25,
+            peak_hwm_mib: 92.5,
+            workloads: [
+                ("s3_put_1k", sample_sum),
+            ],
+        }),
+    }
+
+    let json_text = encode_report_json(report)
+    let doc = std.json.Value.parse(json_text)?
+
+    let .Some(params) = floci_core.json_get(doc, "params") else { assert false; return }
+    assert floci_core.json_u64(params, "ops") == .Some(20u64)
+    assert floci_core.json_u64(params, "concurrency") == .Some(2u64)
+    assert floci_core.json_u64(params, "cold_runs") == .Some(2u64)
+
+    let .Some(bf) = floci_core.json_get(doc, "blood_floci") else { assert false; return }
+    assert floci_core.json_str(bf, "kind") == .Some("blood-floci")
+    assert floci_core.json_str(bf, "binary") == .Some("build/blood-floci")
+    assert floci_core.json_f64(bf, "binary_size_mib") == .Some(26.15)
+    assert floci_core.json_f64(bf, "cold_start_ms_median") == .Some(12.1)
+    assert floci_core.json_f64(bf, "idle_rss_mib") == .Some(14.5)
+    assert floci_core.json_f64(bf, "load_rss_mib") == .Some(22.75)
+    assert floci_core.json_f64(bf, "peak_hwm_mib") == .Some(24.0)
+    assert floci_core.json_list(bf, "cold_start_ms_samples").len() == 2u64
+
+    let .Some(w) = floci_core.json_get(bf, "workloads") else { assert false; return }
+    let .Some(s3p) = floci_core.json_get(w, "s3_put_1k") else { assert false; return }
+    assert floci_core.json_u64(s3p, "ops") == .Some(20u64)
+    assert floci_core.json_f64(s3p, "ops_per_sec") == .Some(1234.5)
+    assert floci_core.json_f64(s3p, "p50_ms") == .Some(0.412)
+    assert floci_core.json_f64(s3p, "p95_ms") == .Some(0.891)
+    assert floci_core.json_f64(s3p, "p99_ms") == .Some(1.205)
+    assert floci_core.json_f64(s3p, "mean_ms") == .Some(0.456)
+    assert floci_core.json_get(w, "mqtt_pubsub_rtt") is .Some(_)
+
+    let .Some(up) = floci_core.json_get(doc, "upstream_floci") else { assert false; return }
+    assert floci_core.json_str(up, "kind") == .Some("upstream-floci")
+    assert floci_core.json_f64(up, "binary_size_mib") == .Some(95.4)
+}
+// ---------------------------------------------------------------------------
+// Loopback mock server helpers & end-to-end coverage tests
+// ---------------------------------------------------------------------------
+
+priv struct MockReq {
+    method: str,
+    path: str,
+    amz_target: str,
+}
+
+priv linear struct MockConnArgs {
+    fd: std.os.Fd,
+    dropped_once: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv linear struct MockHttpServerArgs {
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    dropped_once: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv linear struct MockMqttArgs {
+    listener: std.os.Fd,
+    n_msgs: u64,
+}
+
+priv fn mock_parse_req_meta(head_text: str) -> Option<(MockReq, u64)> {
+    let lines = head_text.lines()
+    if lines.is_empty() {
+        return .None
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let content_length: u64 = 0u64
+    let amz_target = ""
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1u64
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        let name = line[0..colon].trim()
+        let val = line[colon + 1u64..line.len()].trim()
+        if floci_core.eq_ascii_ci(name, "content-length") {
+            let cl = std.text.parse_u64(val) catch {
+                std.Malformed { .. } => continue,
+                std.Overflow => continue,
+            }
+            content_length = cl
+        } else if floci_core.eq_ascii_ci(name, "x-amz-target") {
+            amz_target = val.clone()
+        }
+    }
+    .Some((MockReq { method, path, amz_target }, content_length))
+}
+
+priv fn mock_read_until_len(fd: std.os.Fd, mut rx: std.bytes.Bytes, target: u64) -> bool needs { std.sys.Net } {
+    while rx.len() < target {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mock_read_one_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<MockReq> needs { std.sys.Net } {
+    let hdr_end: u64 = loop {
+        if find_header_end(rx.view_of()) is .Some(pos) {
+            break pos
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 {
+            return .None
+        }
+    }
+    let rx_view = rx.view_of()
+    let head_text = std.text.from_utf8_slice(rx_view[0..hdr_end]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let .Some((meta, cl)) = mock_parse_req_meta(head_text) else {
+        return .None
+    }
+    let total = hdr_end + 4u64 + cl
+    if !mock_read_until_len(fd, mut rx, total) {
+        return .None
+    }
+    compact_rx(mut rx, total)
+    .Some(meta)
+}
+
+priv fn mock_ok_response(body: [u8], close_conn: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+    out.push_u64(body.len())
+    if close_conn {
+        out.push_str("\r\nConnection: close\r\n\r\n")
+    } else {
+        out.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mock_build_http_reply(req: MockReq) -> (Vec<u8>, bool) {
+    if req.path == "/_floci/health" {
+        return (mock_ok_response(std.bytes.of_str("{}"), true), true)
+    }
+    if req.path == "/close-eof" {
+        let raw = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\neof-body"
+        return (slice_to_vec(std.bytes.of_str(raw), 0u64, raw.len()), true)
+    }
+    if req.method == "GET" && req.path.starts_with("/bench-bkt/k64-") {
+        let body = Vec.filled<u8>(65536u64, 'y')
+        return (mock_ok_response(body, false), false)
+    }
+    if req.method == "GET" && req.path.starts_with("/bench-bkt/") {
+        let body = Vec.filled<u8>(1024u64, 'x')
+        return (mock_ok_response(body, false), false)
+    }
+    if req.amz_target == "AmazonSQS.CreateQueue" {
+        let q = "{\"QueueUrl\":\"http://127.0.0.1/000000000000/bench-q\"}"
+        return (mock_ok_response(std.bytes.of_str(q), false), false)
+    }
+    if req.amz_target == "AmazonSQS.ReceiveMessage" {
+        let m = "{\"Messages\":[{\"MessageId\":\"m1\",\"ReceiptHandle\":\"rh-1\",\"Body\":\"ok\"}]}"
+        return (mock_ok_response(std.bytes.of_str(m), false), false)
+    }
+    (mock_ok_response(std.bytes.of_str("{}"), false), false)
+}
+
+priv fn mock_http_conn_loop(move args: MockConnArgs) needs { std.sys.Net } {
+    let MockConnArgs { fd, dropped_once } = move args
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_atomic(move dropped_once)
+
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let .Some(req) = mock_read_one_request(fd, mut rx) else {
+            break
+        }
+        if req.path == "/drop-once" {
+            let swapped = std.sync.Shared.with(dropped_once) { a =>
+                let (_, ok) = a.compare_exchange(false, true, .SeqCst, .SeqCst)
+                ok
+            }
+            if swapped {
+                break
+            }
+        }
+        let (reply, should_close) = mock_build_http_reply(req)
+        let send_ok = match try std.sys.Net.send(fd, reply) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        if !send_ok || should_close {
+            break
+        }
+    }
+}
+
+priv fn mock_http_accept_loop(move args: MockHttpServerArgs) needs { std.sys.Net, std.sys.Threads } {
+    let MockHttpServerArgs { listener, stop, dropped_once } = move args
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move dropped_once)
+
+    let conns: Vec<std.sys.Thread<()>> = []
+    loop {
+        let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        let conn_fd = match move conn_res {
+            .Ok(c) => move c,
+            .Err(_) => break,
+        }
+        let stopping = std.sync.Shared.with(stop) { a => a.load(.SeqCst) }
+        if stopping {
+            std.sys.Net.close_quiet(move conn_fd)
+            break
+        }
+        let cargs = MockConnArgs {
+            fd: move conn_fd,
+            dropped_once: std.sync.Shared.share(dropped_once),
+        }
+        match std.sys.Thread.spawn<MockConnArgs, ()>(
+            move cargs,
+            std.sys.Thread.Options {},
+            { move a => mock_http_conn_loop(move a) },
+        ) {
+            .Ok(t) => conns.push(move t),
+            .Err(err) => {
+                let MockConnArgs { fd: unused_fd, dropped_once: unused_drop } = move err.arg
+                std.sys.Net.close_quiet(move unused_fd)
+                std.sync.Shared.release_atomic(move unused_drop)
+            },
+        }
+    }
+    std.Vec.drain_with(move conns) { move t =>
+        let () = std.sys.Thread.join(move t)
+    }
+}
+
+priv fn mock_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: 0u16,
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 32i32,
+        v6_only: .None,
+    }
+    let ln = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move ln)
+    let port = std.sys.Net.local_port(ln)?
+    (move ln, port)
+}
+
+priv fn mock_wake_listener(port: u16) needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port,
+    }
+    let timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+    match try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd),
+        .Err(_) => (),
+    }
+}
+
+priv fn mock_mqtt_broker_loop(move args: MockMqttArgs) needs { std.sys.Net } {
+    let MockMqttArgs { listener, n_msgs } = move args
+    defer std.sys.Net.close_quiet(move listener)
+
+    let .Ok(sub_fd) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move sub_fd)
+    let sub_rx = std.bytes.Bytes.with_capacity(256u64)
+    let .Ok(_) = (try mqtt_read_packet(sub_fd, mut sub_rx)) else { return }
+    let connack: [u8; 4] = [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+    if (try std.sys.Net.send(sub_fd, connack)) is .Err(_) { return }
+
+    let .Ok(pub_fd) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move pub_fd)
+    let pub_rx = std.bytes.Bytes.with_capacity(256u64)
+    let .Ok(_) = (try mqtt_read_packet(pub_fd, mut pub_rx)) else { return }
+    if (try std.sys.Net.send(pub_fd, connack)) is .Err(_) { return }
+
+    let .Ok(_) = (try mqtt_read_packet(sub_fd, mut sub_rx)) else { return }
+    let suback: [u8; 5] = [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8]
+    if (try std.sys.Net.send(sub_fd, suback)) is .Err(_) { return }
+
+    for _ in 0..n_msgs {
+        let .Ok(pkt) = (try mqtt_read_packet(pub_fd, mut pub_rx)) else { return }
+        if (try std.sys.Net.send(sub_fd, pkt)) is .Err(_) { return }
+    }
+}
+
+test "proc file helpers and process lifecycle" {
+    provide { std.sys.MemFs } {
+        let payload = Vec.filled<u8>(1048576u64, 0u8)
+        std.sys.Fs.write("/mock.bin", payload)?
+        assert file_exists("/mock.bin")
+        assert !file_exists("/does-not-exist")
+        assert binary_size_mib("/mock.bin")? == 1.0
+        let missing_res: Result<f64, Error> = try binary_size_mib("/does-not-exist")
+        assert missing_res is .Err(.Io(_))
+    }
+
+    provide { std.sys.Net.Live, std.sys.SystemProcess, std.sys.Env.Test } {
+        let port = free_loopback_port()?
+        assert port > 0u16
+
+        let bad_start: Result<RunningServer, Error> = try start_server(
+            .BloodFloci,
+            "/nonexistent/floci-bench-binary",
+            port,
+            0u16,
+        )
+        match move bad_start {
+            .Ok(srv) => {
+                stop_server(move srv)
+                assert false
+            },
+            .Err(Error.Process(_)) => (),
+            .Err(_) => assert false,
+        }
+
+        std.sys.Env.Test.set("BENCH_TEST_MARKER", "1")
+        let srv = start_server(.UpstreamFloci, "/bin/sh", port, 0u16)?
+        assert srv.pid > 0u32
+        stop_server(move srv)
+    }
+}
+
+test "run_benchmark_cli and benchmark_target report missing binary cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Clock.Fixed,
+        std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Threads.Live,
+    } {
+        let direct: Result<TargetReport, Error> = try benchmark_target(
+            .BloodFloci,
+            "/missing/blood-floci",
+            2u64,
+            1u64,
+            1u64,
+        )
+        assert direct is .Err(.Io(_))
+
+        let cfg = Config {
+            blood_bin: "/missing/blood-floci",
+            floci_bin: "",
+            ops: 2u64,
+            concurrency: 1u64,
+            cold_runs: 1u64,
+            out_path: "",
+        }
+        let code = run_benchmark_cli(cfg)
+        assert code == 1u8
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("blood-floci benchmark failed")
+    }
+}
+
+test "loopback mock HTTP server covers HttpClient health and all 7 workloads" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (ln, port) = mock_bind_loopback()?
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let dropped_once = std.sync.Shared.new_atomic<bool>(false)
+
+        let srv_args = MockHttpServerArgs {
+            listener: move ln,
+            stop: std.sync.Shared.share(stop),
+            dropped_once: std.sync.Shared.share(dropped_once),
+        }
+        let srv_thread = match std.sys.Thread.spawn<MockHttpServerArgs, ()>(
+            move srv_args,
+            std.sys.Thread.Options {},
+            { move a => mock_http_accept_loop(move a) },
+        ) {
+            .Ok(t) => move t,
+            .Err(err) => {
+                let MockHttpServerArgs { listener: u_ln, stop: u_st, dropped_once: u_dr } = move err.arg
+                std.sys.Net.close_quiet(move u_ln)
+                std.sync.Shared.release_atomic(move u_st)
+                std.sync.Shared.release_atomic(move u_dr)
+                std.sync.Shared.release_atomic(move stop)
+                std.sync.Shared.release_atomic(move dropped_once)
+                assert false
+                return
+            },
+        }
+
+        let test_res: Result<(), Error> = try {
+            // 1. Health probe & poller
+            let health_ms = wait_health(port, 2000u64)?
+            assert health_ms >= 0.0
+
+            // 2. HttpClient keep-alive, reconnect-on-drop, and EOF close framing
+            let client = HttpClient.new(port)
+            defer client.close()
+            let empty: [u8; 0] = []
+            let ok_req = build_sigv4_request(
+                SigV4Request {
+                    method: "GET",
+                    path: "/ok",
+                    host_header: client.host_header.clone(),
+                    service: "s3",
+                    sign_payload: false,
+                },
+                empty,
+            )
+            let r1 = client.send_raw(ok_req)?
+            assert r1.status == 200u16
+
+            let drop_req = build_sigv4_request(
+                SigV4Request {
+                    method: "GET",
+                    path: "/drop-once",
+                    host_header: client.host_header.clone(),
+                    service: "s3",
+                    sign_payload: false,
+                },
+                empty,
+            )
+            let r2 = client.send_raw(drop_req)?
+            assert r2.status == 200u16
+
+            let eof_req = build_sigv4_request(
+                SigV4Request {
+                    method: "GET",
+                    path: "/close-eof",
+                    host_header: client.host_header.clone(),
+                    service: "s3",
+                    sign_payload: false,
+                },
+                empty,
+            )
+            let r3 = client.send_raw(eof_req)?
+            assert r3.status == 200u16
+            assert std.text.from_utf8_lossy(r3.body) == "eof-body"
+
+            // 3. Full HTTP workload suite (setup, warmup, all 7 concurrent workloads)
+            let results = run_http_workloads(port, 4u64, 2u64)?
+            assert results.len() == 7u64
+            assert results[0].0 == "s3_put_1k" && results[0].1.ops == 4u64
+            assert results[1].0 == "s3_get_1k" && results[1].1.ops == 4u64
+            assert results[2].0 == "s3_put_64k" && results[2].1.ops == 50u64
+            assert results[3].0 == "s3_get_64k" && results[3].1.ops == 50u64
+            assert results[4].0 == "ddb_put_item" && results[4].1.ops == 4u64
+            assert results[5].0 == "ddb_get_item" && results[5].1.ops == 4u64
+            assert results[6].0 == "sqs_send_recv" && results[6].1.ops == 4u64
+
+            // Single-worker path as well
+            let single = run_parallel_workload(port, .DdbGetItem, 2u64, 1u64, "")?
+            assert single.ops == 2u64
+        }
+
+        // Clean shutdown regardless of test outcome
+        std.sync.Shared.with(stop) { a => a.store(true, .SeqCst) }
+        mock_wake_listener(port)
+        let () = std.sys.Thread.join(move srv_thread)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move dropped_once)
+
+        match test_res {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "loopback mock MQTT broker covers bench_mqtt end-to-end" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (ln, mqtt_port) = mock_bind_loopback()?
+        let margs = MockMqttArgs {
+            listener: move ln,
+            n_msgs: 4u64,
+        }
+        let broker_thread = match std.sys.Thread.spawn<MockMqttArgs, ()>(
+            move margs,
+            std.sys.Thread.Options {},
+            { move a => mock_mqtt_broker_loop(move a) },
+        ) {
+            .Ok(t) => move t,
+            .Err(err) => {
+                let MockMqttArgs { listener: u_ln, n_msgs: _ } = move err.arg
+                std.sys.Net.close_quiet(move u_ln)
+                assert false
+                return
+            },
+        }
+
+        let summary_res: Result<LatencySummary, Error> = try bench_mqtt(mqtt_port, 4u64)
+        let () = std.sys.Thread.join(move broker_thread)
+        match summary_res {
+            .Ok(summary) => {
+                assert summary.ops == 4u64
+                assert summary.p50_ms >= 0.0
+            },
+            .Err(e) => fail e,
+        }
+    }
+}

@@ -1,0 +1,685 @@
+/// Property-based and Memory-vs-WAL differential verification tests for `floci_gateway`.
+namespace floci_gateway
+
+// =============================================================================
+// 1. Memory vs WAL Gateway Differential Test (`verify.compare` on `std.sys.MemFs`)
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum GwDiffOp {
+    S3Put { key_idx: u8, val_idx: u8 },
+    S3Get { key_idx: u8 },
+    S3Delete { key_idx: u8 },
+    DdbPut { pk_idx: u8, val_idx: u8 },
+    DdbGet { pk_idx: u8 },
+    SqsSend { body_idx: u8 },
+    SqsReceive,
+    SsmPut { key_idx: u8, val_idx: u8 },
+    SsmGet { key_idx: u8 },
+    SmCreate { sec_idx: u8, val_idx: u8 },
+    SmGet { sec_idx: u8 },
+    Reopen,
+}
+
+@derive(Eq, Show)
+priv struct GwDiffTrace {
+    pub ops: Vec<GwDiffOp>,
+}
+
+@derive(Eq, Show)
+priv struct GwOpResult {
+    pub status: u16,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+priv struct GwDiffOutcome {
+    pub results: Vec<GwOpResult>,
+}
+
+priv fn diff_key(prefix: str, idx: u8) -> str {
+    let k = idx % 3u8
+    "$prefix-$k"
+}
+
+priv fn diff_val(idx: u8) -> str {
+    let v = idx % 5u8
+    "val-$v"
+}
+
+priv fn draw_gw_diff_trace(mut t: std.Tape) -> GwDiffTrace {
+    let len = t.uint_span(4u64, 12u64)
+    let ops: Vec<GwDiffOp> = []
+    let saw_reopen = false
+    for i in 0u64..len {
+        let kind = t.pick(12u64)
+        let op: GwDiffOp = match kind {
+            0u64 => .S3Put { key_idx: t.pick(3u64).to_u8(), val_idx: t.pick(5u64).to_u8() },
+            1u64 => .S3Get { key_idx: t.pick(3u64).to_u8() },
+            2u64 => .S3Delete { key_idx: t.pick(3u64).to_u8() },
+            3u64 => .DdbPut { pk_idx: t.pick(3u64).to_u8(), val_idx: t.pick(5u64).to_u8() },
+            4u64 => .DdbGet { pk_idx: t.pick(3u64).to_u8() },
+            5u64 => .SqsSend { body_idx: t.pick(5u64).to_u8() },
+            6u64 => .SqsReceive,
+            7u64 => .SsmPut { key_idx: t.pick(3u64).to_u8(), val_idx: t.pick(5u64).to_u8() },
+            8u64 => .SsmGet { key_idx: t.pick(3u64).to_u8() },
+            9u64 => .SmCreate { sec_idx: t.pick(3u64).to_u8(), val_idx: t.pick(5u64).to_u8() },
+            10u64 => .SmGet { sec_idx: t.pick(3u64).to_u8() },
+            _ => {
+                saw_reopen = true
+                .Reopen
+            },
+        }
+        ops.push(op)
+        // Always include a WAL reopen midpoint if not drawn naturally so persistence is exercised every trial.
+        if !saw_reopen && i == len / 2u64 {
+            ops.push(.Reopen)
+            saw_reopen = true
+        }
+    }
+    // Final cross-service readback pass after all mutations + reopen
+    ops.push(.S3Get { key_idx: 0u8 })
+    ops.push(.DdbGet { pk_idx: 0u8 })
+    ops.push(.SsmGet { key_idx: 0u8 })
+    ops.push(.SmGet { sec_idx: 0u8 })
+    GwDiffTrace { ops }
+}
+
+priv fn diff_seed_gateway(mut gw: FlociGateway, now: i64) -> str needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+} {
+    let _ = gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/diff-bkt"), now)
+    let _ = gw.handle_aws_request(
+        json10_req(
+            "DynamoDB_20120810.CreateTable",
+            "{\"TableName\":\"diff-tbl\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}",
+        ),
+        now,
+    )
+    let cq = gw.handle_aws_request(
+        json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"diff-q\"}"),
+        now,
+    )
+    floci_core.json_str_or(floci_core.parse_json_or_empty(cq.body), "QueueUrl", "")
+}
+
+priv fn diff_exec_op(
+    mut gw: FlociGateway,
+    op: GwDiffOp,
+    qurl: str,
+    now: i64,
+) -> GwOpResult needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+} {
+    match op {
+        .S3Put { key_idx, val_idx } => {
+            let k = diff_key("obj", key_idx)
+            let v = diff_val(val_idx)
+            let r = gw.handle_aws_request(
+                floci_core.AwsRequest.new(.Put, "/diff-bkt/$k").with_body_str(v),
+                now,
+            )
+            GwOpResult { status: r.status, payload: r.header("ETag") ?? "" }
+        },
+        .S3Get { key_idx } => {
+            let k = diff_key("obj", key_idx)
+            let r = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/diff-bkt/$k"), now)
+            let p = if r.status == 200u16 {
+                r.body_str()
+            } else {
+                xml_tag_text(r.body_str(), "Code") ?? "err"
+            }
+            GwOpResult { status: r.status, payload: p }
+        },
+        .S3Delete { key_idx } => {
+            let k = diff_key("obj", key_idx)
+            let r = gw.handle_aws_request(floci_core.AwsRequest.new(.Delete, "/diff-bkt/$k"), now)
+            GwOpResult { status: r.status, payload: "" }
+        },
+        .DdbPut { pk_idx, val_idx } => {
+            let pk = diff_key("pk", pk_idx)
+            let v = diff_val(val_idx)
+            let r = gw.handle_aws_request(
+                json10_req(
+                    "DynamoDB_20120810.PutItem",
+                    "{\"TableName\":\"diff-tbl\",\"Item\":{\"pk\":{\"S\":\"$pk\"},\"v\":{\"S\":\"$v\"}}}",
+                ),
+                now,
+            )
+            GwOpResult { status: r.status, payload: "" }
+        },
+        .DdbGet { pk_idx } => {
+            let pk = diff_key("pk", pk_idx)
+            let r = gw.handle_aws_request(
+                json10_req(
+                    "DynamoDB_20120810.GetItem",
+                    "{\"TableName\":\"diff-tbl\",\"Key\":{\"pk\":{\"S\":\"$pk\"}}}",
+                ),
+                now,
+            )
+            let j = floci_core.parse_json_or_empty(r.body)
+            let p = match floci_core.json_get(j, "Item") {
+                .Some(item) => match floci_core.json_get(item, "v") {
+                    .Some(av) => floci_core.json_str_or(av, "S", ""),
+                    .None => "",
+                },
+                .None => "<none>",
+            }
+            GwOpResult { status: r.status, payload: p }
+        },
+        .SqsSend { body_idx } => {
+            let b = diff_val(body_idx)
+            let r = gw.handle_aws_request(
+                json10_req(
+                    "AmazonSQS.SendMessage",
+                    "{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"$b\"}",
+                ),
+                now,
+            )
+            GwOpResult { status: r.status, payload: floci_core.md5_hex(std.bytes.of_str(b)) }
+        },
+        .SqsReceive => {
+            let r = gw.handle_aws_request(
+                json10_req(
+                    "AmazonSQS.ReceiveMessage",
+                    "{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1,\"VisibilityTimeout\":0}",
+                ),
+                now,
+            )
+            let j = floci_core.parse_json_or_empty(r.body)
+            let msgs = floci_core.json_list(j, "Messages")
+            if msgs.is_empty() {
+                GwOpResult { status: r.status, payload: "<empty>" }
+            } else {
+                let body = floci_core.json_str_or(msgs[0u64], "Body", "")
+                let rh = floci_core.json_str_or(msgs[0u64], "ReceiptHandle", "")
+                if !rh.is_empty() {
+                    let _ = gw.handle_aws_request(
+                        json10_req(
+                            "AmazonSQS.DeleteMessage",
+                            "{\"QueueUrl\":\"$qurl\",\"ReceiptHandle\":\"$rh\"}",
+                        ),
+                        now,
+                    )
+                }
+                GwOpResult { status: r.status, payload: body }
+            }
+        },
+        .SsmPut { key_idx, val_idx } => {
+            let name = diff_key("/diff/p", key_idx)
+            let v = diff_val(val_idx)
+            let r = gw.handle_aws_request(
+                json11_req(
+                    "AmazonSSM.PutParameter",
+                    "{\"Name\":\"$name\",\"Type\":\"String\",\"Value\":\"$v\",\"Overwrite\":true}",
+                ),
+                now,
+            )
+            let ver = floci_core.json_i64(floci_core.parse_json_or_empty(r.body), "Version") ?? 0i64
+            GwOpResult { status: r.status, payload: "v$ver" }
+        },
+        .SsmGet { key_idx } => {
+            let name = diff_key("/diff/p", key_idx)
+            let r = gw.handle_aws_request(
+                json11_req("AmazonSSM.GetParameter", "{\"Name\":\"$name\"}"),
+                now,
+            )
+            let j = floci_core.parse_json_or_empty(r.body)
+            let p = if r.status == 200u16 {
+                match floci_core.json_get(j, "Parameter") {
+                    .Some(pm) => floci_core.json_str_or(pm, "Value", ""),
+                    .None => "",
+                }
+            } else {
+                floci_core.json_str_or(j, "__type", "err")
+            }
+            GwOpResult { status: r.status, payload: p }
+        },
+        .SmCreate { sec_idx, val_idx } => {
+            let name = diff_key("diff-sec", sec_idx)
+            let v = diff_val(val_idx)
+            let r = gw.handle_aws_request(
+                json11_req(
+                    "secretsmanager.CreateSecret",
+                    "{\"Name\":\"$name\",\"SecretString\":\"$v\"}",
+                ),
+                now,
+            )
+            let j = floci_core.parse_json_or_empty(r.body)
+            let p = if r.status == 200u16 {
+                floci_core.json_str_or(j, "Name", "")
+            } else {
+                floci_core.json_str_or(j, "__type", "err")
+            }
+            GwOpResult { status: r.status, payload: p }
+        },
+        .SmGet { sec_idx } => {
+            let name = diff_key("diff-sec", sec_idx)
+            let r = gw.handle_aws_request(
+                json11_req("secretsmanager.GetSecretValue", "{\"SecretId\":\"$name\"}"),
+                now,
+            )
+            let j = floci_core.parse_json_or_empty(r.body)
+            let p = if r.status == 200u16 {
+                floci_core.json_str_or(j, "SecretString", "")
+            } else {
+                floci_core.json_str_or(j, "__type", "err")
+            }
+            GwOpResult { status: r.status, payload: p }
+        },
+        .Reopen => GwOpResult { status: 0u16, payload: "reopen" },
+    }
+}
+
+priv fn run_gw_diff(trace: GwDiffTrace, use_wal: bool) -> GwDiffOutcome needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+} {
+    let now = 1_767_052_800_000i64
+    let cfg = floci_core.EmulatorConfig.default()
+    if use_wal {
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = "/memwal-diff"
+        let _ = try std.sys.Fs.make_dir_all("/memwal-diff")
+    }
+    let gw_opt: Option<FlociGateway> = match try FlociGateway.open(cfg, now) {
+        .Ok(g) => .Some(move g),
+        .Err(_) => .None,
+    }
+    let results: Vec<GwOpResult> = []
+    let .Some(gw) = move gw_opt else {
+        results.push(GwOpResult { status: 599u16, payload: "open-failed" })
+        return GwDiffOutcome { results }
+    }
+    let qurl = diff_seed_gateway(mut gw, now)
+    let tick = now
+    for op in trace.ops {
+        tick += 1000i64
+        if op is .Reopen {
+            if use_wal {
+                gw.persist_all()
+                let _ = try gw.store.flush()
+                gw.close()
+                let reopened: Result<FlociGateway, GatewayError> = try FlociGateway.open(cfg, tick)
+                match move reopened {
+                    .Ok(g2) => {
+                        gw = move g2
+                        results.push(GwOpResult { status: 200u16, payload: "reopen-ok" })
+                    },
+                    .Err(_) => {
+                        results.push(GwOpResult { status: 599u16, payload: "reopen-failed" })
+                        return GwDiffOutcome { results }
+                    },
+                }
+            } else {
+                results.push(GwOpResult { status: 200u16, payload: "reopen-ok" })
+            }
+        } else {
+            results.push(diff_exec_op(mut gw, op, qurl, tick))
+        }
+    }
+    gw.close()
+    GwDiffOutcome { results }
+}
+
+/// Pure in-memory stub network layer that rejects all real socket I/O inside `verify.compare`.
+priv layer DenyNet: std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        .None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        .None
+    }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        fail std.sys.io_of(std.os.ENOTSUP, "DenyNet")
+    }
+}
+
+test "verify: differential Memory vs WAL FlociGateway on MemFs with flush and reopen" {
+    verify.compare<GwDiffTrace, GwDiffOutcome>(
+        .{ name: "gateway_mem_vs_wal_memfs", seed: 4201u64, trials: 12u64, shrink_replays: 16u64 },
+        { mut t => draw_gw_diff_trace(mut t) },
+        { trace =>
+            provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, DenyNet } {
+                run_gw_diff(trace, false)
+            }
+        },
+        { trace =>
+            provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, DenyNet } {
+                run_gw_diff(trace, true)
+            }
+        },
+    )
+}
+
+// =============================================================================
+// 2. Protocol, Control Plane, IAM Action Map & Dispatch Invariant Properties
+// =============================================================================
+
+priv fn pick_http_method(idx: u64) -> floci_core.AwsMethod {
+    match idx % 6u64 {
+        0u64 => .Get,
+        1u64 => .Post,
+        2u64 => .Put,
+        3u64 => .Delete,
+        4u64 => .Head,
+        _ => .Options,
+    }
+}
+
+priv fn draw_iam_probe_request(mut t: std.Tape) -> floci_core.AwsRequest {
+    let kind = t.pick(8u64)
+    let bkt_idx = t.pick(3u64)
+    let key_idx = t.pick(3u64)
+    match kind {
+        0u64 => {
+            // S3 path-style with optional subresources
+            let m = pick_http_method(t.pick(5u64))
+            let req = floci_core.AwsRequest.new(m, "/bkt-$bkt_idx/dir/k-$key_idx")
+            let sub = t.pick(6u64)
+            if sub == 1u64 { req = req.with_query("acl=") }
+            else if sub == 2u64 { req = req.with_query("policy=") }
+            else if sub == 3u64 { req = req.with_query("cors=") }
+            else if sub == 4u64 { req = req.with_query("versioning=") }
+            else if sub == 5u64 { req = req.with_query("tagging=") }
+            req
+        },
+        1u64 => {
+            // S3 virtual-hosted-style
+            let m = pick_http_method(t.pick(4u64))
+            floci_core.AwsRequest.new(m, "/obj-$key_idx.txt")
+                .with_header("Host", "vhost-$bkt_idx.s3.localhost:4566")
+        },
+        2u64 => {
+            // DynamoDB JSON 1.0
+            let op = match t.pick(5u64) {
+                0u64 => "PutItem",
+                1u64 => "GetItem",
+                2u64 => "Query",
+                3u64 => "DeleteItem",
+                _ => "TransactWriteItems",
+            }
+            json10_req("DynamoDB_20120810.$op", "{\"TableName\":\"tbl-$bkt_idx\"}")
+        },
+        3u64 => {
+            // SQS JSON 1.0 or Query XML
+            let qurl = "http://localhost:4566/000000000000/q-$bkt_idx"
+            if t.bool() {
+                let op = if t.bool() { "SendMessage" } else { "ReceiveMessage" }
+                json10_req("AmazonSQS.$op", "{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"hi\"}")
+            } else {
+                form_req("Action=GetQueueAttributes&QueueUrl=$qurl", "sqs")
+            }
+        },
+        4u64 => {
+            // Lambda REST
+            match t.pick(4u64) {
+                0u64 => floci_core.AwsRequest.new(.Get, "/2015-03-31/functions"),
+                1u64 => floci_core.AwsRequest.new(.Post, "/2015-03-31/functions/fn-$bkt_idx/invocations").with_body_str("{}"),
+                2u64 => floci_core.AwsRequest.new(.Delete, "/2015-03-31/functions/fn-$bkt_idx"),
+                _ => floci_core.AwsRequest.new(.Get, "/2015-03-31/functions/fn-$bkt_idx"),
+            }
+        },
+        5u64 => {
+            // SSM / SecretsManager / KMS JSON 1.1
+            match t.pick(3u64) {
+                0u64 => json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/app/k-$key_idx\"}"),
+                1u64 => json11_req("secretsmanager.GetSecretValue", "{\"SecretId\":\"sec-$key_idx\"}"),
+                _ => json11_req("TrentService.Encrypt", "{\"KeyId\":\"alias/k-$key_idx\",\"Plaintext\":\"aGk=\"}"),
+            }
+        },
+        6u64 => {
+            // S3Tables REST
+            let barn = floci_core.percent_encode_uri(
+                "arn:aws:s3tables:us-east-1:000000000000:bucket/lake-$bkt_idx",
+                true,
+            )
+            if t.bool() {
+                floci_core.AwsRequest.new(.Get, "/buckets/$barn")
+                    .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+            } else {
+                floci_core.AwsRequest.new(.Put, "/buckets")
+                    .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+                    .with_body_str("{\"name\":\"lake-$bkt_idx\"}")
+            }
+        },
+        _ => {
+            // STS / IAM / SNS Query XML
+            match t.pick(3u64) {
+                0u64 => form_req("Action=GetCallerIdentity&Version=2011-06-15", "sts"),
+                1u64 => form_req("Action=ListRoles&Version=2010-05-08", "iam"),
+                _ => form_req("Action=ListTopics&Version=2010-03-31", "sns"),
+            }
+        },
+    }
+}
+
+test "verify: control plane endpoints status headers and reset invariants" {
+    let ca = generate_local_ca(4202u64, 1_767_052_800_000i64) catch { _ => {
+        assert false
+        return
+    } }
+    verify.property(name: "gateway_control_plane_invariants", seed: 4202u64, trials: 120u64) { mut t =>
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.tls_enabled = t.bool()
+        cfg.iam_enforcement_enabled = t.bool()
+        let path_kind = t.pick(11u64)
+        let path = match path_kind {
+            0u64 => "/health",
+            1u64 => "/_floci/health",
+            2u64 => "/_localstack/health",
+            3u64 => "/_floci/info",
+            4u64 => "/_localstack/info",
+            5u64 => "/_localstack/init",
+            6u64 => "/_floci/ca.pem",
+            7u64 => "/_floci/tls-cert",
+            8u64 => "/_floci/state/reset",
+            9u64 => "/_floci/ses/messages",
+            _ => "/_floci/nonexistent-${t.pick(50u64)}",
+        }
+        let method = if path_kind == 8u64 && t.bool() { floci_core.AwsMethod.Post } else { pick_http_method(t.pick(4u64)) }
+        let req = floci_core.AwsRequest.new(method, path)
+        let out = handle_control_plane(req, cfg, ca)
+        let status_ok = out.response.status >= 200u16 && out.response.status < 500u16
+        let body = out.response.body_str()
+        let reset_ok = if path_kind == 8u64 && (method is .Post) {
+            out.did_reset && out.response.status == 200u16
+        } else {
+            !out.did_reset
+        }
+        let tls_ok = if path_kind == 7u64 && (method is .Get) {
+            if cfg.tls_enabled {
+                out.response.status == 200u16 && out.response.header("content-type") == .Some("application/x-pem-file")
+            } else {
+                out.response.status == 404u16 && body.contains("\"tlsEnabled\":false")
+            }
+        } else {
+            true
+        }
+        let ca_ok = if path_kind == 6u64 && (method is .Get) {
+            out.response.status == 200u16 && body.starts_with("-----BEGIN CERTIFICATE-----")
+        } else {
+            true
+        }
+        let del_ses_ok = if path_kind == 9u64 && (method is .Delete) {
+            out.response.status == 204u16
+        } else {
+            true
+        }
+        let unknown_ok = if path_kind == 10u64 {
+            out.response.status == 404u16 && body.contains("\"NotFound\"") && !body.contains("<Error>")
+        } else {
+            true
+        }
+        status_ok && reset_ok && tls_ok && ca_ok && del_ses_ok && unknown_ok
+    }
+}
+
+test "verify: protocol claim and iam action map invariants" {
+    let s3tables = floci_s3tables.S3TablesState.new(1u64)
+    verify.property(name: "gateway_protocol_and_iam_map", seed: 4203u64, trials: 160u64) { mut t =>
+        let req = draw_iam_probe_request(mut t)
+        let claim = floci_core.claim_protocol(req)
+        let target = resolve_iam_target(req, claim, s3tables)
+
+        let svc_ok = !claim.service.is_empty()
+        let act_ok = !target.action.is_empty() && target.action.contains(":")
+        let arn_ok = !target.resource_arn.is_empty()
+            && (target.resource_arn.starts_with("arn:") || target.resource_arn == "*")
+        let s3_ok = if claim.service == "s3" {
+            target.action.starts_with("s3:") && (target.s3_bucket is .Some(_))
+        } else {
+            true
+        }
+        let ddb_ok = if claim.service == "dynamodb" {
+            target.action.starts_with("dynamodb:")
+        } else {
+            true
+        }
+        let sqs_ok = if claim.service == "sqs" {
+            target.action.starts_with("sqs:")
+        } else {
+            true
+        }
+        let lam_ok = if claim.service == "lambda" {
+            target.action.starts_with("lambda:")
+        } else {
+            true
+        }
+        // API Gateway v2 /v2/apis must never collide with ECR Registry v2
+        let apigw_claim = floci_core.claim_protocol(floci_core.AwsRequest.new(.Get, "/v2/apis"))
+        let v2_ok = apigw_claim.service != "ecr-registry"
+        svc_ok && act_ok && arn_ok && s3_ok && ddb_ok && sqs_ok && lam_ok && v2_ok
+    }
+}
+
+test "verify: gateway dispatch status request-id cors and crash-freedom property" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live } {
+        let now = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => {
+            assert false
+            return
+        } }
+        defer gw.close()
+
+        // Seed a CORS-configured bucket so preflight OPTIONS invariants are verified too
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/prop-cors-bkt"), now).status == 200u16
+        let cors_xml = "<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>"
+        let put_cors = floci_core.AwsRequest.new(.Put, "/prop-cors-bkt")
+            .with_query("cors=")
+            .with_body_str(cors_xml)
+        assert gw.handle_aws_request(put_cors, now).status == 200u16
+
+        verify.property(name: "gateway_dispatch_invariants", seed: 4204u64, trials: 80u64) { mut t =>
+            let kind = t.pick(8u64)
+            let req: floci_core.AwsRequest = match kind {
+                0u64 => floci_core.AwsRequest.new(.Get, "/_floci/health"),
+                1u64 => floci_core.AwsRequest.new(.Get, "/_floci/unknown-${t.pick(20u64)}"),
+                2u64 => {
+                    // Valid S3 CORS preflight OPTIONS
+                    let m_hdr = if t.bool() { "GET" } else { "PUT" }
+                    floci_core.AwsRequest.new(.Options, "/prop-cors-bkt/item-${t.pick(5u64)}")
+                        .with_header("Origin", "https://app.example.com")
+                        .with_header("Access-Control-Request-Method", m_hdr)
+                },
+                3u64 => {
+                    // Malformed JSON to DynamoDB / SSM / SecretsManager must never panic
+                    let target = match t.pick(3u64) {
+                        0u64 => "DynamoDB_20120810.GetItem",
+                        1u64 => "AmazonSSM.GetParameter",
+                        _ => "secretsmanager.GetSecretValue",
+                    }
+                    let bad_body = if t.bool() { "{not-json" } else { "{}" }
+                    json10_req(target, bad_body)
+                },
+                4u64 => floci_core.AwsRequest.new(.Get, "/prop-cors-bkt/missing-${t.pick(10u64)}"),
+                5u64 => form_req("Action=GetCallerIdentity&Version=2011-06-15", "sts"),
+                6u64 => json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/missing/${t.pick(10u64)}\"}"),
+                _ => floci_core.AwsRequest.new(.Put, "/prop-cors-bkt/k-${t.pick(4u64)}").with_body_str("v-${t.pick(9u64)}"),
+            }
+            let resp = gw.handle_aws_request(req, now)
+            let status_ok = resp.status >= 200u16 && resp.status <= 599u16
+            let has_req_id = (resp.header("x-amzn-requestid") is .Some(_))
+                || (resp.header("x-amz-request-id") is .Some(_))
+            let req_id_ok = if kind <= 1u64 { true } else { has_req_id }
+            let cors_ok = if kind == 2u64 {
+                resp.status == 200u16
+                    && resp.header("access-control-allow-origin") == .Some("https://app.example.com")
+            } else {
+                true
+            }
+            let cp_ok = if kind == 1u64 {
+                resp.status == 404u16 && !resp.body_str().contains("<Error>")
+            } else {
+                true
+            }
+            status_ok && req_id_ok && cors_ok && cp_ok
+        }
+    }
+}
