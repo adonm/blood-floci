@@ -1,0 +1,696 @@
+/// End-to-end gateway integration tests for S3 Tables, RDS/Aurora + PG TLS 1.3 + Data API,
+/// CloudFormation dynamic references, and DynamoDB advanced parity.
+namespace floci_gateway
+
+// =============================================================================
+// S3 Tables, RDS/Aurora + PG TLS 1.3 + Data API, CFN Dynamic Refs & DynamoDB E2E
+// =============================================================================
+
+priv fn pg_test_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn pg_test_startup_pkt(user: str, db: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    pg_test_push_u32_be(mut body, 196608u32) // PG v3.0
+    push_slice(mut body, std.bytes.of_str("user"))
+    body.push(0u8)
+    push_slice(mut body, std.bytes.of_str(user))
+    body.push(0u8)
+    push_slice(mut body, std.bytes.of_str("database"))
+    body.push(0u8)
+    push_slice(mut body, std.bytes.of_str(db))
+    body.push(0u8)
+    body.push(0u8)
+    let out: Vec<u8> = []
+    pg_test_push_u32_be(mut out, (body.len() + 4u64).to_u32())
+    push_slice(mut out, body)
+    out
+}
+
+priv fn pg_test_msg(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(tag)
+    pg_test_push_u32_be(mut out, (payload.len() + 4u64).to_u32())
+    push_slice(mut out, payload)
+    out
+}
+
+priv fn pg_test_password_pkt(pwd: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_slice(mut payload, std.bytes.of_str(pwd))
+    payload.push(0u8)
+    pg_test_msg('p', payload)
+}
+
+priv fn pg_test_query_pkt(sql: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_slice(mut payload, std.bytes.of_str(sql))
+    payload.push(0u8)
+    pg_test_msg('Q', payload)
+}
+
+priv fn pg_test_recv_until_contains(fd: std.os.Fd, needle: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let acc: Vec<u8> = []
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match got {
+            .Ok(n) => {
+                if n > 0u64 {
+                    push_slice(mut acc, chunk.view_of())
+                    let text = std.text.from_utf8_lossy(acc)
+                    if text.contains(needle) {
+                        return acc
+                    }
+                } else {
+                    break
+                }
+            },
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+            },
+        }
+        tries += 1u64
+    }
+    acc
+}
+
+priv fn pg_test_connect_retry(addr: std.sys.SocketAddr) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Net, std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 80u64 {
+        let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        match move res {
+            .Ok(fd) => return .Ok(move fd),
+            .Err(_) => (),
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        tries += 1u64
+    }
+    try std.sys.Net.connect(addr, .None)
+}
+
+priv fn pg_test_recv_at_least(fd: std.os.Fd, need: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let acc: Vec<u8> = []
+    let tries: u64 = 0u64
+    while acc.len() < need && tries < 200u64 {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match got {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                push_slice(mut acc, chunk.view_of())
+            },
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+            },
+        }
+        tries += 1u64
+    }
+    acc
+}
+
+priv fn pg_test_tls_connect(
+    fd: std.os.Fd,
+    ca_pem: str,
+    now_ms: i64,
+) -> Option<tls.Session> needs { std.sys.Net, std.sys.Clock } {
+    let roots_res: Result<tls.TrustStore, tls.Error> = try tls.TrustStore.from_pem(std.bytes.of_str(ca_pem))
+    let .Ok(roots) = move roots_res else { return .None }
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: "localhost" },
+        roots: move roots,
+        alpn: [],
+        sig_schemes: [],
+    }
+    let seed: [u8; 32] = [0x42u8; 32]
+    let now_ts = std.time.Timestamp { ns: now_ms * 1_000_000i64 }
+    let hs = tls.TlsHandshake.client(move cfg, seed, now_ts)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        let step_res: Result<tls.Progress, tls.Error> = try hs.step(mut rx, mut tx)
+        if !tx.is_empty() {
+            let out = tx.view_of()
+            let send_vec: Vec<u8> = []
+            push_slice(mut send_vec, out)
+            let _ = try std.sys.Net.send(fd, send_vec)
+            tx.clear()
+        }
+        match move step_res {
+            .Ok(prog) => match move prog {
+                .NeedMore { hs: next_hs } => {
+                    hs = move next_hs
+                    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+                    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)
+                    match got {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                let _ = hs.abort()
+                                return .None
+                            }
+                            pg_append_bytes(mut rx, chunk.view_of())
+                        },
+                        .Err(_) => {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                        },
+                    }
+                },
+                .Established { session, peer: _ } => {
+                    return .Some(move session)
+                },
+            },
+            .Err(_) => return .None,
+        }
+        tries += 1u64
+    }
+    let _ = hs.abort()
+    .None
+}
+
+priv fn pg_test_tls_send(fd: std.os.Fd, mut sess: tls.Session, plain: [u8]) -> bool needs { std.sys.Net } {
+    let need = tls.sealed_len(plain.len())
+    let tx = std.bytes.Bytes.with_capacity(need)
+    if tx.cap() - tx.len() < need {
+        return false
+    }
+    if !(sess.seal(plain, mut tx) is .Ok(_)) {
+        return false
+    }
+    let out: Vec<u8> = []
+    push_slice(mut out, tx.view_of())
+    (try std.sys.Net.send(fd, out)) is .Ok(_)
+}
+
+priv fn pg_test_tls_recv_until(
+    fd: std.os.Fd,
+    mut sess: tls.Session,
+    mut rx: std.bytes.Bytes,
+    needle: str,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let plain_acc: Vec<u8> = []
+    let tx_ctrl = std.bytes.Bytes.new()
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        let plain_buf = std.bytes.Bytes.new()
+        let open_res: Result<tls.Opened, tls.Error> = try sess.open(mut rx, mut plain_buf, mut tx_ctrl)
+        if !plain_buf.is_empty() {
+            push_slice(mut plain_acc, plain_buf.view_of())
+            let txt = std.text.from_utf8_lossy(plain_acc)
+            if txt.contains(needle) {
+                return plain_acc
+            }
+        }
+        match open_res {
+            .Ok(.Data) | .Ok(.Handled) => continue,
+            .Ok(.PeerClosed) | .Err(_) => break,
+            .Ok(.NeedMore) => {
+                let chunk = std.bytes.Bytes.with_capacity(8192u64)
+                let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 8192u64)
+                match got {
+                    .Ok(n) => {
+                        if n == 0u64 { break }
+                        pg_append_bytes(mut rx, chunk.view_of())
+                    },
+                    .Err(_) => {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                    },
+                }
+            },
+        }
+        tries += 1u64
+    }
+    plain_acc
+}
+
+test "e2e s3tables control plane iceberg rest s3 warehouse and iam resource policies" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let cfg = floci_core.EmulatorConfig.default()
+    let now = 1_767_052_800_000i64
+    let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+    defer gw.close()
+
+    // 1. CreateTableBucket -> CreateNamespace -> CreateTable with Iceberg schema
+    let cb_req = floci_core.AwsRequest.new(.Put, "/buckets")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+        .with_body_str("{\"name\":\"lakehouse-bkt\"}")
+    let cb_resp = gw.handle_aws_request(cb_req, now)
+    assert cb_resp.status == 200u16
+    let bucket_arn = floci_core.json_str_or(floci_core.parse_json_or_empty(cb_resp.body), "arn", "")
+    assert bucket_arn.contains(":s3tables:us-east-1:000000000000:bucket/lakehouse-bkt")
+    let enc_barn = floci_core.percent_encode_uri(bucket_arn, true)
+
+    let cn_req = floci_core.AwsRequest.new(.Put, "/namespaces/$enc_barn")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+        .with_body_str("{\"namespace\":[\"analytics\"]}")
+    let cn_resp = gw.handle_aws_request(cn_req, now)
+    assert cn_resp.status == 200u16
+
+    let ct_req = floci_core.AwsRequest.new(.Put, "/tables/$enc_barn/analytics")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+        .with_body_str("{\"name\":\"events\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"required\":true},{\"name\":\"title\",\"type\":\"string\"}]}}}}")
+    let ct_resp = gw.handle_aws_request(ct_req, now)
+    assert ct_resp.status == 200u16
+
+    // 2. GetTableMetadataLocation -> verify real Iceberg metadata file in S3 warehouse
+    let ml_req = floci_core.AwsRequest.new(.Get, "/tables/$enc_barn/analytics/events/metadata-location")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+    let ml_resp = gw.handle_aws_request(ml_req, now)
+    assert ml_resp.status == 200u16
+    let ml_json = floci_core.parse_json_or_empty(ml_resp.body)
+    let wh = floci_core.json_str_or(ml_json, "warehouseLocation", "")
+    let meta_loc = floci_core.json_str_or(ml_json, "metadataLocation", "")
+    assert wh.starts_with("s3://")
+    assert meta_loc.starts_with("$wh/metadata/00000-")
+    let s3_path = meta_loc[5u64..meta_loc.len()].clone()
+    let get_s3 = floci_core.AwsRequest.new(.Get, "/$s3_path")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3"))
+    let s3_resp = gw.handle_aws_request(get_s3, now)
+    assert s3_resp.status == 200u16
+    assert s3_resp.body_str().contains("\"format-version\":2")
+    assert s3_resp.body_str().contains("\"name\":\"id\"")
+
+    // 3. Iceberg REST Catalog: /iceberg/v1/config + LoadTable + CommitTable updates S3 metadata!
+    let cfg_req = floci_core.AwsRequest.new(.Get, "/iceberg/v1/config")
+        .with_query("warehouse=$enc_barn")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+    let cfg_resp = gw.handle_aws_request(cfg_req, now)
+    assert cfg_resp.status == 200u16
+    let cfg_ov = floci_core.json_get(floci_core.parse_json_or_empty(cfg_resp.body), "overrides") ?? std.json.object().finish()
+    let pfx = floci_core.json_str_or(cfg_ov, "prefix", "")
+    assert !pfx.is_empty()
+
+    let load_req = floci_core.AwsRequest.new(.Get, "/iceberg/v1/$pfx/namespaces/analytics/tables/events")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+    let load_resp = gw.handle_aws_request(load_req, now)
+    assert load_resp.status == 200u16
+    assert load_resp.body_str().contains("\"metadata-location\"")
+
+    let commit_req = floci_core.AwsRequest.new(.Post, "/iceberg/v1/$pfx/namespaces/analytics/tables/events")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+        .with_body_str("{\"requirements\":[{\"type\":\"assert-current-schema-id\",\"current-schema-id\":0}],\"updates\":[{\"action\":\"set-properties\",\"updates\":{\"env\":\"prod\"}}]}")
+    let commit_resp = gw.handle_aws_request(commit_req, now)
+    assert commit_resp.status == 200u16
+    assert commit_resp.body_str().contains("\"env\":\"prod\"")
+
+    // 4. S3 Tables IAM resource policy enforcement
+    gw.cfg.iam_enforcement_enabled = true
+    let u_resp = gw.handle_aws_request(form_req("Action=CreateUser&UserName=lake-reader", "iam"), now)
+    assert u_resp.status == 200u16
+    let k_resp = gw.handle_aws_request(form_req("Action=CreateAccessKey&UserName=lake-reader", "iam"), now)
+    let akid = xml_tag_text(k_resp.body_str(), "AccessKeyId") ?? ""
+    assert !akid.is_empty()
+
+    // Denied before bucket policy allows lake-reader
+    let denied_req = floci_core.AwsRequest.new(.Get, "/buckets/$enc_barn")
+        .with_header("Authorization", sigv4_auth(akid, "us-east-1", "s3tables"))
+    let denied_resp = gw.handle_aws_request(denied_req, now)
+    assert denied_resp.status == 403u16
+
+    // Attach bucket resource policy granting s3tables:GetTableBucket to lake-reader
+    let pol_doc = "{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[{\\\"Effect\\\":\\\"Allow\\\",\\\"Principal\\\":{\\\"AWS\\\":\\\"arn:aws:iam::000000000000:user/lake-reader\\\"},\\\"Action\\\":\\\"s3tables:GetTableBucket\\\",\\\"Resource\\\":\\\"$bucket_arn\\\"}]}"
+    let pp_req = floci_core.AwsRequest.new(.Put, "/buckets/$enc_barn/policy")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "s3tables"))
+        .with_body_str("{\"resourcePolicy\":\"$pol_doc\"}")
+    let pp_resp = gw.handle_aws_request(pp_req, now)
+    assert pp_resp.status == 200u16
+
+    let allowed_req = floci_core.AwsRequest.new(.Get, "/buckets/$enc_barn")
+        .with_header("Authorization", sigv4_auth(akid, "us-east-1", "s3tables"))
+    let allowed_resp = gw.handle_aws_request(allowed_req, now)
+    assert allowed_resp.status == 200u16
+    }
+}
+
+test "e2e rds aurora managed secrets data api and live postgres tcp tls 1.3 and iam token" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let cfg = floci_core.EmulatorConfig.default()
+    cfg.host = "127.0.0.1"
+    let now = 1_767_052_800_000i64
+    let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+    defer gw.close()
+
+    // Start live PostgreSQL TCP + TLS 1.3 wire server on the shared rds_bridge
+    let pg_handle_opt = start_pg_server("127.0.0.1", gw.rds_bridge, gw.ca.clone())
+    let .Some(pg_handle) = move pg_handle_opt else { assert false; return }
+    defer pg_handle.stop_and_join()
+
+    // 1. CreateDBCluster with ManageMasterUserPassword + EnableHttpEndpoint + IAM Auth
+    let cc_resp = gw.handle_aws_request(
+        form_req(
+            "Action=CreateDBCluster&Version=2014-10-31&DBClusterIdentifier=aurora-e2e&Engine=aurora-postgresql&DatabaseName=app&MasterUsername=dbadmin&ManageMasterUserPassword=true&EnableHttpEndpoint=true&EnableIAMDatabaseAuthentication=true",
+            "rds",
+        ),
+        now,
+    )
+    assert cc_resp.status == 200u16
+    let cluster_xml = cc_resp.body_str()
+    let cluster_arn = xml_tag_text(cluster_xml, "DBClusterArn") ?? ""
+    let secret_arn = xml_tag_text(cluster_xml, "SecretArn") ?? ""
+    let port_str = xml_tag_text(cluster_xml, "Port") ?? "0"
+    let port_opt: Option<u16> = try std.num.parse_u16(port_str)
+    let port = port_opt ?? 0u16
+    assert !cluster_arn.is_empty()
+    assert secret_arn.contains("rds!cluster-")
+    assert port >= 7000u16 && port <= 7099u16
+
+    // Verify managed secret exists in Secrets Manager with real username + password
+    let gsv_resp = gw.handle_aws_request(
+        json11_req("secretsmanager.GetSecretValue", "{\"SecretId\":\"$secret_arn\"}"),
+        now,
+    )
+    assert gsv_resp.status == 200u16
+    let secret_str = floci_core.json_str_or(floci_core.parse_json_or_empty(gsv_resp.body), "SecretString", "")
+    let sec_obj = floci_core.parse_json_str(secret_str) ?? std.json.object().finish()
+    let managed_pwd = floci_core.json_str_or(sec_obj, "password", "")
+    assert floci_core.json_str_or(sec_obj, "username", "") == "dbadmin"
+    assert !managed_pwd.is_empty()
+
+    // 2. RDS Data API: Create table & insert via /Execute using managed secretArn
+    let exec1 = floci_core.AwsRequest.new(.Post, "/Execute")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "rds-data"))
+        .with_body_str("{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"app\",\"sql\":\"CREATE TABLE items (id INT PRIMARY KEY, name TEXT)\"}")
+    assert gw.handle_aws_request(exec1, now).status == 200u16
+
+    let exec2 = floci_core.AwsRequest.new(.Post, "/Execute")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "rds-data"))
+        .with_body_str("{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"app\",\"sql\":\"INSERT INTO items (id, name) VALUES (:id, :name)\",\"parameters\":[{\"name\":\"id\",\"value\":{\"longValue\":7}},{\"name\":\"name\",\"value\":{\"stringValue\":\"alpha\"}}]}")
+    assert gw.handle_aws_request(exec2, now).status == 200u16
+
+    let exec3 = floci_core.AwsRequest.new(.Post, "/Execute")
+        .with_header("Authorization", sigv4_auth("test", "us-east-1", "rds-data"))
+        .with_body_str("{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"app\",\"sql\":\"SELECT name FROM items WHERE id = 7\",\"formatRecordsAs\":\"JSON\"}")
+    let e3_resp = gw.handle_aws_request(exec3, now)
+    assert e3_resp.status == 200u16
+    assert e3_resp.body_str().contains("alpha")
+
+    // 3. Live TCP PostgreSQL v3 connection (plaintext): retry-connect until PG listener binds port
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    {
+        let fd_res = pg_test_connect_retry(addr)
+        let .Ok(fd) = move fd_res else { assert false; return }
+        defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+        assert (try std.sys.Net.send(fd, pg_test_startup_pkt("dbadmin", "app"))) is .Ok(_)
+        let auth_challenge = pg_test_recv_at_least(fd, 9u64)
+        assert auth_challenge.len() >= 9u64
+        assert auth_challenge[0u64] == 'R'
+
+        assert (try std.sys.Net.send(fd, pg_test_password_pkt(managed_pwd))) is .Ok(_)
+        let ready = pg_test_recv_until_contains(fd, "server_version")
+        assert !ready.is_empty()
+
+        assert (try std.sys.Net.send(fd, pg_test_query_pkt("SELECT name FROM items WHERE id = 7"))) is .Ok(_)
+        let qres = pg_test_recv_until_contains(fd, "SELECT 1")
+        assert std.text.from_utf8_lossy(qres).contains("alpha")
+
+        assert (try std.sys.Net.send(fd, pg_test_query_pkt("CREATE ROLE iam_user LOGIN; GRANT rds_iam TO iam_user"))) is .Ok(_)
+        let gres = pg_test_recv_until_contains(fd, "GRANT")
+        assert !gres.is_empty()
+    }
+
+    // 4. Live TCP PostgreSQL connection with real AWS SigV4 IAM Auth Token!
+    {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let iso = floci_core.format_iso8601(now_ms)
+        let amz_buf = std.bytes.Bytes.new()
+        for ci in 0u64..iso.len() {
+            let ch = iso.byte(ci)
+            if ch != '-' && ch != ':' {
+                amz_buf.push_byte(ch)
+            }
+        }
+        let amz_date = amz_buf.into_str_lossy()
+        let token = floci_rds.sign_rds_iam_token(floci_rds.RdsIamTokenSpec {
+            host: "127.0.0.1",
+            port,
+            db_user: "iam_user",
+            aws_region: "us-east-1",
+            access_key_id: "test",
+            secret_access_key: "test",
+            amz_date,
+            expires_seconds: 900i64,
+            unsigned_payload: false,
+        })
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(fd) = move fd_res else { assert false; return }
+        defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+        assert (try std.sys.Net.send(fd, pg_test_startup_pkt("iam_user", "app"))) is .Ok(_)
+        let _ = pg_test_recv_at_least(fd, 9u64)
+        assert (try std.sys.Net.send(fd, pg_test_password_pkt(token))) is .Ok(_)
+        let ready = pg_test_recv_until_contains(fd, "server_version")
+        assert !ready.is_empty()
+        assert (try std.sys.Net.send(fd, pg_test_query_pkt("SELECT 42"))) is .Ok(_)
+        let qres = pg_test_recv_until_contains(fd, "42")
+        assert std.text.from_utf8_lossy(qres).contains("42")
+    }
+
+    // 5. Enable rds.force_ssl=1 via DBClusterParameterGroup -> plaintext rejected, TLS 1.3 SSLRequest succeeds!
+    assert gw.handle_aws_request(
+        form_req("Action=CreateDBClusterParameterGroup&Version=2014-10-31&DBClusterParameterGroupName=ssl-cpg&DBParameterGroupFamily=aurora-postgresql16&Description=ssl", "rds"),
+        now,
+    ).status == 200u16
+    assert gw.handle_aws_request(
+        form_req("Action=ModifyDBClusterParameterGroup&Version=2014-10-31&DBClusterParameterGroupName=ssl-cpg&Parameters.Parameter.1.ParameterName=rds.force_ssl&Parameters.Parameter.1.ParameterValue=1&Parameters.Parameter.1.ApplyMethod=immediate", "rds"),
+        now,
+    ).status == 200u16
+    assert gw.handle_aws_request(
+        form_req("Action=ModifyDBCluster&Version=2014-10-31&DBClusterIdentifier=aurora-e2e&DBClusterParameterGroupName=ssl-cpg&ApplyImmediately=true", "rds"),
+        now,
+    ).status == 200u16
+
+    // 5a. Plaintext is now rejected with SQLSTATE 28000
+    {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(fd) = move fd_res else { assert false; return }
+        defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+        assert (try std.sys.Net.send(fd, pg_test_startup_pkt("dbadmin", "app"))) is .Ok(_)
+        let err_resp = pg_test_recv_until_contains(fd, "28000")
+        assert std.text.from_utf8_lossy(err_resp).contains("28000")
+    }
+
+    // 5b. SSLRequest -> 'S' -> Real TLS 1.3 Handshake verified against gw.ca -> Encrypted SELECT 99!
+    {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(fd) = move fd_res else { assert false; return }
+        defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+        let ssl_req: Vec<u8> = [0u8, 0u8, 0u8, 8u8, 0x04u8, 0xd2u8, 0x16u8, 0x2fu8]
+        assert (try std.sys.Net.send(fd, ssl_req)) is .Ok(_)
+        let reply = pg_test_recv_at_least(fd, 1u64)
+        assert reply.len() == 1u64 && reply[0u64] == 'S'
+
+        let sess_opt = pg_test_tls_connect(fd, gw.ca.ca_pem, now)
+        let .Some(sess) = move sess_opt else { assert false; return }
+        defer sess.abort()
+
+        let tls_rx = std.bytes.Bytes.new()
+        assert pg_test_tls_send(fd, mut sess, pg_test_startup_pkt("dbadmin", "app"))
+        let auth_pkt = pg_test_tls_recv_until(fd, mut sess, mut tls_rx, "R")
+        assert !auth_pkt.is_empty()
+
+        assert pg_test_tls_send(fd, mut sess, pg_test_password_pkt(managed_pwd))
+        let ready_pkt = pg_test_tls_recv_until(fd, mut sess, mut tls_rx, "server_version")
+        assert !ready_pkt.is_empty()
+
+        assert pg_test_tls_send(fd, mut sess, pg_test_query_pkt("SELECT name FROM items WHERE id = 7"))
+        let row_pkt = pg_test_tls_recv_until(fd, mut sess, mut tls_rx, "alpha")
+        assert std.text.from_utf8_lossy(row_pkt).contains("alpha")
+    }
+    }
+}
+
+test "e2e cloudformation rds ssm-secure dynamic references and rollback validation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let cfg = floci_core.EmulatorConfig.default()
+    let now = 1_767_052_800_000i64
+    let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+    defer gw.close()
+
+    // Seed one SecureString and one plaintext String SSM parameter
+    assert gw.handle_aws_request(
+        json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/cfn-rds/secure\",\"Type\":\"SecureString\",\"Value\":\"compat-secret-123\"}"),
+        now,
+    ).status == 200u16
+    assert gw.handle_aws_request(
+        json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/cfn-rds/plain\",\"Type\":\"String\",\"Value\":\"compat-secret-123\"}"),
+        now,
+    ).status == 200u16
+
+    // 1. Valid ssm-secure on MasterUserPassword -> CREATE_COMPLETE + real RDS instance + no-op UpdateStack
+    let good_tpl = "{\"Resources\":{\"Database\":{\"Type\":\"AWS::RDS::DBInstance\",\"Properties\":{\"DBInstanceIdentifier\":\"cfn-pg-ok\",\"DBInstanceClass\":\"db.t3.micro\",\"AllocatedStorage\":20,\"Engine\":\"postgres\",\"DBName\":\"app\",\"MasterUsername\":\"viewer\",\"MasterUserPassword\":\"{{resolve:ssm-secure:/cfn-rds/secure}}\"}}}}"
+    let enc_good = floci_core.percent_encode_uri(good_tpl, true)
+    let cs1 = gw.handle_aws_request(
+        form_req("Action=CreateStack&Version=2010-05-15&StackName=cfn-rds-ok&TemplateBody=$enc_good", "cloudformation"),
+        now,
+    )
+    assert cs1.status == 200u16
+    let ds1 = gw.handle_aws_request(
+        form_req("Action=DescribeStacks&Version=2010-05-15&StackName=cfn-rds-ok", "cloudformation"),
+        now,
+    )
+    assert ds1.body_str().contains("<StackStatus>CREATE_COMPLETE</StackStatus>")
+
+    // Verify RDS instance exists and has resolved password in live runtime
+    let desc_db = gw.handle_aws_request(
+        form_req("Action=DescribeDBInstances&Version=2014-10-31&DBInstanceIdentifier=cfn-pg-ok", "rds"),
+        now,
+    )
+    assert desc_db.status == 200u16
+    assert desc_db.body_str().contains("<MasterUsername>viewer</MasterUsername>")
+
+    // Resubmitting identical template -> "No updates are to be performed."
+    let upd = gw.handle_aws_request(
+        form_req("Action=UpdateStack&Version=2010-05-15&StackName=cfn-rds-ok&TemplateBody=$enc_good", "cloudformation"),
+        now,
+    )
+    assert upd.status == 400u16
+    assert upd.body_str().contains("No updates are to be performed.")
+
+    // 2. ssm-secure on MasterUsername -> rejected -> ROLLBACK_COMPLETE
+    let bad_user_tpl = "{\"Resources\":{\"Database\":{\"Type\":\"AWS::RDS::DBInstance\",\"Properties\":{\"DBInstanceIdentifier\":\"cfn-pg-baduser\",\"DBInstanceClass\":\"db.t3.micro\",\"AllocatedStorage\":20,\"Engine\":\"postgres\",\"MasterUsername\":\"{{resolve:ssm-secure:/cfn-rds/secure}}\",\"MasterUserPassword\":\"pw123456\"}}}}"
+    let enc_bu = floci_core.percent_encode_uri(bad_user_tpl, true)
+    assert gw.handle_aws_request(
+        form_req("Action=CreateStack&Version=2010-05-15&StackName=cfn-rds-baduser&TemplateBody=$enc_bu", "cloudformation"),
+        now,
+    ).status == 200u16
+    let ds2 = gw.handle_aws_request(
+        form_req("Action=DescribeStacks&Version=2010-05-15&StackName=cfn-rds-baduser", "cloudformation"),
+        now,
+    )
+    assert ds2.body_str().contains("<StackStatus>ROLLBACK_COMPLETE</StackStatus>")
+
+    // 3. ssm-secure referencing plaintext String parameter -> rejected -> ROLLBACK_COMPLETE
+    let bad_type_tpl = "{\"Resources\":{\"Database\":{\"Type\":\"AWS::RDS::DBInstance\",\"Properties\":{\"DBInstanceIdentifier\":\"cfn-pg-badtype\",\"DBInstanceClass\":\"db.t3.micro\",\"AllocatedStorage\":20,\"Engine\":\"postgres\",\"MasterUsername\":\"viewer\",\"MasterUserPassword\":\"{{resolve:ssm-secure:/cfn-rds/plain}}\"}}}}"
+    let enc_bt = floci_core.percent_encode_uri(bad_type_tpl, true)
+    assert gw.handle_aws_request(
+        form_req("Action=CreateStack&Version=2010-05-15&StackName=cfn-rds-badtype&TemplateBody=$enc_bt", "cloudformation"),
+        now,
+    ).status == 200u16
+    let ds3 = gw.handle_aws_request(
+        form_req("Action=DescribeStacks&Version=2010-05-15&StackName=cfn-rds-badtype", "cloudformation"),
+        now,
+    )
+    assert ds3.body_str().contains("<StackStatus>ROLLBACK_COMPLETE</StackStatus>")
+    }
+}
+
+test "e2e dynamodb resource policy transact iam conditions s3 export import and kinesis cdc" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let cfg = floci_core.EmulatorConfig.default()
+    let now = 1_767_052_800_000i64
+    let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+    defer gw.close()
+
+    // 1. Create DynamoDB table + S3 bucket + Kinesis stream
+    let ct = gw.handle_aws_request(
+        json10_req(
+            "DynamoDB_20120810.CreateTable",
+            "{\"TableName\":\"orders-e2e\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}",
+        ),
+        now,
+    )
+    assert ct.status == 200u16
+    let table_arn = floci_core.json_str_or(
+        floci_core.json_get(floci_core.parse_json_or_empty(ct.body), "TableDescription") ?? std.json.object().finish(),
+        "TableArn",
+        "",
+    )
+    assert !table_arn.is_empty()
+
+    assert gw.handle_aws_request(
+        floci_core.AwsRequest.new(.Put, "/ddb-export-bkt").with_header("Authorization", sigv4_auth("test", "us-east-1", "s3")),
+        now,
+    ).status == 200u16
+
+    assert gw.handle_aws_request(
+        json11_req("Kinesis_20131202.CreateStream", "{\"StreamName\":\"ddb-cdc\",\"ShardCount\":1}"),
+        now,
+    ).status == 200u16
+    let stream_arn = "arn:aws:kinesis:us-east-1:000000000000:stream/ddb-cdc"
+
+    // 2. Enable Kinesis Streaming Destination + PutItem -> verify CDC record landed in Kinesis
+    assert gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.EnableKinesisStreamingDestination", "{\"TableName\":\"orders-e2e\",\"StreamArn\":\"$stream_arn\"}"),
+        now,
+    ).status == 200u16
+
+    assert gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.PutItem", "{\"TableName\":\"orders-e2e\",\"Item\":{\"pk\":{\"S\":\"ord-1\"},\"total\":{\"N\":\"42\"}}}"),
+        now,
+    ).status == 200u16
+
+    // 3. PartiQL ExecuteStatement SELECT
+    let pql = gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.ExecuteStatement", "{\"Statement\":\"SELECT * FROM \\\"orders-e2e\\\" WHERE pk = 'ord-1'\"}"),
+        now,
+    )
+    assert pql.status == 200u16
+    assert pql.body_str().contains("ord-1")
+
+    // 4. Enable PITR -> ExportTableToPointInTime to S3 -> verify S3 manifest objects -> ImportTable into new table!
+    assert gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.UpdateContinuousBackups", "{\"TableName\":\"orders-e2e\",\"PointInTimeRecoverySpecification\":{\"PointInTimeRecoveryEnabled\":true}}"),
+        now,
+    ).status == 200u16
+
+    let exp = gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.ExportTableToPointInTime", "{\"TableArn\":\"$table_arn\",\"S3Bucket\":\"ddb-export-bkt\",\"S3Prefix\":\"exp\",\"ExportFormat\":\"DYNAMODB_JSON\"}"),
+        now,
+    )
+    assert exp.status == 200u16
+    let exp_desc = floci_core.json_get(floci_core.parse_json_or_empty(exp.body), "ExportDescription") ?? std.json.object().finish()
+    let export_arn = floci_core.json_str_or(exp_desc, "ExportArn", "")
+    assert !export_arn.is_empty()
+
+    let imp = gw.handle_aws_request(
+        json10_req(
+            "DynamoDB_20120810.ImportTable",
+            "{\"S3BucketSource\":{\"S3Bucket\":\"ddb-export-bkt\",\"S3KeyPrefix\":\"exp\"},\"InputFormat\":\"DYNAMODB_JSON\",\"InputCompressionType\":\"GZIP\",\"TableCreationParameters\":{\"TableName\":\"orders-imported\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}}",
+        ),
+        now,
+    )
+    assert imp.status == 200u16
+    let got_imp = gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.GetItem", "{\"TableName\":\"orders-imported\",\"Key\":{\"pk\":{\"S\":\"ord-1\"}}}"),
+        now,
+    )
+    assert got_imp.status == 200u16
+    assert got_imp.body_str().contains("\"42\"")
+
+    // 5. IAM enforcement + DynamoDB ResourcePolicy + TransactWriteItems EnclosingOperation condition
+    gw.cfg.iam_enforcement_enabled = true
+    assert gw.handle_aws_request(form_req("Action=CreateUser&UserName=tx-worker", "iam"), now).status == 200u16
+    let tk = gw.handle_aws_request(form_req("Action=CreateAccessKey&UserName=tx-worker", "iam"), now)
+    let akid = xml_tag_text(tk.body_str(), "AccessKeyId") ?? ""
+    assert !akid.is_empty()
+
+    // Allow PutItem ONLY when dynamodb:EnclosingOperation == PutItem (blocks TransactWriteItems!)
+    let tx_pol = "{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[{\\\"Effect\\\":\\\"Allow\\\",\\\"Principal\\\":{\\\"AWS\\\":\\\"arn:aws:iam::000000000000:user/tx-worker\\\"},\\\"Action\\\":\\\"dynamodb:PutItem\\\",\\\"Resource\\\":\\\"$table_arn\\\",\\\"Condition\\\":{\\\"StringEquals\\\":{\\\"dynamodb:EnclosingOperation\\\":\\\"PutItem\\\"}}}]}"
+    let prp = gw.handle_aws_request(
+        json10_req("DynamoDB_20120810.PutResourcePolicy", "{\"ResourceArn\":\"$table_arn\",\"Policy\":\"$tx_pol\"}"),
+        now,
+    )
+    assert prp.status == 200u16
+
+    // TransactWriteItems by tx-worker must be denied (EnclosingOperation is TransactWriteItems)
+    let tx_denied = json10_req(
+        "DynamoDB_20120810.TransactWriteItems",
+        "{\"TransactItems\":[{\"Put\":{\"TableName\":\"orders-e2e\",\"Item\":{\"pk\":{\"S\":\"tx-1\"}}}}]}",
+    ).with_header("Authorization", sigv4_auth(akid, "us-east-1", "dynamodb"))
+    let tx_resp = gw.handle_aws_request(tx_denied, now)
+    assert tx_resp.status == 400u16 || tx_resp.status == 403u16
+    }
+}

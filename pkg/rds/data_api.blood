@@ -1,0 +1,966 @@
+/// Full AWS RDS Data API REST-JSON handler (`/Execute`, `/BatchExecute`,
+/// `/BeginTransaction`, `/CommitTransaction`, `/RollbackTransaction`, `/ExecuteSql`).
+namespace floci_rds
+
+/// Resolved target database for an RDS Data API request.
+priv struct DataApiTarget {
+    db_key: str,
+    engine: str,
+    master_user: str,
+    master_password: str,
+    default_db_name: str,
+}
+
+/// Parsed `:name` SQL query rewritten to positional `?1, ?2, ...` placeholders.
+@derive(Eq, Show)
+pub struct ParsedNamedSql {
+    pub sql: str,
+    pub parameter_order: Vec<str>,
+}
+
+/// Dispatches an AWS RDS Data API REST-JSON request.
+pub fn handle_rds_data(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    req: floci_core.AwsRequest,
+    ctx: RdsContext,
+) -> RdsDispatchResult needs { std.sys.Fs } {
+    let _ = s.next_seq
+    let path = req.path
+    if req.method != .Post {
+        return RdsDispatchResult.unhandled()
+    }
+    if path == "/ExecuteSql" {
+        return RdsDispatchResult.ok(data_api_error(
+            400u16,
+            "BadRequestException",
+            "ExecuteSql is deprecated. Use ExecuteStatement instead.",
+            req.caller.request_id,
+        ))
+    }
+    let is_exec = path == "/Execute"
+    let is_batch = path == "/BatchExecute"
+    let is_begin = path == "/BeginTransaction"
+    let is_commit = path == "/CommitTransaction"
+    let is_rollback = path == "/RollbackTransaction"
+    if !is_exec && !is_batch && !is_begin && !is_commit && !is_rollback {
+        return RdsDispatchResult.unhandled()
+    }
+
+    let body_text = req.body_str()
+    let root = std.json.Value.parse(body_text) catch {
+        std.json.Bad { .. } => {
+            return RdsDispatchResult.ok(data_api_error(
+                400u16,
+                "BadRequestException",
+                "Invalid JSON request body.",
+                req.caller.request_id,
+            ))
+        }
+    }
+
+    let resource_arn = floci_core.json_str(root, "resourceArn") ?? ""
+    if resource_arn.is_empty() {
+        return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "resourceArn is required.", req.caller.request_id))
+    }
+    let secret_arn = floci_core.json_str(root, "secretArn") ?? ""
+    if secret_arn.is_empty() {
+        return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "secretArn is required.", req.caller.request_id))
+    }
+
+    let target = match resolve_data_api_target(s, resource_arn, req.caller.aws_region) {
+        .Ok(t) => t,
+        .Err(err_resp) => return RdsDispatchResult.ok(err_resp.to_rest_json_response(req.caller.request_id)),
+    }
+
+    let secret = match resolve_data_api_secret(ctx, secret_arn, target) {
+        .Ok(sec) => sec,
+        .Err(err_resp) => return RdsDispatchResult.ok(err_resp.to_rest_json_response(req.caller.request_id)),
+    }
+
+    // Ensure backing live bsqlite DB is initialized.
+    let db_name = floci_core.json_str(root, "database") ?? ""
+    if db_name.len() > 63u64 {
+        return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "database must be at most 63 characters.", req.caller.request_id))
+    }
+    let eff_db = if db_name.is_empty() { target.default_db_name.clone() } else { db_name }
+    if !rt.has_db(target.db_key) {
+        let ensure_res = rt.ensure_db(DbOpenConfig {
+            db_key: target.db_key.clone(),
+            engine: target.engine.clone(),
+            db_name: eff_db.clone(),
+            master_user: target.master_user.clone(),
+            master_password: target.master_password.clone(),
+            logical_replication: false,
+        })
+        if ensure_res is .Err(e) {
+            return RdsDispatchResult.ok(data_api_error(500u16, "InternalServerErrorException", e.message, req.caller.request_id))
+        }
+    }
+
+    if is_begin {
+        let tx_res = rt.begin_transaction(target.db_key)
+        match tx_res {
+            .Ok(tx_id) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("transactionId", tx_id)
+                w.end_object()
+                return RdsDispatchResult.ok(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+            },
+            .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+        }
+    }
+
+    if is_commit {
+        let tx_id = floci_core.json_str(root, "transactionId") ?? ""
+        if tx_id.is_empty() {
+            return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "transactionId is required.", req.caller.request_id))
+        }
+        if !rt.has_transaction(tx_id) {
+            return RdsDispatchResult.ok(data_api_error(404u16, "TransactionNotFoundException", "Transaction $tx_id was not found.", req.caller.request_id))
+        }
+        match rt.commit_transaction(tx_id) {
+            .Ok(_) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("transactionStatus", "Transaction Committed")
+                w.end_object()
+                return RdsDispatchResult.ok(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+            },
+            .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+        }
+    }
+
+    if is_rollback {
+        let tx_id = floci_core.json_str(root, "transactionId") ?? ""
+        if tx_id.is_empty() {
+            return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "transactionId is required.", req.caller.request_id))
+        }
+        if !rt.has_transaction(tx_id) {
+            return RdsDispatchResult.ok(data_api_error(404u16, "TransactionNotFoundException", "Transaction $tx_id was not found.", req.caller.request_id))
+        }
+        match rt.rollback_transaction(tx_id) {
+            .Ok(_) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("transactionStatus", "Rollback Complete")
+                w.end_object()
+                return RdsDispatchResult.ok(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+            },
+            .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+        }
+    }
+
+    let sql_text = floci_core.json_str(root, "sql") ?? ""
+    if sql_text.trim().is_empty() {
+        return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "sql is required.", req.caller.request_id))
+    }
+    let tx_id = floci_core.json_str(root, "transactionId") ?? ""
+    if !tx_id.is_empty() && !rt.has_transaction(tx_id) {
+        return RdsDispatchResult.ok(data_api_error(404u16, "TransactionNotFoundException", "Transaction $tx_id was not found.", req.caller.request_id))
+    }
+
+    let parsed_sql = parse_named_sql_params(sql_text)
+
+    if is_batch {
+        if is_read_only_select_sql(parsed_sql.sql) {
+            return RdsDispatchResult.ok(data_api_error(
+                400u16,
+                "BadRequestException",
+                "BatchExecuteStatement does not support a SQL statement that returns a result set. Use ExecuteStatement instead.",
+                req.caller.request_id,
+            ))
+        }
+        let param_sets = floci_core.json_list(root, "parameterSets")
+        let update_results_gen: Vec<Vec<SqlValue>> = []
+        if param_sets.is_empty() {
+            if !parsed_sql.parameter_order.is_empty() {
+                return RdsDispatchResult.ok(data_api_error(
+                    400u16,
+                    "BadRequestException",
+                    "Missing parameter :${parsed_sql.parameter_order[0]}.",
+                    req.caller.request_id,
+                ))
+            }
+            let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, [], secret.username, eff_db)
+            match exec_res {
+                .Ok(r) => {
+                    if r.returns_rows {
+                        return RdsDispatchResult.ok(data_api_error(
+                            400u16,
+                            "BadRequestException",
+                            "BatchExecuteStatement does not support a SQL statement that returns a result set. Use ExecuteStatement instead.",
+                            req.caller.request_id,
+                        ))
+                    }
+                },
+                .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+            }
+        } else {
+            for set_val in param_sets {
+                if !set_val.is_array() {
+                    return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", "parameterSets must be an array of SqlParameter arrays.", req.caller.request_id))
+                }
+                let set_items: Vec<std.json.Value> = []
+                for idx in 0u64..set_val.len() {
+                    if set_val.at_view(idx) is .Some(item_v) {
+                        set_items.push(item_v.to_owned())
+                    }
+                }
+                let bound = match bind_named_parameters(parsed_sql.parameter_order, set_items) {
+                    .Ok(b) => b,
+                    .Err(err_msg) => return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", err_msg, req.caller.request_id)),
+                }
+                let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, bound, secret.username, eff_db)
+                match exec_res {
+                    .Ok(r) => {
+                        let gen: Vec<SqlValue> = []
+                        if is_mysql_engine(target.engine) && r.last_insert_rowid > 0i64 && r.command_tag.starts_with("INSERT") {
+                            gen.push(.Int(r.last_insert_rowid))
+                        }
+                        update_results_gen.push(gen)
+                    },
+                    .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+                }
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("updateResults")
+        w.begin_array()
+        for gen_row in update_results_gen {
+            w.begin_object()
+            w.key("generatedFields")
+            w.begin_array()
+            for gv in gen_row {
+                write_data_api_field(mut w, gv)
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return RdsDispatchResult.ok(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+    }
+
+    // ExecuteStatement
+    let raw_params = floci_core.json_list(root, "parameters")
+    let bound_params = match bind_named_parameters(parsed_sql.parameter_order, raw_params) {
+        .Ok(b) => b,
+        .Err(err_msg) => return RdsDispatchResult.ok(data_api_error(400u16, "BadRequestException", err_msg, req.caller.request_id)),
+    }
+
+    let exec_res = run_data_api_sql(mut rt, target.db_key, tx_id, parsed_sql.sql, bound_params, secret.username, eff_db)
+    let result = match exec_res {
+        .Ok(r) => r,
+        .Err(e) => return RdsDispatchResult.ok(data_api_error(400u16, "DatabaseErrorException", e.message, req.caller.request_id)),
+    }
+
+    // Check for any UnsupportedResultException cell (e.g. raw `point(1, 2)` without `::text`)
+    for row in result.rows {
+        for cell in row {
+            if cell is .Unsupported(tname) {
+                let up = floci_core.ascii_upper(tname)
+                return RdsDispatchResult.ok(data_api_error(
+                    400u16,
+                    "UnsupportedResultException",
+                    "The result contains the unsupported data type $up.",
+                    req.caller.request_id,
+                ))
+            }
+        }
+    }
+
+    let include_meta = floci_core.json_bool(root, "includeResultMetadata") ?? false
+    let format_as = floci_core.ascii_upper(floci_core.json_str(root, "formatRecordsAs") ?? "")
+    let mysql_mode = is_mysql_engine(target.engine)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if result.returns_rows {
+        if format_as == "JSON" {
+            let formatted = format_records_as_json(result.columns, result.rows)
+            w.field_str("formattedRecords", formatted)
+            w.field_i64("numberOfRecordsUpdated", 0i64)
+        } else {
+            if include_meta {
+                w.key("columnMetadata")
+                w.begin_array()
+                for col in result.columns {
+                    write_column_metadata_json(mut w, col, mysql_mode)
+                }
+                w.end_array()
+            }
+            w.key("records")
+            w.begin_array()
+            for row in result.rows {
+                w.begin_array()
+                for cell in row {
+                    write_data_api_field(mut w, cell)
+                }
+                w.end_array()
+            }
+            w.end_array()
+            w.field_i64("numberOfRecordsUpdated", 0i64)
+        }
+    } else {
+        w.field_i64("numberOfRecordsUpdated", result.rows_affected)
+        w.key("generatedFields")
+        w.begin_array()
+        if result.last_insert_rowid > 0i64 && result.command_tag.starts_with("INSERT") {
+            write_data_api_field(mut w, .Int(result.last_insert_rowid))
+        }
+        w.end_array()
+    }
+    w.end_object()
+    RdsDispatchResult.ok(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+}
+
+priv fn data_api_error(status: u16, code: str, message: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.AwsError.new(code, message, status).to_rest_json_response(request_id)
+}
+
+priv fn resolve_data_api_target(s: RdsState, resource_arn: str, req_region: str) -> Result<DataApiTarget, floci_core.AwsError> {
+    let .Some(arn) = floci_core.Arn.parse(resource_arn) else {
+        return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
+    }
+    if arn.service != "rds" {
+        return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
+    }
+    if !req_region.is_empty() && !arn.aws_region.is_empty() && arn.aws_region != req_region {
+        return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn is outside the request region: $resource_arn"))
+    }
+    if arn.resource.starts_with("cluster:") {
+        let cid = arn.resource[8u64..arn.resource.len()].clone()
+        let key = scoped_key(arn.account_id, arn.aws_region, cid)
+        let .Some(c) = s.clusters.get_view(key) else {
+            return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
+        }
+        if !c.http_endpoint_enabled {
+            return .Err(floci_core.AwsError.bad_request("BadRequestException", "HttpEndpoint is not enabled for DB cluster ${c.id}."))
+        }
+        return .Ok(DataApiTarget {
+            db_key: c.db_key.clone(),
+            engine: c.engine.clone(),
+            master_user: c.master_username.clone(),
+            master_password: c.master_password.clone(),
+            default_db_name: c.database_name.clone(),
+        })
+    }
+    if arn.resource.starts_with("db:") {
+        let iid = arn.resource[3u64..arn.resource.len()].clone()
+        let key = scoped_key(arn.account_id, arn.aws_region, iid)
+        let .Some(inst) = s.instances.get_view(key) else {
+            return .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
+        }
+        return .Ok(DataApiTarget {
+            db_key: inst.db_key.clone(),
+            engine: inst.engine.clone(),
+            master_user: inst.master_username.clone(),
+            master_password: inst.master_password.clone(),
+            default_db_name: inst.db_name.clone(),
+        })
+    }
+    .Err(floci_core.AwsError.bad_request("BadRequestException", "resourceArn does not resolve to a local RDS resource: $resource_arn"))
+}
+
+priv fn resolve_data_api_secret(
+    ctx: RdsContext,
+    secret_arn: str,
+    target: DataApiTarget,
+) -> Result<ManagedSecretInfo, floci_core.AwsError> {
+    let .Some(sec) = ctx.secrets.get_cloned(secret_arn) else {
+        return .Err(floci_core.AwsError.bad_request("SecretsErrorException", "Secrets Manager can't find the specified secret: $secret_arn"))
+    }
+    if sec.username.is_empty() || sec.password.is_empty() {
+        return .Err(floci_core.AwsError.bad_request("InvalidSecretException", "The secret must contain username and password fields."))
+    }
+    if floci_core.eq_ascii_ci(sec.username, target.master_user) && sec.password != target.master_password {
+        return .Err(floci_core.AwsError.bad_request("DatabaseErrorException", "Access denied for user '${sec.username}'."))
+    }
+    .Ok(sec)
+}
+
+priv fn run_data_api_sql(
+    mut rt: RdsSqlRuntime,
+    db_key: str,
+    tx_id: str,
+    sql: str,
+    params: Vec<SqlValue>,
+    user: str,
+    db_name: str,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs } {
+    if !tx_id.is_empty() {
+        rt.execute_in_transaction(tx_id, sql, params, user, db_name)
+    } else {
+        rt.execute_sql(db_key, sql, params, user, db_name, false)
+    }
+}
+
+priv fn is_read_only_select_sql(sql: str) -> bool {
+    let trimmed = sql.trim()
+    let up = floci_core.ascii_upper(first_sql_word(trimmed))
+    up == "SELECT" || up == "SHOW" || up == "VALUES"
+}
+
+
+/// Scans RDS Data API SQL replacing `:name` parameters with `?1`, `?2`, ... while
+/// respecting single-quoted strings, `E'...'` escapes, dollar-quoted `$$...$$`,
+/// double-quoted identifiers, `--` / `/* */` comments, and PostgreSQL `::type` casts.
+pub fn parse_named_sql_params(sql: str) -> ParsedNamedSql {
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let param_order: Vec<str> = []
+    let i: u64 = 0u64
+    let in_sq = false
+    let in_e_sq = false
+    let in_dq = false
+    let in_bt = false
+    let in_line_comment = false
+    let in_block_comment = false
+    let dollar_tag = ""
+
+    while i < n {
+        let b = sql.byte(i)
+        let next_b = if i + 1u64 < n { sql.byte(i + 1u64) } else { 0u8 }
+
+        if in_line_comment {
+            out.push_byte(b)
+            if b == '\n' {
+                in_line_comment = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_block_comment {
+            out.push_byte(b)
+            if b == '*' && next_b == '/' {
+                out.push_byte('/')
+                in_block_comment = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if !dollar_tag.is_empty() {
+            if b == '$' && sql[i..n].starts_with(dollar_tag) {
+                out.push_str(dollar_tag)
+                i += dollar_tag.len()
+                dollar_tag = ""
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+            continue
+        }
+        if in_sq || in_e_sq {
+            out.push_byte(b)
+            if in_e_sq && b == '\\' && i + 1u64 < n {
+                out.push_byte(next_b)
+                i += 2u64
+                continue
+            }
+            if b == '\'' {
+                if next_b == '\'' {
+                    out.push_byte('\'')
+                    i += 2u64
+                    continue
+                }
+                in_sq = false
+                in_e_sq = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            out.push_byte(b)
+            if b == '"' {
+                if next_b == '"' {
+                    out.push_byte('"')
+                    i += 2u64
+                    continue
+                }
+                in_dq = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_bt {
+            out.push_byte(b)
+            if b == '`' {
+                in_bt = false
+            }
+            i += 1u64
+            continue
+        }
+
+        if b == '-' && next_b == '-' {
+            in_line_comment = true
+            out.push_str("--")
+            i += 2u64
+            continue
+        }
+        if b == '/' && next_b == '*' {
+            in_block_comment = true
+            out.push_str("/*")
+            i += 2u64
+            continue
+        }
+        if (b == 'E' || b == 'e') && next_b == '\'' {
+            let prev_ok = i == 0u64 || !is_sql_ident_char(sql.byte(i - 1u64))
+            if prev_ok {
+                in_e_sq = true
+                out.push_byte(b)
+                out.push_byte('\'')
+                i += 2u64
+                continue
+            }
+        }
+        if b == '\'' {
+            in_sq = true
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_dq = true
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '`' {
+            in_bt = true
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '$' {
+            if try_read_dollar_tag(sql, i) is .Some(tag) {
+                out.push_str(tag)
+                i += tag.len()
+                dollar_tag = tag
+                continue
+            }
+        }
+        // Preserve PostgreSQL `::type` casts untouched!
+        if b == ':' && next_b == ':' {
+            out.push_str("::")
+            i += 2u64
+            continue
+        }
+        if b == ':' && i + 1u64 < n && is_sql_ident_start(next_b) {
+            let prev_is_colon = i > 0u64 && sql.byte(i - 1u64) == ':'
+            if !prev_is_colon {
+                let start = i + 1u64
+                let j = start
+                while j < n && is_sql_ident_char(sql.byte(j)) {
+                    j += 1u64
+                }
+                let pname = sql[start..j].clone()
+                param_order.push(pname)
+                let idx = param_order.len()
+                out.push_byte('?')
+                out.push_u64(idx)
+                i = j
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    ParsedNamedSql {
+        sql: std.bytes.Bytes.into_str_lossy(move out),
+        parameter_order: param_order,
+    }
+}
+
+
+
+priv fn bind_named_parameters(
+    param_order: Vec<str>,
+    raw_params: Vec<std.json.Value>,
+) -> Result<Vec<SqlValue>, str> {
+    let by_name: Map<str, SqlValue> = Map.new()
+    for p in raw_params {
+        if !p.is_object() {
+            return .Err("Each parameter must be a SqlParameter object.")
+        }
+        let name = floci_core.json_str(p, "name") ?? ""
+        if name.is_empty() {
+            return .Err("Each SqlParameter requires a name.")
+        }
+        if by_name.contains(name) {
+            return .Err("Duplicate parameter name :$name in the parameter set.")
+        }
+        let type_hint = floci_core.json_str(p, "typeHint") ?? ""
+        let val = match decode_data_api_param_value(p, name, type_hint) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        by_name.insert(name, val)
+    }
+
+    let bound: Vec<SqlValue> = []
+    for pname in param_order {
+        let .Some(val) = by_name.get_cloned(pname) else {
+            return .Err("Missing parameter :$pname.")
+        }
+        bound.push(val)
+    }
+    .Ok(bound)
+}
+
+priv fn decode_data_api_param_value(param_obj: std.json.Value, name: str, type_hint: str) -> Result<SqlValue, str> {
+    let .Some(val_obj) = param_obj.get_view("value") else {
+        return .Ok(.Null)
+    }
+    if !val_obj.is_object() {
+        return .Err("Parameter :$name value must be a Field object.")
+    }
+    if val_obj.get_view("isNull") is .Some(n) {
+        if n.as_bool() ?? false {
+            return .Ok(.Null)
+        }
+    }
+    if val_obj.get_view("booleanValue") is .Some(b) {
+        if b.as_bool() is .Some(bv) {
+            return .Ok(.Bool(bv))
+        }
+    }
+    if val_obj.get_view("longValue") is .Some(lv) {
+        if lv.as_i64() is .Some(n) {
+            return .Ok(.Int(n))
+        }
+    }
+    if val_obj.get_view("doubleValue") is .Some(dv) {
+        if dv.as_f64() is .Some(f) {
+            return .Ok(.Float(f))
+        }
+    }
+    if val_obj.get_view("blobValue") is .Some(bv) {
+        if bv.as_str() is .Some(b64) {
+            let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+                std.Malformed { .. } => return .Err("Parameter :$name blobValue is not valid base64."),
+            }
+            return .Ok(.Blob(decoded))
+        }
+    }
+    if val_obj.get_view("arrayValue") is .Some(av) {
+        return decode_data_api_array_value(av, name)
+    }
+    if val_obj.get_view("stringValue") is .Some(sv) {
+        if sv.as_str() is .Some(s) {
+            return coerce_string_with_type_hint(name, s, type_hint)
+        }
+    }
+    .Ok(.Null)
+}
+
+priv fn decode_data_api_array_value(av: view std.json.Value, name: str) -> Result<SqlValue, str> {
+    if !av.is_object() {
+        return .Err("Parameter :$name arrayValue must be an object.")
+    }
+    let out: Vec<SqlValue> = []
+    if av.get_view("booleanValues") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(e) {
+                out.push(.Bool(e.as_bool() ?? false))
+            }
+        }
+        return .Ok(.Array(out))
+    }
+    if av.get_view("longValues") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(e) {
+                out.push(.Int(e.as_i64() ?? 0i64))
+            }
+        }
+        return .Ok(.Array(out))
+    }
+    if av.get_view("doubleValues") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(e) {
+                out.push(.Float(e.as_f64() ?? 0.0))
+            }
+        }
+        return .Ok(.Array(out))
+    }
+    if av.get_view("stringValues") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(e) {
+                out.push(.Text(e.as_str() ?? ""))
+            }
+        }
+        return .Ok(.Array(out))
+    }
+    if av.get_view("arrayValues") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(sub) {
+                let sub_val = match decode_data_api_array_value(sub, name) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                out.push(sub_val)
+            }
+        }
+        return .Ok(.Array(out))
+    }
+    .Ok(.Array(out))
+}
+
+priv fn coerce_string_with_type_hint(name: str, val: str, type_hint: str) -> Result<SqlValue, str> {
+    let hint = floci_core.ascii_upper(type_hint.trim())
+    if hint.is_empty() {
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "DECIMAL" {
+        let _ = std.num.parse_f64(val) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid DECIMAL for the supplied typeHint."),
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "DATE" {
+        let _ = std.time.parse_date(val) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid DATE for the supplied typeHint."),
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "TIME" {
+        let dot = val.find(".") catch { std.NotFound { .. } => val.len() }
+        let base = val[0u64..dot].clone()
+        let parts = base.split(":")
+        if parts.len() != 3u64 {
+            return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint.")
+        }
+        let h = std.num.parse_u64(parts[0]) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+            std.Overflow { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+        }
+        let m = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+            std.Overflow { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+        }
+        let sc = std.num.parse_u64(parts[2]) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+            std.Overflow { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint."),
+        }
+        if h >= 24u64 || m >= 60u64 || sc >= 60u64 {
+            return .Err("Parameter :$name value \"$val\" is not a valid TIME for the supplied typeHint.")
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "TIMESTAMP" {
+        // Accept `YYYY-MM-DD HH:MM:SS[.fff]` or RFC3339 `YYYY-MM-DDTHH:MM:SS...`
+        let sep = if val.contains("T") { "T" } else { " " }
+        let parts = val.split(sep)
+        if parts.len() < 2u64 {
+            return .Err("Parameter :$name value \"$val\" is not a valid TIMESTAMP for the supplied typeHint.")
+        }
+        let _ = std.time.parse_date(parts[0]) catch {
+            std.Malformed { .. } => return .Err("Parameter :$name value \"$val\" is not a valid TIMESTAMP for the supplied typeHint."),
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "UUID" {
+        if !is_valid_uuid(val) {
+            return .Err("Parameter :$name value \"$val\" is not a valid UUID for the supplied typeHint.")
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    if hint == "JSON" {
+        let _ = std.json.Value.parse(val) catch {
+            std.json.Bad { .. } => return .Err("Parameter :$name value \"$val\" is not a valid JSON for the supplied typeHint."),
+        }
+        return .Ok(.Text(val.clone()))
+    }
+    .Ok(.Text(val.clone()))
+}
+
+priv fn is_valid_uuid(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' {
+                return false
+            }
+        } else {
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn write_data_api_field(mut w: std.json.Writer, val: SqlValue) {
+    w.begin_object()
+    match val {
+        .Null => w.field_bool("isNull", true),
+        .Bool(b) => w.field_bool("booleanValue", b),
+        .Int(n) => w.field_i64("longValue", n),
+        .Float(f) => w.field_f64("doubleValue", f),
+        .Text(s) => w.field_str("stringValue", s),
+        .Blob(bs) => w.field_str("blobValue", std.enc.base64_str(bs, .Standard)),
+        .Array(items) => {
+            w.key("arrayValue")
+            write_data_api_array_obj(mut w, items)
+        },
+        .Unsupported(t) => w.field_str("stringValue", t),
+    }
+    w.end_object()
+}
+
+priv fn write_data_api_array_obj(mut w: std.json.Writer, items: Vec<SqlValue>) {
+    w.begin_object()
+    if items.is_empty() {
+        w.key("stringValues")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return
+    }
+    match items[0] {
+        .Bool(_) => {
+            w.key("booleanValues")
+            w.begin_array()
+            for it in items {
+                if it is .Bool(b) {
+                    w.bool(b)
+                } else {
+                    w.bool(false)
+                }
+            }
+            w.end_array()
+        },
+        .Int(_) => {
+            w.key("longValues")
+            w.begin_array()
+            for it in items {
+                if it is .Int(n) {
+                    w.i64(n)
+                } else {
+                    w.i64(0i64)
+                }
+            }
+            w.end_array()
+        },
+        .Float(_) => {
+            w.key("doubleValues")
+            w.begin_array()
+            for it in items {
+                if it is .Float(f) {
+                    w.f64(f)
+                } else {
+                    w.f64(0.0)
+                }
+            }
+            w.end_array()
+        },
+        .Array(_) => {
+            w.key("arrayValues")
+            w.begin_array()
+            for it in items {
+                if it is .Array(sub) {
+                    write_data_api_array_obj(mut w, sub)
+                } else {
+                    write_data_api_array_obj(mut w, [])
+                }
+            }
+            w.end_array()
+        },
+        _ => {
+            w.key("stringValues")
+            w.begin_array()
+            for it in items {
+                match it {
+                    .Text(s) => w.str(s),
+                    .Int(n) => w.str("$n"),
+                    .Float(f) => w.str(std.text.show(f)),
+                    .Bool(b) => w.str(if b { "true" } else { "false" }),
+                    _ => w.str(""),
+                }
+            }
+            w.end_array()
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_column_metadata_json(mut w: std.json.Writer, col: SqlColMeta, mysql_mode: bool) {
+    let label = if col.label.is_empty() { col.name } else { col.label }
+    let name = if col.name.is_empty() { label } else { col.name }
+    w.begin_object()
+    w.field_i64("arrayBaseColumnType", col.col_type.array_base_jdbc_type())
+    w.field_bool("isAutoIncrement", col.auto_increment)
+    w.field_bool("isCaseSensitive", true)
+    w.field_bool("isCurrency", false)
+    w.field_bool("isSigned", col.is_signed)
+    w.field_str("label", label)
+    w.field_str("name", name)
+    w.field_i64("nullable", if col.not_null { 0i64 } else { 1i64 })
+    w.field_i64("precision", col.precision)
+    w.field_i64("scale", col.scale)
+    w.field_str("schemaName", col.schema_name)
+    w.field_str("tableName", col.table_name)
+    w.field_i64("type", col.col_type.jdbc_type())
+    w.field_str("typeName", col.col_type.type_name(mysql_mode))
+    w.end_object()
+}
+
+priv fn format_records_as_json(cols: Vec<SqlColMeta>, rows: Vec<Vec<SqlValue>>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for row in rows {
+        w.begin_object()
+        for ci in 0u64..row.len() {
+            let key = if ci < cols.len() {
+                if !cols[ci].label.is_empty() { cols[ci].label } else { cols[ci].name }
+            } else {
+                "col_$ci"
+            }
+            let ctype: SqlColumnType = if ci < cols.len() { cols[ci].col_type } else { .Unknown }
+            w.key(key)
+            write_formatted_json_cell(mut w, row[ci], ctype)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn write_formatted_json_cell(mut w: std.json.Writer, val: SqlValue, col_type: SqlColumnType) {
+    match val {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Int(n) => w.i64(n),
+        .Float(f) => w.f64(f),
+        .Blob(bs) => w.str(std.enc.base64_str(bs, .Standard)),
+        .Array(items) => {
+            w.begin_array()
+            for it in items {
+                write_formatted_json_cell(mut w, it, .Unknown)
+            }
+            w.end_array()
+        },
+        .Text(s) => {
+            if col_type == .Json || col_type == .Jsonb {
+                let parsed = std.json.Value.parse(s) catch {
+                    std.json.Bad { .. } => {
+                        w.str(s)
+                        return
+                    }
+                }
+                floci_core.write_json_value(mut w, parsed)
+            } else {
+                w.str(s)
+            }
+        },
+        .Unsupported(t) => w.str(t),
+    }
+}

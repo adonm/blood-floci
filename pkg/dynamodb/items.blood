@@ -188,12 +188,38 @@ priv fn write_item_collection_metric_entry(mut w: std.json.Writer, pk_name: str,
     w.end_object()
 }
 
+priv fn conditional_check_failed_response(
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+    old_opt: Option<Map<str, AttrValue>>,
+) -> floci_core.AwsResponse {
+    let rv_fail = floci_core.json_str_or(body, "ReturnValuesOnConditionCheckFailure", "NONE")
+    if rv_fail == "ALL_OLD" {
+        if old_opt is .Some(it) {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("__type", "ConditionalCheckFailedException")
+            w.field_str("message", "The conditional request failed")
+            w.key("Item")
+            write_item(mut w, it)
+            w.end_object()
+            let resp = floci_core.AwsResponse.json_amz10(400u16, w.finish())
+                .with_header("x-amzn-errortype", "ConditionalCheckFailedException")
+                .with_request_id(req.caller.request_id)
+            return with_crc32_header(move resp)
+        }
+    }
+    amz10_err(req, conditional_check_failed_err())
+}
+
 priv fn write_single_write_response(
     req: floci_core.AwsRequest,
     body: std.json.Value,
     table: TableData,
     key_source: Map<str, AttrValue>,
     attrs_opt: Option<Map<str, AttrValue>>,
+    old_opt: Option<Map<str, AttrValue>>,
+    new_opt: Option<Map<str, AttrValue>>,
 ) -> floci_core.AwsResponse {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -210,6 +236,13 @@ priv fn write_single_write_response(
                 write_item_collection_metric_entry(mut w, pk_name, pk_val)
             }
         }
+    }
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    if rcc != "NONE" {
+        let raw_tname = floci_core.json_str_or(body, "TableName", table.name)
+        let cost = compute_write_cost(table, old_opt, new_opt)
+        w.key("ConsumedCapacity")
+        write_write_consumed_capacity(mut w, raw_tname, cost, rcc, .None)
     }
     w.end_object()
     amz10_ok(req, w.finish())
@@ -283,7 +316,83 @@ priv fn transact_write_fingerprint(body: std.json.Value, caller: floci_core.Call
     floci_core.sha256_hex(std.bytes.of_str(w.finish()))
 }
 
-/// Applies a put/update mutation to a table in `s.tables` and records any `INSERT`/`MODIFY` stream event.
+/// Enqueues CDC records for all ACTIVE Kinesis streaming destinations on `table`.
+priv fn enqueue_kinesis_cdc_events(
+    mut s: DynamoDbState,
+    table: TableData,
+    event_name: str,
+    old_opt: Option<Map<str, AttrValue>>,
+    new_opt: Option<Map<str, AttrValue>>,
+    now_ms: i64,
+) {
+    if table.kinesis_destinations.is_empty() {
+        return
+    }
+    let source_item = match new_opt {
+        .Some(ni) => ni,
+        .None => match old_opt {
+            .Some(oi) => oi,
+            .None => return,
+        },
+    }
+    let keys = extract_primary_key(table, source_item)
+    let pkey = match find_key_schema_attr(table.key_schema, "HASH") {
+        .Some(hk) => match keys.get_view_str(hk) {
+            .Some(v) => {
+                let ps = attr_to_plain_str(v)
+                if ps.is_empty() { "default" } else { ps }
+            },
+            .None => "default",
+        },
+        .None => "default",
+    }
+    let event_id = s.rng.next_uuid()
+    for dest in table.kinesis_destinations {
+        if dest.status != "ACTIVE" {
+            continue
+        }
+        let approx_ts: i64 = if dest.precision == "MICROSECOND" {
+            now_ms * 1000i64
+        } else {
+            now_ms
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("awsRegion", table.aws_region)
+        w.field_str("eventID", event_id)
+        w.field_str("eventName", event_name)
+        w.key("userIdentity")
+        w.null()
+        w.field_str("recordFormat", "application/json")
+        w.field_str("tableName", table.name)
+        w.field_str("eventSource", "aws:dynamodb")
+        w.key("dynamodb")
+        w.begin_object()
+        w.field_i64("ApproximateCreationDateTime", approx_ts)
+        w.key("Keys")
+        write_item(mut w, keys)
+        if new_opt is .Some(ni) {
+            w.key("NewImage")
+            write_item(mut w, ni)
+        }
+        if old_opt is .Some(oi) {
+            w.key("OldImage")
+            write_item(mut w, oi)
+        }
+        w.field_u64("SizeBytes", 0u64)
+        w.field_str("ApproximateCreationDateTimePrecision", dest.precision)
+        w.end_object()
+        w.end_object()
+        s.pending_kinesis_events.push(KinesisForwardEvent {
+            stream_arn: dest.stream_arn.clone(),
+            partition_key: pkey.clone(),
+            payload_json: w.finish(),
+        })
+    }
+}
+
+/// Applies a put/update mutation to a table in `s.tables`, updates PITR history,
+/// records any `INSERT`/`MODIFY` stream event, and enqueues Kinesis CDC records.
 priv fn commit_put_mutation(
     mut s: DynamoDbState,
     mk: str,
@@ -294,25 +403,45 @@ priv fn commit_put_mutation(
 ) {
     let .Some(table) = s.tables.lookup_str(mk) else { return }
     let _ = table.items.put(pk_key.clone(), new_item.clone())
+    if table.pitr.enabled {
+        table.pitr_history.push(PitrMutation {
+            epoch_ms: now_ms,
+            pk_key: pk_key.clone(),
+            item: .Some(new_item.clone()),
+        })
+    }
     let snap = table.clone()
     let _ = s.tables.put(mk.clone(), move table)
     match old_opt {
-        .None => record_stream_event(mut s, snap, "INSERT", .None, .Some(new_item.clone()), now_ms),
+        .None => {
+            record_stream_event(mut s, snap, "INSERT", .None, .Some(new_item.clone()), now_ms)
+            enqueue_kinesis_cdc_events(mut s, snap, "INSERT", .None, .Some(new_item.clone()), now_ms)
+        },
         .Some(oi) => {
             if !items_equal(oi, new_item) {
                 record_stream_event(mut s, snap, "MODIFY", .Some(oi.clone()), .Some(new_item.clone()), now_ms)
+                enqueue_kinesis_cdc_events(mut s, snap, "MODIFY", .Some(oi.clone()), .Some(new_item.clone()), now_ms)
             }
         },
     }
 }
 
-/// Applies a delete mutation to a table in `s.tables` and records a `REMOVE` stream event if present.
+/// Applies a delete mutation to a table in `s.tables`, updates PITR history,
+/// and records a `REMOVE` stream + Kinesis CDC event if present.
 priv fn commit_delete_mutation(mut s: DynamoDbState, mk: str, pk_key: str, now_ms: i64) {
     let .Some(table) = s.tables.lookup_str(mk) else { return }
     if table.items.remove(pk_key) is .Some(oi) {
+        if table.pitr.enabled {
+            table.pitr_history.push(PitrMutation {
+                epoch_ms: now_ms,
+                pk_key: pk_key.clone(),
+                item: .None,
+            })
+        }
         let snap = table.clone()
         let _ = s.tables.put(mk.clone(), move table)
-        record_stream_event(mut s, snap, "REMOVE", .Some(oi), .None, now_ms)
+        record_stream_event(mut s, snap, "REMOVE", .Some(oi.clone()), .None, now_ms)
+        enqueue_kinesis_cdc_events(mut s, snap, "REMOVE", .Some(oi), .None, now_ms)
     }
 }
 
@@ -351,60 +480,68 @@ priv fn prepare_single_write(
     body: std.json.Value,
     key_field: str,
     allow_attr_updates: bool,
-) -> Result<WritePrep, floci_core.AwsError> {
+) -> Result<WritePrep, floci_core.AwsResponse> {
     let _ = match validate_return_consumed_capacity(body) {
         .Ok(_) => (),
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(amz10_err(req, e)),
     }
     let _ = if allow_attr_updates {
         match validate_return_values_update(body) {
             .Ok(_) => (),
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err(amz10_err(req, e)),
         }
     } else {
         match validate_return_values_item_write(body) {
             .Ok(_) => (),
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err(amz10_err(req, e)),
         }
     }
     let _ = match validate_return_item_collection_metrics(body) {
         .Ok(_) => (),
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(amz10_err(req, e)),
     }
     let _ = match validate_return_values_on_cond_fail(body) {
         .Ok(_) => (),
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(amz10_err(req, e)),
     }
     let _ = match validate_write_legacy_params(body, allow_attr_updates) {
         .Ok(_) => (),
-        .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
     }
     let (mk, table) = match lookup_table_req(s, req, body) {
         .Ok(p) => p,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(amz10_err(req, e)),
     }
     let (obj, pk_key) = match parse_table_key_field(table, body, key_field) {
         .Ok(p) => p,
-        .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
     }
     if key_field == "Item" {
+        let _ = match validate_item_limits(obj) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
+        }
         let _ = match validate_secondary_index_keys(table, obj) {
             .Ok(_) => (),
-            .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+            .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
+        }
+        let _ = match validate_vector_attributes_on_write(table, obj) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
         }
     }
     let names = parse_expr_attr_names(body)
     let values = match parse_expr_attr_values(body) {
         .Ok(v) => v,
-        .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
     }
     let old_opt = table.items.lookup_str(pk_key)
     let cond_ok = match eval_write_condition(body, old_opt, names, values) {
         .Ok(b) => b,
-        .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
     }
     if !cond_ok {
-        return .Err(conditional_check_failed_err())
+        return .Err(conditional_check_failed_response(req, body, old_opt))
     }
     .Ok(WritePrep { mk, table, obj, pk_key, old_opt, names, values })
 }
@@ -414,12 +551,13 @@ priv fn prepare_single_write(
 priv fn handle_put_item(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
     let prep = match prepare_single_write(s, req, body, "Item", false) {
         .Ok(p) => p,
-        .Err(e) => return amz10_err(req, e),
+        .Err(resp) => return resp,
     }
-    commit_put_mutation(mut s, prep.mk, prep.pk_key, prep.old_opt, prep.obj, req.caller.now_epoch_ms)
+    let stored_item = normalize_item_numbers(prep.obj)
+    commit_put_mutation(mut s, prep.mk, prep.pk_key, prep.old_opt, stored_item, req.caller.now_epoch_ms)
     let rv = floci_core.json_str_or(body, "ReturnValues", "NONE")
-    let attrs_opt: Option<Map<str, AttrValue>> = if rv == "ALL_OLD" { prep.old_opt } else { .None }
-    write_single_write_response(req, body, prep.table, prep.obj, attrs_opt)
+    let attrs_opt: Option<Map<str, AttrValue>> = if rv == "ALL_OLD" { prep.old_opt.clone() } else { .None }
+    write_single_write_response(req, body, prep.table, stored_item, attrs_opt, prep.old_opt, .Some(stored_item.clone()))
 }
 
 priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
@@ -442,6 +580,9 @@ priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.
     let proj_expr = floci_core.json_str(body, "ProjectionExpression")
     let attrs_to_get = floci_core.json_str_list(body, "AttributesToGet")
     let names = parse_expr_attr_names(body)
+    let consistent = floci_core.json_bool(body, "ConsistentRead") ?? false
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    let raw_tname = floci_core.json_str_or(body, "TableName", table.name)
 
     let .Some(found) = table.items.lookup_str(pk_key) else {
         if proj_expr is .Some(pe) {
@@ -452,7 +593,15 @@ priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.
                 }
             }
         }
-        return amz10_ok(req, "{}")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if rcc != "NONE" {
+            let cu = rcu_for_bytes(0u64, consistent)
+            w.key("ConsumedCapacity")
+            write_read_consumed_capacity(mut w, raw_tname, .None, false, cu, 0.0, rcc, .None)
+        }
+        w.end_object()
+        return amz10_ok(req, w.finish())
     }
 
     let projected = match project_item(found, proj_expr, attrs_to_get, names) {
@@ -463,6 +612,11 @@ priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.
     w.begin_object()
     w.key("Item")
     write_item(mut w, projected)
+    if rcc != "NONE" {
+        let cu = rcu_for_bytes(billed_item_size(table, found), consistent)
+        w.key("ConsumedCapacity")
+        write_read_consumed_capacity(mut w, raw_tname, .None, false, cu, 0.0, rcc, .None)
+    }
     w.end_object()
     amz10_ok(req, w.finish())
 }
@@ -470,7 +624,7 @@ priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.
 priv fn handle_update_item(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
     let prep = match prepare_single_write(s, req, body, "Key", true) {
         .Ok(p) => p,
-        .Err(e) => return amz10_err(req, e),
+        .Err(resp) => return resp,
     }
     // Upsert semantics: start from existing item or new item seeded with key attributes.
     let working = match prep.old_opt.clone() {
@@ -481,40 +635,49 @@ priv fn handle_update_item(mut s: DynamoDbState, req: floci_core.AwsRequest, bod
         .Ok(t) => t,
         .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
     }
-    let _ = match validate_secondary_index_keys(prep.table, working) {
+    let working_norm = normalize_item_numbers(working)
+    let _ = match validate_item_limits(working_norm) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+    }
+    let _ = match validate_secondary_index_keys(prep.table, working_norm) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+    }
+    let _ = match validate_vector_attributes_on_write(prep.table, working_norm) {
         .Ok(_) => (),
         .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
     }
 
-    commit_put_mutation(mut s, prep.mk, prep.pk_key, prep.old_opt, working, req.caller.now_epoch_ms)
+    commit_put_mutation(mut s, prep.mk, prep.pk_key, prep.old_opt, working_norm, req.caller.now_epoch_ms)
 
     let rv = floci_core.json_str_or(body, "ReturnValues", "NONE")
     let attrs_opt: Option<Map<str, AttrValue>> = if rv == "ALL_OLD" {
-        prep.old_opt
+        prep.old_opt.clone()
     } else if rv == "ALL_NEW" {
-        .Some(working.clone())
+        .Some(working_norm.clone())
     } else if rv == "UPDATED_OLD" {
         match prep.old_opt {
             .Some(oi) => .Some(filter_attrs_by_names(oi, touched)),
             .None => .None,
         }
     } else if rv == "UPDATED_NEW" {
-        .Some(filter_attrs_by_names(working, touched))
+        .Some(filter_attrs_by_names(working_norm, touched))
     } else {
         .None
     }
-    write_single_write_response(req, body, prep.table, working, attrs_opt)
+    write_single_write_response(req, body, prep.table, working_norm, attrs_opt, prep.old_opt, .Some(working_norm.clone()))
 }
 
 priv fn handle_delete_item(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
     let prep = match prepare_single_write(s, req, body, "Key", false) {
         .Ok(p) => p,
-        .Err(e) => return amz10_err(req, e),
+        .Err(resp) => return resp,
     }
     commit_delete_mutation(mut s, prep.mk, prep.pk_key, req.caller.now_epoch_ms)
     let rv = floci_core.json_str_or(body, "ReturnValues", "NONE")
-    let attrs_opt: Option<Map<str, AttrValue>> = if rv == "ALL_OLD" { prep.old_opt } else { .None }
-    write_single_write_response(req, body, prep.table, prep.obj, attrs_opt)
+    let attrs_opt: Option<Map<str, AttrValue>> = if rv == "ALL_OLD" { prep.old_opt.clone() } else { .None }
+    write_single_write_response(req, body, prep.table, prep.obj, attrs_opt, prep.old_opt, .None)
 }
 
 // ── Batch Operations ───────────────────────────────────────────────────────────
@@ -558,6 +721,9 @@ priv fn handle_batch_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body
         }
     }
 
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    let cc_entries: Vec<(str, f64)> = []
+
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("Responses")
@@ -573,6 +739,7 @@ priv fn handle_batch_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body
         let proj_expr = floci_core.json_str(spec, "ProjectionExpression")
         let attrs_to_get = floci_core.json_str_list(spec, "AttributesToGet")
         let names = parse_expr_attr_names(spec)
+        let consistent = floci_core.json_bool(spec, "ConsistentRead") ?? false
         if proj_expr is .Some(pe) {
             if !pe.trim().is_empty() {
                 let _ = match parse_projection_trie(pe, names) {
@@ -582,6 +749,7 @@ priv fn handle_batch_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body
             }
         }
         let keys_json = floci_core.json_list(spec, "Keys")
+        let table_cu = 0.0
 
         w.key(raw_name)
         w.begin_array()
@@ -595,19 +763,31 @@ priv fn handle_batch_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body
                 .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
             }
             if table.items.lookup_str(pk_key) is .Some(found) {
+                table_cu += rcu_for_bytes(billed_item_size(table, found), consistent)
                 let projected = match project_item(found, proj_expr, attrs_to_get, names) {
                     .Ok(p) => p,
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
                 }
                 write_item(mut w, projected)
+            } else {
+                table_cu += rcu_for_bytes(0u64, consistent)
             }
         }
         w.end_array()
+        cc_entries.push((raw_name.clone(), table_cu))
     }
     w.end_object()
     w.key("UnprocessedKeys")
     w.begin_object()
     w.end_object()
+    if rcc != "NONE" {
+        w.key("ConsumedCapacity")
+        w.begin_array()
+        for ce in cc_entries {
+            write_read_consumed_capacity(mut w, ce.0, .None, false, ce.1, 0.0, rcc, .None)
+        }
+        w.end_array()
+    }
     w.end_object()
     amz10_ok(req, w.finish())
 }
@@ -633,6 +813,10 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
     let staged: Vec<BatchMutation> = []
     let table_write_counts: Vec<(str, u64)> = []
 
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    let cost_by_table: Map<str, WriteCapacityCost> = Map.new()
+    let table_order: Vec<str> = []
+
     for pair in table_entries {
         let raw_name = pair.0
         let writes = match pair.1 {
@@ -648,6 +832,7 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
             .Ok(p) => p,
             .Err(e) => return amz10_err(req, e),
         }
+        let table_cost = write_cost_empty()
         let seen_keys: Map<str, bool> = Map.new()
         for wr in writes {
             if floci_core.json_get(wr, "PutRequest") is .Some(pr) {
@@ -655,7 +840,16 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
                     .Ok(p) => p,
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
                 }
-                let _ = match validate_secondary_index_keys(table, item) {
+                let norm_item = normalize_item_numbers(item)
+                let _ = match validate_item_limits(norm_item) {
+                    .Ok(_) => (),
+                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+                }
+                let _ = match validate_secondary_index_keys(table, norm_item) {
+                    .Ok(_) => (),
+                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+                }
+                let _ = match validate_vector_attributes_on_write(table, norm_item) {
                     .Ok(_) => (),
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
                 }
@@ -663,7 +857,9 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
                     return amz10_err(req, floci_core.AwsError.validation("Provided list of item keys contains duplicates"))
                 }
                 let _ = seen_keys.put(pk_key.clone(), true)
-                staged.push(.Put { mk: mk.clone(), pk_key, item })
+                let old_opt = table.items.lookup_str(pk_key)
+                write_cost_merge(mut table_cost, compute_write_cost(table, old_opt, .Some(norm_item.clone())))
+                staged.push(.Put { mk: mk.clone(), pk_key, item: norm_item })
             } else if floci_core.json_get(wr, "DeleteRequest") is .Some(dr) {
                 let (_, pk_key) = match parse_table_key_field(table, dr, "Key") {
                     .Ok(p) => p,
@@ -673,11 +869,15 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
                     return amz10_err(req, floci_core.AwsError.validation("Provided list of item keys contains duplicates"))
                 }
                 let _ = seen_keys.put(pk_key.clone(), true)
+                let old_opt = table.items.lookup_str(pk_key)
+                write_cost_merge(mut table_cost, compute_write_cost(table, old_opt, .None))
                 staged.push(.Delete { mk: mk.clone(), pk_key })
             } else {
                 return amz10_err(req, floci_core.AwsError.validation("WriteRequest must contain PutRequest or DeleteRequest"))
             }
         }
+        table_order.push(raw_name.clone())
+        let _ = cost_by_table.put(raw_name.clone(), move table_cost)
     }
     if staged.len() > 25u64 {
         return amz10_err(req, floci_core.AwsError.validation("Too many items requested for the BatchWriteItem call"))
@@ -717,7 +917,23 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
         w.end_object()
         return amz10_ok(req, w.finish())
     }
-    amz10_ok(req, "{\"UnprocessedItems\":{}}")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("UnprocessedItems")
+    w.begin_object()
+    w.end_object()
+    if rcc != "NONE" {
+        w.key("ConsumedCapacity")
+        w.begin_array()
+        for tn in table_order {
+            if cost_by_table.lookup_str(tn) is .Some(c) {
+                write_write_consumed_capacity(mut w, tn, c, rcc, .None)
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
 }
 
 // ── Transaction Operations ─────────────────────────────────────────────────────
@@ -771,9 +987,10 @@ priv fn build_tx_canceled_response(req: floci_core.AwsRequest, reasons: Vec<TxCa
     w.end_array()
     w.end_object()
 
-    floci_core.AwsResponse.json_amz10(400u16, w.finish())
+    let resp = floci_core.AwsResponse.json_amz10(400u16, w.finish())
         .with_header("x-amzn-errortype", "TransactionCanceledException")
         .with_request_id(req.caller.request_id)
+    with_crc32_header(move resp)
 }
 
 priv fn stage_tx_action(
@@ -797,7 +1014,15 @@ priv fn stage_tx_action(
         .Err(e) => return .Err(floci_core.AwsError.validation(e)),
     }
     if kind is .Put {
+        let _ = match validate_item_limits(obj) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        }
         let _ = match validate_secondary_index_keys(table, obj) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(floci_core.AwsError.validation(e)),
+        }
+        let _ = match validate_vector_attributes_on_write(table, obj) {
             .Ok(_) => (),
             .Err(e) => return .Err(floci_core.AwsError.validation(e)),
         }
@@ -942,7 +1167,51 @@ priv fn handle_transact_write_items(mut s: DynamoDbState, req: floci_core.AwsReq
         }
     }
 
-    let resp_json = "{}"
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if rcc != "NONE" {
+        let costs_by_table: Map<str, WriteCapacityCost> = Map.new()
+        let table_names: Vec<str> = []
+        for idx_i in 0..tx_items.len() {
+            let tx = tx_items[idx_i]
+            let op_node: Option<std.json.Value> = if floci_core.json_get(tx, "Put") is .Some(v) {
+                .Some(v)
+            } else if floci_core.json_get(tx, "Update") is .Some(v) {
+                .Some(v)
+            } else if floci_core.json_get(tx, "Delete") is .Some(v) {
+                .Some(v)
+            } else {
+                floci_core.json_get(tx, "ConditionCheck")
+            }
+            if op_node is .Some(op) {
+                let raw_tn = floci_core.json_str_or(op, "TableName", "")
+                if lookup_table_by_name(s, raw_tn, req.caller) is .Ok((_, t)) {
+                    let c = match staged[idx_i] {
+                        .Put { old_opt, new_item, .. } => compute_transact_write_cost(t, old_opt, .Some(new_item.clone())),
+                        .Delete { pk_key, .. } => compute_transact_write_cost(t, t.items.lookup_str(pk_key), .None),
+                        .Noop => compute_transact_condition_cost(t, .None),
+                    }
+                    if !str_set_contains(table_names, raw_tn) {
+                        table_names.push(raw_tn.clone())
+                    }
+                    let existing_c = costs_by_table.lookup_str(raw_tn) ?? write_cost_empty()
+                    write_cost_merge(mut existing_c, c)
+                    let _ = costs_by_table.put(raw_tn.clone(), move existing_c)
+                }
+            }
+        }
+        w.key("ConsumedCapacity")
+        w.begin_array()
+        for tn in table_names {
+            if costs_by_table.lookup_str(tn) is .Some(c) {
+                write_write_consumed_capacity(mut w, tn, c, rcc, .Some("WriteCapacityUnits"))
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    let resp_json = w.finish()
     if token_cache_key is .Some(ck) {
         let _ = s.tx_tokens.put(ck, TxIdempotencyEntry {
             fingerprint: token_fp,
@@ -963,11 +1232,16 @@ priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, 
     if tx_items.is_empty() {
         return amz10_err(req, floci_core.AwsError.validation("TransactItems cannot be empty"))
     }
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    let rcu_by_table: Map<str, f64> = Map.new()
+    let table_names: Vec<str> = []
     let results: Vec<Option<Map<str, AttrValue>>> = []
+
     for tx in tx_items {
         let .Some(get_op) = floci_core.json_get(tx, "Get") else {
             return amz10_err(req, floci_core.AwsError.validation("TransactGetItem requires Get"))
         }
+        let raw_tn = floci_core.json_str_or(get_op, "TableName", "")
         let (_, table) = match lookup_table_req(s, req, get_op) {
             .Ok(p) => p,
             .Err(e) => return amz10_err(req, e),
@@ -986,13 +1260,20 @@ priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, 
                 }
             }
         }
+        if !str_set_contains(table_names, raw_tn) {
+            table_names.push(raw_tn.clone())
+        }
+        let cur_u = rcu_by_table.lookup_str(raw_tn) ?? 0.0
         if table.items.lookup_str(pk_key) is .Some(found) {
+            let item_rcu = 2.0 * rcu_for_bytes(billed_item_size(table, found), true)
+            let _ = rcu_by_table.put(raw_tn.clone(), cur_u + item_rcu)
             let projected = match project_item(found, proj_expr, [], names) {
                 .Ok(p) => p,
                 .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
             }
             results.push(.Some(projected))
         } else {
+            let _ = rcu_by_table.put(raw_tn.clone(), cur_u + 2.0)
             results.push(.None)
         }
     }
@@ -1010,55 +1291,20 @@ priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, 
         w.end_object()
     }
     w.end_array()
+    if rcc != "NONE" {
+        w.key("ConsumedCapacity")
+        w.begin_array()
+        for tn in table_names {
+            let u = rcu_by_table.lookup_str(tn) ?? 2.0
+            write_read_consumed_capacity(mut w, tn, .None, false, u, 0.0, rcc, .Some("ReadCapacityUnits"))
+        }
+        w.end_array()
+    }
     w.end_object()
     amz10_ok(req, w.finish())
 }
 
 // ── Query & Scan Shared Indexing / Ordering / Pagination Engine ────────────────
-
-priv struct ResolvedIndex {
-    priv key_schema: Vec<KeySchemaElem>,
-    priv index_schema_opt: Option<Vec<KeySchemaElem>>,
-    priv projection_opt: Option<ProjectionSpec>,
-}
-
-priv fn resolve_query_index(table: TableData, index_name_opt: Option<str>) -> Result<ResolvedIndex, str> {
-    let .Some(iname) = index_name_opt else {
-        return .Ok(ResolvedIndex {
-            key_schema: table.key_schema.clone(),
-            index_schema_opt: .None,
-            projection_opt: .None,
-        })
-    }
-    for g in table.gsis {
-        if g.index_name == iname {
-            return .Ok(ResolvedIndex {
-                key_schema: g.key_schema.clone(),
-                index_schema_opt: .Some(g.key_schema.clone()),
-                projection_opt: .Some(g.projection.clone()),
-            })
-        }
-    }
-    for l in table.lsis {
-        if l.index_name == iname {
-            return .Ok(ResolvedIndex {
-                key_schema: l.key_schema.clone(),
-                index_schema_opt: .Some(l.key_schema.clone()),
-                projection_opt: .Some(l.projection.clone()),
-            })
-        }
-    }
-    .Err("The table does not have the specified index: $iname")
-}
-
-priv fn item_in_index(item: Map<str, AttrValue>, schema: Vec<KeySchemaElem>) -> bool {
-    for ks in schema {
-        if !item.contains_str(ks.attribute_name) {
-            return false
-        }
-    }
-    true
-}
 
 priv fn cmp_opt_scalar_attr(a: Map<str, AttrValue>, b: Map<str, AttrValue>, attr_name: str) -> Ordering {
     let va = a.get_view_str(attr_name)
@@ -1073,38 +1319,6 @@ priv fn cmp_opt_scalar_attr(a: Map<str, AttrValue>, b: Map<str, AttrValue>, attr
             .None => .Equal,
         },
     }
-}
-
-priv fn cmp_query_items(
-    a: Map<str, AttrValue>,
-    b: Map<str, AttrValue>,
-    active_pk: str,
-    active_sk: Option<str>,
-    table_pk: str,
-    table_sk: Option<str>,
-    forward: bool,
-) -> Ordering {
-    let pk_ord = cmp_opt_scalar_attr(a, b, active_pk)
-    if !(pk_ord is .Equal) {
-        return pk_ord
-    }
-    if active_sk is .Some(sk) {
-        let sk_ord = cmp_opt_scalar_attr(a, b, sk)
-        if !(sk_ord is .Equal) {
-            return if forward { sk_ord } else { flip_ordering(sk_ord) }
-        }
-    }
-    let tpk_ord = cmp_opt_scalar_attr(a, b, table_pk)
-    if !(tpk_ord is .Equal) {
-        return tpk_ord
-    }
-    if table_sk is .Some(tsk) {
-        let tsk_ord = cmp_opt_scalar_attr(a, b, tsk)
-        if !(tsk_ord is .Equal) {
-            return if forward { tsk_ord } else { flip_ordering(tsk_ord) }
-        }
-    }
-    .Equal
 }
 
 @overflow(wrap)
@@ -1136,12 +1350,10 @@ priv fn eval_read_filter(
 }
 
 /// Shared sort, `ExclusiveStartKey`, `Limit`, `FilterExpression`, `ProjectionExpression`,
-/// `Select`, and `LastEvaluatedKey` execution engine for both `Query` and `Scan`.
+/// `Select`, `ConsumedCapacity`, and `LastEvaluatedKey` execution engine for both `Query` and `Scan`.
 priv fn finalize_paged_read(
     table: TableData,
-    resolved_idx: ResolvedIndex,
-    active_pk: str,
-    active_sk: Option<str>,
+    path: AccessPath,
     mut candidates: Vec<Map<str, AttrValue>>,
     req: floci_core.AwsRequest,
     body: std.json.Value,
@@ -1149,8 +1361,10 @@ priv fn finalize_paged_read(
     names: Map<str, str>,
     values: Map<str, AttrValue>,
     forward: bool,
+    is_query: bool,
 ) -> floci_core.AwsResponse {
-    let table_pk = find_key_schema_attr(table.key_schema, "HASH") ?? active_pk.clone()
+    let table_path = access_path_of_table(table)
+    let table_pk = find_key_schema_attr(table.key_schema, "HASH") ?? ""
     let table_sk = find_key_schema_attr(table.key_schema, "RANGE")
 
     let filter_ast: Option<CondExpr> = .None
@@ -1167,9 +1381,16 @@ priv fn finalize_paged_read(
         .Ok(_) => (),
         .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
     }
-    if json_get_non_null(body, legacy_filter_field) is .Some(lf) {
+    let legacy_filter_opt = json_get_non_null(body, legacy_filter_field)
+    if legacy_filter_opt is .Some(lf) {
         let member_path = if legacy_filter_field == "QueryFilter" { "queryFilter" } else { "scanFilter" }
         let _ = match validate_read_condition_map(lf, member_path) {
+            .Ok(_) => (),
+            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+        }
+    }
+    if is_query {
+        let _ = match validate_query_filter_keys(filter_ast, legacy_filter_opt, path) {
             .Ok(_) => (),
             .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
         }
@@ -1177,20 +1398,29 @@ priv fn finalize_paged_read(
 
     let legacy_2011 = is_legacy_ddb_2011(req)
     let proj_expr = floci_core.json_str(body, "ProjectionExpression")
+    let proj_root: Option<ProjNode> = .None
     if proj_expr is .Some(pe) {
         if !pe.trim().is_empty() {
-            let _ = match parse_projection_trie(pe, names) {
-                .Ok(_) => (),
+            let root = match parse_projection_trie(pe, names) {
+                .Ok(r) => r,
                 .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
             }
+            proj_root = .Some(root)
         }
     }
     let attrs_to_get = floci_core.json_str_list(body, "AttributesToGet")
+    let default_select = if path.index_name is .Some(_) { "ALL_PROJECTED_ATTRIBUTES" } else { "ALL_ATTRIBUTES" }
     let select_mode = if legacy_2011 && (floci_core.json_bool(body, "Count") ?? false) {
         "COUNT"
     } else {
-        floci_core.json_str_or(body, "Select", "ALL_ATTRIBUTES")
+        floci_core.json_str_or(body, "Select", default_select)
     }
+
+    let _ = match validate_read_access_path_params(table, path, body, proj_root, attrs_to_get, select_mode) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+    }
+
     let limit_opt: Option<u64> = match floci_core.json_i64(body, "Limit") {
         .Some(lim) => {
             if lim < 1i64 {
@@ -1206,7 +1436,13 @@ priv fn finalize_paged_read(
                 .None
             } else {
                 match parse_legacy_or_modern_key_map(table, esk) {
-                    .Ok(k) => .Some(k),
+                    .Ok(k) => {
+                        let _ = match validate_exclusive_start_key_for_path(table, path, k) {
+                            .Ok(_) => (),
+                            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+                        }
+                        .Some(k)
+                    },
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
                 }
             }
@@ -1215,13 +1451,13 @@ priv fn finalize_paged_read(
     }
 
     candidates.sort_by({ a, b =>
-        cmp_query_items(a, b, active_pk, active_sk, table_pk, table_sk, forward)
+        cmp_access_path_items(a, b, path, table_path, forward)
     })
 
     let start_idx: u64 = 0u64
     if start_key_opt is .Some(esk) {
         while start_idx < candidates.len() {
-            let ord = cmp_query_items(candidates[start_idx], esk, active_pk, active_sk, table_pk, table_sk, forward)
+            let ord = cmp_access_path_items(candidates[start_idx], esk, path, table_path, forward)
             if ord is .Greater {
                 break
             }
@@ -1229,8 +1465,17 @@ priv fn finalize_paged_read(
         }
     }
 
+    // LSI supports fetching non-projected attributes from the base table when requested.
+    let lsi_table_fetch = path.is_lsi && (
+        (floci_core.json_str(body, "Select") is .Some(sv) && sv == "ALL_ATTRIBUTES")
+        || proj_root is .Some(_)
+        || !attrs_to_get.is_empty()
+    )
+
     let out_items: Vec<Map<str, AttrValue>> = []
     let scanned_count: u64 = 0u64
+    let scanned_bytes: u64 = 0u64
+    let table_fetch_bytes: u64 = 0u64
     let idx = start_idx
     let last_eval_item: Option<Map<str, AttrValue>> = .None
 
@@ -1243,9 +1488,25 @@ priv fn finalize_paged_read(
         scanned_count += 1u64
         last_eval_item = .Some(cand.clone())
 
-        let visible = match resolved_idx.projection_opt {
-            .Some(iproj) => apply_index_projection(table, resolved_idx.key_schema, iproj, cand),
-            .None => cand.clone(),
+        let visible = if lsi_table_fetch {
+            cand.clone()
+        } else {
+            match path.projection_opt {
+                .Some(iproj) => apply_index_projection(table, path.key_schema, iproj, cand),
+                .None => cand.clone(),
+            }
+        }
+        if path.index_name is .Some(_) {
+            let idx_view = match path.projection_opt {
+                .Some(iproj) => apply_index_projection(table, path.key_schema, iproj, cand),
+                .None => cand.clone(),
+            }
+            scanned_bytes += item_byte_size(idx_view)
+            if lsi_table_fetch {
+                table_fetch_bytes += billed_item_size(table, cand)
+            }
+        } else {
+            scanned_bytes += billed_item_size(table, cand)
         }
 
         let filter_ok = match eval_read_filter(body, legacy_filter_field, filter_ast, visible, values) {
@@ -1280,7 +1541,12 @@ priv fn finalize_paged_read(
     }
     if idx < candidates.len() {
         if last_eval_item is .Some(lei) {
-            let lek = extract_eval_key(table, resolved_idx.index_schema_opt, lei)
+            let idx_schema_opt: Option<Vec<KeySchemaElem>> = if path.index_name is .Some(_) {
+                .Some(path.key_schema.clone())
+            } else {
+                .None
+            }
+            let lek = extract_eval_key(table, idx_schema_opt, lei)
             w.key("LastEvaluatedKey")
             if legacy_2011 {
                 w.begin_object()
@@ -1299,6 +1565,15 @@ priv fn finalize_paged_read(
                 write_item(mut w, lek)
             }
         }
+    }
+    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
+    if !legacy_2011 && rcc != "NONE" {
+        let consistent = floci_core.json_bool(body, "ConsistentRead") ?? false
+        let raw_tname = floci_core.json_str_or(body, "TableName", table.name)
+        let idx_cu = rcu_for_bytes(scanned_bytes, consistent)
+        let tbl_cu = if table_fetch_bytes > 0u64 { rcu_for_bytes(table_fetch_bytes, consistent) } else { 0.0 }
+        w.key("ConsumedCapacity")
+        write_read_consumed_capacity(mut w, raw_tname, path.index_name, path.is_gsi, idx_cu, tbl_cu, rcc, .None)
     }
     w.end_object()
     amz10_ok(req, w.finish())
@@ -1333,14 +1608,15 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
         .Ok(p) => p,
         .Err(e) => return amz10_err(req, e),
     }
-    let resolved_idx = match resolve_query_index(table, floci_core.json_str(body, "IndexName")) {
+    let path = match resolve_access_path(table, floci_core.json_str(body, "IndexName")) {
         .Ok(r) => r,
         .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
     }
-    let .Some(active_pk) = find_key_schema_attr(resolved_idx.key_schema, "HASH") else {
+    if path.hash_keys.is_empty() {
         return amz10_err(req, floci_core.AwsError.validation("Index/table has no HASH key"))
     }
-    let active_sk = find_key_schema_attr(resolved_idx.key_schema, "RANGE")
+    let active_pk = path.hash_keys[0u64].clone()
+    let active_sk: Option<str> = if path.range_keys.is_empty() { .None } else { .Some(path.range_keys[0u64].clone()) }
     let names = parse_expr_attr_names(body)
     let values = match parse_expr_attr_values(body) {
         .Ok(v) => v,
@@ -1363,7 +1639,7 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
                 .Ok(c) => c,
                 .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid KeyConditionExpression: $e")),
             }
-            let _ = match validate_key_condition(parsed, active_pk, active_sk, values) {
+            let _ = match validate_key_condition_for_path(parsed, table, path, values) {
                 .Ok(_) => (),
                 .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
             }
@@ -1378,13 +1654,17 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
             .Ok(_) => (),
             .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
         }
+        let _ = match validate_legacy_key_conditions_for_path(lkc, table, path) {
+            .Ok(_) => (),
+            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
+        }
     }
 
     let candidates: Vec<Map<str, AttrValue>> = []
     let all_vals = table.items.values()
     for it in all_vals {
-        if resolved_idx.index_schema_opt is .Some(ischema) {
-            if !item_in_index(it, ischema) {
+        if path.index_name is .Some(_) {
+            if !access_path_contains_item(table, path, it) {
                 continue
             }
         }
@@ -1427,7 +1707,7 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
     }
 
     let forward = floci_core.json_bool(body, "ScanIndexForward") ?? true
-    finalize_paged_read(table, resolved_idx, active_pk, active_sk, mut candidates, req, body, "QueryFilter", names, values, forward)
+    finalize_paged_read(table, path, mut candidates, req, body, "QueryFilter", names, values, forward, true)
 }
 
 priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
@@ -1490,14 +1770,13 @@ priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json
         .Ok(p) => p,
         .Err(e) => return amz10_err(req, e),
     }
-    let resolved_idx = match resolve_query_index(table, floci_core.json_str(body, "IndexName")) {
+    let path = match resolve_access_path(table, floci_core.json_str(body, "IndexName")) {
         .Ok(r) => r,
         .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
     }
-    let .Some(active_pk) = find_key_schema_attr(resolved_idx.key_schema, "HASH") else {
+    if path.hash_keys.is_empty() {
         return amz10_err(req, floci_core.AwsError.validation("Index/table has no HASH key"))
     }
-    let active_sk = find_key_schema_attr(resolved_idx.key_schema, "RANGE")
     let names = parse_expr_attr_names(body)
     let values = match parse_expr_attr_values(body) {
         .Ok(v) => v,
@@ -1511,13 +1790,13 @@ priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json
             continue
         }
         let it = pair.1
-        if resolved_idx.index_schema_opt is .Some(ischema) {
-            if !item_in_index(it, ischema) {
+        if path.index_name is .Some(_) {
+            if !access_path_contains_item(table, path, it) {
                 continue
             }
         }
         candidates.push(it.clone())
     }
 
-    finalize_paged_read(table, resolved_idx, active_pk, active_sk, mut candidates, req, body, "ScanFilter", names, values, true)
+    finalize_paged_read(table, path, mut candidates, req, body, "ScanFilter", names, values, true, false)
 }

@@ -42,8 +42,11 @@ pub linear struct FlociGateway {
     pub ec2: floci_ec2.Ec2State,
     pub edge: floci_edge.EdgeState,
     pub platform: floci_platform.PlatformState,
+    pub s3tables: floci_s3tables.S3TablesState,
+    pub rds: floci_rds.RdsState,
     pub universal: floci_universal.UniversalState,
     pub mqtt_bridge: std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
+    pub rds_bridge: std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
     priv rng: floci_core.Rng64,
 }
 
@@ -100,13 +103,17 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
         ec2: floci_ec2.Ec2State.new(117u64),
         edge: floci_edge.EdgeState.new(118u64),
         platform: floci_platform.PlatformState.new(119u64),
+        s3tables: floci_s3tables.S3TablesState.new(121u64),
+        rds: floci_rds.RdsState.new(122u64),
         universal: floci_universal.UniversalState.new(120u64),
         mqtt_bridge: std.sync.Shared.new_mutex<MqttGatewayBridge>(MqttGatewayBridge.new(cfg.default_account_id, cfg.default_region)),
+        rds_bridge: std.sync.Shared.new_mutex<PgRuntimeBridge>(PgRuntimeBridge.new()),
         rng: floci_core.Rng64.new(0xF10C1_0001u64),
     }
     if gw.store.is_persistent() {
         gw.restore_all()
     }
+    gw.sync_rds_iam_creds()
     gw
 }
 
@@ -116,8 +123,12 @@ pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs } {
         g.persist_all()
         let _ = try g.store.flush()
     }
-    let FlociGateway { store, mqtt_bridge, .. } = move g
+    let FlociGateway { store, mqtt_bridge, rds_bridge, .. } = move g
+    std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(rds_bridge, { mut b =>
+        b.stop = true
+    })
     std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge)
+    std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move rds_bridge, { move b => b.close() })
     store.close()
 }
 
@@ -149,6 +160,17 @@ priv fn FlociGateway.restore_all(mut g: FlociGateway) needs { std.sys.Fs } {
     if load_snap_str(mut g.store, "_snap/ec2") is .Some(d) { g.ec2.import_json(d) }
     if load_snap_str(mut g.store, "_snap/edge") is .Some(d) { g.edge.import_json(d) }
     if load_snap_str(mut g.store, "_snap/platform") is .Some(d) { g.platform.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/s3tables") is .Some(d) { g.s3tables.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/rds") is .Some(d) {
+        if floci_rds.RdsState.load_json(d) is .Ok(loaded_rds) {
+            g.rds = loaded_rds
+            let snap_rds = g.rds.clone()
+            std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b =>
+                b.rt.clear()
+                snap_rds.sync_runtime(mut b.rt)
+            })
+        }
+    }
     if load_snap_str(mut g.store, "_snap/universal") is .Some(d) { g.universal.import_json(d) }
     if load_snap_str(mut g.store, "_snap/mqtt") is .Some(d) {
         std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
@@ -181,6 +203,8 @@ pub fn FlociGateway.persist_all(mut g: FlociGateway) needs { std.sys.Fs } {
     let _ = try g.store.put_str("_snap/ec2", g.ec2.export_json())
     let _ = try g.store.put_str("_snap/edge", g.edge.export_json())
     let _ = try g.store.put_str("_snap/platform", g.platform.export_json())
+    let _ = try g.store.put_str("_snap/s3tables", g.s3tables.export_json())
+    let _ = try g.store.put_str("_snap/rds", g.rds.save_json())
     let _ = try g.store.put_str("_snap/universal", g.universal.export_json())
     let mqtt_snap = std.sync.Shared.with_mutex<MqttGatewayBridge, str>(g.mqtt_bridge, { mut b =>
         b.export_json()
@@ -230,6 +254,10 @@ fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { std.s
         let _ = try g.store.put_str("_snap/edge", g.edge.export_json())
     } else if service == "platform" {
         let _ = try g.store.put_str("_snap/platform", g.platform.export_json())
+    } else if service == "s3tables" {
+        let _ = try g.store.put_str("_snap/s3tables", g.s3tables.export_json())
+    } else if service == "rds" || service == "rds-data" || service == "docdb" || service == "neptune" {
+        let _ = try g.store.put_str("_snap/rds", g.rds.save_json())
     } else if service == "universal" {
         let _ = try g.store.put_str("_snap/universal", g.universal.export_json())
     }
@@ -256,10 +284,16 @@ pub fn FlociGateway.reset_state(mut g: FlociGateway) needs { std.sys.Fs } {
     g.ec2.clear()
     g.edge.clear()
     g.platform.clear()
+    g.s3tables.clear()
+    g.rds = floci_rds.RdsState.new(122u64)
     g.universal.clear()
     std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
         b.clear()
     })
+    std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b =>
+        b.rt.clear()
+    })
+    g.sync_rds_iam_creds()
     let _ = try g.store.clear_all()
 }
 
@@ -730,13 +764,12 @@ priv fn extract_path_api_id(path: str) -> str {
 
 priv fn is_platform_service(svc: str) -> bool {
     svc == "ecr" || svc == "ecs" || svc == "eks"
-        || svc == "rds" || svc == "neptune" || svc == "docdb"
         || svc == "redshift" || svc == "elasticache"
         || svc == "appconfig" || svc == "appconfigdata"
         || svc == "glue" || svc == "config" || svc == "configservice"
         || svc == "servicediscovery" || svc == "cloudmap" || svc == "sagemaker"
         || svc == "iot" || svc == "iotdata" || svc == "iot-data"
-        || svc == "s3vectors" || svc == "s3tables" || svc == "resource-groups"
+        || svc == "s3vectors" || svc == "resource-groups"
 }
 
 priv fn FlociGateway.dispatch_universal_or_unsupported(
@@ -754,6 +787,213 @@ priv fn FlociGateway.dispatch_universal_or_unsupported(
         floci_core.AwsError.new("UnsupportedService", "Service '${claim.service}' is not supported.", 501u16),
         req,
     )
+}
+
+priv fn merge_iam_policy_docs(a_opt: Option<str>, b_opt: Option<str>) -> Option<str> {
+    let .Some(a) = a_opt else { return b_opt.clone() }
+    let .Some(b) = b_opt else { return .Some(a.clone()) }
+    let ja = floci_core.parse_json_str(a) ?? std.json.object().finish()
+    let jb = floci_core.parse_json_str(b) ?? std.json.object().finish()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Version", "2012-10-17")
+    w.key("Statement")
+    w.begin_array()
+    for st in floci_core.json_list(ja, "Statement") {
+        w.raw(st.encode()) catch { std.json.Bad { .. } => return .None }
+    }
+    for st in floci_core.json_list(jb, "Statement") {
+        w.raw(st.encode()) catch { std.json.Bad { .. } => return .None }
+    }
+    w.end_array()
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn FlociGateway.sync_rds_iam_creds(mut g: FlociGateway) {
+    let creds = g.iam.collect_all_credentials()
+    std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b =>
+        b.iam_creds = creds.clone()
+    })
+}
+
+priv fn effective_rds_proxy_host(cfg: floci_core.EmulatorConfig) -> str {
+    let h = cfg.host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "*" {
+        return "127.0.0.1"
+    }
+    h.clone()
+}
+
+fn FlociGateway.build_rds_context(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+) -> floci_rds.RdsContext {
+    g.ec2.ensure_seeded(account_id, aws_region)
+    let subnets: Map<str, floci_rds.Ec2SubnetInfo> = Map.new()
+    for pair in g.ec2.subnets.entries() {
+        let sub = pair.1
+        if sub.account_id == account_id && sub.aws_region == aws_region {
+            let has_v6 = sub.ipv6_native || sub.assign_ipv6_on_creation || !sub.ipv6_associations.is_empty()
+            let _ = subnets.put(sub.subnet_id.clone(), floci_rds.Ec2SubnetInfo {
+                subnet_id: sub.subnet_id.clone(),
+                vpc_id: sub.vpc_id.clone(),
+                availability_zone: sub.availability_zone.clone(),
+                has_ipv6_cidr: has_v6,
+            })
+        }
+    }
+    let vpc_has_ipv6: Map<str, bool> = Map.new()
+    for pair in g.ec2.vpcs.entries() {
+        let v = pair.1
+        if v.account_id == account_id && v.aws_region == aws_region {
+            let _ = vpc_has_ipv6.put(v.vpc_id.clone(), !v.ipv6_associations.is_empty())
+        }
+    }
+    let security_groups: Map<str, str> = Map.new()
+    for pair in g.ec2.security_groups.entries() {
+        let sg = pair.1
+        if sg.account_id == account_id && sg.aws_region == aws_region {
+            let _ = security_groups.put(sg.group_id.clone(), sg.vpc_id.clone())
+        }
+    }
+    let kms_keys = g.kms.collect_keys_and_aliases_internal(account_id, aws_region)
+    let secrets: Map<str, floci_rds.ManagedSecretInfo> = Map.new()
+    for item in g.secretsmanager.collect_secrets_internal(account_id, aws_region) {
+        let sarn = item.0.clone()
+        let sname = item.1.clone()
+        let sstr = item.2
+        let parsed = floci_core.parse_json_str(sstr) ?? std.json.object().finish()
+        let uname = floci_core.json_str(parsed, "username") ?? ""
+        let pwd = floci_core.json_str(parsed, "password") ?? ""
+        let owner = if sname.starts_with("rds!") { "rds" } else { "" }
+        let info = floci_rds.ManagedSecretInfo {
+            secret_arn: sarn.clone(),
+            username: uname,
+            password: pwd,
+            owning_service: owner,
+        }
+        let _ = secrets.put(sarn, info.clone())
+        let _ = secrets.put(sname, info)
+    }
+    let iam_credentials = g.iam.collect_all_credentials()
+    floci_rds.RdsContext {
+        proxy_host: effective_rds_proxy_host(g.cfg),
+        subnets,
+        vpc_has_ipv6,
+        security_groups,
+        kms_keys,
+        secrets,
+        iam_credentials,
+    }
+}
+
+fn FlociGateway.apply_rds_side_effects(
+    mut g: FlociGateway,
+    effects: Vec<floci_rds.RdsSideEffect>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let now_secs = now_ms / 1000i64
+    let touched_sm = false
+    for eff in effects {
+        match eff {
+            .CreateManagedSecret { account_id, aws_region, name, description, kms_key_id, username, password, resource_arn: _ } => {
+                let part = floci_core.partition_for_region(aws_region)
+                let exact_arn = "arn:$part:secretsmanager:$aws_region:$account_id:secret:$name-floci1"
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("username", username)
+                w.field_str("password", password)
+                w.end_object()
+                g.secretsmanager.create_managed_secret_internal(
+                    account_id,
+                    aws_region,
+                    name,
+                    exact_arn,
+                    description,
+                    kms_key_id,
+                    w.finish(),
+                    now_secs,
+                )
+                touched_sm = true
+            },
+            .RotateManagedSecret { account_id, aws_region, secret_arn, new_password } => {
+                let existing = g.secretsmanager.get_secret_string_internal(account_id, aws_region, secret_arn) ?? "{}"
+                let parsed = floci_core.parse_json_str(existing) ?? std.json.object().finish()
+                let uname = floci_core.json_str(parsed, "username") ?? "admin"
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("username", uname)
+                w.field_str("password", new_password)
+                w.end_object()
+                g.secretsmanager.rotate_managed_secret_internal(
+                    account_id,
+                    aws_region,
+                    secret_arn,
+                    w.finish(),
+                    now_secs,
+                )
+                touched_sm = true
+            },
+            .DeleteManagedSecret { account_id, aws_region, secret_arn } => {
+                g.secretsmanager.delete_managed_secret_internal(account_id, aws_region, secret_arn)
+                touched_sm = true
+            },
+            .PublishEvent { account_id, aws_region, event_id, source_type, source_id, source_arn, message } => {
+                let dw = std.json.Writer.new()
+                dw.begin_object()
+                dw.field_str("EventID", event_id)
+                dw.field_str("SourceType", source_type)
+                dw.field_str("SourceIdentifier", source_id)
+                dw.field_str("SourceArn", source_arn)
+                dw.field_str("Message", message)
+                dw.end_object()
+                let eb_dels = g.eventbridge.put_event_internal(
+                    account_id,
+                    aws_region,
+                    "default",
+                    "aws.rds",
+                    "RDS DB Event",
+                    dw.finish(),
+                    [source_arn.clone()],
+                    now_ms,
+                )
+                if !eb_dels.is_empty() {
+                    g.dispatch_eb_deliveries(account_id, aws_region, eb_dels, now_ms)
+                }
+            },
+        }
+    }
+    if touched_sm {
+        g.persist_service("secretsmanager")
+    }
+}
+
+fn FlociGateway.dispatch_rds_request(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_rds.RdsDispatchResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let ctx = g.build_rds_context(req.caller.account_id, req.caller.aws_region)
+    let rds_state = g.rds.clone()
+    let (next_rds, res): (floci_rds.RdsState, floci_rds.RdsDispatchResult) =
+        std.sync.Shared.with_mutex<PgRuntimeBridge, (floci_rds.RdsState, floci_rds.RdsDispatchResult)>(
+            g.rds_bridge,
+            { mut b =>
+                b.iam_creds = ctx.iam_credentials.clone()
+                let r = rds_state.handle(mut b.rt, req, ctx)
+                (rds_state, move r)
+            },
+        )
+    g.rds = next_rds
+    if res.handled {
+        if !res.side_effects.is_empty() {
+            g.apply_rds_side_effects(res.side_effects.clone(), now_ms)
+        }
+        g.persist_service("rds")
+    }
+    res
 }
 
 /// Dispatches one transport-independent AWS or control-plane request through the full emulator stack.
@@ -801,40 +1041,108 @@ pub fn FlociGateway.handle_aws_request(
         || is_root
         || (claim.service == "sts" && claim.operation == "GetCallerIdentity")
     if !bypass_iam {
-        let target = resolve_iam_target(req, claim)
-        let res_policy: Option<str> = if target.s3_bucket is .Some(b) {
-            g.s3.get_bucket_policy_internal(req.caller.account_id, b)
-        } else if target.sqs_queue_arn is .Some(qarn) {
-            g.sqs.get_queue_policy_by_arn(qarn)
-        } else {
-            .None
-        }
-        let extra_conds: Map<str, str> = Map.new()
-        if claim.service == "dynamodb" && (claim.operation == "Query" || claim.operation == "Scan") {
-            let ddb_body = floci_core.parse_json_or_empty(req.body)
-            let ddb_select = if floci_core.json_str(ddb_body, "Select") is .Some(sv) && !sv.is_empty() {
-                sv
-            } else if (floci_core.json_str(ddb_body, "ProjectionExpression") is .Some(pe) && !pe.trim().is_empty())
-                || !floci_core.json_str_list(ddb_body, "AttributesToGet").is_empty()
-            {
-                "SPECIFIC_ATTRIBUTES"
-            } else if floci_core.json_str(ddb_body, "IndexName") is .Some(iname) && !iname.is_empty() {
-                "ALL_PROJECTED_ATTRIBUTES"
-            } else {
-                "ALL_ATTRIBUTES"
+        let handled_ddb_tx = false
+        if claim.service == "dynamodb" {
+            if g.dynamodb.extract_tx_iam_checks(claim.operation, req) is .Some(tx_checks) {
+                handled_ddb_tx = true
+                for chk in tx_checks {
+                    let tx_res_pol = g.dynamodb.get_resource_policy_internal(chk.resource_arn)
+                    let tx_single: Map<str, str> = Map.new()
+                    let _ = tx_single.put("dynamodb:EnclosingOperation", claim.operation.clone())
+                    let tx_multi: Map<str, Vec<str>> = Map.new()
+                    let _ = tx_multi.put("dynamodb:EnclosingOperation", [claim.operation.clone()])
+                    if chk.leading_key is .Some(lk) {
+                        let _ = tx_multi.put("dynamodb:LeadingKeys", [lk.clone()])
+                    }
+                    if chk.return_values is .Some(rv) {
+                        let _ = tx_single.put("dynamodb:ReturnValues", rv.clone())
+                        let _ = tx_multi.put("dynamodb:ReturnValues", [rv.clone()])
+                    }
+                    let tx_dec = g.iam.authorize_request_with_multi_conditions(
+                        req.caller,
+                        chk.action,
+                        chk.resource_arn,
+                        tx_res_pol,
+                        tx_single,
+                        tx_multi,
+                    )
+                    if !(tx_dec is .Allowed) {
+                        let reason = if tx_dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
+                        let msg = "User: ${req.caller.arn} is not authorized to perform: ${chk.action} on resource: ${chk.resource_arn} because $reason"
+                        return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+                    }
+                }
             }
-            let _ = extra_conds.put("dynamodb:Select", ddb_select)
         }
-        let dec = g.iam.authorize_request_with_conditions(req.caller, target.action, target.resource_arn, res_policy, extra_conds)
-        if !(dec is .Allowed) {
-            let reason = if dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
-            let msg = "User: ${req.caller.arn} is not authorized to perform: ${target.action} on resource: ${target.resource_arn} because $reason"
-            return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+        if !handled_ddb_tx {
+            let target = resolve_iam_target(req, claim, g.s3tables)
+            let res_policy: Option<str> = if target.s3_bucket is .Some(b) {
+                g.s3.get_bucket_policy_internal(req.caller.account_id, b)
+            } else if target.sqs_queue_arn is .Some(qarn) {
+                g.sqs.get_queue_policy_by_arn(qarn)
+            } else if claim.service == "dynamodb" || claim.service == "dynamodbstreams" {
+                g.dynamodb.get_resource_policy_internal(target.resource_arn)
+            } else if target.s3tables_bucket_arn is .Some(_) || target.s3tables_table_arn is .Some(_) {
+                let bpol: Option<str> = match target.s3tables_bucket_arn {
+                    .Some(ba) => g.s3tables.get_bucket_policy_internal(req.caller.account_id, ba),
+                    .None => .None,
+                }
+                let tpol: Option<str> = match target.s3tables_table_arn {
+                    .Some(ta) => g.s3tables.get_table_policy_internal(req.caller.account_id, ta),
+                    .None => .None,
+                }
+                merge_iam_policy_docs(bpol, tpol)
+            } else {
+                .None
+            }
+            let extra_conds: Map<str, str> = Map.new()
+            if claim.service == "dynamodb" && (claim.operation == "Query" || claim.operation == "Scan") {
+                let ddb_body = floci_core.parse_json_or_empty(req.body)
+                let ddb_select = if floci_core.json_str(ddb_body, "Select") is .Some(sv) && !sv.is_empty() {
+                    sv
+                } else if (floci_core.json_str(ddb_body, "ProjectionExpression") is .Some(pe) && !pe.trim().is_empty())
+                    || !floci_core.json_str_list(ddb_body, "AttributesToGet").is_empty()
+                {
+                    "SPECIFIC_ATTRIBUTES"
+                } else if floci_core.json_str(ddb_body, "IndexName") is .Some(iname) && !iname.is_empty() {
+                    "ALL_PROJECTED_ATTRIBUTES"
+                } else {
+                    "ALL_ATTRIBUTES"
+                }
+                let _ = extra_conds.put("dynamodb:Select", ddb_select)
+            } else if claim.service == "dynamodb"
+                && (claim.operation == "PutItem" || claim.operation == "UpdateItem" || claim.operation == "DeleteItem")
+            {
+                let ddb_body = floci_core.parse_json_or_empty(req.body)
+                let rv = floci_core.json_str_or(ddb_body, "ReturnValues", "NONE")
+                let _ = extra_conds.put("dynamodb:ReturnValues", rv.clone())
+                if floci_core.json_str(ddb_body, "ReturnValuesOnConditionCheckFailure") is .Some(rvf) {
+                    if !rvf.is_empty() && rvf != rv {
+                        let fail_conds: Map<str, str> = Map.new()
+                        let _ = fail_conds.put("dynamodb:ReturnValues", rvf)
+                        let fail_dec = g.iam.authorize_request_with_conditions(
+                            req.caller, target.action, target.resource_arn, res_policy.clone(), fail_conds,
+                        )
+                        if !(fail_dec is .Allowed) {
+                            let reason = if fail_dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
+                            let msg = "User: ${req.caller.arn} is not authorized to perform: ${target.action} on resource: ${target.resource_arn} because $reason"
+                            return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+                        }
+                    }
+                }
+            }
+            let dec = g.iam.authorize_request_with_conditions(req.caller, target.action, target.resource_arn, res_policy, extra_conds)
+            if !(dec is .Allowed) {
+                let reason = if dec is .ExplicitDeny { "an explicit deny" } else { "no identity-based policy allows" }
+                let msg = "User: ${req.caller.arn} is not authorized to perform: ${target.action} on resource: ${target.resource_arn} because $reason"
+                return format_protocol_error(claim, floci_core.AwsError.access_denied(msg), req)
+            }
         }
     }
 
-    // 5b. Generic Smithy rpc-v2-cbor request decoding for non-CloudWatch JSON services (e.g. ResourceGroupsTaggingAPI)
-    let wrap_cbor_resp = (claim.protocol is .RpcV2Cbor) && claim.service != "cloudwatch"
+    // 5b. Generic CBOR request decoding for non-CloudWatch JSON services (Smithy rpc-v2-cbor & Kinesis x-amz-cbor-1.1)
+    let is_amz_cbor = claim.protocol is .AwsCborTarget
+    let wrap_cbor_resp = ((claim.protocol is .RpcV2Cbor) || is_amz_cbor) && claim.service != "cloudwatch"
     if wrap_cbor_resp && !req.body.is_empty() {
         if floci_core.decode_cbor_to_json_bytes(req.body) is .Some(json_bytes) {
             req.body = json_bytes
@@ -845,10 +1153,12 @@ pub fn FlociGateway.handle_aws_request(
     let resp = if claim.service == "sts" {
         let r = g.iam.handle_sts(req)
         g.persist_service("sts")
+        g.sync_rds_iam_creds()
         r
     } else if claim.service == "iam" {
         let r = g.iam.handle_iam(req)
         g.persist_service("iam")
+        g.sync_rds_iam_creds()
         r
     } else if claim.service == "s3" {
         let res = g.s3.handle(req, claim.s3_vhost_bucket)
@@ -892,7 +1202,103 @@ pub fn FlociGateway.handle_aws_request(
         }
         res.response
     } else if claim.service == "dynamodb" {
-        let r = g.dynamodb.handle(claim.operation, req)
+        let r = if claim.operation == "ExportTableToPointInTime" {
+            let ddb_body = floci_core.parse_json_or_empty(req.body)
+            let s3_bucket = floci_core.json_str_or(ddb_body, "S3Bucket", "")
+            let bucket_ok = if s3_bucket.is_empty() {
+                false
+            } else {
+                let head_req = floci_core.AwsRequest.new(.Head, "/$s3_bucket").with_caller(req.caller.clone())
+                g.s3.handle(head_req, .None).response.status == 200u16
+            }
+            let (resp_ex, writes) = g.dynamodb.handle_export_with_s3(req, bucket_ok)
+            if !writes.is_empty() {
+                for eff in writes {
+                    let _ = g.s3.put_object_internal(
+                        req.caller.account_id,
+                        eff.bucket,
+                        eff.key,
+                        eff.content_type,
+                        eff.body.clone(),
+                        now_ms,
+                        eff.etag_override,
+                    )
+                }
+                g.persist_service("s3")
+            }
+            resp_ex
+        } else if claim.operation == "ImportTable" {
+            let ddb_body = floci_core.parse_json_or_empty(req.body)
+            let s3_bucket = match floci_core.json_get(ddb_body, "S3BucketSource") {
+                .Some(src) => floci_core.json_str_or(src, "S3Bucket", ""),
+                .None => "",
+            }
+            let s3_prefix = match floci_core.json_get(ddb_body, "S3BucketSource") {
+                .Some(src) => floci_core.json_str_or(src, "S3KeyPrefix", ""),
+                .None => "",
+            }
+            let bucket_ok = if s3_bucket.is_empty() {
+                false
+            } else {
+                let head_req = floci_core.AwsRequest.new(.Head, "/$s3_bucket").with_caller(req.caller.clone())
+                g.s3.handle(head_req, .None).response.status == 200u16
+            }
+            let objs: Vec<floci_dynamodb.S3ReadObject> = []
+            if bucket_ok {
+                for pair in g.s3.list_objects_prefix_internal(req.caller.account_id, s3_bucket, s3_prefix) {
+                    objs.push(floci_dynamodb.S3ReadObject { key: pair.0.clone(), body: pair.1.clone() })
+                }
+            }
+            g.dynamodb.handle_import_with_s3(req, bucket_ok, objs)
+        } else if claim.operation == "StartBulkPutItems" {
+            let ddb_body = floci_core.parse_json_or_empty(req.body)
+            let in_bucket = match floci_core.json_get(ddb_body, "InputS3Configuration") {
+                .Some(src) => floci_core.json_str_or(src, "S3Bucket", ""),
+                .None => "",
+            }
+            let in_prefix = match floci_core.json_get(ddb_body, "InputS3Configuration") {
+                .Some(src) => floci_core.json_str_or(src, "S3Prefix", ""),
+                .None => "",
+            }
+            let objs: Vec<floci_dynamodb.S3ReadObject> = []
+            if !in_bucket.is_empty() {
+                for pair in g.s3.list_objects_prefix_internal(req.caller.account_id, in_bucket, in_prefix) {
+                    objs.push(floci_dynamodb.S3ReadObject { key: pair.0.clone(), body: pair.1.clone() })
+                }
+            }
+            let (resp_bk, writes) = g.dynamodb.handle_bulk_put_with_s3(req, objs)
+            if !writes.is_empty() {
+                for eff in writes {
+                    let _ = g.s3.put_object_internal(
+                        req.caller.account_id,
+                        eff.bucket,
+                        eff.key,
+                        eff.content_type,
+                        eff.body.clone(),
+                        now_ms,
+                        eff.etag_override,
+                    )
+                }
+                g.persist_service("s3")
+            }
+            resp_bk
+        } else {
+            g.dynamodb.handle(claim.operation, req)
+        }
+        let kin_events = g.dynamodb.drain_kinesis_events()
+        if !kin_events.is_empty() {
+            for kev in kin_events {
+                let kw = std.json.Writer.new()
+                kw.begin_object()
+                kw.field_str("StreamARN", kev.stream_arn)
+                kw.field_str("PartitionKey", kev.partition_key)
+                kw.field_str("Data", std.enc.base64_str(std.bytes.of_str(kev.payload_json), .Standard))
+                kw.end_object()
+                let kreq = make_internal_json_req(kw.finish(), "application/x-amz-json-1.1", req.caller)
+                let _ = g.streaming.handle_kinesis("PutRecord", kreq)
+            }
+            g.persist_service("streaming")
+        }
         g.persist_service("dynamodb")
         r
     } else if claim.service == "dynamodbstreams" {
@@ -1208,6 +1614,65 @@ pub fn FlociGateway.handle_aws_request(
         } else {
             g.dispatch_universal_or_unsupported(claim, req)
         }
+    } else if claim.service == "s3tables" {
+        let needed = g.s3tables.collect_needed_metadata_locations(req)
+        let existing_s3: Map<str, str> = Map.new()
+        for loc in needed {
+            if g.s3.get_object_bytes_internal(req.caller.account_id, loc.0, loc.1) is .Some(raw) {
+                let _ = existing_s3.put("s3://${loc.0}/${loc.1}", std.text.from_utf8_lossy(raw))
+            }
+        }
+        let res = g.s3tables.handle(req, existing_s3, g.cfg.effective_base_url())
+        if res.handled {
+            if !res.warehouse_ops.is_empty() {
+                for wop in res.warehouse_ops {
+                    match wop {
+                        .CreateBucket { account_id, aws_region, bucket } => {
+                            g.s3.create_warehouse_bucket_internal(account_id, aws_region, bucket, now_ms)
+                        }
+                        .DeleteBucketAndObjects { account_id, bucket } => {
+                            g.s3.delete_warehouse_bucket_internal(account_id, bucket)
+                        }
+                        .PutObject { account_id, bucket, key, content_type, body } => {
+                            let _ = g.s3.put_object_internal(account_id, bucket, key, content_type, std.bytes.of_str(body), now_ms)
+                        }
+                        .DeleteObject { account_id, bucket, key } => {
+                            g.s3.delete_object_internal(account_id, bucket, key)
+                        }
+                    }
+                }
+                g.persist_service("s3")
+            }
+            g.persist_service("s3tables")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "rds" || claim.service == "neptune" || claim.service == "docdb" {
+        let res = g.dispatch_rds_request(req, now_ms)
+        if res.handled {
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "rds-data" {
+        let ctx = g.build_rds_context(req.caller.account_id, req.caller.aws_region)
+        let rds_state = g.rds.clone()
+        let (next_rds, res): (floci_rds.RdsState, floci_rds.RdsDispatchResult) =
+            std.sync.Shared.with_mutex<PgRuntimeBridge, (floci_rds.RdsState, floci_rds.RdsDispatchResult)>(
+                g.rds_bridge,
+                { mut b =>
+                    b.iam_creds = ctx.iam_credentials.clone()
+                    let r = floci_rds.handle_rds_data(mut rds_state, mut b.rt, req, ctx)
+                    (rds_state, move r)
+                },
+            )
+        g.rds = next_rds
+        if res.handled {
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
     } else if is_platform_service(claim.service) {
         if (claim.service == "iotdata" || claim.service == "iot-data") && req.path.starts_with("/connections/") {
             let csegs = floci_core.raw_path_segments(req.path)
@@ -1327,7 +1792,11 @@ pub fn FlociGateway.handle_aws_request(
         if !ct.contains("cbor") {
             let parsed_json = floci_core.parse_json_or_empty(resp.body)
             let cbor_bytes = floci_core.encode_json_to_cbor(parsed_json)
-            resp = floci_core.AwsResponse.cbor(resp.status, move cbor_bytes)
+            if is_amz_cbor {
+                resp = floci_core.AwsResponse.bytes(resp.status, "application/x-amz-cbor-1.1", move cbor_bytes)
+            } else {
+                resp = floci_core.AwsResponse.cbor(resp.status, move cbor_bytes)
+            }
         }
     }
 

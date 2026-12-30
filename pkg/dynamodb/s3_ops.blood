@@ -1,0 +1,1349 @@
+/// DynamoDB S3 Export (`ExportTableToPointInTime`, `DescribeExport`, `ListExports`),
+/// S3 Import (`ImportTable`, `DescribeImport`, `ListImports`),
+/// Bulk Put (`StartBulkPutItems`, `DescribeBulkOperation`, `ListBulkOperations`, `CancelBulkOperation`),
+/// and exact AWS ION text & sorted DYNAMODB_JSON record serializers.
+namespace floci_dynamodb
+
+// ── Exact AWS ION 1.0 Text Serializer ──────────────────────────────────────────
+
+priv fn is_ion_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ion_ident_cont(b: u8) -> bool {
+    is_ion_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ion_unquoted_symbol(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s == "null" || s == "true" || s == "false" || s == "nan" { return false }
+    if !is_ion_ident_start(s.byte(0u64)) { return false }
+    if s.byte(0u64) == '$' && s.len() > 1u64 {
+        let all_digits = for i in 1..s.len() {
+            let b = s.byte(i)
+            if !(b >= '0' && b <= '9') { break false }
+        } else {
+            true
+        }
+        if all_digits { return false }
+    }
+    for i in 1..s.len() {
+        if !is_ion_ident_cont(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn push_hex_byte_lower(mut out: str, b: u8) {
+    let hex = "0123456789abcdef"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 0x0Fu8).to_u64()
+    out.push(hex[hi..(hi + 1u64)])
+    out.push(hex[lo..(lo + 1u64)])
+}
+
+priv fn ion_push_escaped(mut out: str, s: str, quote_byte: u8) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x00u8 { out.push("\\0"); i += 1u64 }
+        else if b == 0x07u8 { out.push("\\a"); i += 1u64 }
+        else if b == 0x08u8 { out.push("\\b"); i += 1u64 }
+        else if b == 0x09u8 { out.push("\\t"); i += 1u64 }
+        else if b == 0x0Au8 { out.push("\\n"); i += 1u64 }
+        else if b == 0x0Bu8 { out.push("\\v"); i += 1u64 }
+        else if b == 0x0Cu8 { out.push("\\f"); i += 1u64 }
+        else if b == 0x0Du8 { out.push("\\r"); i += 1u64 }
+        else if b == '\\' { out.push("\\\\"); i += 1u64 }
+        else if b == quote_byte {
+            if quote_byte == '"' { out.push("\\\"") } else { out.push("\\'") }
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push("\\x")
+            push_hex_byte_lower(mut out, b)
+            i += 1u64
+        } else if b == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9Fu8 {
+            out.push("\\x")
+            push_hex_byte_lower(mut out, s.byte(i + 1u64))
+            i += 2u64
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let next_i = i + dec.len
+            out.push(s[i..next_i])
+            i = next_i
+        }
+    }
+}
+
+priv fn ion_push_field_name(mut out: str, name: str) {
+    if is_ion_unquoted_symbol(name) {
+        out.push(name)
+    } else {
+        out.push("'")
+        ion_push_escaped(mut out, name, '\'')
+        out.push("'")
+    }
+}
+
+/// Formats a DynamoDB numeric string into exact AWS ION decimal notation (`ion-java` semantics).
+priv fn ion_push_decimal(mut out: str, raw: str) {
+    let .Some(d) = parse_decimal(raw) else {
+        out.push("0.")
+        return
+    }
+    if d.digits.is_empty() {
+        out.push("0.")
+        return
+    }
+    if d.neg {
+        out.push("-")
+    }
+    let dlen = d.digits.len().to_i64()
+    // BigDecimal.stripTrailingZeros(): value = digits * 10^(-scale) where scale = dlen - exp10
+    let scale = dlen - d.exp10
+    if scale < 0i64 {
+        out.push(d.digits)
+        out.push("d")
+        std.text.push_i64(mut out, 0i64 - scale)
+    } else if scale == 0i64 {
+        out.push(d.digits)
+        out.push(".")
+    } else if scale < dlen {
+        let split = (dlen - scale).to_u64()
+        out.push(d.digits[0u64..split])
+        out.push(".")
+        out.push(d.digits[split..d.digits.len()])
+    } else if scale <= dlen + 5i64 {
+        out.push("0.")
+        let zeros = (scale - dlen).to_u64()
+        for _ in 0..zeros { out.push("0") }
+        out.push(d.digits)
+    } else {
+        out.push(d.digits)
+        out.push("d-")
+        std.text.push_i64(mut out, scale)
+    }
+}
+
+priv fn ion_push_attr(mut out: str, v: AttrValue) {
+    match v {
+        .S { val } => {
+            out.push("\"")
+            ion_push_escaped(mut out, val, '"')
+            out.push("\"")
+        },
+        .N { val } => ion_push_decimal(mut out, val),
+        .B { val } => {
+            out.push("{{")
+            out.push(val)
+            out.push("}}")
+        },
+        .Bool { val } => out.push(if val { "true" } else { "false" }),
+        .Null => out.push("null"),
+        .Ss { vals } => {
+            let sorted = vals.clone()
+            sorted.sort()
+            out.push("$$dynamodb_SS::[")
+            for i in 0..sorted.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("\"")
+                ion_push_escaped(mut out, sorted[i], '"')
+                out.push("\"")
+            }
+            out.push("]")
+        },
+        .Ns { vals } => {
+            let sorted = vals.clone()
+            sorted.sort_by({ a, b => cmp_num_str(a, b) })
+            out.push("$$dynamodb_NS::[")
+            for i in 0..sorted.len() {
+                if i > 0u64 { out.push(",") }
+                ion_push_decimal(mut out, sorted[i])
+            }
+            out.push("]")
+        },
+        .Bs { vals } => {
+            let sorted = vals.clone()
+            sorted.sort_by({ a, b => cmp_b64_str(a, b) })
+            out.push("$$dynamodb_BS::[")
+            for i in 0..sorted.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("{{")
+                out.push(sorted[i])
+                out.push("}}")
+            }
+            out.push("]")
+        },
+        .L { vals } => {
+            out.push("[")
+            for i in 0..vals.len() {
+                if i > 0u64 { out.push(",") }
+                ion_push_attr(mut out, vals[i])
+            }
+            out.push("]")
+        },
+        .M { vals } => ion_push_map(mut out, vals),
+    }
+}
+
+priv fn ion_push_map(mut out: str, item: Map<str, AttrValue>) {
+    let entries = item.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    out.push("{")
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        ion_push_field_name(mut out, entries[i].0)
+        out.push(":")
+        ion_push_attr(mut out, entries[i].1)
+    }
+    out.push("}")
+}
+
+priv fn format_export_full_line(item: Map<str, AttrValue>, format: str) -> str {
+    if format == "ION" {
+        let out = "$$ion_1_0 {Item:"
+        ion_push_map(mut out, item)
+        out.push("}\n")
+        return out
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Item")
+    write_item_sorted(mut w, item)
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+priv fn format_export_incr_line(
+    keys: Map<str, AttrValue>,
+    old_opt: Option<Map<str, AttrValue>>,
+    new_opt: Option<Map<str, AttrValue>>,
+    ts_micros: i64,
+    format: str,
+    view_type: str,
+) -> str {
+    let ts_str = ""
+    std.text.push_i64(mut ts_str, ts_micros)
+    if format == "ION" {
+        let out = "$$ion_1_0 {Record:{Keys:"
+        ion_push_map(mut out, keys)
+        out.push(",Metadata:{WriteTimestampMicros:")
+        ion_push_decimal(mut out, ts_str)
+        out.push("}")
+        if view_type != "NEW_IMAGE" {
+            if old_opt is .Some(oi) {
+                out.push(",OldImage:")
+                ion_push_map(mut out, oi)
+            }
+        }
+        if new_opt is .Some(ni) {
+            out.push(",NewImage:")
+            ion_push_map(mut out, ni)
+        }
+        out.push("}}\n")
+        return out
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Metadata")
+    w.begin_object()
+    w.key("WriteTimestampMicros")
+    w.begin_object()
+    w.field_str("N", ts_str)
+    w.end_object()
+    w.end_object()
+    w.key("Keys")
+    write_item_sorted(mut w, keys)
+    if view_type != "NEW_IMAGE" {
+        if old_opt is .Some(oi) {
+            w.key("OldImage")
+            write_item_sorted(mut w, oi)
+        }
+    }
+    if new_opt is .Some(ni) {
+        w.key("NewImage")
+        write_item_sorted(mut w, ni)
+    }
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+// ── ExportTableToPointInTime / DescribeExport / ListExports ────────────────────
+
+priv fn write_export_description(mut w: std.json.Writer, ex: ExportData) {
+    w.begin_object()
+    w.field_str("ExportArn", ex.export_arn)
+    w.field_str("ExportStatus", ex.export_status)
+    w.field_f64("StartTime", ex.start_epoch_ms.to_f64() / 1000.0)
+    w.field_f64("EndTime", ex.end_epoch_ms.to_f64() / 1000.0)
+    if !ex.manifest_key.is_empty() {
+        w.field_str("ExportManifest", ex.manifest_key)
+    }
+    w.field_str("TableArn", ex.table_arn)
+    w.field_str("TableId", ex.table_id)
+    w.field_f64("ExportTime", ex.export_time_ms.to_f64() / 1000.0)
+    if !ex.client_token.is_empty() {
+        w.field_str("ClientToken", ex.client_token)
+    }
+    w.field_str("S3Bucket", ex.s3_bucket)
+    if !ex.s3_bucket_owner.is_empty() {
+        w.field_str("S3BucketOwner", ex.s3_bucket_owner)
+    }
+    if !ex.s3_prefix.is_empty() {
+        w.field_str("S3Prefix", ex.s3_prefix)
+    }
+    w.field_str("S3SseAlgorithm", ex.s3_sse_algorithm)
+    if ex.s3_sse_kms_key_id is .Some(k) {
+        w.field_str("S3SseKmsKeyId", k)
+    }
+    w.field_str("ExportFormat", ex.export_format)
+    if !ex.export_type.is_empty() {
+        w.field_str("ExportType", ex.export_type)
+    }
+    w.field_u64("BilledSizeBytes", ex.billed_size_bytes)
+    w.field_u64("ItemCount", ex.item_count)
+    if ex.export_type == "INCREMENTAL_EXPORT" {
+        w.key("IncrementalExportSpecification")
+        w.begin_object()
+        if ex.export_from_ms is .Some(fm) {
+            w.field_f64("ExportFromTime", fm.to_f64() / 1000.0)
+        }
+        if ex.export_to_ms is .Some(tm) {
+            w.field_f64("ExportToTime", tm.to_f64() / 1000.0)
+        }
+        if ex.export_view_type is .Some(vt) {
+            w.field_str("ExportViewType", vt)
+        }
+        w.end_object()
+    }
+    if ex.failure_code is .Some(fc) {
+        w.field_str("FailureCode", fc)
+    }
+    if ex.failure_message is .Some(fm) {
+        w.field_str("FailureMessage", fm)
+    }
+    w.end_object()
+}
+
+priv fn next_base32_lower_26(mut rng: floci_core.Rng64) -> str {
+    let alpha = "abcdefghijklmnopqrstuvwxyz234567"
+    let out = ""
+    for _ in 0..26u64 {
+        let idx = rng.next_u64() % 32u64
+        out.push(alpha[idx..(idx + 1u64)])
+    }
+    out
+}
+
+priv fn execute_export_table_to_pitr(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+    bucket_exists: bool,
+) -> (floci_core.AwsResponse, Vec<S3WriteEffect>) {
+    let empty_writes: Vec<S3WriteEffect> = []
+    let table_arn = floci_core.json_str_or(body, "TableArn", "")
+    if !is_valid_ddb_table_arn(table_arn) {
+        return (amz10_err(req, floci_core.AwsError.validation("Invalid TableArn: $table_arn")), empty_writes)
+    }
+    let s3_bucket = floci_core.json_str_or(body, "S3Bucket", "")
+    if s3_bucket.is_empty() {
+        return (amz10_err(req, floci_core.AwsError.validation("S3Bucket is required")), empty_writes)
+    }
+    let export_format = floci_core.json_str_or(body, "ExportFormat", "DYNAMODB_JSON")
+    if export_format != "DYNAMODB_JSON" && export_format != "ION" {
+        return (amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$export_format' at 'exportFormat' failed to satisfy constraint: Member must satisfy enum value set: [DYNAMODB_JSON, ION]",
+        )), empty_writes)
+    }
+    let explicit_export_type = floci_core.json_str(body, "ExportType")
+    let export_type = explicit_export_type.clone() ?? "FULL_EXPORT"
+    if export_type != "FULL_EXPORT" && export_type != "INCREMENTAL_EXPORT" {
+        return (amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$export_type' at 'exportType' failed to satisfy constraint: Member must satisfy enum value set: [FULL_EXPORT, INCREMENTAL_EXPORT]",
+        )), empty_writes)
+    }
+
+    let client_token = floci_core.json_str_or(body, "ClientToken", "")
+    let s3_prefix = floci_core.json_str_or(body, "S3Prefix", "")
+    let s3_owner = floci_core.json_str_or(body, "S3BucketOwner", req.caller.account_id)
+    let sse_alg = floci_core.json_str_or(body, "S3SseAlgorithm", "AES256")
+    let sse_kms = floci_core.json_str(body, "S3SseKmsKeyId")
+
+    if !client_token.is_empty() {
+        let tk = "${req.caller.account_id}:${req.caller.aws_region}:$client_token"
+        if s.export_tokens.lookup_str(tk) is .Some(existing_arn) {
+            if s.exports.lookup_str(existing_arn) is .Some(ex) {
+                if ex.table_arn == table_arn && ex.s3_bucket == s3_bucket && ex.s3_prefix == s3_prefix
+                    && ex.export_format == export_format && ex.export_type == export_type {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("ExportDescription")
+                    write_export_description(mut w, ex)
+                    w.end_object()
+                    return (amz10_ok(req, w.finish()), empty_writes)
+                }
+                return (amz10_err(req, floci_core.AwsError.bad_request(
+                    "ExportConflictException",
+                    "There was a conflict when exporting to the specified S3 destination.",
+                )), empty_writes)
+            }
+        }
+    }
+
+    let .Some((_, table)) = find_table_by_arn(s, table_arn) else {
+        return (amz10_err(req, floci_core.AwsError.bad_request(
+            "TableNotFoundException",
+            "Table not found: $table_arn",
+        )), empty_writes)
+    }
+    if !table.pitr.enabled {
+        return (amz10_err(req, floci_core.AwsError.bad_request(
+            "PointInTimeRecoveryUnavailableException",
+            "Point in time recovery is not enabled for table '${table.name}'",
+        )), empty_writes)
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let ts14 = format_epoch_14digits(now_ms)
+    let export_id = "$ts14-${s.rng.next_hex(8u64)}"
+    let export_arn = "${table.table_arn}/export/$export_id"
+    let export_root = if s3_prefix.is_empty() {
+        "AWSDynamoDB/"
+    } else if s3_prefix.ends_with("/") {
+        "${s3_prefix}AWSDynamoDB/"
+    } else {
+        "$s3_prefix/AWSDynamoDB/"
+    }
+    let export_dir = "$export_root$export_id/"
+    let manifest_key = "${export_dir}manifest-summary.json"
+    let manifest_files_key = "${export_dir}manifest-files.json"
+
+    let export_time_opt = json_timestamp_ms(body, "ExportTime")
+    if export_time_opt is .Some(et) {
+        if et > now_ms + 1000i64 {
+            return (amz10_err(req, floci_core.AwsError.bad_request(
+                "InvalidExportTimeException",
+                "Export Time is invalid. ExportTime cannot be in the future.",
+            )), empty_writes)
+        }
+    }
+    let export_time_ms = export_time_opt ?? now_ms
+    let from_ms_opt: Option<i64> = .None
+    let to_ms_opt: Option<i64> = .None
+    let view_type_opt: Option<str> = .None
+    if export_type == "INCREMENTAL_EXPORT" {
+        let .Some(ies) = floci_core.json_get(body, "IncrementalExportSpecification") else {
+            return (amz10_err(req, floci_core.AwsError.validation(
+                "Incremental Export Specification expected when export type is set as Incremental Export",
+            )), empty_writes)
+        }
+        if !(ies is .Object { .. }) {
+            return (amz10_err(req, floci_core.AwsError.validation(
+                "Incremental Export Specification expected when export type is set as Incremental Export",
+            )), empty_writes)
+        }
+        from_ms_opt = json_timestamp_ms(ies, "ExportFromTime")
+        to_ms_opt = json_timestamp_ms(ies, "ExportToTime")
+        view_type_opt = .Some(floci_core.json_str_or(ies, "ExportViewType", "NEW_AND_OLD_IMAGES"))
+        if from_ms_opt is .Some(fm) {
+            let eff_to = to_ms_opt ?? now_ms
+            if eff_to < fm || (eff_to - fm) < 900_000i64 {
+                return (amz10_err(req, floci_core.AwsError.bad_request(
+                    "InvalidExportTimeException",
+                    "Difference between export period from time and export period to time is less than 15 minutes.",
+                )), empty_writes)
+            }
+        }
+    }
+
+    if !bucket_exists {
+        let failed = ExportData {
+            export_arn: export_arn.clone(),
+            export_status: "FAILED",
+            start_epoch_ms: now_ms,
+            end_epoch_ms: now_ms,
+            export_time_ms,
+            export_from_ms: from_ms_opt,
+            export_to_ms: to_ms_opt,
+            export_view_type: view_type_opt,
+            table_arn: table.table_arn.clone(),
+            table_id: table.table_id.clone(),
+            aws_region: table.aws_region.clone(),
+            account_id: table.account_id.clone(),
+            s3_bucket,
+            s3_bucket_owner: s3_owner,
+            s3_prefix,
+            s3_sse_algorithm: sse_alg,
+            s3_sse_kms_key_id: sse_kms,
+            export_format,
+            export_type,
+            client_token: client_token.clone(),
+            manifest_key: "",
+            billed_size_bytes: 0u64,
+            item_count: 0u64,
+            failure_code: .Some("S3NoSuchBucket"),
+            failure_message: .Some("The specified bucket does not exist"),
+        }
+        if !client_token.is_empty() {
+            let _ = s.export_tokens.put("${req.caller.account_id}:${req.caller.aws_region}:$client_token", export_arn.clone())
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ExportDescription")
+        write_export_description(mut w, failed)
+        w.end_object()
+        let _ = s.exports.put(export_arn, move failed)
+        return (amz10_ok(req, w.finish()), empty_writes)
+    }
+
+    let raw_lines = std.bytes.Bytes.new()
+    let item_count: u64 = 0u64
+    let billed_bytes: u64 = 0u64
+
+    if export_type == "FULL_EXPORT" {
+        let snap = if json_timestamp_ms(body, "ExportTime") is .Some(et) {
+            reconstruct_pitr_items(table, et)
+        } else {
+            table.items.clone()
+        }
+        let entries = snap.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for pair in entries {
+            billed_bytes += item_byte_size(pair.1)
+            item_count += 1u64
+            let line = format_export_full_line(pair.1, export_format)
+            raw_lines.push_str(line)
+        }
+    } else {
+        let from_ms = from_ms_opt ?? table.pitr.earliest_epoch_ms
+        let to_ms = to_ms_opt ?? now_ms
+        let vt = view_type_opt ?? "NEW_AND_OLD_IMAGES"
+        let before_map = reconstruct_pitr_items(table, from_ms)
+        let after_map = reconstruct_pitr_items(table, to_ms)
+        let all_keys: Vec<str> = []
+        for k in before_map.keys() { all_keys.push(k.clone()) }
+        for k in after_map.keys() {
+            if !str_set_contains(all_keys, k) { all_keys.push(k.clone()) }
+        }
+        all_keys.sort()
+        for pk in all_keys {
+            let old_opt = before_map.lookup_str(pk)
+            let new_opt = after_map.lookup_str(pk)
+            let changed = match old_opt {
+                .Some(o) => match new_opt {
+                    .Some(n) => !items_equal(o, n),
+                    .None => true,
+                },
+                .None => new_opt is .Some(_),
+            }
+            if !changed { continue }
+            let key_src = match new_opt {
+                .Some(n) => n,
+                .None => match old_opt {
+                    .Some(o) => o,
+                    .None => continue,
+                },
+            }
+            let keys = extract_primary_key(table, key_src)
+            if new_opt is .Some(n) { billed_bytes += item_byte_size(n) }
+            else if old_opt is .Some(o) { billed_bytes += item_byte_size(o) }
+            item_count += 1u64
+            let line = format_export_incr_line(keys, old_opt, new_opt, to_ms * 1000i64, export_format, vt)
+            raw_lines.push_str(line)
+        }
+    }
+
+    let gz_bytes = std.compress.gzip.compress(raw_lines.view_of())
+    let file_id = next_base32_lower_26(mut s.rng)
+    let ext = if export_format == "ION" { "ion.gz" } else { "json.gz" }
+    let data_key = if export_type == "INCREMENTAL_EXPORT" {
+        "${export_root}data/$file_id.$ext"
+    } else {
+        "${export_dir}data/$file_id.$ext"
+    }
+
+    let data_md5_b64 = floci_core.md5_base64(gz_bytes)
+    let data_etag = "${floci_core.md5_hex(gz_bytes)}-1"
+
+    let mf_w = std.json.Writer.new()
+    mf_w.begin_object()
+    mf_w.field_u64("itemCount", item_count)
+    mf_w.field_str("md5Checksum", data_md5_b64)
+    mf_w.field_str("etag", data_etag)
+    mf_w.field_str("dataFileS3Key", data_key)
+    mf_w.end_object()
+    let mf_str = mf_w.finish()
+    mf_str.push("\n")
+    let mf_bytes = std.bytes.of_str(mf_str)
+    let mf_md5 = std.bytes.of_str(floci_core.md5_base64(mf_bytes))
+
+    let ms_w = std.json.Writer.new()
+    ms_w.begin_object()
+    ms_w.field_str("version", if export_type == "INCREMENTAL_EXPORT" { "2023-08-01" } else { "2020-06-30" })
+    ms_w.field_str("exportArn", export_arn)
+    ms_w.field_str("startTime", format_iso_utc_ms(now_ms))
+    ms_w.field_str("endTime", format_iso_utc_ms(now_ms))
+    ms_w.field_str("tableArn", table.table_arn)
+    ms_w.field_str("tableId", table.table_id)
+    if export_type == "FULL_EXPORT" {
+        ms_w.field_str("exportTime", format_iso_utc_ms(export_time_ms))
+    } else {
+        ms_w.field_str("exportFromTime", format_iso_utc_ms(from_ms_opt ?? table.pitr.earliest_epoch_ms))
+        ms_w.field_str("exportToTime", format_iso_utc_ms(to_ms_opt ?? now_ms))
+    }
+    ms_w.field_str("s3Bucket", s3_bucket)
+    ms_w.field_str("s3Prefix", s3_prefix)
+    ms_w.field_str("s3SseAlgorithm", sse_alg)
+    ms_w.key("s3SseKmsKeyId")
+    match sse_kms {
+        .Some(k) => ms_w.str(k),
+        .None => ms_w.null(),
+    }
+    ms_w.field_str("manifestFilesS3Key", manifest_files_key)
+    ms_w.field_u64("billedSizeBytes", billed_bytes)
+    ms_w.field_u64("itemCount", item_count)
+    ms_w.field_str("outputFormat", export_format)
+    if export_type == "INCREMENTAL_EXPORT" {
+        ms_w.field_str("outputView", view_type_opt ?? "NEW_AND_OLD_IMAGES")
+        ms_w.field_str("exportType", "INCREMENTAL_EXPORT")
+    }
+    ms_w.end_object()
+    let ms_bytes = std.bytes.of_str(ms_w.finish())
+    let ms_md5 = std.bytes.of_str(floci_core.md5_base64(ms_bytes))
+
+    let writes: Vec<S3WriteEffect> = [
+        S3WriteEffect { bucket: s3_bucket.clone(), key: "${export_dir}_started", content_type: "application/octet-stream", body: [] },
+        S3WriteEffect { bucket: s3_bucket.clone(), key: data_key, content_type: "application/gzip", body: gz_bytes, etag_override: .Some(data_etag) },
+        S3WriteEffect { bucket: s3_bucket.clone(), key: manifest_files_key, content_type: "application/json", body: mf_bytes },
+        S3WriteEffect { bucket: s3_bucket.clone(), key: "${export_dir}manifest-files.md5", content_type: "text/plain", body: mf_md5 },
+        S3WriteEffect { bucket: s3_bucket.clone(), key: manifest_key.clone(), content_type: "application/json", body: ms_bytes },
+        S3WriteEffect { bucket: s3_bucket.clone(), key: "${export_dir}manifest-summary.md5", content_type: "text/plain", body: ms_md5 },
+    ]
+
+    let ex = ExportData {
+        export_arn: export_arn.clone(),
+        export_status: "COMPLETED",
+        start_epoch_ms: now_ms,
+        end_epoch_ms: now_ms,
+        export_time_ms,
+        export_from_ms: from_ms_opt,
+        export_to_ms: to_ms_opt,
+        export_view_type: view_type_opt,
+        table_arn: table.table_arn.clone(),
+        table_id: table.table_id.clone(),
+        aws_region: table.aws_region.clone(),
+        account_id: table.account_id.clone(),
+        s3_bucket,
+        s3_bucket_owner: s3_owner,
+        s3_prefix,
+        s3_sse_algorithm: sse_alg,
+        s3_sse_kms_key_id: sse_kms,
+        export_format,
+        export_type,
+        client_token: client_token.clone(),
+        manifest_key,
+        billed_size_bytes: billed_bytes,
+        item_count,
+        failure_code: .None,
+        failure_message: .None,
+    }
+    if !client_token.is_empty() {
+        let _ = s.export_tokens.put("${req.caller.account_id}:${req.caller.aws_region}:$client_token", export_arn.clone())
+    }
+    let init_ex = ex.clone()
+    if init_ex.export_status == "COMPLETED" {
+        init_ex.export_status = "IN_PROGRESS"
+    }
+    if explicit_export_type is .None {
+        init_ex.export_type = ""
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ExportDescription")
+    write_export_description(mut w, init_ex)
+    w.end_object()
+    let _ = s.exports.put(export_arn, move ex)
+    (amz10_ok(req, w.finish()), writes)
+}
+
+priv fn handle_describe_export(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let export_arn = floci_core.json_str_or(body, "ExportArn", "")
+    if export_arn.len() < 37u64 {
+        return amz10_err(req, floci_core.AwsError.validation("Invalid ExportArn: $export_arn"))
+    }
+    let .Some(ex) = s.exports.lookup_str(export_arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ExportNotFoundException",
+            "Export not found: Export with arn: $export_arn doesn't exist",
+        ))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ExportDescription")
+    write_export_description(mut w, ex)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_list_exports(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let table_arn_opt = floci_core.json_str(body, "TableArn")
+    let max_res = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 25i64 {
+                return amz10_err(req, floci_core.AwsError.validation("MaxResults must be between 1 and 25"))
+            }
+            m.to_u64()
+        },
+        .None => 25u64,
+    }
+    let next_tok = floci_core.json_str(body, "NextToken")
+
+    let matched: Vec<ExportData> = []
+    for ex in s.exports.values() {
+        if ex.account_id != req.caller.account_id || ex.aws_region != req.caller.aws_region { continue }
+        if table_arn_opt is .Some(ta) && !ta.is_empty() && ex.table_arn != ta { continue }
+        matched.push(ex.clone())
+    }
+    matched.sort_by({ a, b => b.export_arn.cmp(a.export_arn) })
+
+    let idx: u64 = 0u64
+    if next_tok is .Some(nt) && !nt.is_empty() {
+        while idx < matched.len() {
+            if matched[idx].export_arn == nt { idx += 1u64; break }
+            idx += 1u64
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ExportSummaries")
+    w.begin_array()
+    let emitted: u64 = 0u64
+    let last_arn = ""
+    while idx < matched.len() && emitted < max_res {
+        let ex = matched[idx]
+        w.begin_object()
+        w.field_str("ExportArn", ex.export_arn)
+        w.field_str("ExportStatus", ex.export_status)
+        if !ex.export_type.is_empty() {
+        w.field_str("ExportType", ex.export_type)
+    }
+        w.end_object()
+        last_arn = ex.export_arn.clone()
+        idx += 1u64
+        emitted += 1u64
+    }
+    w.end_array()
+    if idx < matched.len() && !last_arn.is_empty() {
+        w.field_str("NextToken", last_arn)
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+// ── ImportTable / DescribeImport / ListImports ─────────────────────────────────
+
+priv fn write_import_description(mut w: std.json.Writer, imp: ImportData) {
+    let part = floci_core.partition_for_region(imp.aws_region)
+    w.begin_object()
+    w.field_str("ImportArn", imp.import_arn)
+    w.field_str("ImportStatus", imp.import_status)
+    w.field_str("TableArn", imp.table_arn)
+    w.field_str("TableId", imp.table_id)
+    if !imp.client_token.is_empty() {
+        w.field_str("ClientToken", imp.client_token)
+    }
+    w.key("S3BucketSource")
+    w.begin_object()
+    w.field_str("S3Bucket", imp.s3_bucket)
+    if !imp.s3_bucket_owner.is_empty() {
+        w.field_str("S3BucketOwner", imp.s3_bucket_owner)
+    }
+    if !imp.s3_key_prefix.is_empty() {
+        w.field_str("S3KeyPrefix", imp.s3_key_prefix)
+    }
+    w.end_object()
+    w.field_u64("ErrorCount", imp.error_count)
+    w.field_str("CloudWatchLogGroupArn", "arn:$part:logs:${imp.aws_region}:${imp.account_id}:log-group:/aws-dynamodb/imports:*")
+    w.field_str("InputFormat", imp.input_format)
+    w.field_str("InputCompressionType", imp.input_compression)
+    if floci_core.parse_json_str(imp.table_creation_json) is .Some(tcp) {
+        w.key("TableCreationParameters")
+        floci_core.write_json_value(mut w, tcp)
+    }
+    w.field_i64("StartTime", imp.start_epoch_secs)
+    w.field_i64("EndTime", imp.end_epoch_secs)
+    w.field_u64("ProcessedSizeBytes", imp.processed_size_bytes)
+    w.field_u64("ProcessedItemCount", imp.processed_item_count)
+    w.field_u64("ImportedItemCount", imp.imported_item_count)
+    if imp.failure_code is .Some(fc) {
+        w.field_str("FailureCode", fc)
+    }
+    if imp.failure_message is .Some(fm) {
+        w.field_str("FailureMessage", fm)
+    }
+    w.end_object()
+}
+
+priv fn decompress_s3_input(raw: [u8], compression: str) -> Result<Vec<u8>, str> {
+    if compression == "GZIP" {
+        let out = std.compress.gzip.decompress(raw, 67_108_864u64) catch {
+            _ => return .Err("Failed to decompress GZIP input"),
+        }
+        return .Ok(out)
+    }
+    if compression == "ZSTD" {
+        let out = std.compress.zstd.decompress(raw, 67_108_864u64) catch {
+            _ => return .Err("Failed to decompress ZSTD input"),
+        }
+        return .Ok(out)
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { out.push(raw[i]) }
+    .Ok(out)
+}
+
+priv fn execute_import_table(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+    bucket_exists: bool,
+    objects: Vec<S3ReadObject>,
+) -> floci_core.AwsResponse {
+    let .Some(src) = floci_core.json_get(body, "S3BucketSource") else {
+        return amz10_err(req, floci_core.AwsError.validation("S3BucketSource is required"))
+    }
+    let s3_bucket = floci_core.json_str_or(src, "S3Bucket", "")
+    if s3_bucket.is_empty() {
+        return amz10_err(req, floci_core.AwsError.validation("S3BucketSource.S3Bucket is required"))
+    }
+    let s3_owner = floci_core.json_str_or(src, "S3BucketOwner", req.caller.account_id)
+    let s3_prefix = floci_core.json_str_or(src, "S3KeyPrefix", "")
+    let input_format = floci_core.json_str_or(body, "InputFormat", "")
+    if input_format != "DYNAMODB_JSON" && input_format != "ION" && input_format != "CSV" {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$input_format' at 'inputFormat' failed to satisfy constraint: Member must satisfy enum value set: [DYNAMODB_JSON, ION, CSV]",
+        ))
+    }
+    let compression = floci_core.json_str_or(body, "InputCompressionType", "NONE")
+    if compression != "NONE" && compression != "GZIP" && compression != "ZSTD" {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$compression' at 'inputCompressionType' failed to satisfy constraint: Member must satisfy enum value set: [GZIP, ZSTD, NONE]",
+        ))
+    }
+    let .Some(tcp) = floci_core.json_get(body, "TableCreationParameters") else {
+        return amz10_err(req, floci_core.AwsError.validation("TableCreationParameters is required"))
+    }
+    let tcp_w = std.json.Writer.new()
+    floci_core.write_json_value(mut tcp_w, tcp)
+    let tcp_json = tcp_w.finish()
+
+    let client_token = floci_core.json_str_or(body, "ClientToken", "")
+    if !client_token.is_empty() {
+        let tk = "${req.caller.account_id}:${req.caller.aws_region}:$client_token"
+        if s.import_tokens.lookup_str(tk) is .Some(existing_arn) {
+            if s.imports.lookup_str(existing_arn) is .Some(imp) {
+                if imp.s3_bucket == s3_bucket && imp.s3_key_prefix == s3_prefix
+                    && imp.input_format == input_format && imp.input_compression == compression {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.key("ImportTableDescription")
+                    write_import_description(mut w, imp)
+                    w.end_object()
+                    return amz10_ok(req, w.finish())
+                }
+                return amz10_err(req, floci_core.AwsError.bad_request(
+                    "ImportConflictException",
+                    "There was a conflict when importing from the specified S3 source. This can occur when the current import conflicts with a previous import request that had the same client token.",
+                ))
+            }
+        }
+    }
+
+    // Create the target table using CreateTable rules
+    let create_resp = handle_create_table(mut s, req, tcp)
+    if create_resp.status != 200u16 {
+        return create_resp
+    }
+    let tname = floci_core.json_str_or(tcp, "TableName", "")
+    let mk = table_map_key(req.caller.account_id, req.caller.aws_region, tname)
+    let .Some(table) = s.tables.lookup_str(mk) else {
+        return amz10_err(req, floci_core.AwsError.internal("Imported table disappeared"))
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let now_secs = now_ms / 1000i64
+    let ts14 = format_epoch_14digits(now_ms)
+    let import_arn = "${table.table_arn}/import/$ts14-${s.rng.next_hex(8u64)}"
+
+    let status = "COMPLETED"
+    let failure_code: Option<str> = .None
+    let failure_msg: Option<str> = .None
+    let processed_bytes: u64 = 0u64
+    let processed_items: u64 = 0u64
+    let imported_items: u64 = 0u64
+    let error_count: u64 = 0u64
+
+    if !bucket_exists {
+        status = "FAILED"
+        failure_code = .Some("S3NoSuchBucket")
+        failure_msg = .Some("The specified bucket does not exist: $s3_bucket")
+    } else {
+        let non_folder: Vec<S3ReadObject> = []
+        for obj in objects {
+            if !obj.key.ends_with("/") {
+                non_folder.push(obj.clone())
+            }
+        }
+        if non_folder.is_empty() {
+            status = "FAILED"
+            failure_code = .Some("S3NoSuchKey")
+            failure_msg = .Some("No objects found under s3://$s3_bucket/$s3_prefix")
+        } else {
+            for obj in non_folder {
+                let raw_bytes = match decompress_s3_input(obj.body, compression) {
+                    .Ok(b) => b,
+                    .Err(_) => {
+                        error_count += 1u64
+                        continue
+                    },
+                }
+                processed_bytes += raw_bytes.len()
+                let text = std.text.from_utf8_slice(raw_bytes) catch {
+                    std.Malformed => {
+                        error_count += 1u64
+                        continue
+                    },
+                }
+                let lines = text.lines()
+                for line in lines {
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() { continue }
+                    processed_items += 1u64
+                    if input_format == "DYNAMODB_JSON" {
+                        let .Some(doc) = floci_core.parse_json_str(trimmed) else {
+                            error_count += 1u64
+                            continue
+                        }
+                        let .Some(item_node) = floci_core.json_get(doc, "Item") else {
+                            error_count += 1u64
+                            continue
+                        }
+                        match item_from_json(item_node) {
+                            .Ok(it) => {
+                                let norm = normalize_item_numbers(it)
+                                match build_primary_key_str(table, norm) {
+                                    .Ok(pk_key) => {
+                                        let _ = table.items.put(pk_key, move norm)
+                                        imported_items += 1u64
+                                    },
+                                    .Err(_) => { error_count += 1u64 },
+                                }
+                            },
+                            .Err(_) => { error_count += 1u64 },
+                        }
+                    } else {
+                        error_count += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let table_arn = table.table_arn.clone()
+    let table_id = table.table_id.clone()
+    let _ = s.tables.put(mk, move table)
+
+    let imp = ImportData {
+        import_arn: import_arn.clone(),
+        import_status: status,
+        table_arn,
+        table_id,
+        aws_region: req.caller.aws_region.clone(),
+        account_id: req.caller.account_id.clone(),
+        client_token: client_token.clone(),
+        s3_bucket,
+        s3_bucket_owner: s3_owner,
+        s3_key_prefix: s3_prefix,
+        input_format,
+        input_compression: compression,
+        start_epoch_secs: now_secs,
+        end_epoch_secs: now_secs,
+        processed_size_bytes: processed_bytes,
+        processed_item_count: processed_items,
+        imported_item_count: imported_items,
+        error_count,
+        failure_code,
+        failure_message: failure_msg,
+        table_creation_json: tcp_json,
+    }
+    if !client_token.is_empty() {
+        let _ = s.import_tokens.put("${req.caller.account_id}:${req.caller.aws_region}:$client_token", import_arn.clone())
+    }
+    let init_imp = imp.clone()
+    if init_imp.import_status == "COMPLETED" {
+        init_imp.import_status = "IN_PROGRESS"
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ImportTableDescription")
+    write_import_description(mut w, init_imp)
+    w.end_object()
+    let _ = s.imports.put(import_arn, move imp)
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_import(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let import_arn = floci_core.json_str_or(body, "ImportArn", "")
+    if import_arn.len() < 37u64 {
+        return amz10_err(req, floci_core.AwsError.validation("Invalid ImportArn: $import_arn"))
+    }
+    let .Some(imp) = s.imports.lookup_str(import_arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ImportNotFoundException",
+            "Import not found: Import with arn: $import_arn doesn't exist",
+        ))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ImportTableDescription")
+    write_import_description(mut w, imp)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_list_imports(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let table_arn_opt = floci_core.json_str(body, "TableArn")
+    let page_size = match floci_core.json_i64(body, "PageSize") {
+        .Some(ps) => {
+            if ps < 1i64 || ps > 25i64 {
+                return amz10_err(req, floci_core.AwsError.validation("PageSize must be between 1 and 25"))
+            }
+            ps.to_u64()
+        },
+        .None => 25u64,
+    }
+    let next_tok = floci_core.json_str(body, "NextToken")
+
+    let matched: Vec<ImportData> = []
+    for imp in s.imports.values() {
+        if imp.account_id != req.caller.account_id || imp.aws_region != req.caller.aws_region { continue }
+        if table_arn_opt is .Some(ta) && !ta.is_empty() && imp.table_arn != ta { continue }
+        matched.push(imp.clone())
+    }
+    matched.sort_by({ a, b => b.import_arn.cmp(a.import_arn) })
+
+    let idx: u64 = 0u64
+    if next_tok is .Some(nt) && !nt.is_empty() {
+        while idx < matched.len() {
+            if matched[idx].import_arn == nt { idx += 1u64; break }
+            idx += 1u64
+        }
+    }
+
+    let part = floci_core.partition_for_region(req.caller.aws_region)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ImportSummaryList")
+    w.begin_array()
+    let emitted: u64 = 0u64
+    let last_arn = ""
+    while idx < matched.len() && emitted < page_size {
+        let imp = matched[idx]
+        w.begin_object()
+        w.field_str("ImportArn", imp.import_arn)
+        w.field_str("ImportStatus", imp.import_status)
+        w.field_str("TableArn", imp.table_arn)
+        w.key("S3BucketSource")
+        w.begin_object()
+        w.field_str("S3Bucket", imp.s3_bucket)
+        if !imp.s3_bucket_owner.is_empty() { w.field_str("S3BucketOwner", imp.s3_bucket_owner) }
+        if !imp.s3_key_prefix.is_empty() { w.field_str("S3KeyPrefix", imp.s3_key_prefix) }
+        w.end_object()
+        w.field_str("CloudWatchLogGroupArn", "arn:$part:logs:${imp.aws_region}:${imp.account_id}:log-group:/aws-dynamodb/imports:*")
+        w.field_str("InputFormat", imp.input_format)
+        w.field_i64("StartTime", imp.start_epoch_secs)
+        w.field_i64("EndTime", imp.end_epoch_secs)
+        w.end_object()
+        last_arn = imp.import_arn.clone()
+        idx += 1u64
+        emitted += 1u64
+    }
+    w.end_array()
+    if idx < matched.len() && !last_arn.is_empty() {
+        w.field_str("NextToken", last_arn)
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+// ── Bulk Put Operations ────────────────────────────────────────────────────────
+
+priv fn write_bulk_op_description(mut w: std.json.Writer, b: BulkOpData) {
+    w.begin_object()
+    w.field_str("BulkOperationArn", b.bulk_arn)
+    w.field_str("BulkOperationStatus", b.status)
+    w.field_str("TableArn", b.table_arn)
+    if !b.client_token.is_empty() {
+        w.field_str("ClientToken", b.client_token)
+    }
+    if floci_core.parse_json_str(b.input_s3_json) is .Some(in_s3) {
+        w.key("InputS3Configuration")
+        floci_core.write_json_value(mut w, in_s3)
+    }
+    if floci_core.parse_json_str(b.output_s3_json) is .Some(out_s3) {
+        w.key("OutputS3Configuration")
+        floci_core.write_json_value(mut w, out_s3)
+    }
+    w.field_f64("StartTime", b.start_epoch_ms.to_f64() / 1000.0)
+    w.field_f64("EndTime", b.end_epoch_ms.to_f64() / 1000.0)
+    w.field_u64("ProcessedItemCount", b.processed_items)
+    w.field_u64("FailedItemCount", b.failed_items)
+    if b.failure_code is .Some(fc) { w.field_str("FailureCode", fc) }
+    if b.failure_message is .Some(fm) { w.field_str("FailureMessage", fm) }
+    w.end_object()
+}
+
+priv fn execute_start_bulk_put_items(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+    objects: Vec<S3ReadObject>,
+) -> (floci_core.AwsResponse, Vec<S3WriteEffect>) {
+    let empty_writes: Vec<S3WriteEffect> = []
+    let (mk, table) = match lookup_table_req(s, req, body) {
+        .Ok(p) => p,
+        .Err(e) => return (amz10_err(req, e), empty_writes),
+    }
+    let .Some(in_cfg) = floci_core.json_get(body, "InputS3Configuration") else {
+        return (amz10_err(req, floci_core.AwsError.validation("InputS3Configuration is required")), empty_writes)
+    }
+    let .Some(out_cfg) = floci_core.json_get(body, "OutputS3Configuration") else {
+        return (amz10_err(req, floci_core.AwsError.validation("OutputS3Configuration is required")), empty_writes)
+    }
+    let iw = std.json.Writer.new()
+    floci_core.write_json_value(mut iw, in_cfg)
+    let in_json = iw.finish()
+    let ow = std.json.Writer.new()
+    floci_core.write_json_value(mut ow, out_cfg)
+    let out_json = ow.finish()
+
+    let client_token = floci_core.json_str_or(body, "ClientToken", "")
+    if !client_token.is_empty() {
+        let tk = "${req.caller.account_id}:${req.caller.aws_region}:$client_token"
+        if s.bulk_tokens.lookup_str(tk) is .Some(existing_arn) {
+            if s.bulk_ops.lookup_str(existing_arn) is .Some(b) {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("BulkOperationDescription")
+                write_bulk_op_description(mut w, b)
+                w.end_object()
+                return (amz10_ok(req, w.finish()), empty_writes)
+            }
+        }
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let bulk_id = "${format_epoch_14digits(now_ms)}-${s.rng.next_hex(8u64)}"
+    let bulk_arn = "${table.table_arn}/bulk-operation/$bulk_id"
+    let compression = floci_core.json_str_or(in_cfg, "CompressionType", "NONE")
+    let processed: u64 = 0u64
+    let failed: u64 = 0u64
+
+    for obj in objects {
+        if obj.key.ends_with("/") { continue }
+        let raw_bytes = match decompress_s3_input(obj.body, compression) {
+            .Ok(b) => b,
+            .Err(_) => { failed += 1u64; continue },
+        }
+        let text = std.text.from_utf8_slice(raw_bytes) catch {
+            std.Malformed => { failed += 1u64; continue },
+        }
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            processed += 1u64
+            let .Some(doc) = floci_core.parse_json_str(trimmed) else {
+                failed += 1u64
+                continue
+            }
+            let .Some(item_node) = floci_core.json_get(doc, "Item") else {
+                failed += 1u64
+                continue
+            }
+            match item_from_json(item_node) {
+                .Ok(it) => {
+                    let norm = normalize_item_numbers(it)
+                    match build_primary_key_str(table, norm) {
+                        .Ok(pk_key) => {
+                            let names = parse_expr_attr_names(doc)
+                            let values = match parse_expr_attr_values(doc) {
+                                .Ok(v) => v,
+                                .Err(_) => { failed += 1u64; continue },
+                            }
+                            let old_opt = table.items.lookup_str(pk_key)
+                            let cond_ok = match eval_write_condition(doc, old_opt, names, values) {
+                                .Ok(b) => b,
+                                .Err(_) => false,
+                            }
+                            if cond_ok {
+                                commit_put_mutation(mut s, mk, pk_key, old_opt, norm, now_ms)
+                            } else {
+                                failed += 1u64
+                            }
+                        },
+                        .Err(_) => { failed += 1u64 },
+                    }
+                },
+                .Err(_) => { failed += 1u64 },
+            }
+        }
+    }
+
+    let b = BulkOpData {
+        bulk_arn: bulk_arn.clone(),
+        status: "COMPLETED",
+        table_arn: table.table_arn.clone(),
+        aws_region: table.aws_region.clone(),
+        account_id: table.account_id.clone(),
+        client_token: client_token.clone(),
+        input_s3_json: in_json,
+        output_s3_json: out_json,
+        start_epoch_ms: now_ms,
+        end_epoch_ms: now_ms,
+        processed_items: processed,
+        failed_items: failed,
+        failure_code: .None,
+        failure_message: .None,
+    }
+    if !client_token.is_empty() {
+        let _ = s.bulk_tokens.put("${req.caller.account_id}:${req.caller.aws_region}:$client_token", bulk_arn.clone())
+    }
+
+    let writes: Vec<S3WriteEffect> = []
+    let out_bucket = floci_core.json_str_or(out_cfg, "S3Bucket", "")
+    if !out_bucket.is_empty() {
+        let out_pref = floci_core.json_str_or(out_cfg, "S3Prefix", "")
+        let sum_key = if out_pref.is_empty() {
+            "AWSDynamoDB/$bulk_id/summary.json"
+        } else if out_pref.ends_with("/") {
+            "${out_pref}AWSDynamoDB/$bulk_id/summary.json"
+        } else {
+            "$out_pref/AWSDynamoDB/$bulk_id/summary.json"
+        }
+        let sw = std.json.Writer.new()
+        sw.begin_object()
+        sw.field_str("bulkOperationArn", bulk_arn)
+        sw.field_u64("processedItemCount", processed)
+        sw.field_u64("failedItemCount", failed)
+        sw.end_object()
+        writes.push(S3WriteEffect {
+            bucket: out_bucket,
+            key: sum_key,
+            content_type: "application/json",
+            body: std.bytes.of_str(sw.finish()),
+        })
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BulkOperationDescription")
+    write_bulk_op_description(mut w, b)
+    w.end_object()
+    let _ = s.bulk_ops.put(bulk_arn, move b)
+    (amz10_ok(req, w.finish()), writes)
+}
+
+priv fn handle_describe_bulk_operation(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let arn = floci_core.json_str_or(body, "BulkOperationArn", "")
+    let .Some(b) = s.bulk_ops.lookup_str(arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Bulk operation not found: $arn",
+        ))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BulkOperationDescription")
+    write_bulk_op_description(mut w, b)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_list_bulk_operations(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let max_res = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > 25i64 {
+                return amz10_err(req, floci_core.AwsError.validation("MaxResults must be between 1 and 25"))
+            }
+            m.to_u64()
+        },
+        .None => 10u64,
+    }
+    let next_tok = floci_core.json_str(body, "NextToken")
+    let matched: Vec<BulkOpData> = []
+    for b in s.bulk_ops.values() {
+        if b.account_id == req.caller.account_id && b.aws_region == req.caller.aws_region {
+            matched.push(b.clone())
+        }
+    }
+    matched.sort_by({ a, b => b.bulk_arn.cmp(a.bulk_arn) })
+
+    let idx: u64 = 0u64
+    if next_tok is .Some(nt) && !nt.is_empty() {
+        while idx < matched.len() {
+            if matched[idx].bulk_arn == nt { idx += 1u64; break }
+            idx += 1u64
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BulkOperationsSummaryList")
+    w.begin_array()
+    let emitted: u64 = 0u64
+    let last_arn = ""
+    while idx < matched.len() && emitted < max_res {
+        let b = matched[idx]
+        w.begin_object()
+        w.field_str("BulkOperationArn", b.bulk_arn)
+        w.field_str("BulkOperationStatus", b.status)
+        w.field_f64("StartTime", b.start_epoch_ms.to_f64() / 1000.0)
+        w.field_f64("EndTime", b.end_epoch_ms.to_f64() / 1000.0)
+        w.end_object()
+        last_arn = b.bulk_arn.clone()
+        idx += 1u64
+        emitted += 1u64
+    }
+    w.end_array()
+    if idx < matched.len() && !last_arn.is_empty() {
+        w.field_str("NextToken", last_arn)
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_cancel_bulk_operation(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let arn = floci_core.json_str_or(body, "BulkOperationArn", "")
+    let .Some(b) = s.bulk_ops.lookup_str(arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Bulk operation not found: $arn",
+        ))
+    }
+    if b.status == "IN_PROGRESS" {
+        b.status = "CANCELLED"
+    }
+    let st = b.status.clone()
+    let _ = s.bulk_ops.put(arn.clone(), move b)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("BulkOperationArn", arn)
+    w.field_str("BulkOperationStatus", st)
+    w.end_object()
+    amz10_ok(req, w.finish())
+}

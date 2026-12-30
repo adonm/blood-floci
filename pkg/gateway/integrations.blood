@@ -587,6 +587,226 @@ priv fn extract_xml_tag_value(xml: str, tag: str) -> Option<str> {
     .Some(tail[0u64..e].clone())
 }
 
+priv fn cfn_allows_ssm_secure(resource_type: str, prop_key: str) -> bool {
+    if resource_type == "AWS::RDS::DBInstance" || resource_type == "AWS::RDS::DBCluster" {
+        return prop_key == "MasterUserPassword"
+    }
+    if resource_type == "AWS::IAM::User" {
+        return prop_key == "Password"
+    }
+    if resource_type == "AWS::Redshift::Cluster" {
+        return prop_key == "MasterUserPassword"
+    }
+    if resource_type == "AWS::DocDB::DBCluster" {
+        return prop_key == "MasterUserPassword"
+    }
+    if resource_type == "AWS::CodeBuild::SourceCredential" {
+        return prop_key == "Token"
+    }
+    if resource_type == "AWS::SecretsManager::Secret" {
+        return prop_key == "SecretString"
+    }
+    false
+}
+
+priv fn FlociGateway.resolve_single_dynamic_ref(
+    g: FlociGateway,
+    resource_type: str,
+    prop_key: str,
+    expr: str,
+    account_id: str,
+    aws_region: str,
+) -> Result<str, str> {
+    let colon_opt: Option<u64> = try expr.find(":")
+    let .Some(colon_idx) = colon_opt else {
+        return .Err("Invalid dynamic reference syntax: {{resolve:$expr}}")
+    }
+    let service = expr[0u64..colon_idx].clone()
+    let rest = expr[colon_idx + 1u64..expr.len()].clone()
+
+    if service == "ssm-secure" {
+        if !cfn_allows_ssm_secure(resource_type, prop_key) {
+            return .Err("ssm-secure dynamic reference is not supported for property $prop_key on $resource_type")
+        }
+        let ridx_opt: Option<u64> = try rest.rfind(":")
+        let param_name = match ridx_opt {
+            .Some(vidx) => {
+                let maybe_ver = rest[vidx + 1u64..rest.len()]
+                let parsed_ver: Option<i64> = try std.num.parse_i64(maybe_ver)
+                if parsed_ver is .Some(_) { rest[0u64..vidx].clone() } else { rest.clone() }
+            },
+            .None => rest.clone(),
+        }
+        let .Some(pair) = g.ssm.get_parameter_with_type_internal(account_id, aws_region, param_name) else {
+            return .Err("SSM SecureString parameter '$param_name' not found for dynamic reference")
+        }
+        if pair.0 != "SecureString" {
+            return .Err("SSM parameter '$param_name' has type '${pair.0}'; ssm-secure requires SecureString")
+        }
+        return .Ok(pair.1)
+    }
+
+    if service == "ssm" {
+        let ridx_opt: Option<u64> = try rest.rfind(":")
+        let param_name = match ridx_opt {
+            .Some(vidx) => {
+                let maybe_ver = rest[vidx + 1u64..rest.len()]
+                let parsed_ver: Option<i64> = try std.num.parse_i64(maybe_ver)
+                if parsed_ver is .Some(_) { rest[0u64..vidx].clone() } else { rest.clone() }
+            },
+            .None => rest.clone(),
+        }
+        let .Some(pair) = g.ssm.get_parameter_with_type_internal(account_id, aws_region, param_name) else {
+            return .Err("SSM parameter '$param_name' not found for dynamic reference")
+        }
+        if pair.0 == "SecureString" {
+            return .Err("SSM parameter '$param_name' is a SecureString; use ssm-secure instead of ssm")
+        }
+        return .Ok(pair.1)
+    }
+
+    if service == "secretsmanager" {
+        let secret_id = rest.clone()
+        let json_key = ""
+        if rest.starts_with("arn:") {
+            let parts = rest.split(":")
+            if parts.len() > 7u64 {
+                let arn_buf = std.bytes.Bytes.new()
+                for pi in 0u64..7u64 {
+                    if pi > 0u64 { arn_buf.push_byte(':') }
+                    arn_buf.push_str(parts[pi])
+                }
+                secret_id = arn_buf.into_str_lossy()
+                if parts.len() > 8u64 {
+                    json_key = parts[8u64].clone()
+                }
+            }
+        } else {
+            let parts = rest.split(":")
+            if !parts.is_empty() {
+                secret_id = parts[0u64].clone()
+                if parts.len() >= 3u64 {
+                    json_key = parts[2u64].clone()
+                }
+            }
+        }
+        let .Some(raw_secret) = g.secretsmanager.get_secret_string_internal(account_id, aws_region, secret_id) else {
+            return .Err("Secrets Manager secret '$secret_id' not found for dynamic reference")
+        }
+        if json_key.is_empty() {
+            return .Ok(raw_secret)
+        }
+        let parsed = floci_core.parse_json_str(raw_secret) ?? std.json.object().finish()
+        let .Some(extracted) = floci_core.json_str(parsed, json_key) else {
+            return .Err("JSON key '$json_key' not found in secret '$secret_id'")
+        }
+        return .Ok(extracted)
+    }
+
+    .Err("Unsupported CloudFormation dynamic reference service: $service")
+}
+
+priv fn FlociGateway.resolve_cfn_string_refs(
+    g: FlociGateway,
+    resource_type: str,
+    prop_key: str,
+    input: str,
+    account_id: str,
+    aws_region: str,
+) -> Result<str, str> {
+    if !input.contains("{{resolve:") {
+        return .Ok(input.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let tail = input[pos..input.len()]
+        let start_opt: Option<u64> = try tail.find("{{resolve:")
+        let .Some(si) = start_opt else {
+            out.push_str(tail)
+            break
+        }
+        if si > 0u64 {
+            out.push_str(input[pos..pos + si])
+        }
+        let expr_start = pos + si + 10u64
+        let after_start = input[expr_start..input.len()]
+        let end_opt: Option<u64> = try after_start.find("}}")
+        let .Some(ei) = end_opt else {
+            return .Err("Unterminated dynamic reference in property $prop_key")
+        }
+        let expr = input[expr_start..expr_start + ei].clone()
+        let resolved = match g.resolve_single_dynamic_ref(resource_type, prop_key, expr, account_id, aws_region) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        out.push_str(resolved)
+        pos = expr_start + ei + 2u64
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn FlociGateway.write_resolved_cfn_json(
+    g: FlociGateway,
+    resource_type: str,
+    prop_key: str,
+    val: std.json.Value,
+    mut w: std.json.Writer,
+    account_id: str,
+    aws_region: str,
+) -> Result<(), str> {
+    match val {
+        .Str { value } => {
+            let resolved = match g.resolve_cfn_string_refs(resource_type, prop_key, value, account_id, aws_region) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            w.str(resolved)
+            .Ok(())
+        },
+        .Object { keys, values } => {
+            w.begin_object()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                w.key(keys[i])
+                if g.write_resolved_cfn_json(resource_type, keys[i], values[i], mut w, account_id, aws_region) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            w.end_object()
+            .Ok(())
+        },
+        .List { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                if g.write_resolved_cfn_json(resource_type, prop_key, items[i], mut w, account_id, aws_region) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            w.end_array()
+            .Ok(())
+        },
+        _ => {
+            w.raw(val.encode()) catch { std.json.Bad { .. } => w.null() }
+            .Ok(())
+        },
+    }
+}
+
+priv fn FlociGateway.resolve_cfn_props(
+    g: FlociGateway,
+    resource_type: str,
+    props: std.json.Value,
+    account_id: str,
+    aws_region: str,
+) -> Result<std.json.Value, str> {
+    let w = std.json.Writer.new()
+    if g.write_resolved_cfn_json(resource_type, "", props, mut w, account_id, aws_region) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(floci_core.parse_json_str(w.finish()) ?? std.json.object().finish())
+}
+
 /// Executes real backing-service provisioning actions emitted by CloudFormation stack operations.
 fn FlociGateway.execute_cfn_actions(
     mut g: FlociGateway,
@@ -603,9 +823,22 @@ fn FlociGateway.execute_cfn_actions(
             now_ms,
             req_id,
         )
-        let props = floci_core.parse_json_or_empty(std.bytes.of_str(act.properties_json))
+        let raw_props = floci_core.parse_json_or_empty(std.bytes.of_str(act.properties_json))
         let is_delete = act.kind is .Delete
         let rtype = act.resource_type
+        let props = if is_delete {
+            raw_props
+        } else {
+            match g.resolve_cfn_props(rtype, raw_props, act.account_id, act.aws_region) {
+                .Ok(resolved) => resolved,
+                .Err(reason) => {
+                    if !stack_name.is_empty() {
+                        g.cloudformation.mark_stack_rollback(stack_name, reason, now_ms)
+                    }
+                    return
+                },
+            }
+        }
 
         if rtype == "AWS::S3::Bucket" {
             let bucket = floci_core.json_str(props, "BucketName") ?? act.physical_id.clone()
@@ -679,30 +912,64 @@ fn FlociGateway.execute_cfn_actions(
                 let _ = g.dynamodb.handle("DeleteTable", sub)
                 g.persist_service("dynamodb")
             } else {
-                let body = if floci_core.json_str(props, "TableName") is .Some(_) {
-                    act.properties_json.clone()
-                } else {
-                    let w = std.json.Writer.new()
-                    w.begin_object()
+                let tarn = floci_core.build_arn(
+                    floci_core.partition_for_region(act.aws_region),
+                    "dynamodb",
+                    act.aws_region,
+                    act.account_id,
+                    "table/$tname",
+                )
+                let w = std.json.Writer.new()
+                w.begin_object()
+                if floci_core.json_str(props, "TableName") is .None {
                     w.field_str("TableName", tname)
-                    for pair in floci_core.json_entries(props) {
-                        w.key(pair.0)
-                        w.raw(pair.1.encode()) catch { std.json.Bad { .. } => w.null() }
-                    }
-                    w.end_object()
-                    w.finish()
                 }
-                let sub = make_internal_json_req(body, "application/x-amz-json-1.0", caller)
+                for pair in floci_core.json_entries(props) {
+                    if pair.0 == "ResourcePolicy" {
+                        continue
+                    }
+                    w.key(pair.0)
+                    floci_core.write_json_value(mut w, pair.1)
+                }
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.0", caller)
                 let resp = g.dynamodb.handle("CreateTable", sub)
+
+                // Apply or remove ResourcePolicy (CloudFormation supports { PolicyDocument: ... })
+                if floci_core.json_get(props, "ResourcePolicy") is .Some(rp_node) {
+                    let pol_str: Option<str> = if rp_node.as_str() is .Some(ps) {
+                        .Some(ps)
+                    } else if floci_core.json_get(rp_node, "PolicyDocument") is .Some(pdoc) {
+                        if pdoc.as_str() is .Some(ps) {
+                            .Some(ps)
+                        } else {
+                            let pw = std.json.Writer.new()
+                            floci_core.write_json_value(mut pw, pdoc)
+                            .Some(pw.finish())
+                        }
+                    } else {
+                        .None
+                    }
+                    if pol_str is .Some(ps) {
+                        let prw = std.json.Writer.new()
+                        prw.begin_object()
+                        prw.field_str("ResourceArn", tarn)
+                        prw.field_str("Policy", ps)
+                        prw.end_object()
+                        let psub = make_internal_json_req(prw.finish(), "application/x-amz-json-1.0", caller)
+                        let _ = g.dynamodb.handle("PutResourcePolicy", psub)
+                    }
+                } else {
+                    let drw = std.json.Writer.new()
+                    drw.begin_object()
+                    drw.field_str("ResourceArn", tarn)
+                    drw.end_object()
+                    let dsub = make_internal_json_req(drw.finish(), "application/x-amz-json-1.0", caller)
+                    let _ = g.dynamodb.handle("DeleteResourcePolicy", dsub)
+                }
+
                 g.persist_service("dynamodb")
-                if resp.status < 300u16 && !stack_name.is_empty() {
-                    let tarn = floci_core.build_arn(
-                        floci_core.partition_for_region(act.aws_region),
-                        "dynamodb",
-                        act.aws_region,
-                        act.account_id,
-                        "table/$tname",
-                    )
+                if (resp.status < 300u16 || resp.status == 400u16) && !stack_name.is_empty() {
                     let attrs: Map<str, str> = Map.new()
                     let _ = attrs.put("Arn", tarn)
                     g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, tname, attrs)
@@ -1069,6 +1336,213 @@ fn FlociGateway.execute_cfn_actions(
                 }
             }
             g.persist_service("ec2")
+        } else if rtype == "AWS::RDS::DBInstance" {
+            let db_id = floci_core.json_str(props, "DBInstanceIdentifier") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [
+                        ("Action", "DeleteDBInstance"),
+                        ("Version", "2014-10-31"),
+                        ("DBInstanceIdentifier", db_id),
+                        ("SkipFinalSnapshot", "true"),
+                    ],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            } else {
+                let params: Vec<(str, str)> = [
+                    ("Action", "CreateDBInstance"),
+                    ("Version", "2014-10-31"),
+                    ("DBInstanceIdentifier", db_id.clone()),
+                    ("DBInstanceClass", floci_core.json_str(props, "DBInstanceClass") ?? "db.t3.micro"),
+                    ("Engine", floci_core.json_str(props, "Engine") ?? "postgres"),
+                ]
+                if floci_core.json_str(props, "AllocatedStorage") is .Some(as_s) {
+                    params.push(("AllocatedStorage", as_s))
+                } else if floci_core.json_i64(props, "AllocatedStorage") is .Some(as_i) {
+                    params.push(("AllocatedStorage", "$as_i"))
+                }
+                if floci_core.json_str(props, "EngineVersion") is .Some(v) { params.push(("EngineVersion", v)) }
+                if floci_core.json_str(props, "DBName") is .Some(v) { params.push(("DBName", v)) }
+                if floci_core.json_str(props, "MasterUsername") is .Some(v) { params.push(("MasterUsername", v)) }
+                if floci_core.json_str(props, "MasterUserPassword") is .Some(v) { params.push(("MasterUserPassword", v)) }
+                if floci_core.json_bool(props, "ManageMasterUserPassword") is .Some(b) {
+                    params.push(("ManageMasterUserPassword", if b { "true" } else { "false" }))
+                }
+                if floci_core.json_str(props, "DBClusterIdentifier") is .Some(v) { params.push(("DBClusterIdentifier", v)) }
+                if floci_core.json_str(props, "DBParameterGroupName") is .Some(v) { params.push(("DBParameterGroupName", v)) }
+                if floci_core.json_str(props, "DBSubnetGroupName") is .Some(v) { params.push(("DBSubnetGroupName", v)) }
+                if floci_core.json_str(props, "StorageType") is .Some(v) { params.push(("StorageType", v)) }
+                if floci_core.json_i64(props, "MaxAllocatedStorage") is .Some(v) { params.push(("MaxAllocatedStorage", "$v")) }
+                if floci_core.json_i64(props, "Port") is .Some(v) { params.push(("Port", "$v")) }
+                if floci_core.json_bool(props, "EnableIAMDatabaseAuthentication") is .Some(b) {
+                    params.push(("EnableIAMDatabaseAuthentication", if b { "true" } else { "false" }))
+                }
+                let sgs = floci_core.json_str_list(props, "VPCSecurityGroups")
+                for si in 0u64..sgs.len() {
+                    params.push(("VpcSecurityGroupIds.member.${si + 1u64}", sgs[si].clone()))
+                }
+                let tags = floci_core.json_list(props, "Tags")
+                for ti in 0u64..tags.len() {
+                    if floci_core.json_str(tags[ti], "Key") is .Some(tk) {
+                        params.push(("Tags.Tag.${ti + 1u64}.Key", tk))
+                        params.push(("Tags.Tag.${ti + 1u64}.Value", floci_core.json_str(tags[ti], "Value") ?? ""))
+                    }
+                }
+                let sub = make_internal_query_req(params, caller)
+                let res = g.dispatch_rds_request(sub, now_ms)
+                if res.response.status >= 400u16 {
+                    if !stack_name.is_empty() {
+                        let emsg = extract_xml_tag_value(res.response.body_str(), "Message") ?? "RDS CreateDBInstance failed"
+                        g.cloudformation.mark_stack_rollback(stack_name, emsg, now_ms)
+                    }
+                    return
+                }
+                if !stack_name.is_empty() {
+                    let xml = res.response.body_str()
+                    let attrs: Map<str, str> = Map.new()
+                    if extract_xml_tag_value(xml, "Address") is .Some(addr) {
+                        let _ = attrs.put("Endpoint.Address", addr)
+                    }
+                    if extract_xml_tag_value(xml, "Port") is .Some(pt) {
+                        let _ = attrs.put("Endpoint.Port", pt)
+                    }
+                    if extract_xml_tag_value(xml, "DBInstanceArn") is .Some(arn) {
+                        let _ = attrs.put("Arn", arn.clone())
+                        let _ = attrs.put("DBInstanceArn", arn)
+                    }
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, db_id, attrs)
+                }
+            }
+        } else if rtype == "AWS::RDS::DBCluster" {
+            let cid = floci_core.json_str(props, "DBClusterIdentifier") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [
+                        ("Action", "DeleteDBCluster"),
+                        ("Version", "2014-10-31"),
+                        ("DBClusterIdentifier", cid),
+                        ("SkipFinalSnapshot", "true"),
+                    ],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            } else {
+                let params: Vec<(str, str)> = [
+                    ("Action", "CreateDBCluster"),
+                    ("Version", "2014-10-31"),
+                    ("DBClusterIdentifier", cid.clone()),
+                    ("Engine", floci_core.json_str(props, "Engine") ?? "aurora-postgresql"),
+                ]
+                if floci_core.json_str(props, "EngineVersion") is .Some(v) { params.push(("EngineVersion", v)) }
+                if floci_core.json_str(props, "EngineMode") is .Some(v) { params.push(("EngineMode", v)) }
+                if floci_core.json_str(props, "DatabaseName") is .Some(v) { params.push(("DatabaseName", v)) }
+                if floci_core.json_str(props, "MasterUsername") is .Some(v) { params.push(("MasterUsername", v)) }
+                if floci_core.json_str(props, "MasterUserPassword") is .Some(v) { params.push(("MasterUserPassword", v)) }
+                if floci_core.json_bool(props, "ManageMasterUserPassword") is .Some(b) {
+                    params.push(("ManageMasterUserPassword", if b { "true" } else { "false" }))
+                }
+                if floci_core.json_str(props, "DBClusterParameterGroupName") is .Some(v) { params.push(("DBClusterParameterGroupName", v)) }
+                if floci_core.json_str(props, "DBSubnetGroupName") is .Some(v) { params.push(("DBSubnetGroupName", v)) }
+                if floci_core.json_i64(props, "Port") is .Some(v) { params.push(("Port", "$v")) }
+                if floci_core.json_bool(props, "EnableIAMDatabaseAuthentication") is .Some(b) {
+                    params.push(("EnableIAMDatabaseAuthentication", if b { "true" } else { "false" }))
+                }
+                if floci_core.json_bool(props, "EnableHttpEndpoint") is .Some(b) {
+                    params.push(("EnableHttpEndpoint", if b { "true" } else { "false" }))
+                }
+                let sub = make_internal_query_req(params, caller)
+                let res = g.dispatch_rds_request(sub, now_ms)
+                if res.response.status >= 400u16 {
+                    if !stack_name.is_empty() {
+                        let emsg = extract_xml_tag_value(res.response.body_str(), "Message") ?? "RDS CreateDBCluster failed"
+                        g.cloudformation.mark_stack_rollback(stack_name, emsg, now_ms)
+                    }
+                    return
+                }
+                if !stack_name.is_empty() {
+                    let xml = res.response.body_str()
+                    let attrs: Map<str, str> = Map.new()
+                    if extract_xml_tag_value(xml, "Endpoint") is .Some(ep) {
+                        let _ = attrs.put("Endpoint.Address", ep)
+                    }
+                    if extract_xml_tag_value(xml, "ReaderEndpoint") is .Some(rep) {
+                        let _ = attrs.put("ReadEndpoint.Address", rep)
+                    }
+                    if extract_xml_tag_value(xml, "Port") is .Some(pt) {
+                        let _ = attrs.put("Endpoint.Port", pt)
+                    }
+                    if extract_xml_tag_value(xml, "DBClusterArn") is .Some(arn) {
+                        let _ = attrs.put("Arn", arn.clone())
+                        let _ = attrs.put("DBClusterArn", arn)
+                    }
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, cid, attrs)
+                }
+            }
+        } else if rtype == "AWS::RDS::DBSubnetGroup" {
+            let sg_name = floci_core.json_str(props, "DBSubnetGroupName") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [("Action", "DeleteDBSubnetGroup"), ("Version", "2014-10-31"), ("DBSubnetGroupName", sg_name)],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            } else {
+                let params: Vec<(str, str)> = [
+                    ("Action", "CreateDBSubnetGroup"),
+                    ("Version", "2014-10-31"),
+                    ("DBSubnetGroupName", sg_name),
+                    ("DBSubnetGroupDescription", floci_core.json_str(props, "DBSubnetGroupDescription") ?? "CFN subnet group"),
+                ]
+                let subs = floci_core.json_str_list(props, "SubnetIds")
+                for si in 0u64..subs.len() {
+                    params.push(("SubnetIds.member.${si + 1u64}", subs[si].clone()))
+                }
+                let sub = make_internal_query_req(params, caller)
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            }
+        } else if rtype == "AWS::RDS::DBParameterGroup" {
+            let pg_name = floci_core.json_str(props, "DBParameterGroupName") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [("Action", "DeleteDBParameterGroup"), ("Version", "2014-10-31"), ("DBParameterGroupName", pg_name)],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            } else {
+                let sub = make_internal_query_req(
+                    [
+                        ("Action", "CreateDBParameterGroup"),
+                        ("Version", "2014-10-31"),
+                        ("DBParameterGroupName", pg_name),
+                        ("DBParameterGroupFamily", floci_core.json_str(props, "Family") ?? "postgres16"),
+                        ("Description", floci_core.json_str(props, "Description") ?? "CFN parameter group"),
+                    ],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            }
+        } else if rtype == "AWS::RDS::DBClusterParameterGroup" {
+            let pg_name = floci_core.json_str(props, "DBClusterParameterGroupName") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [("Action", "DeleteDBClusterParameterGroup"), ("Version", "2014-10-31"), ("DBClusterParameterGroupName", pg_name)],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            } else {
+                let sub = make_internal_query_req(
+                    [
+                        ("Action", "CreateDBClusterParameterGroup"),
+                        ("Version", "2014-10-31"),
+                        ("DBClusterParameterGroupName", pg_name),
+                        ("DBParameterGroupFamily", floci_core.json_str(props, "Family") ?? "aurora-postgresql16"),
+                        ("Description", floci_core.json_str(props, "Description") ?? "CFN cluster parameter group"),
+                    ],
+                    caller,
+                )
+                let _ = g.dispatch_rds_request(sub, now_ms)
+            }
         }
     }
 }
@@ -1172,6 +1646,35 @@ fn FlociGateway.handle_tagging_get_resources(
     collect_matching_tags(g.platform.catalog.cfg_tags, arn_filter, type_filters, mut matched)
     collect_matching_tags(g.platform.catalog.sm_tags, arn_filter, type_filters, mut matched)
     collect_matching_tags(g.platform.appconfig.resource_tags, arn_filter, type_filters, mut matched)
+    let s3t_tags: Map<str, Map<str, str>> = Map.new()
+    for pair in g.s3tables.buckets.entries() {
+        if !pair.1.tags.is_empty() {
+            let _ = s3t_tags.put(pair.1.arn.clone(), floci_core.clone_str_map(pair.1.tags))
+        }
+    }
+    for pair in g.s3tables.tables.entries() {
+        if !pair.1.tags.is_empty() {
+            let _ = s3t_tags.put(pair.1.table_arn.clone(), floci_core.clone_str_map(pair.1.tags))
+        }
+    }
+    collect_matching_tags(s3t_tags, arn_filter, type_filters, mut matched)
+    let rds_tags: Map<str, Map<str, str>> = Map.new()
+    for pair in g.rds.clusters.entries() {
+        if !pair.1.tags.is_empty() {
+            let _ = rds_tags.put(pair.1.arn.clone(), floci_core.clone_str_map(pair.1.tags))
+        }
+    }
+    for pair in g.rds.instances.entries() {
+        if !pair.1.tags.is_empty() {
+            let _ = rds_tags.put(pair.1.arn.clone(), floci_core.clone_str_map(pair.1.tags))
+        }
+    }
+    for pair in g.rds.extra_tags.entries() {
+        if !pair.1.is_empty() {
+            let _ = rds_tags.put(pair.0.clone(), floci_core.clone_str_map(pair.1))
+        }
+    }
+    collect_matching_tags(rds_tags, arn_filter, type_filters, mut matched)
 
     if matched.is_empty() {
         return .None

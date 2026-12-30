@@ -1,37 +1,35 @@
-/// DynamoDB table lifecycle, secondary index updates, TTL, tags, continuous backups,
-/// and endpoint/limit metadata handlers.
+/// DynamoDB table lifecycle, TTL, tagging, continuous backups, endpoints, and limits handlers.
 namespace floci_dynamodb
 
-priv fn find_table_by_arn(s: DynamoDbState, resource_arn: str) -> Option<(str, TableData)> {
+priv fn merge_attr_defs(mut existing: Vec<AttrDef>, incoming: Vec<AttrDef>) {
+    for ad in incoming {
+        let found = for i in 0..existing.len() {
+            if existing[i].attribute_name == ad.attribute_name {
+                existing[i] = ad.clone()
+                break true
+            }
+        } else { false }
+        if !found {
+            existing.push(ad.clone())
+        }
+    }
+}
+
+priv fn find_table_by_arn(s: DynamoDbState, arn: str) -> Option<(str, TableData)> {
     let entries = s.tables.entries()
     for pair in entries {
-        if pair.1.table_arn == resource_arn {
+        if pair.1.table_arn == arn {
             return .Some((pair.0.clone(), pair.1.clone()))
         }
     }
     .None
 }
 
-priv fn merge_attr_defs(mut defs: Vec<AttrDef>, incoming: Vec<AttrDef>) {
-    for ad in incoming {
-        let updated = for i in 0..defs.len() {
-            if defs[i].attribute_name == ad.attribute_name {
-                defs[i] = ad.clone()
-                break true
-            }
-        } else { false }
-        if !updated {
-            defs.push(ad.clone())
-        }
-    }
-}
-
-priv fn parse_tags_array(v: std.json.Value, field: str) -> Map<str, str> {
+priv fn parse_tags_array(body: std.json.Value, field: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
-    let items = floci_core.json_list(v, field)
-    for item in items {
-        let k = floci_core.json_str_or(item, "Key", "")
-        let val = floci_core.json_str_or(item, "Value", "")
+    for tv in floci_core.json_list(body, field) {
+        let k = floci_core.json_str_or(tv, "Key", "")
+        let val = floci_core.json_str_or(tv, "Value", "")
         if !k.is_empty() {
             let _ = out.put(k, val)
         }
@@ -39,7 +37,125 @@ priv fn parse_tags_array(v: std.json.Value, field: str) -> Map<str, str> {
     out
 }
 
+priv fn check_control_plane_account(req: floci_core.AwsRequest, body: std.json.Value) -> Result<(), floci_core.AwsError> {
+    let raw = floci_core.json_str_or(body, "TableName", "")
+    if is_cross_account_table_arn(raw, req.caller) {
+        return .Err(floci_core.AwsError.bad_request("AccessDeniedException", "Access is denied"))
+    }
+    .Ok(())
+}
+
+priv fn lookup_table_for_backup_req(
+    s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+) -> Result<(str, TableData), floci_core.AwsError> {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let raw_name = floci_core.json_str_or(body, "TableName", "")
+    let _ = match validate_table_name_input(raw_name) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let (table_name, account_id, aws_region) = resolve_table_target(raw_name, req.caller)
+    let mk = table_map_key(account_id, aws_region, table_name)
+    let .Some(table) = s.tables.lookup_str(mk) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "TableNotFoundException",
+            "Table not found: $table_name",
+        ))
+    }
+    .Ok((mk, table))
+}
+
+priv fn apply_sse_spec(mut table: TableData, sse: std.json.Value, aws_region: str, account_id: str) {
+    let enabled = floci_core.json_bool(sse, "Enabled") ?? false
+    table.sse_enabled = enabled
+    if enabled {
+        table.sse_type = floci_core.json_str_or(sse, "SSEType", "KMS")
+        if floci_core.json_str(sse, "KMSMasterKeyId") is .Some(kid) && !kid.is_empty() {
+            if kid.starts_with("arn:") {
+                table.sse_kms_key_arn = .Some(kid)
+            } else {
+                let partition = floci_core.partition_for_region(aws_region)
+                table.sse_kms_key_arn = .Some("arn:$partition:kms:$aws_region:$account_id:key/$kid")
+            }
+        } else {
+            let partition = floci_core.partition_for_region(aws_region)
+            table.sse_kms_key_arn = .Some("arn:$partition:kms:$aws_region:$account_id:key/aws-dynamodb-default")
+        }
+    } else {
+        table.sse_kms_key_arn = .None
+    }
+}
+
+priv fn apply_on_demand_and_warm(mut table: TableData, body: std.json.Value) {
+    if floci_core.json_get(body, "OnDemandThroughput") is .Some(odt) {
+        if odt is .Object { .. } {
+            if floci_core.json_i64(odt, "MaxReadRequestUnits") is .Some(mr) {
+                table.on_demand_max_read = if mr < 0i64 { .None } else { .Some(mr) }
+            }
+            if floci_core.json_i64(odt, "MaxWriteRequestUnits") is .Some(mw) {
+                table.on_demand_max_write = if mw < 0i64 { .None } else { .Some(mw) }
+            }
+        }
+    }
+    if floci_core.json_get(body, "WarmThroughput") is .Some(wt) {
+        if wt is .Object { .. } {
+            if floci_core.json_i64(wt, "ReadUnitsPerSecond") is .Some(ru) {
+                table.warm_read_units = ru
+            }
+            if floci_core.json_i64(wt, "WriteUnitsPerSecond") is .Some(wu) {
+                table.warm_write_units = wu
+            }
+        }
+    }
+}
+
+priv fn create_system_deleted_backup(mut s: DynamoDbState, table: TableData, now_ms: i64) {
+    let ts14 = format_epoch_14digits(now_ms)
+    let backup_arn = "${table.table_arn}/backup/$ts14-00000000"
+    let backup_name = "${table.name}$$DeletedTableBackup"
+    let expiry_ms = now_ms + 35i64 * 86_400_000i64
+    let b = BackupData {
+        backup_arn: backup_arn.clone(),
+        backup_name,
+        backup_type: "SYSTEM",
+        creation_epoch_ms: now_ms,
+        expiry_epoch_ms: .Some(expiry_ms),
+        backup_size_bytes: table_total_bytes(table),
+        table_name: table.name.clone(),
+        table_id: table.table_id.clone(),
+        table_arn: table.table_arn.clone(),
+        aws_region: table.aws_region.clone(),
+        account_id: table.account_id.clone(),
+        table_creation_epoch_ms: table.creation_epoch_ms,
+        billing_mode: table.billing_mode.clone(),
+        key_schema: table.key_schema.clone(),
+        attribute_definitions: table.attribute_definitions.clone(),
+        provisioned_throughput: table.provisioned_throughput,
+        on_demand_max_read: table.on_demand_max_read,
+        on_demand_max_write: table.on_demand_max_write,
+        gsis: table.gsis.clone(),
+        lsis: table.lsis.clone(),
+        vector_indexes: table.vector_indexes.clone(),
+        stream_spec: table.stream_spec.clone(),
+        ttl: table.ttl.clone(),
+        sse_enabled: table.sse_enabled,
+        sse_type: table.sse_type.clone(),
+        sse_kms_key_arn: table.sse_kms_key_arn.clone(),
+        items: table.items.clone(),
+    }
+    let _ = s.backups.put(backup_arn, move b)
+}
+
 priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
     let raw_name = floci_core.json_str_or(body, "TableName", "")
     if !is_valid_short_table_name(raw_name) {
         return amz10_err(req, floci_core.AwsError.validation(
@@ -61,6 +177,19 @@ priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
     }
     let attr_defs = parse_attr_defs(body, "AttributeDefinitions")
     let billing_mode = floci_core.json_str_or(body, "BillingMode", "PROVISIONED")
+    if billing_mode != "PROVISIONED" && billing_mode != "PAY_PER_REQUEST" {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$billing_mode' at 'billingMode' failed to satisfy constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]",
+        ))
+    }
+    if floci_core.json_get(body, "ProvisionedThroughput") is .Some(pt_node) {
+        if pt_node is .Object { .. } {
+            let _ = match require_throughput_in_bounds(pt_node) {
+                .Ok(_) => (),
+                .Err(e) => return amz10_err(req, e),
+            }
+        }
+    }
     let throughput = parse_throughput(body, billing_mode)
     let partition = floci_core.partition_for_region(aws_region)
     let table_arn = floci_core.build_arn(partition, "dynamodb", aws_region, account_id, "table/$table_name")
@@ -72,6 +201,14 @@ priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
         if iname.is_empty() {
             return amz10_err(req, floci_core.AwsError.validation("GlobalSecondaryIndex IndexName is required"))
         }
+        if floci_core.json_get(gv, "ProvisionedThroughput") is .Some(gpt) {
+            if gpt is .Object { .. } {
+                let _ = match require_throughput_in_bounds(gpt) {
+                    .Ok(_) => (),
+                    .Err(e) => return amz10_err(req, e),
+                }
+            }
+        }
         gsis.push(GsiDef {
             index_name: iname.clone(),
             index_arn: "$table_arn/index/$iname",
@@ -79,6 +216,11 @@ priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
             projection: parse_projection(gv),
             provisioned_throughput: parse_throughput(gv, billing_mode),
         })
+    }
+
+    let _ = match validate_create_table_quotas(s, account_id, aws_region, billing_mode, throughput, gsis) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
     }
 
     let lsis: Vec<LsiDef> = []
@@ -96,26 +238,58 @@ priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
     }
 
     let tags = parse_tags_array(body, "Tags")
-    let table = TableData {
-        name: table_name,
-        table_id,
-        table_arn,
-        aws_region,
-        account_id,
-        creation_epoch_ms: req.caller.now_epoch_ms,
+    let table = new_table_data(
+        TableIdentity {
+            name: table_name,
+            table_id,
+            table_arn,
+            aws_region: aws_region.clone(),
+            account_id: account_id.clone(),
+        },
+        req.caller.now_epoch_ms,
         billing_mode,
         key_schema,
-        attribute_definitions: attr_defs,
-        provisioned_throughput: throughput,
+        attr_defs,
+        throughput,
         gsis,
         lsis,
-        stream_spec: StreamSpec { enabled: false, view_type: "NEW_AND_OLD_IMAGES" },
-        latest_stream_arn: .None,
-        latest_stream_label: .None,
-        ttl: TtlConfig { enabled: false, attribute_name: "" },
-        pitr: PitrConfig { enabled: false, recovery_period_days: 35i64, earliest_epoch_ms: req.caller.now_epoch_ms },
         tags,
-        items: Map.new(),
+    )
+    if floci_core.json_bool(body, "DeletionProtectionEnabled") is .Some(dp) {
+        table.deletion_protection_enabled = dp
+    }
+    if floci_core.json_str(body, "TableClass") is .Some(tc) {
+        if tc != "STANDARD" && tc != "STANDARD_INFREQUENT_ACCESS" {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "1 validation error detected: Value '$tc' at 'tableClass' failed to satisfy constraint: Member must satisfy enum value set: [STANDARD, STANDARD_INFREQUENT_ACCESS]",
+            ))
+        }
+        table.table_class = tc
+    }
+    if floci_core.json_get(body, "SSESpecification") is .Some(sse) {
+        if sse is .Object { .. } {
+            apply_sse_spec(mut table, sse, aws_region, account_id)
+        }
+    }
+    apply_on_demand_and_warm(mut table, body)
+
+    let vector_indexes = match parse_create_table_vector_indexes(body, table.table_arn, table.billing_mode, table.attribute_definitions) {
+        .Ok(vis) => vis,
+        .Err(e) => return amz10_err(req, e),
+    }
+    table.vector_indexes = vector_indexes
+
+    if floci_core.json_str(body, "ResourcePolicy") is .Some(raw_pol) {
+        let canonical = match validate_and_canonicalize_policy_doc(raw_pol) {
+            .Ok(c) => c,
+            .Err(e) => return amz10_err(req, e),
+        }
+        let rev = ""
+        std.text.push_i64(mut rev, req.caller.now_epoch_ms)
+        table.resource_policy = .Some(ResourcePolicyEntry {
+            policy: canonical,
+            revision_id: rev,
+        })
     }
 
     if floci_core.json_get(body, "StreamSpecification") is .Some(ss) {
@@ -136,6 +310,10 @@ priv fn handle_create_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
 }
 
 priv fn handle_describe_table(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
     let (_, table) = match lookup_table_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
@@ -153,24 +331,43 @@ priv fn handle_describe_table(s: DynamoDbState, req: floci_core.AwsRequest, body
 }
 
 priv fn handle_delete_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let (mk, _) = match lookup_table_req(s, req, body) {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    let (mk, peek_table) = match lookup_table_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
     }
+    if peek_table.deletion_protection_enabled {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.",
+        ))
+    }
     let .Some(table) = s.tables.remove(mk) else {
         return amz10_err(req, floci_core.AwsError.internal("Table vanished"))
+    }
+    if table.pitr.enabled {
+        create_system_deleted_backup(mut s, table, req.caller.now_epoch_ms)
     }
     disable_table_stream(mut s, mut table)
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("TableDescription")
-    write_table_description(mut w, table)
+    write_table_description_with_status(mut w, table, "DELETING")
     w.end_object()
     amz10_ok(req, w.finish())
 }
 
 priv fn handle_list_tables(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
     let start_name = floci_core.json_str(body, "ExclusiveStartTableName")
+    if start_name is .Some(sn) {
+        if !is_valid_short_table_name(sn) {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "1 validation error detected: Value '$sn' at 'exclusiveStartTableName' failed to satisfy constraint: Member must have length between 3 and 255 and satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ))
+        }
+    }
     let limit_u64 = match floci_core.json_i64(body, "Limit") {
         .Some(lim) => {
             if lim < 1i64 || lim > 100i64 {
@@ -215,10 +412,15 @@ priv fn handle_list_tables(s: DynamoDbState, req: floci_core.AwsRequest, body: s
 }
 
 priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let (mk, table) = match lookup_table_req(s, req, body) {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    let (mk, orig_table) = match lookup_table_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
     }
+    let table = orig_table.clone()
 
     let new_defs = parse_attr_defs(body, "AttributeDefinitions")
     if !new_defs.is_empty() {
@@ -226,22 +428,64 @@ priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
     }
 
     if floci_core.json_str(body, "BillingMode") is .Some(bm) {
+        if bm != "PROVISIONED" && bm != "PAY_PER_REQUEST" {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "1 validation error detected: Value '$bm' at 'billingMode' failed to satisfy constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]",
+            ))
+        }
+        if bm != "PAY_PER_REQUEST" && !table.vector_indexes.is_empty() {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "One or more parameter values were invalid: Vector indexes are only supported for PAY_PER_REQUEST tables",
+            ))
+        }
         table.billing_mode = bm.clone()
         if bm == "PAY_PER_REQUEST" {
             table.provisioned_throughput.read_capacity_units = 0i64
             table.provisioned_throughput.write_capacity_units = 0i64
+            for i in 0..table.gsis.len() {
+                table.gsis[i].provisioned_throughput.read_capacity_units = 0i64
+                table.gsis[i].provisioned_throughput.write_capacity_units = 0i64
+            }
         }
     }
 
     if floci_core.json_get(body, "ProvisionedThroughput") is .Some(pt) {
-        let new_rcu = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.provisioned_throughput.read_capacity_units
-        let new_wcu = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.provisioned_throughput.write_capacity_units
-        if new_rcu < table.provisioned_throughput.read_capacity_units
-            || new_wcu < table.provisioned_throughput.write_capacity_units {
-            table.provisioned_throughput.number_of_decreases_today += 1i64
+        if pt is .Object { .. } {
+            let _ = match require_throughput_in_bounds(pt) {
+                .Ok(_) => (),
+                .Err(e) => return amz10_err(req, e),
+            }
+            let new_rcu = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.provisioned_throughput.read_capacity_units
+            let new_wcu = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.provisioned_throughput.write_capacity_units
+            if new_rcu < table.provisioned_throughput.read_capacity_units
+                || new_wcu < table.provisioned_throughput.write_capacity_units {
+                table.provisioned_throughput.number_of_decreases_today += 1i64
+            }
+            table.provisioned_throughput.read_capacity_units = new_rcu
+            table.provisioned_throughput.write_capacity_units = new_wcu
         }
-        table.provisioned_throughput.read_capacity_units = new_rcu
-        table.provisioned_throughput.write_capacity_units = new_wcu
+    }
+
+    if floci_core.json_bool(body, "DeletionProtectionEnabled") is .Some(dp) {
+        table.deletion_protection_enabled = dp
+    }
+    if floci_core.json_str(body, "TableClass") is .Some(tc) {
+        if tc != "STANDARD" && tc != "STANDARD_INFREQUENT_ACCESS" {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "1 validation error detected: Value '$tc' at 'tableClass' failed to satisfy constraint: Member must satisfy enum value set: [STANDARD, STANDARD_INFREQUENT_ACCESS]",
+            ))
+        }
+        table.table_class = tc
+    }
+    if floci_core.json_get(body, "SSESpecification") is .Some(sse) {
+        if sse is .Object { .. } {
+            apply_sse_spec(mut table, sse, table.aws_region, table.account_id)
+        }
+    }
+    apply_on_demand_and_warm(mut table, body)
+
+    if floci_core.json_str(body, "MultiRegionConsistency") is .Some(mrc) {
+        table.multi_region_consistency = .Some(mrc)
     }
 
     for upd in floci_core.json_list(body, "GlobalSecondaryIndexUpdates") {
@@ -253,6 +497,14 @@ priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
                         "ResourceInUseException",
                         "Global Secondary Index already exists: $iname",
                     ))
+                }
+            }
+            if floci_core.json_get(c, "ProvisionedThroughput") is .Some(gpt) {
+                if gpt is .Object { .. } {
+                    let _ = match require_throughput_in_bounds(gpt) {
+                        .Ok(_) => (),
+                        .Err(e) => return amz10_err(req, e),
+                    }
                 }
             }
             table.gsis.push(GsiDef {
@@ -267,10 +519,16 @@ priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
             let found = for i in 0..table.gsis.len() {
                 if table.gsis[i].index_name == iname {
                     if floci_core.json_get(u, "ProvisionedThroughput") is .Some(pt) {
-                        let nr = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.gsis[i].provisioned_throughput.read_capacity_units
-                        let nw = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.gsis[i].provisioned_throughput.write_capacity_units
-                        table.gsis[i].provisioned_throughput.read_capacity_units = nr
-                        table.gsis[i].provisioned_throughput.write_capacity_units = nw
+                        if pt is .Object { .. } {
+                            let _ = match require_throughput_in_bounds(pt) {
+                                .Ok(_) => (),
+                                .Err(e) => return amz10_err(req, e),
+                            }
+                            let nr = floci_core.json_i64(pt, "ReadCapacityUnits") ?? table.gsis[i].provisioned_throughput.read_capacity_units
+                            let nw = floci_core.json_i64(pt, "WriteCapacityUnits") ?? table.gsis[i].provisioned_throughput.write_capacity_units
+                            table.gsis[i].provisioned_throughput.read_capacity_units = nr
+                            table.gsis[i].provisioned_throughput.write_capacity_units = nw
+                        }
                     }
                     break true
                 }
@@ -302,13 +560,94 @@ priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
         }
     }
 
+    let _ = match apply_vector_index_updates(mut table, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+
+    let _ = match validate_update_table_quotas(s, orig_table, table) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+
+    for rupd in floci_core.json_list(body, "ReplicaUpdates") {
+        if floci_core.json_get(rupd, "Create") is .Some(rc) {
+            let reg = floci_core.json_str_or(rc, "RegionName", "")
+            if !reg.is_empty() {
+                let exists = for r in table.replicas {
+                    if r.region_name == reg { break true }
+                } else { false }
+                if !exists {
+                    let rclass = floci_core.json_str_or(rc, "TableClassOverride", table.table_class)
+                    let rcu_ov: Option<i64> = match floci_core.json_get(rc, "ProvisionedThroughputOverride") {
+                        .Some(pto) => floci_core.json_i64(pto, "ReadCapacityUnits"),
+                        .None => .None,
+                    }
+                    table.replicas.push(ReplicaDef {
+                        region_name: reg,
+                        status: "ACTIVE",
+                        table_class: rclass,
+                        read_capacity_units: rcu_ov,
+                        gsi_read_overrides: Map.new(),
+                    })
+                    if table.global_table_version is .None {
+                        table.global_table_version = .Some("2019.11.21")
+                        table.global_table_created_ms = .Some(req.caller.now_epoch_ms)
+                    }
+                }
+            }
+        } else if floci_core.json_get(rupd, "Update") is .Some(ru) {
+            let reg = floci_core.json_str_or(ru, "RegionName", "")
+            for i in 0..table.replicas.len() {
+                if table.replicas[i].region_name == reg {
+                    if floci_core.json_str(ru, "TableClassOverride") is .Some(tc) {
+                        table.replicas[i].table_class = tc
+                    }
+                    if floci_core.json_get(ru, "ProvisionedThroughputOverride") is .Some(pto) {
+                        if floci_core.json_i64(pto, "ReadCapacityUnits") is .Some(rcu) {
+                            table.replicas[i].read_capacity_units = .Some(rcu)
+                        }
+                    }
+                }
+            }
+        } else if floci_core.json_get(rupd, "Delete") is .Some(rd) {
+            let reg = floci_core.json_str_or(rd, "RegionName", "")
+            let kept: Vec<ReplicaDef> = []
+            for r in table.replicas {
+                if r.region_name != reg {
+                    kept.push(r.clone())
+                }
+            }
+            table.replicas = kept
+        }
+    }
+
+    for wupd in floci_core.json_list(body, "GlobalTableWitnessUpdates") {
+        if floci_core.json_get(wupd, "Create") is .Some(wc) {
+            let reg = floci_core.json_str_or(wc, "RegionName", "")
+            if !reg.is_empty() {
+                table.witnesses.push(GlobalTableWitnessDef { region_name: reg, status: "ACTIVE" })
+            }
+        } else if floci_core.json_get(wupd, "Delete") is .Some(wd) {
+            let reg = floci_core.json_str_or(wd, "RegionName", "")
+            let kept: Vec<GlobalTableWitnessDef> = []
+            for wt in table.witnesses {
+                if wt.region_name != reg {
+                    kept.push(wt.clone())
+                }
+            }
+            table.witnesses = kept
+        }
+    }
+    if table.replicas.is_empty() && table.witnesses.is_empty() {
+        table.multi_region_consistency = .None
+    }
+
     if floci_core.json_get(body, "StreamSpecification") is .Some(ss) {
         let want_enabled = floci_core.json_bool(ss, "StreamEnabled") ?? false
         if want_enabled {
             if table.stream_spec.enabled {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "Table already has an enabled stream",
-                ))
+                return amz10_err(req, floci_core.AwsError.validation("Table already has an enabled stream"))
             }
             let vt = floci_core.json_str_or(ss, "StreamViewType", "NEW_AND_OLD_IMAGES")
             enable_table_stream(mut s, mut table, vt, req.caller.now_epoch_ms)
@@ -328,6 +667,10 @@ priv fn handle_update_table(mut s: DynamoDbState, req: floci_core.AwsRequest, bo
 }
 
 priv fn handle_update_ttl(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
     let (mk, table) = match lookup_table_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
@@ -355,6 +698,10 @@ priv fn handle_update_ttl(mut s: DynamoDbState, req: floci_core.AwsRequest, body
 }
 
 priv fn handle_describe_ttl(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
     let (_, table) = match lookup_table_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
@@ -439,15 +786,28 @@ priv fn handle_list_tags(s: DynamoDbState, req: floci_core.AwsRequest, body: std
     amz10_ok(req, w.finish())
 }
 
+priv fn pitr_window_ms(table: TableData, now_ms: i64) -> (i64, i64) {
+    let window_span_ms = table.pitr.recovery_period_days * 86_400_000i64
+    let min_allowed = if now_ms > window_span_ms { now_ms - window_span_ms } else { 0i64 }
+    let earliest = if table.pitr.earliest_epoch_ms > min_allowed {
+        table.pitr.earliest_epoch_ms
+    } else {
+        min_allowed
+    }
+    let latest = if now_ms >= earliest { now_ms } else { earliest }
+    (earliest, latest)
+}
+
 priv fn write_continuous_backups_desc(mut w: std.json.Writer, table: TableData, now_ms: i64) {
     w.begin_object()
     w.field_str("ContinuousBackupsStatus", "ENABLED")
     w.key("PointInTimeRecoveryDescription")
     w.begin_object()
     if table.pitr.enabled {
+        let (earliest, latest) = pitr_window_ms(table, now_ms)
         w.field_str("PointInTimeRecoveryStatus", "ENABLED")
-        w.field_f64("EarliestRestorableDateTime", table.pitr.earliest_epoch_ms.to_f64() / 1000.0)
-        w.field_f64("LatestRestorableDateTime", now_ms.to_f64() / 1000.0)
+        w.field_f64("EarliestRestorableDateTime", earliest.to_f64() / 1000.0)
+        w.field_f64("LatestRestorableDateTime", latest.to_f64() / 1000.0)
         w.field_i64("RecoveryPeriodInDays", table.pitr.recovery_period_days)
     } else {
         w.field_str("PointInTimeRecoveryStatus", "DISABLED")
@@ -457,7 +817,7 @@ priv fn write_continuous_backups_desc(mut w: std.json.Writer, table: TableData, 
 }
 
 priv fn handle_describe_continuous_backups(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let (_, table) = match lookup_table_req(s, req, body) {
+    let (_, table) = match lookup_table_for_backup_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
     }
@@ -470,32 +830,69 @@ priv fn handle_describe_continuous_backups(s: DynamoDbState, req: floci_core.Aws
 }
 
 priv fn handle_update_continuous_backups(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let (mk, table) = match lookup_table_req(s, req, body) {
+    let (mk, table) = match lookup_table_for_backup_req(s, req, body) {
         .Ok(pair) => pair,
         .Err(e) => return amz10_err(req, e),
     }
     let .Some(spec) = floci_core.json_get(body, "PointInTimeRecoverySpecification") else {
-        return amz10_err(req, floci_core.AwsError.validation("PointInTimeRecoverySpecification is required"))
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value null at 'pointInTimeRecoverySpecification' failed to satisfy constraint: Member must not be null",
+        ))
     }
-    let enabled = floci_core.json_bool(spec, "PointInTimeRecoveryEnabled") ?? false
-    let days = floci_core.json_i64(spec, "RecoveryPeriodInDays") ?? table.pitr.recovery_period_days
+    let .Some(enabled) = floci_core.json_bool(spec, "PointInTimeRecoveryEnabled") else {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value null at 'pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled' failed to satisfy constraint: Member must not be null",
+        ))
+    }
+    let req_days = floci_core.json_i64(spec, "RecoveryPeriodInDays")
+    if !enabled && req_days is .Some(_) {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery.",
+        ))
+    }
+    let days = req_days ?? (if table.pitr.enabled { table.pitr.recovery_period_days } else { 35i64 })
     if days < 1i64 || days > 35i64 {
-        return amz10_err(req, floci_core.AwsError.validation("RecoveryPeriodInDays must be between 1 and 35"))
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$days' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value between 1 and 35",
+        ))
     }
-    let earliest = if enabled && !table.pitr.enabled {
-        req.caller.now_epoch_ms
+
+    let now_ms = req.caller.now_epoch_ms
+    if enabled && !table.pitr.enabled {
+        let start_ms = (now_ms / 1000i64) * 1000i64
+        table.pitr = PitrConfig {
+            enabled: true,
+            recovery_period_days: days,
+            earliest_epoch_ms: start_ms,
+        }
+        table.pitr_history.clear()
+        for pair in table.items.entries() {
+            table.pitr_history.push(PitrMutation {
+                epoch_ms: start_ms,
+                pk_key: pair.0.clone(),
+                item: .Some(pair.1.clone()),
+            })
+        }
+    } else if enabled && table.pitr.enabled {
+        let (earliest, _) = pitr_window_ms(table, now_ms)
+        table.pitr = PitrConfig {
+            enabled: true,
+            recovery_period_days: days,
+            earliest_epoch_ms: earliest,
+        }
     } else {
-        table.pitr.earliest_epoch_ms
+        table.pitr = PitrConfig {
+            enabled: false,
+            recovery_period_days: 35i64,
+            earliest_epoch_ms: now_ms,
+        }
+        table.pitr_history.clear()
     }
-    table.pitr = PitrConfig {
-        enabled,
-        recovery_period_days: days,
-        earliest_epoch_ms: earliest,
-    }
+
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("ContinuousBackupsDescription")
-    write_continuous_backups_desc(mut w, table, req.caller.now_epoch_ms)
+    write_continuous_backups_desc(mut w, table, now_ms)
     w.end_object()
     let _ = s.tables.put(mk, move table)
     amz10_ok(req, w.finish())

@@ -1,0 +1,1147 @@
+/// Pure-Blood PostgreSQL v3 wire protocol codec, connection state machine,
+/// and AWS SigV4 RDS IAM authentication token validator.
+namespace floci_rds
+
+const PG_SSL_REQUEST_CODE: u32 = 80877103u32
+const PG_CANCEL_REQUEST_CODE: u32 = 80877102u32
+const PG_PROTO_V3_CODE: u32 = 196608u32
+const EMPTY_PAYLOAD_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Input specification for signing an AWS-SDK-compatible RDS IAM auth token (useful for tests/tools).
+@derive(Eq, Show)
+pub struct RdsIamTokenSpec {
+    pub host: str,
+    pub port: u16,
+    pub db_user: str,
+    pub aws_region: str,
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub amz_date: str,
+    pub expires_seconds: i64,
+    pub unsigned_payload: bool,
+}
+
+/// Generates a genuine AWS SigV4 presigned RDS IAM authentication token.
+pub fn sign_rds_iam_token(spec: RdsIamTokenSpec) -> str {
+    let date_stamp = if spec.amz_date.len() >= 8u64 { spec.amz_date[0u64..8u64].clone() } else { "20261230" }
+    let scope = "$date_stamp/${spec.aws_region}/rds-db/aws4_request"
+    let credential = "${spec.access_key_id}/$scope"
+    let host_port = "${spec.host}:${spec.port}"
+
+    let pairs: Vec<(str, str)> = [
+        ("Action", "connect"),
+        ("DBUser", spec.db_user.clone()),
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", credential),
+        ("X-Amz-Date", spec.amz_date.clone()),
+        ("X-Amz-Expires", "${spec.expires_seconds}"),
+        ("X-Amz-SignedHeaders", "host"),
+    ]
+    let canonical_query = build_canonical_query(pairs)
+    let payload_hash = if spec.unsigned_payload { "UNSIGNED-PAYLOAD" } else { EMPTY_PAYLOAD_SHA256 }
+    let canonical_req = "GET\n/\n$canonical_query\nhost:$host_port\n\nhost\n$payload_hash"
+    let req_hash = floci_core.sha256_hex(std.bytes.of_str(canonical_req))
+    let string_to_sign = "AWS4-HMAC-SHA256\n${spec.amz_date}\n$scope\n$req_hash"
+    let signature = floci_core.compute_sigv4_signature(
+        spec.secret_access_key,
+        date_stamp,
+        spec.aws_region,
+        "rds-db",
+        string_to_sign,
+    )
+    "$host_port/?$canonical_query&X-Amz-Signature=$signature"
+}
+
+/// Validates an AWS RDS IAM authentication token (SigV4 presigned URL).
+/// Verifies `Action=connect`, `DBUser`, host/port match, region/service scope (`rds-db`),
+/// expiration window, and constant-time HMAC-SHA256 SigV4 signature.
+pub fn validate_rds_iam_token(
+    token: str,
+    expected_user: str,
+    expected_port: u16,
+    allowed_hosts: Vec<str>,
+    expected_region: str,
+    iam_credentials: Map<str, str>,
+    now_ms: i64,
+) -> Result<(), str> {
+    let stripped = if token.starts_with("https://") {
+        token[8u64..token.len()].clone()
+    } else if token.starts_with("http://") {
+        token[7u64..token.len()].clone()
+    } else {
+        token.clone()
+    }
+
+    let qpos = stripped.find("?") catch {
+        std.NotFound { .. } => return .Err("RDS IAM token missing query string")
+    }
+    let authority_and_path = stripped[0u64..qpos].clone()
+    let raw_query = stripped[(qpos + 1u64)..stripped.len()].clone()
+
+    let slash_pos = authority_and_path.find("/") catch { std.NotFound { .. } => authority_and_path.len() }
+    let authority = authority_and_path[0u64..slash_pos].clone()
+    let path_part = if slash_pos < authority_and_path.len() {
+        authority_and_path[slash_pos..authority_and_path.len()].clone()
+    } else {
+        "/"
+    }
+    if path_part != "/" {
+        return .Err("RDS IAM token canonical URI must be /")
+    }
+
+    // Parse host:port from authority
+    let colon_pos = authority.find(":") catch {
+        std.NotFound { .. } => return .Err("RDS IAM token missing port")
+    }
+    let token_host = authority[0u64..colon_pos].clone()
+    let port_str = authority[(colon_pos + 1u64)..authority.len()].clone()
+    let token_port = std.num.parse_u16(port_str) catch {
+        std.Malformed { .. } => return .Err("RDS IAM token has invalid port"),
+        std.Overflow { .. } => return .Err("RDS IAM token has out-of-range port"),
+    }
+    if token_port != expected_port {
+        return .Err("RDS IAM token port $token_port does not match expected port $expected_port")
+    }
+
+    let host_ok = for allowed in allowed_hosts {
+        if floci_core.eq_ascii_ci(token_host, allowed) {
+            break true
+        }
+    } else { false }
+    if !host_ok {
+        return .Err("RDS IAM token host '$token_host' is not allowed for this listener")
+    }
+
+    let qp = floci_core.QueryParams.parse(raw_query)
+    let action = qp.get("Action") ?? ""
+    if action != "connect" {
+        return .Err("RDS IAM token Action must be 'connect'")
+    }
+    let db_user = qp.get("DBUser") ?? ""
+    if db_user != expected_user {
+        return .Err("RDS IAM token DBUser '$db_user' does not match '$expected_user'")
+    }
+    let algo = qp.get("X-Amz-Algorithm") ?? ""
+    if algo != "AWS4-HMAC-SHA256" {
+        return .Err("RDS IAM token X-Amz-Algorithm must be AWS4-HMAC-SHA256")
+    }
+    let cred = qp.get("X-Amz-Credential") ?? ""
+    let cred_parts = cred.split("/")
+    if cred_parts.len() != 5u64 {
+        return .Err("RDS IAM token X-Amz-Credential is malformed")
+    }
+    let akid = cred_parts[0].clone()
+    let date_stamp = cred_parts[1].clone()
+    let token_region = cred_parts[2].clone()
+    let token_service = cred_parts[3].clone()
+    let token_term = cred_parts[4].clone()
+    if token_region != expected_region {
+        return .Err("RDS IAM token region '$token_region' does not match '$expected_region'")
+    }
+    if token_service != "rds-db" || token_term != "aws4_request" {
+        return .Err("RDS IAM token credential scope must target rds-db/aws4_request")
+    }
+    let .Some(secret_key) = iam_credentials.get_cloned(akid) else {
+        return .Err("RDS IAM token access key '$akid' is unknown")
+    }
+
+    let amz_date = qp.get("X-Amz-Date") ?? ""
+    let .Some(signed_ms) = parse_amz_date_ms(amz_date) else {
+        return .Err("RDS IAM token X-Amz-Date is invalid")
+    }
+    let expires_s = qp.get_i64("X-Amz-Expires") ?? 900i64
+    if expires_s <= 0i64 || expires_s > 604800i64 {
+        return .Err("RDS IAM token X-Amz-Expires is out of range")
+    }
+    if now_ms > signed_ms + (expires_s * 1000i64) {
+        return .Err("RDS IAM token has expired")
+    }
+    if now_ms + 900_000i64 < signed_ms {
+        return .Err("RDS IAM token timestamp is too far in the future")
+    }
+
+    let provided_sig = floci_core.ascii_lower(qp.get("X-Amz-Signature") ?? "")
+    if provided_sig.len() != 64u64 {
+        return .Err("RDS IAM token X-Amz-Signature is missing or invalid length")
+    }
+    let signed_headers = floci_core.ascii_lower(qp.get("X-Amz-SignedHeaders") ?? "host")
+    if signed_headers != "host" {
+        return .Err("RDS IAM token X-Amz-SignedHeaders must be 'host'")
+    }
+
+    // Build canonical query string from all params except X-Amz-Signature.
+    let pairs: Vec<(str, str)> = []
+    for p in qp.items {
+        if p.key != "X-Amz-Signature" {
+            pairs.push((p.key.clone(), p.value.clone()))
+        }
+    }
+    let canonical_query = build_canonical_query(pairs)
+    let scope = "$date_stamp/$token_region/rds-db/aws4_request"
+
+    // Verify SigV4 signature against EMPTY_PAYLOAD_SHA256 (AWS SDK RdsUtilities)
+    // and UNSIGNED-PAYLOAD (standard presigned URLs) using constant-time equality.
+    let canon_empty = "GET\n/\n$canonical_query\nhost:$authority\n\nhost\n$EMPTY_PAYLOAD_SHA256"
+    let hash_empty = floci_core.sha256_hex(std.bytes.of_str(canon_empty))
+    let sts_empty = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$hash_empty"
+    let expected_empty = floci_core.compute_sigv4_signature(secret_key, date_stamp, token_region, "rds-db", sts_empty)
+
+    let canon_unsigned = "GET\n/\n$canonical_query\nhost:$authority\n\nhost\nUNSIGNED-PAYLOAD"
+    let hash_unsigned = floci_core.sha256_hex(std.bytes.of_str(canon_unsigned))
+    let sts_unsigned = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$hash_unsigned"
+    let expected_unsigned = floci_core.compute_sigv4_signature(secret_key, date_stamp, token_region, "rds-db", sts_unsigned)
+
+    let prov_bytes = std.bytes.of_str(provided_sig)
+    let ok_empty = std.crypto.ct_eq(prov_bytes, std.bytes.of_str(expected_empty))
+    let ok_unsigned = std.crypto.ct_eq(prov_bytes, std.bytes.of_str(expected_unsigned))
+    if !ok_empty && !ok_unsigned {
+        return .Err("RDS IAM token signature verification failed")
+    }
+    .Ok(())
+}
+
+priv fn build_canonical_query(pairs: Vec<(str, str)>) -> str {
+    let encoded: Vec<str> = []
+    for pair in pairs {
+        let ek = floci_core.percent_encode_uri(pair.0, true)
+        let ev = floci_core.percent_encode_uri(pair.1, true)
+        encoded.push("$ek=$ev")
+    }
+    encoded.sort()
+    std.text.join(encoded, "&")
+}
+
+/// Parses `YYYYMMDDTHHMMSSZ` into Unix epoch milliseconds.
+priv fn parse_amz_date_ms(s: str) -> Option<i64> {
+    if s.len() != 16u64 || s.byte(8u64) != 'T' || s.byte(15u64) != 'Z' {
+        return .None
+    }
+    let y = s[0u64..4u64].clone()
+    let mo = s[4u64..6u64].clone()
+    let d = s[6u64..8u64].clone()
+    let hh = s[9u64..11u64].clone()
+    let mm = s[11u64..13u64].clone()
+    let ss = s[13u64..15u64].clone()
+    floci_core.parse_iso8601_ms("$y-$mo-${d}T$hh:$mm:${ss}Z")
+}
+
+/// Phase of a PostgreSQL v3 connection state machine.
+@derive(Copy, Eq, Show)
+pub enum PgConnPhase {
+    Startup,
+    AwaitingPassword,
+    Ready,
+    Closed,
+}
+
+/// Prepared statement stored during Extended Query protocol (`Parse`).
+@derive(Eq, Show)
+pub struct PgPreparedStmt {
+    pub name: str,
+    pub sql: str,
+    pub param_oids: Vec<u32>,
+}
+
+/// Bound portal stored during Extended Query protocol (`Bind`).
+@derive(Eq, Show)
+pub struct PgPortal {
+    pub name: str,
+    pub stmt_name: str,
+    pub sql: str,
+    pub params: Vec<SqlValue>,
+    pub cached_result: Option<SqlQueryResult>,
+}
+
+/// Output of one step of `PgConnState.process_bytes`.
+@derive(Eq, Show)
+pub struct PgStepResult {
+    pub out_bytes: Vec<u8>,
+    pub upgrade_tls: bool,
+    pub close_conn: bool,
+}
+
+/// Pure-Blood PostgreSQL v3 wire protocol connection state machine.
+pub struct PgConnState {
+    pub listener: PgListenerConfig,
+    pub phase: PgConnPhase,
+    pub is_tls: bool,
+    pub user: str,
+    pub database: str,
+    pub wants_replication: bool,
+    pub in_tx: bool,
+    pub tx_failed: bool,
+    pub backend_pid: u32,
+    pub backend_secret: u32,
+    pub recv_buf: Vec<u8>,
+    pub prepared: Map<str, PgPreparedStmt>,
+    pub portals: Map<str, PgPortal>,
+}
+
+pub fn PgConnState.new(listener: PgListenerConfig, backend_pid: u32 = 1001u32, backend_secret: u32 = 0x5A5A1234u32) -> PgConnState {
+    let default_user = listener.master_user.clone()
+    PgConnState {
+        listener: listener.clone(),
+        phase: .Startup,
+        is_tls: false,
+        user: default_user,
+        database: "postgres",
+        wants_replication: false,
+        in_tx: false,
+        tx_failed: false,
+        backend_pid,
+        backend_secret,
+        recv_buf: [],
+        prepared: Map.new(),
+        portals: Map.new(),
+    }
+}
+
+/// Feeds incoming client bytes into the PostgreSQL v3 connection state machine and returns bytes to send back.
+pub fn PgConnState.process_bytes(
+    mut conn: PgConnState,
+    incoming: [u8],
+    mut rt: RdsSqlRuntime,
+    iam_creds: Map<str, str>,
+    now_ms: i64,
+) -> PgStepResult needs { std.sys.Fs } {
+    for i in 0u64..incoming.len() {
+        conn.recv_buf.push(incoming[i])
+    }
+    let out: Vec<u8> = []
+    let upgrade_tls = false
+    let close_conn = false
+
+    while conn.phase != .Closed {
+        if conn.phase == .Startup {
+            if conn.recv_buf.len() < 8u64 {
+                break
+            }
+            let msg_len = read_u32_be(conn.recv_buf, 0u64).to_u64()
+            if msg_len < 8u64 || msg_len > 1_048_576u64 {
+                write_pg_error(mut out, "FATAL", "08P01", "invalid startup packet length")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            if conn.recv_buf.len() < msg_len {
+                break
+            }
+            let code = read_u32_be(conn.recv_buf, 4u64)
+            if code == PG_SSL_REQUEST_CODE && msg_len == 8u64 {
+                conn.recv_buf.consume(8u64)
+                out.push_byte('S')
+                conn.is_tls = true
+                upgrade_tls = true
+                // Pause processing so transport layer can complete TLS handshake before reading StartupMessage.
+                break
+            }
+            if code == PG_CANCEL_REQUEST_CODE && msg_len == 16u64 {
+                conn.recv_buf.consume(16u64)
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            if code != PG_PROTO_V3_CODE {
+                conn.recv_buf.consume(msg_len)
+                write_pg_error(mut out, "FATAL", "0A000", "unsupported frontend protocol version")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+
+            // Parse StartupMessage NUL-terminated key/value pairs.
+            let body = copy_slice(conn.recv_buf, 8u64, msg_len)
+            conn.recv_buf.consume(msg_len)
+            let params = parse_cstr_pairs(body)
+            let user = params.get_cloned("user") ?? conn.listener.master_user.clone()
+            let database = params.get_cloned("database") ?? user.clone()
+            let repl = floci_core.ascii_lower(params.get_cloned("replication") ?? "")
+            conn.user = user
+            conn.database = database
+            conn.wants_replication = repl == "database" || repl == "true" || repl == "1" || repl == "on"
+
+            // Refresh latest listener config from runtime if present.
+            if rt.get_listener(conn.listener.port) is .Some(latest) {
+                conn.listener = latest
+            }
+
+            if conn.listener.force_ssl && !conn.is_tls {
+                write_pg_error(
+                    mut out,
+                    "FATAL",
+                    "28000",
+                    "no pg_hba.conf entry for host \"127.0.0.1\", user \"${conn.user}\", database \"${conn.database}\", no encryption",
+                )
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+
+            // Request cleartext password ('R', len=8, auth_type=3)
+            out.push_byte('R')
+            out.push_u32_be(8u32)
+            out.push_u32_be(3u32)
+            conn.phase = .AwaitingPassword
+            continue
+        }
+
+        // Standard framed PostgreSQL v3 message: 1-byte tag + 4-byte BE length (includes length itself).
+        if conn.recv_buf.len() < 5u64 {
+            break
+        }
+        let tag = conn.recv_buf[0u64]
+        let frame_len = read_u32_be(conn.recv_buf, 1u64).to_u64()
+        if frame_len < 4u64 || frame_len > 67_108_864u64 {
+            write_pg_error(mut out, "FATAL", "08P01", "invalid message length")
+            conn.phase = .Closed
+            close_conn = true
+            break
+        }
+        let total = 1u64 + frame_len
+        if conn.recv_buf.len() < total {
+            break
+        }
+        let payload = copy_slice(conn.recv_buf, 5u64, total)
+        conn.recv_buf.consume(total)
+
+        if tag == 'X' {
+            conn.phase = .Closed
+            close_conn = true
+            break
+        }
+
+        if conn.phase == .AwaitingPassword {
+            if tag != 'p' {
+                write_pg_error(mut out, "FATAL", "08P01", "expected PasswordMessage")
+                conn.phase = .Closed
+                close_conn = true
+                break
+            }
+            let password = read_cstr(payload, 0u64).0
+            if rt.get_listener(conn.listener.port) is .Some(latest) {
+                conn.listener = latest
+            }
+            let is_iam = password.contains("Action=connect") && (password.contains("X-Amz-Algorithm=") || password.contains("X-Amz-Signature=") || password.contains("X-Amz-Credential="))
+            if is_iam {
+                let allowed_hosts: Vec<str> = [conn.listener.endpoint_host.clone(), "127.0.0.1", "localhost"]
+                for h in conn.listener.extra_hosts {
+                    allowed_hosts.push(h.clone())
+                }
+                let sig_res = validate_rds_iam_token(
+                    password,
+                    conn.user,
+                    conn.listener.port,
+                    allowed_hosts,
+                    conn.listener.aws_region,
+                    iam_creds,
+                    now_ms,
+                )
+                if sig_res is .Err(_) {
+                    write_pg_error(mut out, "FATAL", "28P01", "password authentication failed for user \"${conn.user}\"")
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                }
+            }
+            let decision = rt.check_pg_auth(
+                conn.listener,
+                PgAuthRequest {
+                    db_key: conn.listener.db_key.clone(),
+                    user: conn.user.clone(),
+                    password,
+                    is_iam_token: is_iam,
+                    wants_replication: conn.wants_replication,
+                },
+            )
+            match decision {
+                .Allowed { .. } => {
+                    // AuthenticationOk ('R', 8, 0)
+                    out.push_byte('R')
+                    out.push_u32_be(8u32)
+                    out.push_u32_be(0u32)
+                    write_pg_param_status(mut out, "server_version", "16.3")
+                    write_pg_param_status(mut out, "server_encoding", "UTF8")
+                    write_pg_param_status(mut out, "client_encoding", "UTF8")
+                    write_pg_param_status(mut out, "DateStyle", "ISO, MDY")
+                    write_pg_param_status(mut out, "TimeZone", "UTC")
+                    write_pg_param_status(mut out, "standard_conforming_strings", "on")
+                    write_pg_param_status(mut out, "integer_datetimes", "on")
+                    write_pg_param_status(mut out, "is_superuser", "on")
+                    // BackendKeyData ('K', 12, pid, secret)
+                    out.push_byte('K')
+                    out.push_u32_be(12u32)
+                    out.push_u32_be(conn.backend_pid)
+                    out.push_u32_be(conn.backend_secret)
+                    write_pg_ready_for_query(mut out, 'I')
+                    conn.phase = .Ready
+                },
+                .PamFailed { message } => {
+                    write_pg_error(mut out, "FATAL", "28000", message)
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                },
+                .PasswordFailed { message } => {
+                    write_pg_error(mut out, "FATAL", "28P01", message)
+                    conn.phase = .Closed
+                    close_conn = true
+                    break
+                },
+            }
+            continue
+        }
+
+        // Ready phase message dispatch (Simple + Extended Query)
+        if tag == 'Q' {
+            handle_pg_simple_query(mut conn, payload, mut rt, mut out)
+        } else if tag == 'P' {
+            handle_pg_parse(mut conn, payload, mut out)
+        } else if tag == 'B' {
+            handle_pg_bind(mut conn, payload, mut out)
+        } else if tag == 'D' {
+            handle_pg_describe(mut conn, payload, mut rt, mut out)
+        } else if tag == 'E' {
+            handle_pg_execute(mut conn, payload, mut rt, mut out)
+        } else if tag == 'C' {
+            handle_pg_close(mut conn, payload, mut out)
+        } else if tag == 'H' {
+            // Flush: nothing extra to append.
+            ()
+        } else if tag == 'S' {
+            write_pg_ready_for_query(mut out, tx_status_byte(conn))
+        } else {
+            write_pg_error(mut out, "ERROR", "08P01", "unsupported frontend message type")
+        }
+    }
+
+    PgStepResult { out_bytes: out, upgrade_tls, close_conn }
+}
+
+priv fn tx_status_byte(conn: PgConnState) -> u8 {
+    if conn.tx_failed {
+        'E'
+    } else if conn.in_tx {
+        'T'
+    } else {
+        'I'
+    }
+}
+
+priv fn handle_pg_simple_query(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut rt: RdsSqlRuntime,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } {
+    let query_str = read_cstr(payload, 0u64).0
+    let stmts = split_sql_statements(query_str)
+    if stmts.is_empty() {
+        out.push_byte('I')
+        out.push_u32_be(4u32)
+        write_pg_ready_for_query(mut out, tx_status_byte(conn))
+        return
+    }
+    for stmt in stmts {
+        let exec_res = run_stmt_for_conn(mut conn, stmt, [], mut rt)
+        match exec_res {
+            .Ok(res) => {
+                if res.returns_rows {
+                    write_pg_row_description(mut out, res.columns)
+                    for row in res.rows {
+                        write_pg_data_row(mut out, row)
+                    }
+                }
+                if !res.command_tag.is_empty() {
+                    write_pg_command_complete(mut out, res.command_tag)
+                }
+            },
+            .Err(err) => {
+                write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+                break
+            },
+        }
+    }
+    write_pg_ready_for_query(mut out, tx_status_byte(conn))
+}
+
+priv fn handle_pg_parse(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    let (stmt_name, pos1) = read_cstr(payload, 0u64)
+    let (sql, pos2) = read_cstr(payload, pos1)
+    let oids: Vec<u32> = []
+    if pos2 + 2u64 <= payload.len() {
+        let count = read_u16_be(payload, pos2).to_u64()
+        let cur = pos2 + 2u64
+        for _ in 0u64..count {
+            if cur + 4u64 <= payload.len() {
+                oids.push(read_u32_be(payload, cur))
+                cur += 4u64
+            }
+        }
+    }
+    conn.prepared.insert(stmt_name.clone(), PgPreparedStmt { name: stmt_name, sql, param_oids: oids })
+    out.push_byte('1')
+    out.push_u32_be(4u32)
+}
+
+priv fn handle_pg_bind(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    let (portal_name, pos1) = read_cstr(payload, 0u64)
+    let (stmt_name, pos2) = read_cstr(payload, pos1)
+    let .Some(stmt_view) = conn.prepared.get_view(stmt_name) else {
+        write_pg_error(mut out, "ERROR", "26000", "prepared statement \"$stmt_name\" does not exist")
+        return
+    }
+    let sql = stmt_view.sql.clone()
+    let param_oids = stmt_view.param_oids.clone()
+
+    let cur = pos2
+    let fmt_codes: Vec<u16> = []
+    if cur + 2u64 <= payload.len() {
+        let nfmt = read_u16_be(payload, cur).to_u64()
+        cur += 2u64
+        for _ in 0u64..nfmt {
+            if cur + 2u64 <= payload.len() {
+                fmt_codes.push(read_u16_be(payload, cur))
+                cur += 2u64
+            }
+        }
+    }
+
+    let params: Vec<SqlValue> = []
+    if cur + 2u64 <= payload.len() {
+        let nparams = read_u16_be(payload, cur).to_u64()
+        cur += 2u64
+        for idx in 0u64..nparams {
+            if cur + 4u64 > payload.len() {
+                break
+            }
+            let len_u = read_u32_be(payload, cur)
+            cur += 4u64
+            if len_u == 0xFFFFFFFFu32 {
+                params.push(.Null)
+                continue
+            }
+            let plen = len_u.to_u64()
+            if cur + plen > payload.len() {
+                break
+            }
+            let raw = copy_slice(payload, cur, cur + plen)
+            cur += plen
+            let is_bin = if fmt_codes.len() == 1u64 {
+                fmt_codes[0] == 1u16
+            } else if idx < fmt_codes.len() {
+                fmt_codes[idx] == 1u16
+            } else {
+                false
+            }
+            let oid = if idx < param_oids.len() { param_oids[idx] } else { 0u32 }
+            params.push(decode_pg_param(raw, is_bin, oid))
+        }
+    }
+
+    conn.portals.insert(portal_name.clone(), PgPortal {
+        name: portal_name,
+        stmt_name,
+        sql,
+        params,
+        cached_result: .None,
+    })
+    out.push_byte('2')
+    out.push_u32_be(4u32)
+}
+
+priv fn decode_pg_param(raw: Vec<u8>, is_bin: bool, oid: u32) -> SqlValue {
+    if is_bin {
+        if oid == 16u32 && raw.len() == 1u64 {
+            return .Bool(raw[0] != 0u8)
+        }
+        if oid == 21u32 && raw.len() == 2u64 {
+            let v = read_u16_be(raw, 0u64).to_i64()
+            return .Int(v)
+        }
+        if oid == 23u32 && raw.len() == 4u64 {
+            let v = read_i32_be(raw, 0u64).to_i64()
+            return .Int(v)
+        }
+        if oid == 20u32 && raw.len() == 8u64 {
+            return .Int(read_i64_be(raw, 0u64))
+        }
+        if oid == 17u32 {
+            return .Blob(raw.clone())
+        }
+    }
+    let s = std.text.from_utf8_lossy(raw)
+    if oid == 16u32 {
+        let low = floci_core.ascii_lower(s)
+        return .Bool(low == "t" || low == "true" || low == "1")
+    }
+    if oid == 20u32 || oid == 21u32 || oid == 23u32 {
+        let n_res = std.num.parse_i64(s) catch {
+            std.Malformed { .. } => return .Text(s),
+            std.Overflow { .. } => return .Text(s),
+        }
+        return .Int(n_res)
+    }
+    if oid == 700u32 || oid == 701u32 {
+        let f_res = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => return .Text(s),
+        }
+        return .Float(f_res)
+    }
+    if oid == 17u32 {
+        if s.starts_with("\\x") || s.starts_with("\\X") {
+            let hex_part = s[2u64..s.len()].clone()
+            let decoded = std.enc.hex_decode_vec(hex_part) catch {
+                std.Malformed { .. } => return .Blob(std.bytes.of_str(s)),
+            }
+            return .Blob(decoded)
+        }
+        return .Blob(std.bytes.of_str(s))
+    }
+    .Text(s)
+}
+
+priv fn handle_pg_describe(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut rt: RdsSqlRuntime,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } {
+    if payload.is_empty() {
+        write_pg_error(mut out, "ERROR", "08P01", "empty Describe message")
+        return
+    }
+    let kind = payload[0u64]
+    let name = read_cstr(payload, 1u64).0
+    if kind == 'S' {
+        let .Some(stmt_view) = conn.prepared.get_view(name) else {
+            write_pg_error(mut out, "ERROR", "26000", "prepared statement \"$name\" does not exist")
+            return
+        }
+        let sql = stmt_view.sql.clone()
+        let oids = stmt_view.param_oids.clone()
+        let max_param = count_pg_placeholders(sql)
+        if oids.len() < max_param {
+            oids.reserve(max_param - oids.len())
+            while oids.len() < max_param {
+                oids.push(25u32)
+            }
+        }
+        // ParameterDescription ('t')
+        out.push_byte('t')
+        let body_len = 6u32 + (oids.len().to_u32() * 4u32)
+        out.push_u32_be(body_len)
+        out.push_u16_be(oids.len().to_u16())
+        for oid in oids {
+            out.push_u32_be(oid)
+        }
+        if is_read_only_row_query(sql) && max_param == 0u64 {
+            let probe = run_stmt_for_conn(mut conn, sql, [], mut rt)
+            match probe {
+                .Ok(res) => {
+                    if res.returns_rows {
+                        write_pg_row_description(mut out, res.columns)
+                    } else {
+                        out.push_byte('n')
+                        out.push_u32_be(4u32)
+                    }
+                },
+                .Err(_) => {
+                    out.push_byte('n')
+                    out.push_u32_be(4u32)
+                },
+            }
+        } else {
+            out.push_byte('n')
+            out.push_u32_be(4u32)
+        }
+        return
+    }
+    if kind == 'P' {
+        let .Some(portal) = conn.portals.get_cloned(name) else {
+            write_pg_error(mut out, "ERROR", "34000", "portal \"$name\" does not exist")
+            return
+        }
+        if is_read_only_row_query(portal.sql) {
+            let exec_res = run_stmt_for_conn(mut conn, portal.sql, portal.params, mut rt)
+            match exec_res {
+                .Ok(res) => {
+                    if res.returns_rows {
+                        write_pg_row_description(mut out, res.columns)
+                    } else {
+                        out.push_byte('n')
+                        out.push_u32_be(4u32)
+                    }
+                    portal.cached_result = .Some(res)
+                    conn.portals.insert(name, portal)
+                },
+                .Err(err) => {
+                    write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+                },
+            }
+        } else {
+            out.push_byte('n')
+            out.push_u32_be(4u32)
+        }
+        return
+    }
+    write_pg_error(mut out, "ERROR", "08P01", "invalid Describe target type")
+}
+
+priv fn handle_pg_execute(
+    mut conn: PgConnState,
+    payload: Vec<u8>,
+    mut rt: RdsSqlRuntime,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } {
+    let portal_name = read_cstr(payload, 0u64).0
+    let .Some(portal) = conn.portals.get_cloned(portal_name) else {
+        write_pg_error(mut out, "ERROR", "34000", "portal \"$portal_name\" does not exist")
+        return
+    }
+    let res_opt = portal.cached_result
+    let exec_res: Result<SqlQueryResult, SqlExecError> = if res_opt is .Some(cached) {
+        portal.cached_result = .None
+        conn.portals.insert(portal_name, portal)
+        .Ok(cached)
+    } else {
+        run_stmt_for_conn(mut conn, portal.sql, portal.params, mut rt)
+    }
+    match exec_res {
+        .Ok(res) => {
+            if res.returns_rows {
+                for row in res.rows {
+                    write_pg_data_row(mut out, row)
+                }
+            }
+            if !res.command_tag.is_empty() {
+                write_pg_command_complete(mut out, res.command_tag)
+            }
+        },
+        .Err(err) => {
+            write_pg_error(mut out, "ERROR", err.sqlstate, err.message)
+        },
+    }
+}
+
+priv fn handle_pg_close(mut conn: PgConnState, payload: Vec<u8>, mut out: Vec<u8>) {
+    if !payload.is_empty() {
+        let kind = payload[0u64]
+        let name = read_cstr(payload, 1u64).0
+        if kind == 'S' {
+            let _ = conn.prepared.remove(name)
+        } else if kind == 'P' {
+            let _ = conn.portals.remove(name)
+        }
+    }
+    out.push_byte('3')
+    out.push_u32_be(4u32)
+}
+
+priv fn run_stmt_for_conn(
+    mut conn: PgConnState,
+    sql: str,
+    params: Vec<SqlValue>,
+    mut rt: RdsSqlRuntime,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs } {
+    let trimmed = sql.trim()
+    let w0 = floci_core.ascii_upper(first_sql_word(trimmed))
+    if w0 == "IDENTIFY_SYSTEM" {
+        return .Ok(SqlQueryResult {
+            columns: [
+                SqlColMeta.simple("systemid", .Text),
+                SqlColMeta.simple("timeline", .Int4),
+                SqlColMeta.simple("xlogpos", .Text),
+                SqlColMeta.simple("dbname", .Text),
+            ],
+            rows: [[
+                .Text("7000000000000000001"),
+                .Int(1i64),
+                .Text("0/1000000"),
+                .Text(if conn.database.is_empty() { "postgres" } else { conn.database.clone() }),
+            ]],
+            rows_affected: 1i64,
+            last_insert_rowid: 0i64,
+            command_tag: "IDENTIFY_SYSTEM",
+            returns_rows: true,
+        })
+    }
+    if conn.tx_failed && w0 != "ROLLBACK" && w0 != "COMMIT" && w0 != "END" {
+        return .Err(SqlExecError {
+            sqlstate: "25P02",
+            message: "current transaction is aborted, commands ignored until end of transaction block",
+        })
+    }
+    let res = rt.execute_sql(
+        conn.listener.db_key,
+        trimmed,
+        params,
+        conn.user,
+        conn.database,
+        conn.listener.is_reader,
+    )
+    match res {
+        .Ok(r) => {
+            if w0 == "BEGIN" || w0 == "START" {
+                conn.in_tx = true
+                conn.tx_failed = false
+            } else if w0 == "COMMIT" || w0 == "END" || w0 == "ROLLBACK" {
+                conn.in_tx = false
+                conn.tx_failed = false
+            }
+            .Ok(r)
+        },
+        .Err(e) => {
+            if conn.in_tx {
+                conn.tx_failed = true
+            }
+            .Err(e)
+        },
+    }
+}
+
+priv fn is_read_only_row_query(sql: str) -> bool {
+    let w0 = floci_core.ascii_upper(first_sql_word(sql.trim()))
+    w0 == "SELECT" || w0 == "SHOW" || w0 == "VALUES" || w0 == "WITH"
+}
+
+
+
+priv fn count_pg_placeholders(sql: str) -> u64 {
+    let max_idx: u64 = 0u64
+    let n = sql.len()
+    let i: u64 = 0u64
+    let in_sq = false
+    while i < n {
+        let b = sql.byte(i)
+        if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            in_sq = true
+            i += 1u64
+            continue
+        }
+        if b == '$' && i + 1u64 < n && sql.byte(i + 1u64) >= '1' && sql.byte(i + 1u64) <= '9' {
+            let start = i + 1u64
+            let j = start
+            while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
+                j += 1u64
+            }
+            let num = std.num.parse_u64(sql[start..j]) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if num > max_idx {
+                max_idx = num
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    max_idx
+}
+
+// ── PostgreSQL v3 wire frame writers & readers ─────────────────────────────
+
+priv fn write_pg_param_status(mut out: Vec<u8>, name: str, value: str) {
+    let len = 4u32 + name.len().to_u32() + 1u32 + value.len().to_u32() + 1u32
+    out.push_byte('S')
+    out.push_u32_be(len)
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_str(value)
+    out.push_byte(0u8)
+}
+
+priv fn write_pg_ready_for_query(mut out: Vec<u8>, status: u8) {
+    out.push_byte('Z')
+    out.push_u32_be(5u32)
+    out.push_byte(status)
+}
+
+priv fn write_pg_command_complete(mut out: Vec<u8>, tag: str) {
+    out.push_byte('C')
+    out.push_u32_be(4u32 + tag.len().to_u32() + 1u32)
+    out.push_str(tag)
+    out.push_byte(0u8)
+}
+
+priv fn write_pg_error(mut out: Vec<u8>, severity: str, sqlstate: str, message: str) {
+    let body: Vec<u8> = []
+    body.push_byte('S')
+    body.push_str(severity)
+    body.push_byte(0u8)
+    body.push_byte('V')
+    body.push_str(severity)
+    body.push_byte(0u8)
+    body.push_byte('C')
+    body.push_str(sqlstate)
+    body.push_byte(0u8)
+    body.push_byte('M')
+    body.push_str(message)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    out.push_byte('E')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+priv fn write_pg_row_description(mut out: Vec<u8>, cols: Vec<SqlColMeta>) {
+    let body: Vec<u8> = []
+    body.push_u16_be(cols.len().to_u16())
+    for c in cols {
+        let label = if c.label.is_empty() { c.name } else { c.label }
+        body.push_str(label)
+        body.push_byte(0u8)
+        body.push_u32_be(0u32) // table OID
+        body.push_u16_be(0u16) // column attr num
+        body.push_u32_be(c.col_type.pg_oid())
+        body.push_u16_be(0xFFFFu16) // type size (-1 variable)
+        body.push_u32_be(0xFFFFFFFFu32) // type modifier (-1)
+        body.push_u16_be(0u16) // format code 0 = text
+    }
+    out.push_byte('T')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+priv fn write_pg_data_row(mut out: Vec<u8>, row: Vec<SqlValue>) {
+    let body: Vec<u8> = []
+    body.push_u16_be(row.len().to_u16())
+    for val in row {
+        match val {
+            .Null => {
+                body.push_u32_be(0xFFFFFFFFu32)
+            },
+            .Bool(b) => {
+                body.push_u32_be(1u32)
+                body.push_byte(if b { 't' } else { 'f' })
+            },
+            .Int(n) => {
+                let s = "$n"
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Float(f) => {
+                let s = std.text.show(f)
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Text(s) => {
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Blob(bs) => {
+                let hex = std.enc.hex_str(bs)
+                let s = "\\x$hex"
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Array(items) => {
+                let s = format_pg_array_text(items)
+                body.push_u32_be(s.len().to_u32())
+                body.push_str(s)
+            },
+            .Unsupported(t) => {
+                body.push_u32_be(t.len().to_u32())
+                body.push_str(t)
+            },
+        }
+    }
+    out.push_byte('D')
+    out.push_u32_be(4u32 + body.len().to_u32())
+    for i in 0u64..body.len() {
+        out.push_byte(body[i])
+    }
+}
+
+priv fn format_pg_array_text(items: Vec<SqlValue>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        match item {
+            .Null => parts.push("NULL"),
+            .Bool(b) => parts.push(if b { "t" } else { "f" }),
+            .Int(n) => parts.push("$n"),
+            .Float(f) => parts.push(std.text.show(f)),
+            .Text(s) => {
+                let esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
+                parts.push("\"$esc\"")
+            },
+            .Array(sub) => parts.push(format_pg_array_text(sub)),
+            .Blob(bs) => parts.push("\"\\\\x${std.enc.hex_str(bs)}\""),
+            .Unsupported(t) => parts.push(t.clone()),
+        }
+    }
+    let inner = std.text.join(parts, ",")
+    "{$inner}"
+}
+
+priv fn read_u16_be(buf: Vec<u8>, off: u64) -> u16 {
+    ((buf[off].to_u16()) << 8u16) | (buf[off + 1u64].to_u16())
+}
+
+priv fn read_u32_be(buf: Vec<u8>, off: u64) -> u32 {
+    ((buf[off].to_u32()) << 24u32)
+        | ((buf[off + 1u64].to_u32()) << 16u32)
+        | ((buf[off + 2u64].to_u32()) << 8u32)
+        | (buf[off + 3u64].to_u32())
+}
+
+priv fn read_i32_be(buf: Vec<u8>, off: u64) -> i32 {
+    let u = read_u32_be(buf, off)
+    if u >= 0x80000000u32 {
+        (u.to_i64() - 0x100000000i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn read_i64_be(buf: Vec<u8>, off: u64) -> i64 {
+    let hi = read_u32_be(buf, off).to_u64()
+    let lo = read_u32_be(buf, off + 4u64).to_u64()
+    let combined = (hi << 32u64) | lo
+    combined.to_i64()
+}
+
+priv fn copy_slice(buf: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in start..end {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn read_cstr(buf: Vec<u8>, start: u64) -> (str, u64) {
+    let n = buf.len()
+    let i = start
+    while i < n && buf[i] != 0u8 {
+        i += 1u64
+    }
+    let slice = copy_slice(buf, start, i)
+    let next_pos = if i < n { i + 1u64 } else { n }
+    (std.text.from_utf8_lossy(slice), next_pos)
+}
+
+priv fn parse_cstr_pairs(buf: Vec<u8>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let pos: u64 = 0u64
+    while pos < buf.len() && buf[pos] != 0u8 {
+        let (k, p1) = read_cstr(buf, pos)
+        if k.is_empty() || p1 >= buf.len() {
+            break
+        }
+        let (v, p2) = read_cstr(buf, p1)
+        out.insert(k, v)
+        pos = p2
+    }
+    out
+}

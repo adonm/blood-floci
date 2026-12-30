@@ -444,14 +444,32 @@ priv fn attr_size_fn(v: AttrValue) -> Option<u64> {
     }
 }
 
-/// Approximate storage size in bytes for a single `AttrValue`.
+priv fn floor_div2_i64(n: i64) -> i64 {
+    if n >= 0i64 { n / 2i64 } else { (n - 1i64) / 2i64 }
+}
+
+/// Exact DynamoDB base-100 pair storage byte size for a numeric string (`N`).
+priv fn number_byte_size(raw: str) -> u64 {
+    let .Some(d) = parse_decimal(raw) else { return raw.len() }
+    if d.digits.is_empty() {
+        return 1u64
+    }
+    let highest_power = d.exp10 - 1i64
+    let lowest_power = d.exp10 - d.digits.len().to_i64()
+    let pairs = floor_div2_i64(highest_power) - floor_div2_i64(lowest_power) + 1i64
+    let neg_extra: i64 = if d.neg && pairs < 20i64 { 1i64 } else { 0i64 }
+    let total = 1i64 + pairs + neg_extra
+    if total < 1i64 { 1u64 } else { total.to_u64() }
+}
+
+/// Exact DynamoDB storage size in bytes for a single `AttrValue`.
 priv fn attr_byte_size(v: AttrValue) -> u64 {
     match v {
         .S { val } => val.len(),
-        .N { val } => val.len() + 1u64,
+        .N { val } => number_byte_size(val),
         .B { val } => match decode_b64(val) {
             .Ok(bytes) => bytes.len(),
-            .Err(_) => val.len(),
+            .Err(_) => (val.len() * 3u64) / 4u64,
         },
         .Bool { .. } => 1u64,
         .Null => 1u64,
@@ -462,7 +480,7 @@ priv fn attr_byte_size(v: AttrValue) -> u64 {
         },
         .Ns { vals } => {
             let sum: u64 = 0u64
-            for x in vals { sum += x.len() + 1u64 }
+            for x in vals { sum += number_byte_size(x) }
             sum
         },
         .Bs { vals } => {
@@ -470,7 +488,7 @@ priv fn attr_byte_size(v: AttrValue) -> u64 {
             for x in vals {
                 sum += match decode_b64(x) {
                     .Ok(bytes) => bytes.len(),
-                    .Err(_) => x.len(),
+                    .Err(_) => (x.len() * 3u64) / 4u64,
                 }
             }
             sum
@@ -491,14 +509,131 @@ priv fn attr_byte_size(v: AttrValue) -> u64 {
     }
 }
 
-/// Approximate storage size in bytes of an item.
+/// Exact DynamoDB storage size in bytes of an item.
 priv fn item_byte_size(item: Map<str, AttrValue>) -> u64 {
     let sum: u64 = 0u64
     let entries = item.entries()
     for pair in entries {
         sum += pair.0.len() + attr_byte_size(pair.1)
     }
-    if sum == 0u64 { 1u64 } else { sum }
+    sum
+}
+
+/// Computes DynamoDB document nesting depth (top-level item = 1, nested `L`/`M` increments by 1).
+priv fn attr_nesting_depth(v: AttrValue) -> u64 {
+    match v {
+        .L { vals } => {
+            let best: u64 = 1u64
+            for elem in vals {
+                let d = 1u64 + attr_nesting_depth(elem)
+                if d > best { best = d }
+            }
+            best
+        },
+        .M { vals } => {
+            let best: u64 = 1u64
+            let entries = vals.entries()
+            for pair in entries {
+                let d = 1u64 + attr_nesting_depth(pair.1)
+                if d > best { best = d }
+            }
+            best
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn item_nesting_depth(item: Map<str, AttrValue>) -> u64 {
+    let best: u64 = 1u64
+    let entries = item.entries()
+    for pair in entries {
+        let d = 1u64 + attr_nesting_depth(pair.1)
+        if d > best { best = d }
+    }
+    best
+}
+
+/// Enforces DynamoDB's 32-level nesting depth limit and 400 KiB item size limit.
+priv fn validate_item_limits(item: Map<str, AttrValue>) -> Result<(), str> {
+    if item_nesting_depth(item) > 32u64 {
+        return .Err("Input document has too many levels of nesting; nested attribute depth exceeds the maximum allowed limit of 32")
+    }
+    if item_byte_size(item) > 409_600u64 {
+        return .Err("Item size has exceeded the maximum allowed size")
+    }
+    .Ok(())
+}
+
+/// Normalizes a DynamoDB `N` string to AWS canonical wire decimal form (strips leading/trailing zeros,
+/// normalizes `-0` to `0`, expands normal-range exponents like `1.5e2` -> `150`).
+priv fn normalize_num_str(raw: str) -> str {
+    let .Some(d) = parse_decimal(raw) else { return raw.trim() }
+    if d.digits.is_empty() {
+        return "0"
+    }
+    let out = ""
+    if d.neg {
+        out.push("-")
+    }
+    let dlen = d.digits.len().to_i64()
+    if d.exp10 >= dlen && d.exp10 <= 38i64 {
+        out.push(d.digits)
+        let zeros = (d.exp10 - dlen).to_u64()
+        for _ in 0..zeros { out.push("0") }
+        return out
+    }
+    if d.exp10 > 0i64 && d.exp10 < dlen {
+        let split = d.exp10.to_u64()
+        out.push(d.digits[0u64..split])
+        out.push(".")
+        out.push(d.digits[split..d.digits.len()])
+        return out
+    }
+    if d.exp10 <= 0i64 && d.exp10 >= -10i64 {
+        out.push("0.")
+        let zeros = (0i64 - d.exp10).to_u64()
+        for _ in 0..zeros { out.push("0") }
+        out.push(d.digits)
+        return out
+    }
+    // Scientific notation for extreme exponents
+    out.push(d.digits[0u64..1u64])
+    if d.digits.len() > 1u64 {
+        out.push(".")
+        out.push(d.digits[1u64..d.digits.len()])
+    }
+    let sci_exp = d.exp10 - 1i64
+    out.push(if sci_exp >= 0i64 { "E+" } else { "E" })
+    std.text.push_i64(mut out, sci_exp)
+    out
+}
+
+/// Normalizes numeric values inside an `AttrValue` (strips insignificant zeros) for storage parity.
+priv fn normalize_attr_numbers(v: AttrValue) -> AttrValue {
+    match v {
+        .N { val } => .N { val: normalize_num_str(val) },
+        .Ns { vals } => {
+            let out: Vec<str> = []
+            for x in vals { out.push(normalize_num_str(x)) }
+            .Ns { vals: out }
+        },
+        .L { vals } => {
+            let out: Vec<AttrValue> = []
+            for x in vals { out.push(normalize_attr_numbers(x)) }
+            .L { vals: out }
+        },
+        .M { vals } => .M { vals: normalize_item_numbers(vals) },
+        _ => v.clone(),
+    }
+}
+
+priv fn normalize_item_numbers(item: Map<str, AttrValue>) -> Map<str, AttrValue> {
+    let out: Map<str, AttrValue> = Map.new()
+    let entries = item.entries()
+    for pair in entries {
+        let _ = out.put(pair.0.clone(), normalize_attr_numbers(pair.1))
+    }
+    out
 }
 
 /// Parses a DynamoDB wire-format `AttributeValue` JSON object (`{"S": "..."}`, etc.).
@@ -533,13 +668,19 @@ priv fn attr_from_json(v: std.json.Value) -> Result<AttrValue, str> {
         return .Ok(.Bool { val: flag })
     }
     if k == "NULL" {
-        let .Some(_) = val.as_bool() else { return .Err("AttributeValue NULL must be a boolean") }
+        let .Some(flag) = val.as_bool() else { return .Err("AttributeValue NULL must be a boolean") }
+        if !flag {
+            return .Err("One or more parameter values were invalid: Null attribute value types must have the value of true")
+        }
         return .Ok(.Null)
     }
     if k == "SS" {
         let out: Vec<str> = []
         match val {
             .List { items } => {
+                if items.len() == 0u64 {
+                    return .Err("One or more parameter values were invalid: An string set  may not be empty")
+                }
                 for i in 0..items.len() {
                     let .Some(s) = items[i].as_str() else { return .Err("SS elements must be strings") }
                     if !str_set_contains(out, s) {
@@ -555,6 +696,9 @@ priv fn attr_from_json(v: std.json.Value) -> Result<AttrValue, str> {
         let out: Vec<str> = []
         match val {
             .List { items } => {
+                if items.len() == 0u64 {
+                    return .Err("One or more parameter values were invalid: An number set  may not be empty")
+                }
                 for i in 0..items.len() {
                     let .Some(s) = items[i].as_str() else { return .Err("NS elements must be strings") }
                     if !is_valid_number_str(s) {
@@ -573,6 +717,9 @@ priv fn attr_from_json(v: std.json.Value) -> Result<AttrValue, str> {
         let out: Vec<str> = []
         match val {
             .List { items } => {
+                if items.len() == 0u64 {
+                    return .Err("One or more parameter values were invalid: An binary set  may not be empty")
+                }
                 for i in 0..items.len() {
                     let .Some(s) = items[i].as_str() else { return .Err("BS elements must be base64 strings") }
                     let _ = match decode_b64(s) {
@@ -749,4 +896,129 @@ priv fn items_equal(a: Map<str, AttrValue>, b: Map<str, AttrValue>) -> bool {
         }
     }
     true
+}
+/// Writes an `AttrValue` with deterministically sorted sets (`SS`, `NS`, `BS`) and maps (`M`).
+priv fn write_attr_sorted(mut w: std.json.Writer, v: AttrValue) {
+    w.begin_object()
+    match v {
+        .S { val } => w.field_str("S", val),
+        .N { val } => w.field_str("N", val),
+        .B { val } => w.field_str("B", val),
+        .Bool { val } => w.field_bool("BOOL", val),
+        .Null => w.field_bool("NULL", true),
+        .Ss { vals } => {
+            let sorted = vals.clone()
+            sorted.sort()
+            w.key("SS")
+            floci_core.write_str_list(mut w, sorted)
+        },
+        .Ns { vals } => {
+            let sorted = vals.clone()
+            sorted.sort_by({ a, b => cmp_num_str(a, b) })
+            w.key("NS")
+            floci_core.write_str_list(mut w, sorted)
+        },
+        .Bs { vals } => {
+            let sorted = vals.clone()
+            sorted.sort_by({ a, b => cmp_b64_str(a, b) })
+            w.key("BS")
+            floci_core.write_str_list(mut w, sorted)
+        },
+        .L { vals } => {
+            w.key("L")
+            w.begin_array()
+            for elem in vals {
+                write_attr_sorted(mut w, elem)
+            }
+            w.end_array()
+        },
+        .M { vals } => {
+            w.key("M")
+            write_item_sorted(mut w, vals)
+        },
+    }
+    w.end_object()
+}
+
+/// Writes an item with keys sorted lexicographically and all nested sets sorted canonically.
+priv fn write_item_sorted(mut w: std.json.Writer, item: Map<str, AttrValue>) {
+    let entries = item.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    w.begin_object()
+    for pair in entries {
+        w.key(pair.0)
+        write_attr_sorted(mut w, pair.1)
+    }
+    w.end_object()
+}
+
+priv fn push_padded_u64(mut out: str, val: u64, width: u64) {
+    let num = ""
+    std.text.push_u64(mut num, val)
+    if num.len() < width {
+        for _ in 0..(width - num.len()) {
+            out.push("0")
+        }
+    }
+    out.push(num)
+}
+
+/// Formats epoch milliseconds as a zero-padded 14-digit decimal string (for backup/export/import ARNs).
+priv fn format_epoch_14digits(epoch_ms: i64) -> str {
+    let clamped: u64 = if epoch_ms < 0i64 { 0u64 } else { epoch_ms.to_u64() }
+    let out = ""
+    push_padded_u64(mut out, clamped, 14u64)
+    out
+}
+
+/// Formats epoch milliseconds as ISO-8601 UTC `yyyy-MM-dd'T'HH:mm:ss.SSS'Z'`.
+priv fn format_iso_utc_ms(epoch_ms: i64) -> str {
+    let clamped: i64 = if epoch_ms < 0i64 { 0i64 } else { epoch_ms }
+    let total_secs = clamped / 1000i64
+    let ms = (clamped % 1000i64).to_u64()
+    let days = total_secs / 86_400i64
+    let sod = (total_secs % 86_400i64).to_u64()
+    let hour = sod / 3600u64
+    let min = (sod % 3600u64) / 60u64
+    let sec = sod % 60u64
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar)
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = (if m <= 2u64 { y + 1i64 } else { y }).to_u64()
+
+    let out = ""
+    push_padded_u64(mut out, year, 4u64)
+    out.push("-")
+    push_padded_u64(mut out, m, 2u64)
+    out.push("-")
+    push_padded_u64(mut out, d, 2u64)
+    out.push("T")
+    push_padded_u64(mut out, hour, 2u64)
+    out.push(":")
+    push_padded_u64(mut out, min, 2u64)
+    out.push(":")
+    push_padded_u64(mut out, sec, 2u64)
+    out.push(".")
+    push_padded_u64(mut out, ms, 3u64)
+    out.push("Z")
+    out
+}
+
+/// Converts a scalar `AttrValue` to its plain string representation (for partition keys / IAM LeadingKeys).
+priv fn attr_to_plain_str(v: AttrValue) -> str {
+    match v {
+        .S { val } => val.clone(),
+        .N { val } => normalize_num_str(val),
+        .B { val } => val.clone(),
+        .Bool { val } => if val { "true" } else { "false" },
+        _ => "",
+    }
 }

@@ -1,0 +1,788 @@
+/// Comprehensive pure-VM unit tests for `floci_s3tables` (Control Plane, Iceberg v1/v2/v3 Metadata, Iceberg REST Catalog, Persistence).
+namespace floci_s3tables
+
+priv fn make_req(method: floci_core.AwsMethod, path: str, body: str = "", query: str = "") -> floci_core.AwsRequest {
+    let r = floci_core.AwsRequest.new(method, path)
+    if !query.is_empty() {
+        r = r.with_query(query)
+    }
+    if !body.is_empty() {
+        r = r.with_body_str(body)
+    }
+    r
+}
+
+priv fn enc_arn(arn: str) -> str {
+    floci_core.percent_encode_uri(arn, true)
+}
+
+priv fn apply_ops_to_mock_s3(mut s3_objs: Map<str, str>, ops: Vec<WarehouseOp>) {
+    for op in ops {
+        match op {
+            .PutObject { bucket, key, body, .. } => {
+                let uri = "s3://$bucket/$key"
+                let _ = s3_objs.put(uri, body.clone())
+            },
+            .DeleteObject { bucket, key, .. } => {
+                let uri = "s3://$bucket/$key"
+                let _ = s3_objs.remove(uri)
+            },
+            .DeleteBucketAndObjects { bucket, .. } => {
+                let pfx = "s3://$bucket/"
+                let to_del: Vec<str> = []
+                for pair in s3_objs.entries() {
+                    if pair.0.starts_with(pfx) {
+                        to_del.push(pair.0.clone())
+                    }
+                }
+                for k in to_del {
+                    let _ = s3_objs.remove(k)
+                }
+            },
+            .CreateBucket { .. } => (),
+        }
+    }
+}
+
+priv fn parse_resp_json(res: S3TablesResult) -> std.json.Value {
+    floci_core.parse_json_or_empty(res.response.body)
+}
+
+test "table bucket lifecycle, validation, policies, metrics, maintenance, replication, logging" {
+    let s = S3TablesState.new(100u64)
+    let empty_s3: Map<str, str> = Map.new()
+
+    // Reject invalid bucket names
+    let bad_name = s.handle(make_req(.Put, "/buckets", "{\"name\":\"AB\"}"), empty_s3, "")
+    assert bad_name.handled && bad_name.response.status == 400u16
+
+    // Reject aws:kms without kmsKeyArn
+    let bad_kms = s.handle(
+        make_req(.Put, "/buckets", "{\"name\":\"good-bucket\",\"encryptionConfiguration\":{\"sseAlgorithm\":\"aws:kms\"}}"),
+        empty_s3,
+        "",
+    )
+    assert bad_kms.response.status == 400u16
+
+    // Reject reserved aws: tag prefix
+    let bad_tag = s.handle(
+        make_req(.Put, "/buckets", "{\"name\":\"good-bucket\",\"tags\":{\"aws:internal\":\"1\"}}"),
+        empty_s3,
+        "",
+    )
+    assert bad_tag.response.status == 400u16
+
+    // Create bucket with tags, encryption, storage class
+    let created = s.handle(
+        make_req(
+            .Put,
+            "/buckets",
+            "{\"name\":\"lake-bucket\",\"tags\":{\"suite\":\"unit\"},\"encryptionConfiguration\":{\"sseAlgorithm\":\"AES256\"},\"storageClassConfiguration\":{\"storageClass\":\"STANDARD\"}}",
+        ),
+        empty_s3,
+        "",
+    )
+    assert created.handled && created.response.status == 200u16
+    let bucket_arn = floci_core.json_str_or(parse_resp_json(created), "arn", "")
+    assert bucket_arn == "arn:aws:s3tables:us-east-1:000000000000:bucket/lake-bucket"
+
+    // Duplicate bucket -> 409 ConflictException
+    let dup = s.handle(make_req(.Put, "/buckets", "{\"name\":\"lake-bucket\"}"), empty_s3, "")
+    assert dup.response.status == 409u16
+    assert floci_core.json_str_or(parse_resp_json(dup), "__type", "") == "ConflictException"
+
+    // GetTableBucket & ListTableBuckets with pagination
+    let _ = s.handle(make_req(.Put, "/buckets", "{\"name\":\"lake-bucket-2\"}"), empty_s3, "")
+    let got = s.handle(make_req(.Get, "/buckets/${enc_arn(bucket_arn)}"), empty_s3, "")
+    assert got.response.status == 200u16
+    let got_j = parse_resp_json(got)
+    assert floci_core.json_str_or(got_j, "name", "") == "lake-bucket"
+    assert !floci_core.json_str_or(got_j, "tableBucketId", "").is_empty()
+    assert floci_core.json_str_or(got_j, "type", "") == "customer"
+
+    let page1 = s.handle(make_req(.Get, "/buckets", "", "prefix=lake-&maxBuckets=1"), empty_s3, "")
+    assert page1.response.status == 200u16
+    let p1_j = parse_resp_json(page1)
+    assert floci_core.json_list(p1_j, "tableBuckets").len() == 1u64
+    let tok = floci_core.json_str_or(p1_j, "continuationToken", "")
+    assert !tok.is_empty()
+    let page2 = s.handle(make_req(.Get, "/buckets", "", "prefix=lake-&maxBuckets=1&continuationToken=$tok"), empty_s3, "")
+    assert page2.response.status == 200u16
+    assert floci_core.json_list(parse_resp_json(page2), "tableBuckets").len() == 1u64
+
+    // Policy CRUD (Delete missing -> 404)
+    let ep = enc_arn(bucket_arn)
+    assert s.handle(make_req(.Delete, "/buckets/$ep/policy"), empty_s3, "").response.status == 404u16
+    assert s.handle(make_req(.Put, "/buckets/$ep/policy", "{\"resourcePolicy\":\"{\\\"Version\\\":\\\"2012-10-17\\\"}\"}"), empty_s3, "").response.status == 200u16
+    let gpol = s.handle(make_req(.Get, "/buckets/$ep/policy"), empty_s3, "")
+    assert gpol.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(gpol), "resourcePolicy", "").contains("2012-10-17")
+    assert s.handle(make_req(.Delete, "/buckets/$ep/policy"), empty_s3, "").response.status == 204u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/policy"), empty_s3, "").response.status == 404u16
+
+    // Metrics CRUD
+    assert s.handle(make_req(.Get, "/buckets/$ep/metrics"), empty_s3, "").response.status == 404u16
+    assert s.handle(make_req(.Put, "/buckets/$ep/metrics"), empty_s3, "").response.status == 204u16
+    let gmet = s.handle(make_req(.Get, "/buckets/$ep/metrics"), empty_s3, "")
+    assert gmet.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(gmet), "id", "") == "EntireBucket"
+    assert s.handle(make_req(.Delete, "/buckets/$ep/metrics"), empty_s3, "").response.status == 204u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/metrics"), empty_s3, "").response.status == 404u16
+
+    // Maintenance CRUD
+    assert s.handle(
+        make_req(.Put, "/buckets/$ep/maintenance/unknownType", "{\"value\":{\"status\":\"enabled\"}}"),
+        empty_s3,
+        "",
+    ).response.status == 400u16
+    assert s.handle(
+        make_req(.Put, "/buckets/$ep/maintenance/icebergUnreferencedFileRemoval", "{\"value\":{\"status\":\"enabled\"}}"),
+        empty_s3,
+        "",
+    ).response.status == 200u16
+    let gm = s.handle(make_req(.Get, "/buckets/$ep/maintenance"), empty_s3, "")
+    assert gm.response.status == 200u16
+    let gm_cfg = floci_core.json_get(parse_resp_json(gm), "configuration") ?? dom_empty_object()
+    let ufr = floci_core.json_get(gm_cfg, "icebergUnreferencedFileRemoval") ?? dom_empty_object()
+    assert floci_core.json_str_or(ufr, "status", "") == "enabled"
+
+    // Storage class, replication, logging
+    assert s.handle(
+        make_req(.Put, "/buckets/$ep/storage-class", "{\"storageClassConfiguration\":{\"storageClass\":\"INTELLIGENT_TIERING\"}}"),
+        empty_s3,
+        "",
+    ).response.status == 200u16
+    let gsc = s.handle(make_req(.Get, "/buckets/$ep/storage-class"), empty_s3, "")
+    let sc_obj = floci_core.json_get(parse_resp_json(gsc), "storageClassConfiguration") ?? dom_empty_object()
+    assert floci_core.json_str_or(sc_obj, "storageClass", "") == "INTELLIGENT_TIERING"
+
+    assert s.handle(make_req(.Put, "/buckets/$ep/replication", "{\"role\":\"arn:aws:iam::000000000000:role/r\",\"rules\":[]}"), empty_s3, "").response.status == 200u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/replication"), empty_s3, "").response.status == 200u16
+    assert s.handle(make_req(.Delete, "/buckets/$ep/replication"), empty_s3, "").response.status == 204u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/replication"), empty_s3, "").response.status == 404u16
+
+    assert s.handle(make_req(.Put, "/buckets/$ep/logging", "{\"destination\":\"s3://logs\"}"), empty_s3, "").response.status == 200u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/logging"), empty_s3, "").response.status == 200u16
+    assert s.handle(make_req(.Delete, "/buckets/$ep/logging"), empty_s3, "").response.status == 204u16
+    assert s.handle(make_req(.Get, "/buckets/$ep/logging"), empty_s3, "").response.status == 404u16
+}
+
+test "encryption inheritance and pinning on bucket encryption change/delete" {
+    let s = S3TablesState.new(200u64)
+    let empty_s3: Map<str, str> = Map.new()
+
+    let cb = s.handle(make_req(.Put, "/buckets", "{\"name\":\"enc-bucket\"}"), empty_s3, "")
+    let barn = floci_core.json_str_or(parse_resp_json(cb), "arn", "")
+    let ep = enc_arn(barn)
+    assert s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"ns1\"]}"), empty_s3, "").response.status == 200u16
+
+    // Create t1 while bucket uses default AES256
+    assert s.handle(make_req(.Put, "/tables/$ep/ns1", "{\"name\":\"t1\",\"format\":\"ICEBERG\"}"), empty_s3, "").response.status == 200u16
+    let t1_enc0 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/ns1/t1/encryption"), empty_s3, ""))
+    assert floci_core.json_str_or(floci_core.json_get(t1_enc0, "encryptionConfiguration") ?? dom_empty_object(), "sseAlgorithm", "") == "AES256"
+
+    // Switch bucket to aws:kms -> t1 must stay pinned to AES256!
+    let kms_body = "{\"encryptionConfiguration\":{\"sseAlgorithm\":\"aws:kms\",\"kmsKeyArn\":\"arn:aws:kms:us-east-1:000000000000:key/k1\"}}"
+    assert s.handle(make_req(.Put, "/buckets/$ep/encryption", kms_body), empty_s3, "").response.status == 200u16
+    let t1_enc1 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/ns1/t1/encryption"), empty_s3, ""))
+    assert floci_core.json_str_or(floci_core.json_get(t1_enc1, "encryptionConfiguration") ?? dom_empty_object(), "sseAlgorithm", "") == "AES256"
+
+    // Create t2 now -> inherits aws:kms!
+    assert s.handle(make_req(.Put, "/tables/$ep/ns1", "{\"name\":\"t2\",\"format\":\"ICEBERG\"}"), empty_s3, "").response.status == 200u16
+    let t2_enc0 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/ns1/t2/encryption"), empty_s3, ""))
+    assert floci_core.json_str_or(floci_core.json_get(t2_enc0, "encryptionConfiguration") ?? dom_empty_object(), "sseAlgorithm", "") == "aws:kms"
+
+    // Delete bucket encryption -> bucket reverts to AES256, t2 remains pinned to aws:kms!
+    assert s.handle(make_req(.Delete, "/buckets/$ep/encryption"), empty_s3, "").response.status == 204u16
+    let b_enc = parse_resp_json(s.handle(make_req(.Get, "/buckets/$ep/encryption"), empty_s3, ""))
+    assert floci_core.json_str_or(floci_core.json_get(b_enc, "encryptionConfiguration") ?? dom_empty_object(), "sseAlgorithm", "") == "AES256"
+    let t2_enc1 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/ns1/t2/encryption"), empty_s3, ""))
+    assert floci_core.json_str_or(floci_core.json_get(t2_enc1, "encryptionConfiguration") ?? dom_empty_object(), "sseAlgorithm", "") == "aws:kms"
+}
+
+test "table CRUD, CAS metadata updates, rename, tags, pagination, and non-empty delete conflicts" {
+    let s = S3TablesState.new(300u64)
+    let empty_s3: Map<str, str> = Map.new()
+
+    let cb = s.handle(make_req(.Put, "/buckets", "{\"name\":\"data-bucket\",\"tags\":{\"suite\":\"java\"}}"), empty_s3, "")
+    let barn = floci_core.json_str_or(parse_resp_json(cb), "arn", "")
+    let ep = enc_arn(barn)
+
+    // Create two namespaces
+    let ns1 = s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"analytics\"]}"), empty_s3, "")
+    assert ns1.response.status == 200u16
+    let ns1_id = floci_core.json_str_or(parse_resp_json(ns1), "namespaceId", "")
+    assert !ns1_id.is_empty()
+    let ns2 = s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"archive\"]}"), empty_s3, "")
+    assert ns2.response.status == 200u16
+    let ns2_id = floci_core.json_str_or(parse_resp_json(ns2), "namespaceId", "")
+
+    // Delete bucket while namespaces exist -> 409 ConflictException
+    assert s.handle(make_req(.Delete, "/buckets/$ep"), empty_s3, "").response.status == 409u16
+
+    // Create tables with same name in two namespaces to verify cursor stability
+    let ct1 = s.handle(
+        make_req(.Put, "/tables/$ep/analytics", "{\"name\":\"events-1\",\"format\":\"ICEBERG\",\"tags\":{\"suite\":\"java\"}}"),
+        empty_s3,
+        "",
+    )
+    assert ct1.response.status == 200u16
+    assert ct1.warehouse_ops.len() == 1u64
+    let ct1_j = parse_resp_json(ct1)
+    let tarn = floci_core.json_str_or(ct1_j, "tableARN", "")
+    let vtok = floci_core.json_str_or(ct1_j, "versionToken", "")
+    assert tarn.starts_with("$barn/table/") && tarn != "$barn/table/events-1"
+
+    let _ = s.handle(make_req(.Put, "/tables/$ep/archive", "{\"name\":\"events-1\",\"format\":\"ICEBERG\"}"), empty_s3, "")
+
+    // Delete non-empty namespace -> 409
+    assert s.handle(make_req(.Delete, "/namespaces/$ep/analytics"), empty_s3, "").response.status == 409u16
+
+    // ListTables across bucket with maxTables=1 yields both `events-1` tables without dropping the second!
+    let lp1 = s.handle(make_req(.Get, "/tables/$ep", "", "maxTables=1"), empty_s3, "")
+    assert lp1.response.status == 200u16
+    let lp1_j = parse_resp_json(lp1)
+    let ctok = floci_core.json_str_or(lp1_j, "continuationToken", "")
+    assert !ctok.is_empty()
+    let lp2 = s.handle(make_req(.Get, "/tables/$ep", "", "maxTables=1&continuationToken=$ctok"), empty_s3, "")
+    assert lp2.response.status == 200u16
+    assert floci_core.json_list(parse_resp_json(lp2), "tables").len() == 1u64
+
+    // GetTable by tableArn AND by bucket+ns+name
+    let by_arn = s.handle(make_req(.Get, "/get-table", "", "tableArn=${enc_arn(tarn)}"), empty_s3, "")
+    assert by_arn.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(by_arn), "namespaceId", "") == ns1_id
+    let by_name = s.handle(
+        make_req(.Get, "/get-table", "", "tableBucketARN=${enc_arn(barn)}&namespace=analytics&name=events-1"),
+        empty_s3,
+        "",
+    )
+    assert by_name.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(by_name), "tableARN", "") == tarn
+
+    // UpdateTableMetadataLocation CAS
+    let upd = s.handle(
+        make_req(
+            .Put,
+            "/tables/$ep/analytics/events-1/metadata-location",
+            "{\"metadataLocation\":\"s3://warehouse/v2.metadata.json\",\"versionToken\":\"$vtok\"}",
+        ),
+        empty_s3,
+        "",
+    )
+    assert upd.response.status == 200u16
+    let new_vtok = floci_core.json_str_or(parse_resp_json(upd), "versionToken", "")
+    assert new_vtok != vtok
+    // Stale token rejected with 409
+    let stale = s.handle(
+        make_req(
+            .Put,
+            "/tables/$ep/analytics/events-1/metadata-location",
+            "{\"metadataLocation\":\"s3://warehouse/stale.metadata.json\",\"versionToken\":\"$vtok\"}",
+        ),
+        empty_s3,
+        "",
+    )
+    assert stale.response.status == 409u16
+
+    // TagResource / UntagResource / ListTagsForResource preserves versionToken
+    let etarn = enc_arn(tarn)
+    assert s.handle(make_req(.Post, "/tag/$etarn", "{\"tags\":{\"owner\":\"alice\"}}"), empty_s3, "").response.status == 200u16
+    let ttags = parse_resp_json(s.handle(make_req(.Get, "/tag/$etarn"), empty_s3, ""))
+    let tmap = floci_core.json_str_map(ttags, "tags")
+    assert (tmap.get_cloned_str("owner") ?? "") == "alice"
+    assert (tmap.get_cloned_str("suite") ?? "") == "java"
+    assert s.handle(make_req(.Delete, "/tag/$etarn", "", "tagKeys=suite"), empty_s3, "").response.status == 204u16
+    let ttags2 = floci_core.json_str_map(parse_resp_json(s.handle(make_req(.Get, "/tag/$etarn"), empty_s3, "")), "tags")
+    assert !ttags2.contains_str("suite") && ttags2.contains_str("owner")
+    // Verify versionToken unchanged after tagging
+    let after_tag = parse_resp_json(s.handle(make_req(.Get, "/get-table", "", "tableArn=$etarn"), empty_s3, ""))
+    assert floci_core.json_str_or(after_tag, "versionToken", "") == new_vtok
+
+    // Rename across namespaces preserves tableARN & rotates versionToken & updates namespaceId
+    assert s.handle(
+        make_req(
+            .Put,
+            "/tables/$ep/analytics/events-1/rename",
+            "{\"newNamespaceName\":\"archive\",\"newName\":\"events-renamed\",\"versionToken\":\"$new_vtok\"}",
+        ),
+        empty_s3,
+        "",
+    ).response.status == 204u16
+    let renamed = parse_resp_json(
+        s.handle(make_req(.Get, "/get-table", "", "tableBucketARN=$ep&namespace=archive&name=events-renamed"), empty_s3, ""),
+    )
+    assert floci_core.json_str_or(renamed, "tableARN", "") == tarn
+    assert floci_core.json_str_or(renamed, "namespaceId", "") == ns2_id
+    let renamed_tok = floci_core.json_str_or(renamed, "versionToken", "")
+    assert renamed_tok != new_vtok
+
+    // Table record expiration & replication
+    assert s.handle(
+        make_req(.Put, "/table-record-expiration", "{\"status\":\"enabled\"}", "tableArn=$etarn"),
+        empty_s3,
+        "",
+    ).response.status == 200u16
+    assert floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Get, "/table-record-expiration-job-status", "", "tableArn=$etarn"), empty_s3, "")),
+        "status",
+        "",
+    ) == "NotYetRun"
+    assert s.handle(
+        make_req(.Put, "/table-replication", "{\"role\":\"arn:aws:iam::000000000000:role/r\"}", "tableArn=$etarn"),
+        empty_s3,
+        "",
+    ).response.status == 200u16
+    assert s.handle(make_req(.Get, "/replication-status", "", "tableArn=$etarn"), empty_s3, "").response.status == 200u16
+    assert s.handle(make_req(.Post, "/table-replication/disassociate", "", "tableArn=$etarn"), empty_s3, "").response.status == 204u16
+
+    // Delete table with stale versionToken -> 409; valid -> 204 with DeleteBucketAndObjects
+    assert s.handle(
+        make_req(.Delete, "/tables/$ep/archive/events-renamed", "", "versionToken=wrong"),
+        empty_s3,
+        "",
+    ).response.status == 409u16
+    let del_res = s.handle(
+        make_req(.Delete, "/tables/$ep/archive/events-renamed", "", "versionToken=$renamed_tok"),
+        empty_s3,
+        "",
+    )
+    assert del_res.response.status == 204u16
+    assert del_res.warehouse_ops.len() == 1u64
+}
+
+test "control plane Iceberg v1/v2/v3 metadata generation, schemaV2 nested types, and v3-on-v2 rejection" {
+    let s = S3TablesState.new(400u64)
+    let s3_objs: Map<str, str> = Map.new()
+
+    let barn = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Put, "/buckets", "{\"name\":\"ice-meta-bucket\"}"), s3_objs, "")),
+        "arn",
+        "",
+    )
+    let ep = enc_arn(barn)
+    let _ = s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"analytics\"]}"), s3_objs, "")
+
+    // 1. Format version 2 flat schema with decimal/fixed normalization
+    let v2_body = "{\"name\":\"described\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"id\":99,\"name\":\"id\",\"type\":\"long\",\"required\":true},{\"id\":100,\"name\":\"price\",\"type\":\"Decimal(10,2)\"},{\"id\":101,\"name\":\"hash\",\"type\":\"fixed[ 16 ]\"}]},\"properties\":{\"custom.key\":\"v\"}}}}"
+    let r2 = s.handle(make_req(.Put, "/tables/$ep/analytics", v2_body), s3_objs, "")
+    assert r2.response.status == 200u16
+    assert r2.warehouse_ops.len() == 2u64
+    apply_ops_to_mock_s3(mut s3_objs, r2.warehouse_ops)
+
+    let ml2 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/analytics/described/metadata-location"), s3_objs, ""))
+    let loc2 = floci_core.json_str_or(ml2, "metadataLocation", "")
+    assert loc2.contains("/metadata/00000-") && loc2.ends_with(".metadata.json")
+    let raw_meta2 = s3_objs.get_cloned_str(loc2) ?? ""
+    let meta2 = floci_core.parse_json_str(raw_meta2) ?? dom_empty_object()
+    assert dom_obj_i64_or(meta2, "format-version", 0i64) == 2i64
+    assert !dom_obj_has(meta2, "next-row-id")
+    assert !dom_obj_has(meta2, "current-snapshot-id")
+    let flds2 = floci_core.json_list(floci_core.json_list(meta2, "schemas")[0], "fields")
+    assert dom_obj_i64_or(flds2[0], "id", 0i64) == 1i64
+    assert dom_obj_str_or(flds2[1], "type", "") == "decimal(10, 2)"
+    assert dom_obj_str_or(flds2[2], "type", "") == "fixed[16]"
+    let props2 = dom_obj_get(meta2, "properties") ?? dom_empty_object()
+    assert dom_obj_str_or(props2, "write.parquet.compression-codec", "") == "zstd"
+    assert dom_obj_str_or(props2, "custom.key", "") == "v"
+    assert !dom_obj_has(props2, "format-version")
+
+    // 2. Format version 3 with v3 types -> next-row-id: 0
+    let v3_body = "{\"name\":\"v3_tbl\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"at\",\"type\":\"timestamp_ns\"},{\"name\":\"atz\",\"type\":\"TIMESTAMPTZ_NS\"},{\"name\":\"doc\",\"type\":\"variant\"},{\"name\":\"u\",\"type\":\"unknown\",\"required\":false},{\"name\":\"g\",\"type\":\"geometry\"},{\"name\":\"geo\",\"type\":\"geography\"}]},\"properties\":{\"format-version\":\"3\"}}}}"
+    let r3 = s.handle(make_req(.Put, "/tables/$ep/analytics", v3_body), s3_objs, "")
+    assert r3.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, r3.warehouse_ops)
+    let loc3 = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/analytics/v3_tbl/metadata-location"), s3_objs, "")),
+        "metadataLocation",
+        "",
+    )
+    let meta3 = floci_core.parse_json_str(s3_objs.get_cloned_str(loc3) ?? "") ?? dom_empty_object()
+    assert dom_obj_i64_or(meta3, "format-version", 0i64) == 3i64
+    assert dom_obj_i64_or(meta3, "next-row-id", -1i64) == 0i64
+
+    // 3. v3-only type on default v2 table -> 400 BadRequestException with exact message, zero ops!
+    let bad_v3_on_v2 = "{\"name\":\"bad_v2\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"at\",\"type\":\"timestamp_ns\"}]}}}}"
+    let r_bad = s.handle(make_req(.Put, "/tables/$ep/analytics", bad_v3_on_v2), s3_objs, "")
+    assert r_bad.response.status == 400u16
+    assert r_bad.warehouse_ops.is_empty()
+    assert floci_core.json_str_or(parse_resp_json(r_bad), "message", "").contains("The specified metadata is not valid")
+
+    // 4. Required unknown type on v3 -> 400
+    let bad_unk = "{\"name\":\"bad_unk\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"u\",\"type\":\"unknown\",\"required\":true}]},\"properties\":{\"format-version\":\"3\"}}}}"
+    assert s.handle(make_req(.Put, "/tables/$ep/analytics", bad_unk), s3_objs, "").response.status == 400u16
+
+    // 5. Partial field IDs, bad decimal, properties without schema -> 400
+    let bad_partial = "{\"name\":\"bp\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"id\":1,\"name\":\"a\",\"type\":\"long\"},{\"name\":\"b\",\"type\":\"long\"}]}}}}"
+    assert s.handle(make_req(.Put, "/tables/$ep/analytics", bad_partial), s3_objs, "").response.status == 400u16
+    let bad_dec = "{\"name\":\"bd\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"d\",\"type\":\"decimal(39,2)\"}]}}}}"
+    assert s.handle(make_req(.Put, "/tables/$ep/analytics", bad_dec), s3_objs, "").response.status == 400u16
+    let props_only = "{\"name\":\"po\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"properties\":{\"format-version\":\"3\"}}}}"
+    assert s.handle(make_req(.Put, "/tables/$ep/analytics", props_only), s3_objs, "").response.status == 400u16
+
+    // 6. Format version 1 -> accepted with NO metadata file
+    let v1_body = "{\"name\":\"v1_tbl\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]},\"properties\":{\"format-version\":\"1\"}}}}"
+    let r1 = s.handle(make_req(.Put, "/tables/$ep/analytics", v1_body), s3_objs, "")
+    assert r1.response.status == 200u16
+    assert r1.warehouse_ops.len() == 1u64
+    let ml1 = parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/analytics/v1_tbl/metadata-location"), s3_objs, ""))
+    assert !dom_obj_has(ml1, "metadataLocation")
+
+    // 7. schemaV2 with nested struct/list/map + partitionSpec + writeOrder
+    let sv2_body = "{\"name\":\"nested_tbl\",\"format\":\"ICEBERG\",\"metadata\":{\"iceberg\":{\"schemaV2\":{\"type\":\"struct\",\"fields\":[{\"id\":1,\"name\":\"id\",\"type\":\"long\",\"required\":true},{\"id\":2,\"name\":\"tags\",\"type\":{\"type\":\"list\",\"elementId\":3,\"element\":\"string\",\"elementRequired\":false}},{\"id\":4,\"name\":\"attrs\",\"type\":{\"type\":\"map\",\"keyId\":5,\"key\":\"string\",\"valueId\":6,\"value\":{\"type\":\"struct\",\"fields\":[{\"id\":7,\"name\":\"score\",\"type\":\"double\"}]}}}]},\"partitionSpec\":{\"fields\":[{\"name\":\"id_bucket\",\"sourceId\":1,\"transform\":\"bucket[8]\"}]},\"writeOrder\":{\"fields\":[{\"sourceId\":1,\"transform\":\"identity\",\"direction\":\"asc\",\"nullOrder\":\"nulls-first\"}]}}}}"
+    let r_sv2 = s.handle(make_req(.Put, "/tables/$ep/analytics", sv2_body), s3_objs, "")
+    assert r_sv2.response.status == 200u16
+    assert r_sv2.warehouse_ops.len() == 2u64
+    apply_ops_to_mock_s3(mut s3_objs, r_sv2.warehouse_ops)
+    let loc_sv2 = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Get, "/tables/$ep/analytics/nested_tbl/metadata-location"), s3_objs, "")),
+        "metadataLocation",
+        "",
+    )
+    let meta_sv2 = floci_core.parse_json_str(s3_objs.get_cloned_str(loc_sv2) ?? "") ?? dom_empty_object()
+    assert dom_obj_i64_or(meta_sv2, "last-column-id", 0i64) == 7i64
+    assert dom_obj_i64_or(meta_sv2, "last-partition-id", 0i64) == 1000i64
+    assert floci_core.json_list(floci_core.json_list(meta_sv2, "partition-specs")[0], "fields").len() == 1u64
+    assert floci_core.json_list(floci_core.json_list(meta_sv2, "sort-orders")[0], "fields").len() == 1u64
+}
+
+test "Iceberg REST Catalog full lifecycle: config, namespaces, tables, commits, snapshots=refs, rename, tx, register" {
+    let s = S3TablesState.new(500u64)
+    let s3_objs: Map<str, str> = Map.new()
+    let endpoint = "http://127.0.0.1:4566"
+
+    let barn = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Put, "/buckets", "{\"name\":\"iceberg-rest\"}"), s3_objs, endpoint)),
+        "arn",
+        "",
+    )
+    let pfx = enc_arn(barn)
+
+    // GET /iceberg/v1/config (by ARN and by bucket name fallback)
+    let cfg = s.handle(make_req(.Get, "/iceberg/v1/config", "", "warehouse=$pfx"), s3_objs, endpoint)
+    assert cfg.response.status == 200u16
+    let cfg_j = parse_resp_json(cfg)
+    assert dom_obj_str_or(dom_obj_get(cfg_j, "overrides") ?? dom_empty_object(), "prefix", "") == pfx
+    let eps = floci_core.json_str_list(cfg_j, "endpoints")
+    assert eps.contains("POST /v1/{prefix}/tables/rename")
+    assert eps.contains("POST /v1/{prefix}/transactions/commit")
+    assert !eps.contains("POST /v1/{prefix}/namespaces/{namespace}/properties")
+
+    // Bucket name fallback works; unknown non-ARN rejected 400; missing ARN -> 404 NoSuchWarehouseException
+    assert s.handle(make_req(.Get, "/iceberg/v1/config", "", "warehouse=iceberg-rest"), s3_objs, endpoint).response.status == 200u16
+    assert s.handle(make_req(.Get, "/iceberg/v1/config", "", "warehouse=000000000000"), s3_objs, endpoint).response.status == 400u16
+    let miss_wh = s.handle(make_req(.Get, "/iceberg/v1/config", "", "warehouse=${enc_arn("$barn-gone")}"), s3_objs, endpoint)
+    assert miss_wh.response.status == 404u16
+    assert dom_obj_str_or(dom_obj_get(parse_resp_json(miss_wh), "error") ?? dom_empty_object(), "type", "") == "NoSuchWarehouseException"
+
+    // Bad percent encoding in prefix -> 400
+    assert s.handle(make_req(.Get, "/iceberg/v1/arn%3Aaws%3A%zz/namespaces"), s3_objs, endpoint).response.status == 400u16
+
+    // Namespaces: create with owner ignored, reject other props, reject multi-level & 0x1F, HEAD/GET/list
+    let cns = s.handle(
+        make_req(.Post, "/iceberg/v1/$pfx/namespaces", "{\"namespace\":[\"sales\"],\"properties\":{\"owner\":\"spark\"}}"),
+        s3_objs,
+        endpoint,
+    )
+    assert cns.response.status == 200u16
+    assert s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces", "{\"namespace\":[\"sales\"]}"), s3_objs, endpoint).response.status == 409u16
+    assert s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces", "{\"namespace\":[\"a\",\"b\"]}"), s3_objs, endpoint).response.status == 400u16
+    assert s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces", "{\"namespace\":[\"bad\"],\"properties\":{\"comment\":\"no\"}}"), s3_objs, endpoint).response.status == 400u16
+    assert s.handle(make_req(.Get, "/iceberg/v1/$pfx/namespaces/sales%1Feu"), s3_objs, endpoint).response.status == 400u16
+    assert s.handle(make_req(.Head, "/iceberg/v1/$pfx/namespaces/sales"), s3_objs, endpoint).response.status == 204u16
+    assert s.handle(make_req(.Head, "/iceberg/v1/$pfx/namespaces/missing"), s3_objs, endpoint).response.status == 404u16
+    assert s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/properties", "{\"updates\":{}}"), s3_objs, endpoint).response.status == 404u16
+
+    let _ = s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces", "{\"namespace\":[\"archive\"]}"), s3_objs, endpoint)
+
+    // Create table via Iceberg REST with vended-credentials header
+    let schema_json = "{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"},{\"id\":2,\"name\":\"name\",\"required\":false,\"type\":\"string\"}]}"
+    // stage-create: true refused
+    assert s.handle(
+        make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables", "{\"name\":\"orders\",\"stage-create\":true,\"schema\":$schema_json}"),
+        s3_objs,
+        endpoint,
+    ).response.status == 400u16
+    // client location refused
+    assert s.handle(
+        make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables", "{\"name\":\"orders\",\"stage-create\":false,\"location\":\"s3://custom/p\",\"schema\":$schema_json}"),
+        s3_objs,
+        endpoint,
+    ).response.status == 400u16
+
+    let create_req = make_req(
+        .Post,
+        "/iceberg/v1/$pfx/namespaces/sales/tables",
+        "{\"name\":\"orders\",\"stage-create\":false,\"schema\":$schema_json}",
+    ).with_header("X-Iceberg-Access-Delegation", "vended-credentials")
+    let ct = s.handle(create_req, s3_objs, endpoint)
+    assert ct.response.status == 200u16
+    assert ct.warehouse_ops.len() == 2u64
+    apply_ops_to_mock_s3(mut s3_objs, ct.warehouse_ops)
+
+    let ct_j = parse_resp_json(ct)
+    let loc0 = floci_core.json_str_or(ct_j, "metadata-location", "")
+    assert loc0.contains("/metadata/00000-")
+    let ct_cfg = dom_obj_get(ct_j, "config") ?? dom_empty_object()
+    assert dom_obj_str_or(ct_cfg, "s3.endpoint", "") == endpoint
+    assert dom_obj_str_or(ct_cfg, "s3.path-style-access", "") == "true"
+    assert dom_obj_str_or(ct_cfg, "s3.session-token", "") == "floci-s3tables-session-token"
+    assert floci_core.json_list(ct_j, "storage-credentials").len() == 1u64
+    let table_uuid = dom_obj_str_or(dom_obj_get(ct_j, "metadata") ?? dom_empty_object(), "table-uuid", "")
+
+    // collect_needed_metadata_locations finds orders' metadata object
+    let load_req = make_req(.Get, "/iceberg/v1/$pfx/namespaces/sales/tables/orders")
+    let needed = s.collect_needed_metadata_locations(load_req)
+    assert needed.len() == 1u64
+    assert "s3://${needed[0].0}/${needed[0].1}" == loc0
+
+    // LoadTable & HEAD
+    assert s.handle(make_req(.Head, "/iceberg/v1/$pfx/namespaces/sales/tables/orders"), s3_objs, endpoint).response.status == 204u16
+    let loaded = s.handle(load_req, s3_objs, endpoint)
+    assert loaded.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(loaded), "metadata-location", "") == loc0
+
+    // CommitTable: add snapshot 7 + set main ref + add schema + set properties + set statistics
+    let commit1_body = "{\"requirements\":[{\"type\":\"assert-table-uuid\",\"uuid\":\"$table_uuid\"},{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":null},{\"type\":\"assert-last-assigned-field-id\",\"last-assigned-field-id\":2},{\"type\":\"assert-current-schema-id\",\"current-schema-id\":0},{\"type\":\"assert-last-assigned-partition-id\",\"last-assigned-partition-id\":999},{\"type\":\"assert-default-spec-id\",\"default-spec-id\":0},{\"type\":\"assert-default-sort-order-id\",\"default-sort-order-id\":0}],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{\"snapshot-id\":7,\"sequence-number\":1,\"timestamp-ms\":5000,\"manifest-list\":\"s3://x/m1.avro\",\"summary\":{\"operation\":\"append\"}}},{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":7},{\"action\":\"set-properties\",\"updates\":{\"write.format.default\":\"parquet\"}},{\"action\":\"set-statistics\",\"statistics\":{\"snapshot-id\":7,\"statistics-path\":\"s3://x/7.stats\"}}]}"
+    let c1 = s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables/orders", commit1_body), s3_objs, endpoint)
+    assert c1.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, c1.warehouse_ops)
+    let c1_j = parse_resp_json(c1)
+    let loc1 = floci_core.json_str_or(c1_j, "metadata-location", "")
+    assert loc1.contains("/metadata/00001-")
+    let m1 = dom_obj_get(c1_j, "metadata") ?? dom_empty_object()
+    assert dom_obj_i64_or(m1, "current-snapshot-id", 0i64) == 7i64
+    assert dom_obj_i64_or(m1, "last-sequence-number", 0i64) == 1i64
+    assert floci_core.json_list(m1, "metadata-log").len() == 1u64
+
+    // Stale requirement -> 409 CommitFailedException
+    let stale_c = s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables/orders", commit1_body), s3_objs, endpoint)
+    assert stale_c.response.status == 409u16
+    assert dom_obj_str_or(dom_obj_get(parse_resp_json(stale_c), "error") ?? dom_empty_object(), "type", "") == "CommitFailedException"
+
+    // Add snapshot 8 as main, leaving snapshot 7 unreferenced -> verify `?snapshots=refs` filters out snapshot 7!
+    let commit2_body = "{\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":7}],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{\"snapshot-id\":8,\"parent-snapshot-id\":7,\"sequence-number\":2,\"timestamp-ms\":6000,\"manifest-list\":\"s3://x/m2.avro\"}},{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":8}]}"
+    let c2 = s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables/orders", commit2_body), s3_objs, endpoint)
+    assert c2.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, c2.warehouse_ops)
+
+    let all_snaps = dom_obj_get(parse_resp_json(s.handle(make_req(.Get, "/iceberg/v1/$pfx/namespaces/sales/tables/orders", "", "snapshots=all"), s3_objs, endpoint)), "metadata") ?? dom_empty_object()
+    assert floci_core.json_list(all_snaps, "snapshots").len() == 2u64
+    let ref_snaps = dom_obj_get(parse_resp_json(s.handle(make_req(.Get, "/iceberg/v1/$pfx/namespaces/sales/tables/orders", "", "snapshots=refs"), s3_objs, endpoint)), "metadata") ?? dom_empty_object()
+    let kept = floci_core.json_list(ref_snaps, "snapshots")
+    assert kept.len() == 1u64 && dom_obj_i64_or(kept[0], "snapshot-id", 0i64) == 8i64
+
+    // Multi-table atomic transaction commit: create second table `items`, test failed tx rollback & successful tx
+    let ct_items = s.handle(
+        make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables", "{\"name\":\"items\",\"schema\":$schema_json}"),
+        s3_objs,
+        endpoint,
+    )
+    assert ct_items.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, ct_items.warehouse_ops)
+
+    // Failing tx: table 1 valid, table 2 fails requirement -> ZERO mutations, ZERO ops!
+    let bad_tx = "{\"table-changes\":[{\"identifier\":{\"namespace\":[\"sales\"],\"name\":\"orders\"},\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":8}],\"updates\":[{\"action\":\"set-properties\",\"updates\":{\"tx\":\"should_not_commit\"}}]},{\"identifier\":{\"namespace\":[\"sales\"],\"name\":\"items\"},\"requirements\":[{\"type\":\"assert-table-uuid\",\"uuid\":\"wrong-uuid\"}],\"updates\":[{\"action\":\"set-properties\",\"updates\":{\"tx\":\"bad\"}}]}]}"
+    let bad_tx_res = s.handle(make_req(.Post, "/iceberg/v1/$pfx/transactions/commit", bad_tx), s3_objs, endpoint)
+    assert bad_tx_res.response.status == 409u16
+    assert bad_tx_res.warehouse_ops.is_empty()
+
+    // Succeeding tx across both tables -> 204 & 2 PutObject ops
+    let good_tx = "{\"table-changes\":[{\"identifier\":{\"namespace\":[\"sales\"],\"name\":\"orders\"},\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":8}],\"updates\":[{\"action\":\"set-properties\",\"updates\":{\"tx\":\"ok1\"}}]},{\"identifier\":{\"namespace\":[\"sales\"],\"name\":\"items\"},\"requirements\":[{\"type\":\"assert-current-schema-id\",\"current-schema-id\":0}],\"updates\":[{\"action\":\"set-properties\",\"updates\":{\"tx\":\"ok2\"}}]}]}"
+    let tx_needed = s.collect_needed_metadata_locations(make_req(.Post, "/iceberg/v1/$pfx/transactions/commit", good_tx))
+    assert tx_needed.len() == 2u64
+    let good_tx_res = s.handle(make_req(.Post, "/iceberg/v1/$pfx/transactions/commit", good_tx), s3_objs, endpoint)
+    assert good_tx_res.response.status == 204u16
+    assert good_tx_res.warehouse_ops.len() == 2u64
+    apply_ops_to_mock_s3(mut s3_objs, good_tx_res.warehouse_ops)
+
+    // Metrics endpoint -> 204
+    assert s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/tables/orders/metrics", "{}"), s3_objs, endpoint).response.status == 204u16
+
+    // Rename across namespaces via Iceberg REST
+    let ren = s.handle(
+        make_req(.Post, "/iceberg/v1/$pfx/tables/rename", "{\"source\":{\"namespace\":[\"sales\"],\"name\":\"orders\"},\"destination\":{\"namespace\":[\"archive\"],\"name\":\"orders_arch\"}}"),
+        s3_objs,
+        endpoint,
+    )
+    assert ren.response.status == 204u16
+    assert s.handle(make_req(.Get, "/iceberg/v1/$pfx/namespaces/sales/tables/orders"), s3_objs, endpoint).response.status == 404u16
+    assert s.handle(make_req(.Get, "/iceberg/v1/$pfx/namespaces/archive/tables/orders_arch"), s3_objs, endpoint).response.status == 200u16
+
+    // Register external metadata file
+    let ext_loc = "s3://ext-warehouse/metadata/00000-ext.metadata.json"
+    let ext_meta = iceberg_empty_metadata("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", 9000i64)
+    ext_meta = dom_obj_set(ext_meta, "location", dom_str("s3://ext-warehouse"))
+    let _ = s3_objs.put(ext_loc.clone(), ext_meta.encode())
+    let reg_body = "{\"name\":\"registered_tbl\",\"metadata-location\":\"$ext_loc\"}"
+    let reg_need = s.collect_needed_metadata_locations(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/register", reg_body))
+    assert reg_need.len() == 1u64
+    let reg_res = s.handle(make_req(.Post, "/iceberg/v1/$pfx/namespaces/sales/register", reg_body), s3_objs, endpoint)
+    assert reg_res.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(reg_res), "metadata-location", "") == ext_loc
+
+    // Drop table requires purgeRequested=true
+    assert s.handle(make_req(.Delete, "/iceberg/v1/$pfx/namespaces/sales/tables/items"), s3_objs, endpoint).response.status == 400u16
+    let drop_res = s.handle(make_req(.Delete, "/iceberg/v1/$pfx/namespaces/sales/tables/items", "", "purgeRequested=true"), s3_objs, endpoint)
+    assert drop_res.response.status == 204u16
+    assert drop_res.warehouse_ops.len() == 1u64
+}
+
+test "gateway internal helpers and full export_json / import_json persistence round-trip" {
+    let s = S3TablesState.new(777u64)
+    let empty_s3: Map<str, str> = Map.new()
+
+    let barn = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Put, "/buckets", "{\"name\":\"persist-bkt\",\"tags\":{\"env\":\"prod\"}}"), empty_s3, "")),
+        "arn",
+        "",
+    )
+    let ep = enc_arn(barn)
+    let _ = s.handle(make_req(.Put, "/buckets/$ep/policy", "{\"resourcePolicy\":\"{\\\"Statement\\\":[]}\"}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/buckets/$ep/metrics"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/buckets/$ep/maintenance/icebergUnreferencedFileRemoval", "{\"value\":{\"status\":\"enabled\"}}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/buckets/$ep/replication", "{\"role\":\"r\"}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/buckets/$ep/logging", "{\"dest\":\"s3://log\"}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"core\"]}"), empty_s3, "")
+
+    let ct = s.handle(
+        make_req(
+            .Put,
+            "/tables/$ep/core",
+            "{\"name\":\"metrics\",\"format\":\"ICEBERG\",\"tags\":{\"tier\":\"gold\"},\"metadata\":{\"iceberg\":{\"schema\":{\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"required\":true}]}}}}",
+        ),
+        empty_s3,
+        "",
+    )
+    let tarn = floci_core.json_str_or(parse_resp_json(ct), "tableARN", "")
+    let _ = s.handle(make_req(.Put, "/tables/$ep/core/metrics/policy", "{\"resourcePolicy\":\"{\\\"Effect\\\":\\\"Allow\\\"}\"}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/tables/$ep/core/metrics/maintenance/icebergCompaction", "{\"value\":{\"status\":\"enabled\"}}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/table-record-expiration", "{\"status\":\"enabled\"}", "tableArn=${enc_arn(tarn)}"), empty_s3, "")
+    let _ = s.handle(make_req(.Put, "/table-replication", "{\"role\":\"tr\"}", "tableArn=${enc_arn(tarn)}"), empty_s3, "")
+
+    // Verify all 7 internal gateway helpers
+    assert s.get_bucket_policy_internal("000000000000", barn) is .Some(_)
+    assert s.get_table_policy_internal("000000000000", tarn) is .Some(_)
+    let btags = s.get_resource_tags_internal("000000000000", barn) ?? Map.new()
+    assert (btags.get_cloned_str("env") ?? "") == "prod"
+    let ttags = s.get_resource_tags_internal("000000000000", tarn) ?? Map.new()
+    assert (ttags.get_cloned_str("tier") ?? "") == "gold"
+    assert (s.resolve_table_arn_internal("000000000000", barn, "core", "metrics") ?? "") == tarn
+    let bnames = s.list_bucket_names_internal("000000000000", "us-east-1")
+    assert bnames.len() == 1u64 && bnames[0].0 == "persist-bkt" && bnames[0].1 == barn
+    let nss = s.list_namespaces_internal("000000000000", barn)
+    assert nss.len() == 1u64 && nss[0] == "core"
+    let tbls = s.list_tables_internal("000000000000", barn, "core")
+    assert tbls.len() == 1u64 && tbls[0].0 == "metrics" && tbls[0].1 == tarn && !tbls[0].2.is_empty() && tbls[0].3.starts_with("s3://")
+
+    // Verify WarehouseOp.DeleteObject construction & equality
+    let del_op = WarehouseOp.DeleteObject { account_id: "000000000000", bucket: "b", key: "k" }
+    assert del_op == WarehouseOp.DeleteObject { account_id: "000000000000", bucket: "b", key: "k" }
+
+    // Full export_json -> import_json round-trip
+    let snapshot = s.export_json()
+    let restored = S3TablesState.new(1u64)
+    restored.import_json(snapshot)
+    assert restored == s
+    assert restored.export_json() == snapshot
+}
+test "Iceberg REST all 19 commit updates, v3 upgrade + row-ids, dangling refs/stats cleanup, and bare table flow" {
+    let s = S3TablesState.new(600u64)
+    let s3_objs: Map<str, str> = Map.new()
+
+    let barn = floci_core.json_str_or(
+        parse_resp_json(s.handle(make_req(.Put, "/buckets", "{\"name\":\"ice-evol\"}"), s3_objs, "")),
+        "arn",
+        "",
+    )
+    let ep = enc_arn(barn)
+    let _ = s.handle(make_req(.Put, "/namespaces/$ep", "{\"namespace\":[\"db\"]}"), s3_objs, "")
+
+    // Region isolation: caller in us-west-2 cannot access us-east-1 bucket via Iceberg REST
+    let west_req = make_req(.Get, "/iceberg/v1/config", "", "warehouse=$ep")
+        .with_caller(floci_core.CallerContext.default().with_region("us-west-2"))
+    let west_res = s.handle(west_req, s3_objs, "")
+    assert west_res.response.status == 404u16
+    assert dom_obj_str_or(dom_obj_get(parse_resp_json(west_res), "error") ?? dom_empty_object(), "type", "") == "NoSuchWarehouseException"
+
+    // Empty body on POST Iceberg endpoints -> 400 BadRequestException
+    assert s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces", ""), s3_objs, "").response.status == 400u16
+    assert s.handle(make_req(.Post, "/iceberg/v1/$ep/tables/rename", ""), s3_objs, "").response.status == 400u16
+
+    // Bare table created via control plane (no schema) -> GET returns 400 invalid_metadata_location, HEAD returns 404
+    let bare = s.handle(make_req(.Put, "/tables/$ep/db", "{\"name\":\"bare_tbl\",\"format\":\"ICEBERG\"}"), s3_objs, "")
+    assert bare.response.status == 200u16
+    let bare_get = s.handle(make_req(.Get, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl"), s3_objs, "")
+    assert bare_get.response.status == 400u16
+    assert dom_obj_str_or(dom_obj_get(parse_resp_json(bare_get), "error") ?? dom_empty_object(), "type", "") == "invalid_metadata_location"
+    assert s.handle(make_req(.Head, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl"), s3_objs, "").response.status == 404u16
+
+    // assert-create on missing table -> 400 (no staged create on S3 Tables)
+    let no_stage = s.handle(
+        make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/nonexistent", "{\"requirements\":[{\"type\":\"assert-create\"}],\"updates\":[]}"),
+        s3_objs,
+        "",
+    )
+    assert no_stage.response.status == 400u16
+
+    // Commit with assert-create on bare table populates initial metadata!
+    let init_commit = "{\"requirements\":[{\"type\":\"assert-create\"}],\"updates\":[{\"action\":\"assign-uuid\",\"uuid\":\"11111111-2222-4333-8444-555555555555\"},{\"action\":\"upgrade-format-version\",\"format-version\":2},{\"action\":\"add-schema\",\"schema\":{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"}]}},{\"action\":\"set-current-schema\",\"schema-id\":-1},{\"action\":\"add-spec\",\"spec\":{\"spec-id\":0,\"type\":\"struct\",\"fields\":[]}},{\"action\":\"set-default-spec\",\"spec-id\":-1},{\"action\":\"add-sort-order\",\"sort-order\":{\"order-id\":0,\"fields\":[]}},{\"action\":\"set-default-sort-order\",\"sort-order-id\":-1},{\"action\":\"set-properties\",\"updates\":{\"k1\":\"v1\",\"k2\":\"v2\"}}]}"
+    let c0 = s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", init_commit), s3_objs, "")
+    assert c0.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, c0.warehouse_ops)
+    let m0 = dom_obj_get(parse_resp_json(c0), "metadata") ?? dom_empty_object()
+    assert dom_obj_str_or(m0, "table-uuid", "") == "11111111-2222-4333-8444-555555555555"
+
+    // assert-create on already-populated table -> 409 CommitFailedException
+    assert s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", init_commit), s3_objs, "").response.status == 409u16
+
+    // Moving location away from managed warehouse -> 400 BadRequestException
+    let move_loc = "{\"requirements\":[],\"updates\":[{\"action\":\"set-location\",\"location\":\"s3://other-bucket/table\"}]}"
+    assert s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", move_loc), s3_objs, "").response.status == 400u16
+
+    // Schema reuse (different field key order!) + new schema + spec + sort-order + upgrade to v3 + snapshot with added-rows + stats + remove-properties
+    let evol_commit = "{\"requirements\":[{\"type\":\"assert-table-uuid\",\"uuid\":\"11111111-2222-4333-8444-555555555555\"}],\"updates\":[{\"action\":\"upgrade-format-version\",\"format-version\":3},{\"action\":\"add-schema\",\"schema\":{\"fields\":[{\"type\":\"long\",\"required\":true,\"name\":\"id\",\"id\":1}],\"type\":\"struct\",\"schema-id\":99}},{\"action\":\"add-schema\",\"schema\":{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"},{\"id\":2,\"name\":\"ts\",\"required\":false,\"type\":\"timestamp_ns\"}]}},{\"action\":\"set-current-schema\",\"schema-id\":-1},{\"action\":\"add-spec\",\"spec\":{\"spec-id\":0,\"fields\":[{\"name\":\"id_bkt\",\"transform\":\"bucket[4]\",\"source-id\":1,\"field-id\":1000}]}},{\"action\":\"set-default-spec\",\"spec-id\":-1},{\"action\":\"add-sort-order\",\"sort-order\":{\"order-id\":0,\"fields\":[{\"transform\":\"identity\",\"source-id\":1,\"direction\":\"asc\",\"null-order\":\"nulls-first\"}]}},{\"action\":\"set-default-sort-order\",\"sort-order-id\":-1},{\"action\":\"remove-properties\",\"removals\":[\"k1\"]},{\"action\":\"add-snapshot\",\"snapshot\":{\"snapshot-id\":10,\"sequence-number\":1,\"timestamp-ms\":1000,\"added-rows\":42,\"manifest-list\":\"s3://x/m10.avro\"}},{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":10,\"min-snapshots-to-keep\":3},{\"action\":\"set-snapshot-ref\",\"ref-name\":\"release_tag\",\"type\":\"tag\",\"snapshot-id\":10,\"max-ref-age-ms\":86400000},{\"action\":\"set-statistics\",\"statistics\":{\"snapshot-id\":10,\"statistics-path\":\"s3://x/10.stats\"}},{\"action\":\"set-partition-statistics\",\"partition-statistics\":{\"snapshot-id\":10,\"statistics-path\":\"s3://x/10.pstats\"}}]}"
+    let c1 = s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", evol_commit), s3_objs, "")
+    assert c1.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, c1.warehouse_ops)
+    let m1 = dom_obj_get(parse_resp_json(c1), "metadata") ?? dom_empty_object()
+    assert dom_obj_i64_or(m1, "format-version", 0i64) == 3i64
+    assert dom_obj_i64_or(m1, "next-row-id", 0i64) == 42i64
+    assert floci_core.json_list(m1, "schemas").len() == 2u64
+    assert dom_obj_i64_or(m1, "current-schema-id", 0i64) == 1i64
+    assert dom_obj_i64_or(m1, "last-column-id", 0i64) == 2i64
+    assert dom_obj_i64_or(m1, "default-spec-id", 0i64) == 1i64
+    assert dom_obj_i64_or(m1, "last-partition-id", 0i64) == 1000i64
+    assert dom_obj_i64_or(m1, "default-sort-order-id", 0i64) == 1i64
+    let m1_props = dom_obj_get(m1, "properties") ?? dom_empty_object()
+    assert !dom_obj_has(m1_props, "k1") && dom_obj_str_or(m1_props, "k2", "") == "v2"
+
+    // Downgrade v3 -> v2 refused
+    let downgrade = "{\"requirements\":[],\"updates\":[{\"action\":\"upgrade-format-version\",\"format-version\":2}]}"
+    assert s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", downgrade), s3_objs, "").response.status == 400u16
+
+    // Remove snapshot 10 cleans up dangling `main` & `release_tag` refs, sets current-snapshot-id=-1, and removes stats!
+    let rm_snap = "{\"requirements\":[],\"updates\":[{\"action\":\"remove-snapshots\",\"snapshot-ids\":[10]}]}"
+    let c2 = s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", rm_snap), s3_objs, "")
+    assert c2.response.status == 200u16
+    apply_ops_to_mock_s3(mut s3_objs, c2.warehouse_ops)
+    let m2 = dom_obj_get(parse_resp_json(c2), "metadata") ?? dom_empty_object()
+    assert dom_obj_i64_or(m2, "current-snapshot-id", 0i64) == -1i64
+    assert floci_core.json_list(m2, "snapshots").is_empty()
+    assert floci_core.json_entries(dom_obj_get(m2, "refs") ?? dom_empty_object()).is_empty()
+    assert floci_core.json_list(m2, "statistics").is_empty()
+    assert floci_core.json_list(m2, "partition-statistics").is_empty()
+
+    // Explicit remove-statistics & remove-partition-statistics & remove-snapshot-ref also work cleanly
+    let add_and_rm = "{\"requirements\":[],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{\"snapshot-id\":11,\"sequence-number\":2,\"timestamp-ms\":2000,\"manifest-list\":\"s3://x/m11.avro\"}},{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":11},{\"action\":\"set-statistics\",\"statistics\":{\"snapshot-id\":11,\"statistics-path\":\"s3://x/11.stats\"}},{\"action\":\"set-partition-statistics\",\"partition-statistics\":{\"snapshot-id\":11,\"statistics-path\":\"s3://x/11.pstats\"}},{\"action\":\"remove-statistics\",\"snapshot-id\":11},{\"action\":\"remove-partition-statistics\",\"snapshot-id\":11},{\"action\":\"remove-snapshot-ref\",\"ref-name\":\"main\"}]}"
+    let c3 = s.handle(make_req(.Post, "/iceberg/v1/$ep/namespaces/db/tables/bare_tbl", add_and_rm), s3_objs, "")
+    assert c3.response.status == 200u16
+    let m3 = dom_obj_get(parse_resp_json(c3), "metadata") ?? dom_empty_object()
+    assert dom_obj_i64_or(m3, "current-snapshot-id", 0i64) == -1i64
+    assert floci_core.json_list(m3, "statistics").is_empty()
+    assert floci_core.json_list(m3, "partition-statistics").is_empty()
+
+    // Unencoded ARN path on control plane works cleanly too
+    let raw_get = s.handle(make_req(.Get, "/buckets/$barn"), s3_objs, "")
+    assert raw_get.response.status == 200u16
+}

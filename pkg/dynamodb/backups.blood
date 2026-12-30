@@ -1,0 +1,770 @@
+/// DynamoDB On-Demand Backups and Point-in-Time Recovery (PITR) restore handlers:
+/// `CreateBackup`, `DescribeBackup`, `ListBackups`, `DeleteBackup`,
+/// `RestoreTableFromBackup`, and `RestoreTableToPointInTime`.
+namespace floci_dynamodb
+
+priv fn is_valid_backup_arn(raw: str) -> bool {
+    if raw.len() < 37u64 || raw.len() > 1024u64 {
+        return false
+    }
+    let .Some(arn) = floci_core.Arn.parse(raw) else { return false }
+    if !is_valid_aws_partition(arn.partition) || arn.service != "dynamodb" {
+        return false
+    }
+    if !is_valid_region_chars(arn.aws_region) || !floci_core.is_twelve_digits(arn.account_id) {
+        return false
+    }
+    if !arn.resource.starts_with("table/") {
+        return false
+    }
+    arn.resource.contains("/backup/")
+}
+
+priv fn backup_arn_table_name(raw: str) -> Option<str> {
+    let .Some(arn) = floci_core.Arn.parse(raw) else { return .None }
+    if !arn.resource.starts_with("table/") { return .None }
+    let rest = arn.resource[6u64..arn.resource.len()].clone()
+    let bidx = rest.find("/backup/") catch { NotFound => return .None }
+    .Some(rest[0u64..bidx].clone())
+}
+
+priv fn write_backup_details(mut w: std.json.Writer, b: BackupData, status: str) {
+    w.begin_object()
+    w.field_str("BackupArn", b.backup_arn)
+    w.field_str("BackupName", b.backup_name)
+    w.field_u64("BackupSizeBytes", b.backup_size_bytes)
+    w.field_str("BackupStatus", status)
+    w.field_str("BackupType", b.backup_type)
+    w.field_f64("BackupCreationDateTime", b.creation_epoch_ms.to_f64() / 1000.0)
+    if b.expiry_epoch_ms is .Some(exp) {
+        w.field_f64("BackupExpiryDateTime", exp.to_f64() / 1000.0)
+    }
+    w.end_object()
+}
+
+priv fn write_backup_description(mut w: std.json.Writer, b: BackupData, status: str) {
+    w.begin_object()
+    w.key("BackupDetails")
+    write_backup_details(mut w, b, status)
+
+    w.key("SourceTableDetails")
+    w.begin_object()
+    w.field_str("TableName", b.table_name)
+    w.field_str("TableId", b.table_id)
+    w.field_str("TableArn", b.table_arn)
+    w.field_u64("TableSizeBytes", b.backup_size_bytes)
+    w.key("KeySchema")
+    write_key_schema(mut w, b.key_schema)
+    w.field_f64("TableCreationDateTime", b.table_creation_epoch_ms.to_f64() / 1000.0)
+    w.key("ProvisionedThroughput")
+    write_throughput_no_decreases(mut w, b.provisioned_throughput)
+    if b.on_demand_max_read is .Some(_) || b.on_demand_max_write is .Some(_) {
+        w.key("OnDemandThroughput")
+        w.begin_object()
+        if b.on_demand_max_read is .Some(mr) { w.field_i64("MaxReadRequestUnits", mr) }
+        if b.on_demand_max_write is .Some(mw) { w.field_i64("MaxWriteRequestUnits", mw) }
+        w.end_object()
+    }
+    w.field_u64("ItemCount", b.items.len())
+    w.field_str("BillingMode", b.billing_mode)
+    w.end_object()
+
+    w.key("SourceTableFeatureDetails")
+    w.begin_object()
+    if !b.lsis.is_empty() {
+        w.key("LocalSecondaryIndexes")
+        w.begin_array()
+        for l in b.lsis {
+            w.begin_object()
+            w.field_str("IndexName", l.index_name)
+            w.key("KeySchema")
+            write_key_schema(mut w, l.key_schema)
+            w.key("Projection")
+            write_projection(mut w, l.projection)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !b.gsis.is_empty() {
+        w.key("GlobalSecondaryIndexes")
+        w.begin_array()
+        for g in b.gsis {
+            w.begin_object()
+            w.field_str("IndexName", g.index_name)
+            w.key("KeySchema")
+            write_key_schema(mut w, g.key_schema)
+            w.key("Projection")
+            write_projection(mut w, g.projection)
+            w.key("ProvisionedThroughput")
+            write_throughput_no_decreases(mut w, g.provisioned_throughput)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if b.stream_spec.enabled {
+        w.key("StreamDescription")
+        w.begin_object()
+        w.field_bool("StreamEnabled", true)
+        w.field_str("StreamViewType", b.stream_spec.view_type)
+        w.end_object()
+    }
+    if b.ttl.enabled {
+        w.key("TimeToLiveDescription")
+        w.begin_object()
+        w.field_str("TimeToLiveStatus", "ENABLED")
+        w.field_str("AttributeName", b.ttl.attribute_name)
+        w.end_object()
+    }
+    if b.sse_enabled {
+        w.key("SSEDescription")
+        w.begin_object()
+        w.field_str("Status", "ENABLED")
+        w.field_str("SSEType", b.sse_type)
+        if b.sse_kms_key_arn is .Some(ka) {
+            w.field_str("KMSMasterKeyArn", ka)
+        }
+        w.end_object()
+    }
+    if !b.vector_indexes.is_empty() {
+        w.key("VectorIndexes")
+        w.begin_array()
+        for vi in b.vector_indexes {
+            write_vector_index_desc(mut w, vi, false)
+        }
+        w.end_array()
+    }
+    w.end_object()
+
+    w.end_object()
+}
+
+priv fn handle_create_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    let raw_tname = floci_core.json_str_or(body, "TableName", "")
+    if raw_tname.is_empty() {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "The parameter 'TableName' is required but was not present in the request",
+        ))
+    }
+    let (_, table) = match lookup_table_for_backup_req(s, req, body) {
+        .Ok(p) => p,
+        .Err(e) => return amz10_err(req, e),
+    }
+    let backup_name = floci_core.json_str_or(body, "BackupName", "")
+    if !is_valid_short_table_name(backup_name) {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$backup_name' at 'backupName' failed to satisfy constraint: Member must have length between 3 and 255 and satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ))
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let ts14 = format_epoch_14digits(now_ms)
+    let suffix = s.rng.next_hex(8u64)
+    let backup_arn = "${table.table_arn}/backup/$ts14-$suffix"
+    let b = BackupData {
+        backup_arn: backup_arn.clone(),
+        backup_name,
+        backup_type: "USER",
+        creation_epoch_ms: now_ms,
+        expiry_epoch_ms: .None,
+        backup_size_bytes: table_total_bytes(table),
+        table_name: table.name.clone(),
+        table_id: table.table_id.clone(),
+        table_arn: table.table_arn.clone(),
+        aws_region: table.aws_region.clone(),
+        account_id: table.account_id.clone(),
+        table_creation_epoch_ms: table.creation_epoch_ms,
+        billing_mode: table.billing_mode.clone(),
+        key_schema: table.key_schema.clone(),
+        attribute_definitions: table.attribute_definitions.clone(),
+        provisioned_throughput: table.provisioned_throughput,
+        on_demand_max_read: table.on_demand_max_read,
+        on_demand_max_write: table.on_demand_max_write,
+        gsis: table.gsis.clone(),
+        lsis: table.lsis.clone(),
+        vector_indexes: table.vector_indexes.clone(),
+        stream_spec: table.stream_spec.clone(),
+        ttl: table.ttl.clone(),
+        sse_enabled: table.sse_enabled,
+        sse_type: table.sse_type.clone(),
+        sse_kms_key_arn: table.sse_kms_key_arn.clone(),
+        items: table.items.clone(),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BackupDetails")
+    write_backup_details(mut w, b, "CREATING")
+    w.end_object()
+
+    let _ = s.backups.put(backup_arn, move b)
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_describe_backup(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
+    if !is_valid_backup_arn(backup_arn) {
+        return amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid"))
+    }
+    let .Some(b) = s.backups.lookup_str(backup_arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "BackupNotFoundException",
+            "Backup not found: $backup_arn",
+        ))
+    }
+    if b.expiry_epoch_ms is .Some(exp) && exp <= req.caller.now_epoch_ms {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "BackupNotFoundException",
+            "Backup not found: $backup_arn",
+        ))
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BackupDescription")
+    write_backup_description(mut w, b, "AVAILABLE")
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn json_timestamp_ms(body: std.json.Value, field: str) -> Option<i64> {
+    let .Some(v) = json_get_non_null(body, field) else { return .None }
+    if v.as_f64() is .Some(f) {
+        return .Some((f * 1000.0).to_i64())
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n * 1000i64)
+    }
+    .None
+}
+
+priv fn handle_list_backups(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let _ = match check_control_plane_account(req, body) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    let table_filter: Option<str> = match floci_core.json_str(body, "TableName") {
+        .Some(raw) => {
+            if raw.is_empty() {
+                .None
+            } else {
+                let _ = match validate_table_name_input(raw) {
+                    .Ok(_) => (),
+                    .Err(e) => return amz10_err(req, e),
+                }
+                let (tn, _, _) = resolve_table_target(raw, req.caller)
+                .Some(tn)
+            }
+        },
+        .None => .None,
+    }
+    let limit_u64 = match floci_core.json_i64(body, "Limit") {
+        .Some(lim) => {
+            if lim < 1i64 || lim > 100i64 {
+                return amz10_err(req, floci_core.AwsError.validation(
+                    "1 validation error detected: Value '$lim' at 'limit' failed to satisfy constraint: Member must have value between 1 and 100",
+                ))
+            }
+            lim.to_u64()
+        },
+        .None => 100u64,
+    }
+    let backup_type = floci_core.json_str_or(body, "BackupType", "USER")
+    if backup_type != "ALL" && backup_type != "AWS_BACKUP" && backup_type != "USER" && backup_type != "SYSTEM" {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$backup_type' at 'backupType' failed to satisfy constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]",
+        ))
+    }
+
+    let lower_opt = json_timestamp_ms(body, "TimeRangeLowerBound")
+    let upper_opt = json_timestamp_ms(body, "TimeRangeUpperBound")
+    if lower_opt is .Some(lo) && upper_opt is .Some(hi) {
+        if hi < lo {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "One or more parameter values were invalid: Time range lower bound must be less than or equal to upper bound",
+            ))
+        }
+    }
+
+    let start_arn_opt = floci_core.json_str(body, "ExclusiveStartBackupArn")
+    if start_arn_opt is .Some(sarn) {
+        if !is_valid_backup_arn(sarn) {
+            return amz10_err(req, floci_core.AwsError.validation(
+                "Invalid Request: The supplied ExclusiveStartBackupArn is not a valid backup arn",
+            ))
+        }
+        if floci_core.Arn.parse(sarn) is .Some(pa) {
+            if pa.aws_region != req.caller.aws_region {
+                return amz10_err(req, floci_core.AwsError.validation(
+                    "Invalid Request: The supplied ExclusiveStartBackupArn does not match the region",
+                ))
+            }
+            if pa.account_id != req.caller.account_id {
+                return amz10_err(req, floci_core.AwsError.validation(
+                    "Invalid Request: The supplied ExclusiveStartBackupArn does not match the account",
+                ))
+            }
+        }
+        if table_filter is .Some(tf) {
+            if backup_arn_table_name(sarn) is .Some(btn) && btn != tf {
+                return amz10_err(req, floci_core.AwsError.validation(
+                    "Invalid Request: The supplied ExclusiveStartBackupArn does not match the table name predicate",
+                ))
+            }
+        }
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let matched: Vec<BackupData> = []
+    for b in s.backups.values() {
+        if b.account_id != req.caller.account_id || b.aws_region != req.caller.aws_region {
+            continue
+        }
+        if b.expiry_epoch_ms is .Some(exp) && exp <= now_ms {
+            continue
+        }
+        if table_filter is .Some(tf) && b.table_name != tf {
+            continue
+        }
+        if backup_type != "ALL" && b.backup_type != backup_type {
+            continue
+        }
+        if lower_opt is .Some(lo) && b.creation_epoch_ms < lo {
+            continue
+        }
+        if upper_opt is .Some(hi) && b.creation_epoch_ms >= hi {
+            continue
+        }
+        matched.push(b.clone())
+    }
+
+    matched.sort_by({ a, b =>
+        let o = a.creation_epoch_ms.cmp(b.creation_epoch_ms)
+        if !(o is .Equal) { o } else { a.backup_arn.cmp(b.backup_arn) }
+    })
+
+    let idx: u64 = 0u64
+    if start_arn_opt is .Some(sarn) {
+        while idx < matched.len() {
+            if matched[idx].backup_arn == sarn {
+                idx += 1u64
+                break
+            }
+            if matched[idx].backup_arn.cmp(sarn) is .Greater {
+                break
+            }
+            idx += 1u64
+        }
+    }
+
+    let page: Vec<BackupData> = []
+    while idx < matched.len() && page.len() < limit_u64 {
+        page.push(matched[idx].clone())
+        idx += 1u64
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BackupSummaries")
+    w.begin_array()
+    for b in page {
+        w.begin_object()
+        w.field_str("TableName", b.table_name)
+        w.field_str("TableId", b.table_id)
+        w.field_str("TableArn", b.table_arn)
+        w.field_str("BackupArn", b.backup_arn)
+        w.field_str("BackupName", b.backup_name)
+        w.field_f64("BackupCreationDateTime", b.creation_epoch_ms.to_f64() / 1000.0)
+        if b.expiry_epoch_ms is .Some(exp) {
+            w.field_f64("BackupExpiryDateTime", exp.to_f64() / 1000.0)
+        }
+        w.field_str("BackupStatus", "AVAILABLE")
+        w.field_str("BackupType", b.backup_type)
+        w.field_u64("BackupSizeBytes", b.backup_size_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    if idx < matched.len() && !page.is_empty() {
+        w.field_str("LastEvaluatedBackupArn", page[page.len() - 1u64].backup_arn)
+    }
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn handle_delete_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
+    if !is_valid_backup_arn(backup_arn) {
+        return amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid"))
+    }
+    let .Some(b) = s.backups.lookup_str(backup_arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "BackupNotFoundException",
+            "Backup not found: $backup_arn",
+        ))
+    }
+    if b.backup_type == "SYSTEM" {
+        let exp_str = match b.expiry_epoch_ms {
+            .Some(exp) => format_iso_utc_ms(exp),
+            .None => format_iso_utc_ms(b.creation_epoch_ms + 35i64 * 86_400_000i64),
+        }
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Invalid Request: User is not allowed to delete the system backup with arn $backup_arn. It will automatically expire on $exp_str",
+        ))
+    }
+    let _ = s.backups.remove(backup_arn)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BackupDescription")
+    write_backup_description(mut w, b, "DELETED")
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+priv fn apply_restore_overrides(
+    mut target: TableData,
+    body: std.json.Value,
+    src_gsis: Vec<GsiDef>,
+    src_lsis: Vec<LsiDef>,
+) -> Result<(), floci_core.AwsError> {
+    if floci_core.json_str(body, "BillingModeOverride") is .Some(bm) {
+        target.billing_mode = bm.clone()
+        if bm == "PAY_PER_REQUEST" {
+            target.provisioned_throughput = ThroughputSpec {
+                read_capacity_units: 0i64,
+                write_capacity_units: 0i64,
+                number_of_decreases_today: 0i64,
+            }
+        }
+    }
+    if floci_core.json_get(body, "ProvisionedThroughputOverride") is .Some(pt) {
+        if pt is .Object { .. } {
+            let _ = match require_throughput_in_bounds(pt) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+            target.provisioned_throughput = ThroughputSpec {
+                read_capacity_units: floci_core.json_i64(pt, "ReadCapacityUnits") ?? 5i64,
+                write_capacity_units: floci_core.json_i64(pt, "WriteCapacityUnits") ?? 5i64,
+                number_of_decreases_today: 0i64,
+            }
+        }
+    }
+    if floci_core.json_get(body, "OnDemandThroughputOverride") is .Some(odt) {
+        if odt is .Object { .. } {
+            target.on_demand_max_read = floci_core.json_i64(odt, "MaxReadRequestUnits")
+            target.on_demand_max_write = floci_core.json_i64(odt, "MaxWriteRequestUnits")
+        }
+    }
+    if floci_core.json_get(body, "SSESpecificationOverride") is .Some(sse) {
+        if sse is .Object { .. } {
+            apply_sse_spec(mut target, sse, target.aws_region, target.account_id)
+        }
+    }
+    if json_get_non_null(body, "GlobalSecondaryIndexOverride") is .Some(_) {
+        let new_gsis: Vec<GsiDef> = []
+        for gv in floci_core.json_list(body, "GlobalSecondaryIndexOverride") {
+            let iname = floci_core.json_str_or(gv, "IndexName", "")
+            let found = for sg in src_gsis {
+                if sg.index_name == iname { break true }
+            } else { false }
+            if !found {
+                return .Err(floci_core.AwsError.validation(
+                    "Invalid Request: Index $iname does not match a secondary index that existed in the source table and cannot be created during the restore operation",
+                ))
+            }
+            new_gsis.push(GsiDef {
+                index_name: iname.clone(),
+                index_arn: "${target.table_arn}/index/$iname",
+                key_schema: parse_key_schema(gv, "KeySchema"),
+                projection: parse_projection(gv),
+                provisioned_throughput: parse_throughput(gv, target.billing_mode),
+            })
+        }
+        target.gsis = new_gsis
+    }
+    if json_get_non_null(body, "LocalSecondaryIndexOverride") is .Some(_) {
+        let new_lsis: Vec<LsiDef> = []
+        for lv in floci_core.json_list(body, "LocalSecondaryIndexOverride") {
+            let iname = floci_core.json_str_or(lv, "IndexName", "")
+            let found = for sl in src_lsis {
+                if sl.index_name == iname { break true }
+            } else { false }
+            if !found {
+                return .Err(floci_core.AwsError.validation(
+                    "Invalid Request: Index $iname does not match a secondary index that existed in the source table and cannot be created during the restore operation",
+                ))
+            }
+            new_lsis.push(LsiDef {
+                index_name: iname.clone(),
+                index_arn: "${target.table_arn}/index/$iname",
+                key_schema: parse_key_schema(lv, "KeySchema"),
+                projection: parse_projection(lv),
+            })
+        }
+        target.lsis = new_lsis
+    }
+    .Ok(())
+}
+
+priv fn handle_restore_table_from_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let target_name = floci_core.json_str_or(body, "TargetTableName", "")
+    if !is_valid_short_table_name(target_name) {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$target_name' at 'targetTableName' failed to satisfy constraint: Member must have length between 3 and 255",
+        ))
+    }
+    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
+    if !is_valid_backup_arn(backup_arn) {
+        return amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid"))
+    }
+    let mk = table_map_key(req.caller.account_id, req.caller.aws_region, target_name)
+    if s.tables.contains_str(mk) {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "TableAlreadyExistsException",
+            "Table already exists: $target_name",
+        ))
+    }
+    let .Some(b) = s.backups.lookup_str(backup_arn) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "BackupNotFoundException",
+            "Backup not found: $backup_arn",
+        ))
+    }
+    if b.aws_region != req.caller.aws_region && json_get_non_null(body, "SSESpecificationOverride") is .None {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Invalid Request: sseSpecificationOverride must be provided for cross-region restores",
+        ))
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let partition = floci_core.partition_for_region(req.caller.aws_region)
+    let target_arn = floci_core.build_arn(partition, "dynamodb", req.caller.aws_region, req.caller.account_id, "table/$target_name")
+    let target_id = s.rng.next_uuid()
+
+    let restored_gsis: Vec<GsiDef> = []
+    for g in b.gsis {
+        let gc = g.clone()
+        gc.index_arn = "$target_arn/index/${gc.index_name}"
+        restored_gsis.push(gc)
+    }
+    let restored_lsis: Vec<LsiDef> = []
+    for l in b.lsis {
+        let lc = l.clone()
+        lc.index_arn = "$target_arn/index/${lc.index_name}"
+        restored_lsis.push(lc)
+    }
+
+    let target = new_table_data(
+        TableIdentity {
+            name: target_name,
+            table_id: target_id,
+            table_arn: target_arn,
+            aws_region: req.caller.aws_region.clone(),
+            account_id: req.caller.account_id.clone(),
+        },
+        now_ms,
+        b.billing_mode,
+        b.key_schema,
+        b.attribute_definitions,
+        b.provisioned_throughput,
+        restored_gsis,
+        restored_lsis,
+        Map.new(),
+    )
+    target.on_demand_max_read = b.on_demand_max_read
+    target.on_demand_max_write = b.on_demand_max_write
+    target.sse_enabled = b.sse_enabled
+    target.sse_type = b.sse_type.clone()
+    target.sse_kms_key_arn = b.sse_kms_key_arn.clone()
+    for vi in b.vector_indexes {
+        let vc = vi.clone()
+        vc.index_arn = "${target.table_arn}/index/${vc.index_name}"
+        target.vector_indexes.push(vc)
+    }
+    let _ = match apply_restore_overrides(mut target, body, b.gsis, b.lsis) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    target.items = b.items.clone()
+
+    let resp_view = target.clone()
+    resp_view.restore_summary = .Some(RestoreSummaryDef {
+        source_backup_arn: .Some(b.backup_arn.clone()),
+        source_table_arn: .Some(b.table_arn.clone()),
+        restore_epoch_ms: b.creation_epoch_ms,
+        restore_in_progress: true,
+    })
+
+    let _ = s.tables.put(mk, move target)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableDescription")
+    write_table_description_with_status(mut w, resp_view, "CREATING")
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
+
+/// Reconstructs a table's items at `target_ms` by replaying `pitr_history`.
+priv fn reconstruct_pitr_items(source: TableData, target_ms: i64) -> Map<str, Map<str, AttrValue>> {
+    if source.pitr_history.is_empty() {
+        return source.items.clone()
+    }
+    let out: Map<str, Map<str, AttrValue>> = Map.new()
+    for ev in source.pitr_history {
+        if ev.epoch_ms > target_ms {
+            continue
+        }
+        match ev.item {
+            .Some(it) => { let _ = out.put(ev.pk_key.clone(), it.clone()) },
+            .None => { let _ = out.remove(ev.pk_key) },
+        }
+    }
+    out
+}
+
+priv fn handle_restore_table_to_point_in_time(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    let target_name = floci_core.json_str_or(body, "TargetTableName", "")
+    if !is_valid_short_table_name(target_name) {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "1 validation error detected: Value '$target_name' at 'targetTableName' failed to satisfy constraint: Member must have length between 3 and 255",
+        ))
+    }
+    let src_name_opt = floci_core.json_str(body, "SourceTableName")
+    let src_arn_opt = floci_core.json_str(body, "SourceTableArn")
+    let raw_src = match src_arn_opt {
+        .Some(a) => if !a.is_empty() { a } else { src_name_opt ?? "" },
+        .None => src_name_opt ?? "",
+    }
+    if raw_src.is_empty() {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Either SourceTableName or SourceTableArn must be provided",
+        ))
+    }
+
+    let mk = table_map_key(req.caller.account_id, req.caller.aws_region, target_name)
+    if s.tables.contains_str(mk) {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "TableAlreadyExistsException",
+            "Table already exists: $target_name",
+        ))
+    }
+
+    let (src_tname, src_acc, src_reg) = resolve_table_target(raw_src, req.caller)
+    let src_mk = table_map_key(src_acc, src_reg, src_tname)
+    let .Some(source) = s.tables.lookup_str(src_mk) else {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "TableNotFoundException",
+            "Table not found: $src_tname",
+        ))
+    }
+
+    if !source.pitr.enabled {
+        return amz10_err(req, floci_core.AwsError.bad_request(
+            "PointInTimeRecoveryUnavailableException",
+            "Point in time recovery is not enabled for table '${source.name}'",
+        ))
+    }
+
+    let use_latest = floci_core.json_bool(body, "UseLatestRestorableTime") ?? false
+    let req_ts_opt = json_timestamp_ms(body, "RestoreDateTime")
+    if use_latest && req_ts_opt is .Some(_) {
+        return amz10_err(req, floci_core.AwsError.validation(
+            "Invalid Request: Cannot specify both UseLatestRestorableTime and RestoreDateTime",
+        ))
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let (earliest_ms, latest_ms) = pitr_window_ms(source, now_ms)
+    let restore_ms = match req_ts_opt {
+        .Some(rt) => {
+            if use_latest {
+                latest_ms
+            } else {
+                if rt < earliest_ms || rt > latest_ms {
+                    return amz10_err(req, floci_core.AwsError.bad_request(
+                        "InvalidRestoreTimeException",
+                        "RestoreDateTime is outside the restorable range",
+                    ))
+                }
+                rt
+            }
+        },
+        .None => latest_ms,
+    }
+
+    let restored_items = if use_latest || req_ts_opt is .None {
+        source.items.clone()
+    } else {
+        reconstruct_pitr_items(source, restore_ms)
+    }
+
+    let partition = floci_core.partition_for_region(req.caller.aws_region)
+    let target_arn = floci_core.build_arn(partition, "dynamodb", req.caller.aws_region, req.caller.account_id, "table/$target_name")
+    let target_id = s.rng.next_uuid()
+
+    let restored_gsis: Vec<GsiDef> = []
+    for g in source.gsis {
+        let gc = g.clone()
+        gc.index_arn = "$target_arn/index/${gc.index_name}"
+        restored_gsis.push(gc)
+    }
+    let restored_lsis: Vec<LsiDef> = []
+    for l in source.lsis {
+        let lc = l.clone()
+        lc.index_arn = "$target_arn/index/${lc.index_name}"
+        restored_lsis.push(lc)
+    }
+
+    let target = new_table_data(
+        TableIdentity {
+            name: target_name,
+            table_id: target_id,
+            table_arn: target_arn,
+            aws_region: req.caller.aws_region.clone(),
+            account_id: req.caller.account_id.clone(),
+        },
+        now_ms,
+        source.billing_mode,
+        source.key_schema,
+        source.attribute_definitions,
+        source.provisioned_throughput,
+        restored_gsis,
+        restored_lsis,
+        Map.new(),
+    )
+    target.on_demand_max_read = source.on_demand_max_read
+    target.on_demand_max_write = source.on_demand_max_write
+    target.sse_enabled = source.sse_enabled
+    target.sse_type = source.sse_type.clone()
+    target.sse_kms_key_arn = source.sse_kms_key_arn.clone()
+    for vi in source.vector_indexes {
+        let vc = vi.clone()
+        vc.index_arn = "${target.table_arn}/index/${vc.index_name}"
+        target.vector_indexes.push(vc)
+    }
+    let _ = match apply_restore_overrides(mut target, body, source.gsis, source.lsis) {
+        .Ok(_) => (),
+        .Err(e) => return amz10_err(req, e),
+    }
+    target.items = restored_items
+
+    let resp_view = target.clone()
+    resp_view.restore_summary = .Some(RestoreSummaryDef {
+        source_backup_arn: .None,
+        source_table_arn: .Some(source.table_arn.clone()),
+        restore_epoch_ms: restore_ms,
+        restore_in_progress: true,
+    })
+
+    let _ = s.tables.put(mk, move target)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("TableDescription")
+    write_table_description_with_status(mut w, resp_view, "CREATING")
+    w.end_object()
+    amz10_ok(req, w.finish())
+}
