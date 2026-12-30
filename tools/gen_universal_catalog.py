@@ -17,9 +17,10 @@ from collections import Counter
 
 import botocore.session
 
-META_PATH = "/tmp/opencode/floci-gen/services_meta.json"
-OUT_BLOOD_PATH = "/home/bazzite/dev/blood-floci/pkg/universal/catalog_data.blood"
-OUT_JSON_DEBUG = "/tmp/opencode/floci-gen/universal_catalog.json"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+META_PATH = os.environ.get("FLOCI_SERVICES_META", "/tmp/floci-gen/services_meta.json")
+OUT_BLOOD_PATH = os.path.join(REPO_ROOT, "pkg", "universal", "catalog_data.blood")
+OUT_JSON_DEBUG = os.environ.get("FLOCI_CATALOG_DEBUG_JSON", "/tmp/floci-gen/universal_catalog.json")
 
 BC_OVERRIDES = {
     "servicequotas": "service-quotas",

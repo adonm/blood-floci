@@ -320,7 +320,7 @@ def benchmark_target(kind: str, binary: str, n_ops: int, concurrency: int, cold_
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--blood-bin", default="build/blood-floci")
-    ap.add_argument("--floci-bin", default="/tmp/opencode/floci-upstream/floci-aws-linux-amd64")
+    ap.add_argument("--floci-bin", default="", help="Optional path to upstream floci-aws native binary for head-to-head comparison")
     ap.add_argument("--ops", type=int, default=400)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--cold-runs", type=int, default=5)

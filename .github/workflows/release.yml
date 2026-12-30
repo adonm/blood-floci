@@ -1,0 +1,339 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag for dry-run build (publishes release only on tag push)'
+        required: false
+        default: 'v0.0.0-dryrun'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: macos-15
+            target: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood packages & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood/v1/pkgs
+            ~/.local/blood
+          key: release-blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: |
+            release-blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}-
+
+      - name: Provision Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if ! "$HOME/.local/blood/bin/blood" --version 2>/dev/null | grep -q "blood ${BLOOD_VERSION} "; then
+            archive="blood-${BLOOD_VERSION}-${TARGET}.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+            curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+            (
+              cd "$tmp"
+              grep "  ${archive}$" SHA256SUMS.txt > archive.sha256
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum -c archive.sha256
+              else
+                shasum -a 256 -c archive.sha256
+              fi
+            )
+            rm -rf "$HOME/.local/blood"
+            mkdir -p "$HOME/.local/blood"
+            tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          fi
+          if [ -d "$HOME/.local/blood/bin" ]; then
+            echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check, lint & test workspace
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check --all-errors
+          blood lint
+          BLOOD_TEST_VM=1 blood test \
+            pkg/core pkg/iam pkg/s3 pkg/sqs pkg/sns pkg/dynamodb pkg/ssm \
+            pkg/secretsmanager pkg/kms pkg/cloudwatch pkg/eventbridge \
+            pkg/cognito pkg/streaming pkg/stepfunctions pkg/cloudformation \
+            pkg/apigateway pkg/ec2 pkg/edge pkg/platform pkg/universal
+          blood test --engine native pkg/storage pkg/lambda pkg/gateway
+
+      - name: Build and package release tarball
+        run: |
+          bash scripts/package-release.sh \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --target "${{ matrix.target }}" \
+            --out-dir dist
+
+      - name: Smoke test installer, uninstaller & live server
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="dist/blood-floci-${TAG}-${TARGET}.tar.gz"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "blood-floci-${TAG}-${TARGET}.tar.gz" > SHA256SUMS.txt
+            else
+              shasum -a 256 "blood-floci-${TAG}-${TARGET}.tar.gz" > SHA256SUMS.txt
+            fi
+          )
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          sh scripts/install.sh \
+            --dir "$TEST_DIR" \
+            --archive "$ARCHIVE" \
+            --checksums dist/SHA256SUMS.txt \
+            --alias-floci
+          test -x "${TEST_DIR}/blood-floci"
+          test -L "${TEST_DIR}/floci-aws"
+          "${TEST_DIR}/blood-floci" --version
+          "${TEST_DIR}/blood-floci" env | grep -q 'AWS_ENDPOINT_URL="http://localhost:4566"'
+
+          "${TEST_DIR}/blood-floci" --host 127.0.0.1 --port 14566 --mqtt-port 0 --storage memory > "${TEST_DIR}/server.log" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:14566/_floci/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          curl -fsS http://127.0.0.1:14566/_floci/health | grep -q '"status":"running"'
+          kill "$PID" 2>/dev/null || true
+          wait "$PID" 2>/dev/null || true
+
+          sh scripts/install.sh uninstall --dir "$TEST_DIR"
+          test ! -e "${TEST_DIR}/blood-floci"
+          test ! -e "${TEST_DIR}/floci-aws"
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-floci-${{ matrix.target }}
+          path: dist/blood-floci-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blood-floci-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble release assets and SHA256SUMS.txt
+        id: dist
+        run: |
+          set -euo pipefail
+          install -m 0755 scripts/install.sh dist/install.sh
+          (
+            cd dist
+            shopt -s nullglob
+            files=(blood-floci-*.tar.gz install.sh)
+            LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+          ls -lh dist
+          {
+            echo "subjects<<EOF"
+            for f in dist/blood-floci-*.tar.gz dist/SHA256SUMS.txt; do
+              echo "$f"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate Sigstore build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.dist.outputs.subjects }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<EOF
+          ## Install
+
+          ### mise (recommended)
+
+          \`\`\`sh
+          mise use -g github:${REPO}@${TAG#v}
+          \`\`\`
+
+          ### curl (Linux x86_64/arm64 & macOS arm64)
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${REPO}/releases/download/${TAG}/install.sh | BLOOD_FLOCI_VERSION=${TAG} sh
+          \`\`\`
+
+          ### Container (GHCR — drop-in for \`floci/floci\`)
+
+          \`\`\`sh
+          docker run --rm -p 4566:4566 -p 1883:1883 ghcr.io/${REPO}:${TAG}
+          # or minimal image (~45 MiB):
+          docker run --rm -p 4566:4566 -p 1883:1883 ghcr.io/${REPO}:${TAG}-minimal
+          \`\`\`
+
+          ### Quick Start
+
+          \`\`\`sh
+          blood-floci &
+          eval "\$(blood-floci env)"
+          aws s3 mb s3://my-bucket
+          \`\`\`
+
+          ## Artifacts & Verification
+
+          - **Targets:** \`linux-x86_64\`, \`linux-arm64\`, \`macos-arm64\` (single ~19 MiB pure-Blood native binary, zero JVM, zero C/FFI deps)
+          - **Checksums & Sigstore provenance:** \`SHA256SUMS.txt\` attached below. Verify with GitHub CLI:
+
+          \`\`\`sh
+          gh attestation verify blood-floci-${TAG}-linux-x86_64.tar.gz --repo ${REPO}
+          \`\`\`
+          EOF
+
+          EXTRA_FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-notes.md "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "blood-floci ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi
+
+  docker:
+    name: Publish Multi-Arch OCI Images (GHCR)
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Linux release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blood-floci-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Stage multi-arch binaries for Buildx
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          mkdir -p oci-stage/linux/amd64 oci-stage/linux/arm64
+          tar -xzf "dist/blood-floci-${TAG}-linux-x86_64.tar.gz" -C oci-stage/linux/amd64 --strip-components=2 "blood-floci-${TAG}-linux-x86_64/bin/blood-floci"
+          tar -xzf "dist/blood-floci-${TAG}-linux-arm64.tar.gz" -C oci-stage/linux/arm64 --strip-components=2 "blood-floci-${TAG}-linux-arm64/bin/blood-floci"
+          chmod 0755 oci-stage/linux/amd64/blood-floci oci-stage/linux/arm64/blood-floci
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push runtime image (ghcr.io/${{ github.repository }})
+        uses: docker/build-push-action@v6
+        with:
+          context: oci-stage
+          file: .github/docker/Dockerfile.release
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+
+      - name: Push minimal image (ghcr.io/${{ github.repository }}:minimal)
+        uses: docker/build-push-action@v6
+        with:
+          context: oci-stage
+          file: .github/docker/Dockerfile.release
+          target: minimal
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}-minimal
+            ghcr.io/${{ github.repository }}:minimal
