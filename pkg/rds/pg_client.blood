@@ -1,0 +1,965 @@
+/// Pure-Blood PostgreSQL v3 wire-protocol client with Cleartext, MD5, and RFC 5802/7677
+/// SCRAM-SHA-256 authentication, Simple and Extended Query execution, and raw socket handoff
+/// for zero-overhead full-duplex proxying.
+namespace floci_rds
+
+/// Connection parameters for dialing a live PostgreSQL v3 backend server.
+@derive(Eq, Show)
+pub struct PgConnectParams {
+    pub host_ip: u32,
+    pub port: u16,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub extra_params: Vec<(str, str)>,
+    pub nonce_seed: u64,
+}
+
+/// Typed errors returned by [[PgWireClient]] during dial, handshake, or authentication.
+@derive(Eq, Show)
+pub enum PgClientError {
+    Io(str),
+    Protocol(str),
+    Auth(str),
+    ServerError { err: SqlExecError, raw_frame: Vec<u8> },
+}
+
+/// Parsed SCRAM-SHA-256 `server-first-message` fields.
+@derive(Eq, Show)
+pub struct ScramServerFirst {
+    pub combined_nonce: str,
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+}
+
+/// Computed SCRAM-SHA-256 `client-final-message` and expected 32-byte server signature.
+@derive(Eq, Show)
+pub struct ScramClientFinal {
+    pub message: str,
+    pub expected_server_sig: Vec<u8>,
+}
+
+/// Safely quotes a PostgreSQL SQL identifier (`"ident"`, doubling embedded quotes).
+pub fn quote_pg_ident(ident: str) -> str {
+    let escaped = ident.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// Safely quotes a PostgreSQL string literal using escape string syntax `E'...'`
+/// so it is invariant under `standard_conforming_strings`.
+pub fn quote_pg_literal(val: str) -> str {
+    let step1 = val.replace("\\", "\\\\")
+    let step2 = step1.replace("'", "''")
+    "E'$step2'"
+}
+
+/// Encodes a PostgreSQL v3 `StartupMessage` packet.
+pub fn encode_pg_startup_message(user: str, database: str, extra_params: Vec<(str, str)>) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    body.push_u32_be(PG_PROTO_V3_CODE)
+    body.push_str("user")
+    body.push_byte(0u8)
+    body.push_str(user)
+    body.push_byte(0u8)
+    if !database.is_empty() {
+        body.push_str("database")
+        body.push_byte(0u8)
+        body.push_str(database)
+        body.push_byte(0u8)
+    }
+    for kv in extra_params {
+        if kv.0 == "user" || kv.0 == "database" {
+            continue
+        }
+        body.push_str(kv.0)
+        body.push_byte(0u8)
+        body.push_str(kv.1)
+        body.push_byte(0u8)
+    }
+    body.push_byte(0u8)
+
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_be((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3 `PasswordMessage` (`'p'`) with a NUL-terminated password string.
+pub fn encode_pg_password_msg(password: str) -> Vec<u8> {
+    let pw = std.bytes.of_str(password)
+    let out = std.bytes.Bytes.with_capacity(6u64 + pw.len())
+    out.push_byte('p')
+    out.push_u32_be((4u64 + pw.len() + 1u64).to_u32())
+    out.push_bytes(pw)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3 `SASLInitialResponse` (`'p'`) message.
+pub fn encode_pg_sasl_initial(mechanism: str, client_first: str) -> Vec<u8> {
+    let mech_b = std.bytes.of_str(mechanism)
+    let cf_b = std.bytes.of_str(client_first)
+    let total_len = 4u64 + mech_b.len() + 1u64 + 4u64 + cf_b.len()
+    let out = std.bytes.Bytes.with_capacity(1u64 + total_len)
+    out.push_byte('p')
+    out.push_u32_be(total_len.to_u32())
+    out.push_bytes(mech_b)
+    out.push_byte(0u8)
+    out.push_u32_be(cf_b.len().to_u32())
+    out.push_bytes(cf_b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3 `SASLResponse` (`'p'`) message.
+pub fn encode_pg_sasl_response(client_final: str) -> Vec<u8> {
+    let cf_b = std.bytes.of_str(client_final)
+    let out = std.bytes.Bytes.with_capacity(5u64 + cf_b.len())
+    out.push_byte('p')
+    out.push_u32_be((4u64 + cf_b.len()).to_u32())
+    out.push_bytes(cf_b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3 Simple Query (`'Q'`) message.
+pub fn encode_pg_query_msg(sql: str) -> Vec<u8> {
+    let sb = std.bytes.of_str(sql)
+    let out = std.bytes.Bytes.with_capacity(6u64 + sb.len())
+    out.push_byte('Q')
+    out.push_u32_be((4u64 + sb.len() + 1u64).to_u32())
+    out.push_bytes(sb)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3 `Terminate` (`'X'`) message.
+pub fn encode_pg_terminate_msg() -> Vec<u8> {
+    ['X', 0u8, 0u8, 0u8, 4u8]
+}
+
+/// Rewrites `?` placeholders (outside quotes, double quotes, and dollar-quoted literals)
+/// into PostgreSQL positional `$1`, `$2`, ... parameters.
+pub fn rewrite_qmarks_to_pg_params(sql: str) -> str {
+    let out = ""
+    let n = sql.len()
+    let i: u64 = 0u64
+    let param_idx: u64 = 1u64
+    let in_single = false
+    let in_double = false
+    let dollar_tag = ""
+
+    while i < n {
+        let b = sql.byte(i)
+        if !dollar_tag.is_empty() {
+            let tlen = dollar_tag.len()
+            if i + tlen <= n && sql[i..i + tlen] == dollar_tag {
+                out.push(dollar_tag)
+                i += tlen
+                dollar_tag = ""
+                continue
+            }
+            let dec = std.text.decode_char(sql, i)
+            out.push(sql[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                    out.push("''")
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+            let dec = std.text.decode_char(sql, i)
+            out.push(sql[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        if in_double {
+            if b == '"' {
+                if i + 1u64 < n && sql.byte(i + 1u64) == '"' {
+                    out.push("\"\"")
+                    i += 2u64
+                    continue
+                }
+                in_double = false
+            }
+            let dec = std.text.decode_char(sql, i)
+            out.push(sql[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        if b == '\'' {
+            in_single = true
+            out.push("'")
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_double = true
+            out.push("\"")
+            i += 1u64
+            continue
+        }
+        if b == '$' {
+            if try_read_dollar_tag(sql, i) is .Some(tag) {
+                dollar_tag = tag.clone()
+                out.push(tag)
+                i += tag.len()
+                continue
+            }
+        }
+        if b == '?' {
+            let j = i + 1u64
+            while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
+                j += 1u64
+            }
+            if j > i + 1u64 {
+                out.push("$$")
+                out.push(sql[i + 1u64..j])
+                i = j
+            } else {
+                out.push("$$")
+                out.push("$param_idx")
+                param_idx += 1u64
+                i += 1u64
+            }
+            continue
+        }
+        let dec = std.text.decode_char(sql, i)
+        out.push(sql[i..i + dec.len])
+        i += dec.len
+    }
+    out
+}
+
+priv fn format_pg_bind_param(val: SqlValue) -> Option<str> {
+    match val {
+        .Null => .None,
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Int(v) => .Some("$v"),
+        .Float(f) => .Some("$f"),
+        .Text(s) => .Some(s.clone()),
+        .Blob(bs) => .Some("\\x${std.enc.hex_str(bs)}"),
+        .Array(items) => .Some(format_pg_array_text(items)),
+        .Unsupported(s) => .Some(s.clone()),
+    }
+}
+
+/// Encodes an Extended Query sequence (`Parse` + `Bind` + `Describe('P')` + `Execute` + `Sync`)
+/// using PostgreSQL `$1..$N` text-format parameter binding.
+pub fn encode_pg_extended_query(sql: str, params: Vec<SqlValue>) -> Vec<u8> {
+    let pg_sql = rewrite_qmarks_to_pg_params(sql)
+    let out = std.bytes.Bytes.with_capacity(128u64 + pg_sql.len())
+
+    // 1. Parse ('P'): unnamed stmt "", query, 0 param OIDs
+    let sql_b = std.bytes.of_str(pg_sql)
+    let parse_len = 4u64 + 1u64 + sql_b.len() + 1u64 + 2u64
+    out.push_byte('P')
+    out.push_u32_be(parse_len.to_u32())
+    out.push_byte(0u8)
+    out.push_bytes(sql_b)
+    out.push_byte(0u8)
+    out.push_u16_be(0u16)
+
+    // 2. Bind ('B'): unnamed portal "", unnamed stmt "", 0 param formats, N params, 0 result formats
+    let bind_body = std.bytes.Bytes.with_capacity(64u64)
+    bind_body.push_byte(0u8)
+    bind_body.push_byte(0u8)
+    bind_body.push_u16_be(0u16)
+    bind_body.push_u16_be(params.len().to_u16())
+    for p in params {
+        match format_pg_bind_param(p) {
+            .None => bind_body.push_u32_be(0xFFFF_FFFFu32),
+            .Some(text) => {
+                let tb = std.bytes.of_str(text)
+                bind_body.push_u32_be(tb.len().to_u32())
+                bind_body.push_bytes(tb)
+            },
+        }
+    }
+    bind_body.push_u16_be(0u16)
+    out.push_byte('B')
+    out.push_u32_be((4u64 + bind_body.len()).to_u32())
+    out.push_bytes(bind_body.view_of())
+
+    // 3. Describe ('D'): Portal 'P', unnamed ""
+    out.push_byte('D')
+    out.push_u32_be(6u32)
+    out.push_byte('P')
+    out.push_byte(0u8)
+
+    // 4. Execute ('E'): unnamed portal "", max rows 0 (unlimited)
+    out.push_byte('E')
+    out.push_u32_be(9u32)
+    out.push_byte(0u8)
+    out.push_u32_be(0u32)
+
+    // 5. Sync ('S')
+    out.push_byte('S')
+    out.push_u32_be(4u32)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Computes PostgreSQL MD5 password authentication response `"md5" + hex(md5(hex(md5(pw + user)) + salt))`.
+pub fn compute_pg_md5_password(user: str, password: str, salt: [u8]) -> str {
+    let first_input = "$password$user"
+    let h1 = std.enc.hex_str(std.crypto.md5(std.bytes.of_str(first_input)))
+    let second = std.bytes.Bytes.with_capacity(h1.len() + salt.len())
+    second.push_str(h1)
+    second.push_bytes(salt)
+    let h2 = std.enc.hex_str(std.crypto.md5(second.view_of()))
+    "md5$h2"
+}
+
+/// Generates a 24-character RFC 5802 SCRAM client nonce (base64 of 18 pseudorandom bytes).
+pub fn scram_generate_nonce(seed: u64) -> str {
+    let rng = floci_core.Rng64.new(if seed == 0u64 { 0x5C8A_1234_ABCD_0001u64 } else { seed })
+    let raw = rng.next_bytes(18u64)
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+/// Builds SCRAM `client-first-message-bare` (`n=,r=<nonce>`).
+pub fn scram_client_first_bare(nonce: str) -> str {
+    "n=,r=$nonce"
+}
+
+/// Builds SCRAM `client-first-message` (`n,,n=,r=<nonce>`).
+pub fn scram_client_first(nonce: str) -> str {
+    "n,,n=,r=$nonce"
+}
+
+/// Parses SCRAM-SHA-256 `server-first-message` (`r=<nonce>,s=<b64>,i=<iters>`).
+pub fn scram_parse_server_first(msg: str, client_nonce: str) -> Result<ScramServerFirst, str> {
+    let combined_nonce = ""
+    let salt_b64 = ""
+    let iter_str = ""
+    for part in msg.split(",") {
+        if part.starts_with("r=") {
+            combined_nonce = part[2u64..part.len()].clone()
+        } else if part.starts_with("s=") {
+            salt_b64 = part[2u64..part.len()].clone()
+        } else if part.starts_with("i=") {
+            iter_str = part[2u64..part.len()].clone()
+        }
+    }
+    if combined_nonce.is_empty() || !combined_nonce.starts_with(client_nonce) {
+        return .Err("SCRAM server nonce does not match client nonce")
+    }
+    if salt_b64.is_empty() {
+        return .Err("SCRAM server-first missing salt")
+    }
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), std.enc.Base64.Standard) catch {
+        _ => return .Err("SCRAM server-first invalid base64 salt"),
+    }
+    let iters_u64 = std.num.parse_u64(iter_str) catch {
+        _ => return .Err("SCRAM server-first invalid iteration count"),
+    }
+    if iters_u64 == 0u64 || iters_u64 > 10_000_000u64 {
+        return .Err("SCRAM iteration count out of bounds: $iters_u64")
+    }
+    .Ok(ScramServerFirst {
+        combined_nonce,
+        salt,
+        iterations: iters_u64.to_u32(),
+    })
+}
+
+/// Computes SCRAM-SHA-256 `client-final-message` and expected 32-byte server signature (RFC 7677).
+pub fn scram_build_client_final(
+    password: str,
+    client_first_bare: str,
+    server_first_raw: str,
+    sf: ScramServerFirst,
+) -> Result<ScramClientFinal, str> {
+    let salted = std.crypto.pbkdf2_hmac_sha256(
+        std.bytes.of_str(password),
+        sf.salt,
+        sf.iterations,
+        32u64,
+    ) catch {
+        e => return .Err("SCRAM PBKDF2 failed: $e"),
+    }
+    let client_key = std.crypto.hmac_sha256(salted, std.bytes.of_str("Client Key"))
+    let stored_key = std.crypto.sha256(client_key)
+    let cf_wo_proof = "c=biws,r=${sf.combined_nonce}"
+    let auth_msg = "$client_first_bare,$server_first_raw,$cf_wo_proof"
+    let client_sig = std.crypto.hmac_sha256(stored_key, std.bytes.of_str(auth_msg))
+
+    let proof: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 {
+        proof.push(client_key[i] ^ client_sig[i])
+    }
+    let proof_b64 = std.enc.base64_str(proof, std.enc.Base64.Standard)
+
+    let server_key = std.crypto.hmac_sha256(salted, std.bytes.of_str("Server Key"))
+    let server_sig_arr = std.crypto.hmac_sha256(server_key, std.bytes.of_str(auth_msg))
+    let expected_sig: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 {
+        expected_sig.push(server_sig_arr[i])
+    }
+    .Ok(ScramClientFinal {
+        message: "$cf_wo_proof,p=$proof_b64",
+        expected_server_sig: expected_sig,
+    })
+}
+
+/// Verifies SCRAM-SHA-256 `server-final-message` (`v=<b64>`) against the expected server signature.
+pub fn scram_verify_server_final(msg: str, expected_sig: [u8]) -> Result<(), str> {
+    let verifier_b64 = ""
+    for part in msg.split(",") {
+        if part.starts_with("e=") {
+            return .Err("SCRAM server error: ${part[2u64..part.len()]}")
+        }
+        if part.starts_with("v=") {
+            verifier_b64 = part[2u64..part.len()].clone()
+        }
+    }
+    if verifier_b64.is_empty() {
+        return .Err("SCRAM server-final missing verifier")
+    }
+    let got = std.enc.base64_decode_vec(std.bytes.of_str(verifier_b64), std.enc.Base64.Standard) catch {
+        _ => return .Err("SCRAM server-final invalid base64 verifier"),
+    }
+    if got.len() != expected_sig.len() {
+        return .Err("SCRAM server signature length mismatch")
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..got.len() {
+        diff = diff | (got[i] ^ expected_sig[i])
+    }
+    if diff != 0u8 {
+        return .Err("SCRAM server signature mismatch")
+    }
+    .Ok(())
+}
+
+/// Parses a PostgreSQL `ErrorResponse` ('E') payload into `SqlExecError`.
+pub fn parse_pg_error_payload(payload: [u8]) -> SqlExecError {
+    let sqlstate = "XX000"
+    let message = "PostgreSQL error"
+    let detail = ""
+    let pos: u64 = 0u64
+    let n = payload.len()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        buf.push(payload[i])
+    }
+    while pos < n {
+        let code = buf[pos]
+        pos += 1u64
+        if code == 0u8 {
+            break
+        }
+        let (val, next_pos) = read_cstr(buf, pos)
+        pos = next_pos
+        if code == 'C' {
+            sqlstate = val
+        } else if code == 'M' {
+            message = val
+        } else if code == 'D' {
+            detail = val
+        }
+    }
+    if !detail.is_empty() {
+        message = "$message ($detail)"
+    }
+    SqlExecError { sqlstate, message }
+}
+
+/// Maps a PostgreSQL wire type OID to `SqlColumnType`.
+pub fn pg_oid_to_col_type(oid: u32) -> SqlColumnType {
+    match oid {
+        16u32 => .Bool,
+        17u32 => .Bytea,
+        20u32 => .Int8,
+        21u32 => .Int2,
+        23u32 => .Int4,
+        25u32 => .Text,
+        114u32 => .Json,
+        700u32 => .Float4,
+        701u32 => .Float8,
+        1000u32 => .ArrayBool,
+        1007u32 => .ArrayInt,
+        1009u32 => .ArrayText,
+        1022u32 => .ArrayFloat,
+        1042u32 => .Char,
+        1043u32 => .Varchar,
+        1082u32 => .Date,
+        1083u32 => .Time,
+        1114u32 => .Timestamp,
+        1184u32 => .Timestamptz,
+        1700u32 => .Numeric,
+        2950u32 => .Uuid,
+        3802u32 => .Jsonb,
+        _ => .Text,
+    }
+}
+
+/// Parses a PostgreSQL `RowDescription` ('T') payload into `Vec<SqlColMeta>`.
+pub fn parse_pg_row_description(payload: Vec<u8>) -> Vec<SqlColMeta> {
+    let cols: Vec<SqlColMeta> = []
+    if payload.len() < 2u64 {
+        return cols
+    }
+    let count = read_u16_be(payload, 0u64).to_u64()
+    let pos: u64 = 2u64
+    for _ in 0u64..count {
+        if pos >= payload.len() {
+            break
+        }
+        let (name, after_name) = read_cstr(payload, pos)
+        if after_name + 18u64 > payload.len() {
+            break
+        }
+        let type_oid = read_u32_be(payload, after_name + 6u64)
+        let col_type = pg_oid_to_col_type(type_oid)
+        cols.push(SqlColMeta.simple(name, col_type))
+        pos = after_name + 18u64
+    }
+    cols
+}
+
+/// Decodes a single PostgreSQL text-format `DataRow` cell into `SqlValue`.
+pub fn decode_pg_text_cell(raw: Vec<u8>, col_type: SqlColumnType) -> SqlValue {
+    let text = std.text.from_utf8_lossy(raw)
+    match col_type {
+        .Bool => .Bool(text == "t" || text == "true" || text == "1"),
+        .Int2 | .Int4 | .Int8 => {
+            let n = std.num.parse_i64(text) catch {
+                std.Malformed { .. } => return .Text(text),
+                std.Overflow { .. } => return .Text(text),
+            }
+            .Int(n)
+        },
+        .Float4 | .Float8 => {
+            let f = std.num.parse_f64(text) catch {
+                std.Malformed { .. } => return .Text(text),
+            }
+            .Float(f)
+        },
+        .Bytea => {
+            if text.starts_with("\\x") || text.starts_with("\\X") {
+                let hex_part = text[2u64..text.len()].clone()
+                let decoded = std.enc.hex_decode_vec(hex_part) catch {
+                    std.Malformed { .. } => return .Blob(raw.clone()),
+                }
+                .Blob(decoded)
+            } else {
+                .Blob(raw.clone())
+            }
+        },
+        .ArrayBool | .ArrayInt | .ArrayFloat | .ArrayText => parse_pg_array_literal(text, col_type),
+        _ => .Text(text),
+    }
+}
+
+priv fn parse_pg_array_literal(text: str, col_type: SqlColumnType) -> SqlValue {
+    if !text.starts_with("{") || !text.ends_with("}") || text.len() < 2u64 {
+        return .Text(text.clone())
+    }
+    let inner = text[1u64..text.len() - 1u64].clone()
+    if inner.is_empty() {
+        return .Array([])
+    }
+    let items: Vec<SqlValue> = []
+    let elem_type: SqlColumnType = match col_type {
+        .ArrayBool => .Bool,
+        .ArrayInt => .Int8,
+        .ArrayFloat => .Float8,
+        _ => .Text,
+    }
+    let cur = ""
+    let in_quote = false
+    let was_quoted = false
+    let i: u64 = 0u64
+    let n = inner.len()
+    while i <= n {
+        let at_end = i == n
+        let ch: u8 = if at_end { ',' } else { inner.byte(i) }
+        if !at_end && in_quote {
+            if ch == '\\' && i + 1u64 < n {
+                let next_dec = std.text.decode_char(inner, i + 1u64)
+                cur.push(inner[i + 1u64..i + 1u64 + next_dec.len])
+                i += 1u64 + next_dec.len
+                continue
+            }
+            if ch == '"' {
+                in_quote = false
+                i += 1u64
+                continue
+            }
+            let dec = std.text.decode_char(inner, i)
+            cur.push(inner[i..i + dec.len])
+            i += dec.len
+            continue
+        }
+        if !at_end && ch == '"' {
+            in_quote = true
+            was_quoted = true
+            i += 1u64
+            continue
+        }
+        if at_end || ch == ',' {
+            if !was_quoted && cur == "NULL" {
+                items.push(.Null)
+            } else {
+                items.push(decode_pg_text_cell(std.bytes.of_str(cur), elem_type))
+            }
+            cur = ""
+            was_quoted = false
+            i += 1u64
+            continue
+        }
+        let dec = std.text.decode_char(inner, i)
+        cur.push(inner[i..i + dec.len])
+        i += dec.len
+    }
+    .Array(items)
+}
+
+/// Parses a PostgreSQL `DataRow` ('D') payload using previously received column metadata.
+pub fn parse_pg_data_row(payload: Vec<u8>, cols: Vec<SqlColMeta>) -> Vec<SqlValue> {
+    let row: Vec<SqlValue> = []
+    if payload.len() < 2u64 {
+        return row
+    }
+    let count = read_u16_be(payload, 0u64).to_u64()
+    let pos: u64 = 2u64
+    for idx in 0u64..count {
+        if pos + 4u64 > payload.len() {
+            break
+        }
+        let len_i = read_i32_be(payload, pos)
+        pos += 4u64
+        if len_i < 0i32 {
+            row.push(.Null)
+            continue
+        }
+        let flen = len_i.to_u64()
+        if pos + flen > payload.len() {
+            break
+        }
+        let cell_raw = copy_slice(payload, pos, pos + flen)
+        pos += flen
+        let ct = if idx < cols.len() { cols[idx].col_type } else { SqlColumnType.Text }
+        row.push(decode_pg_text_cell(cell_raw, ct))
+    }
+    row
+}
+
+/// Extracts affected row count from a PostgreSQL `CommandComplete` tag (e.g. `"INSERT 0 1"` -> `1`).
+pub fn parse_command_complete_count(tag: str) -> i64 {
+    let parts = tag.trim().split(" ")
+    if parts.is_empty() {
+        return 0i64
+    }
+    let last = parts[parts.len() - 1u64]
+    std.num.parse_i64(last) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+}
+
+/// Linear PostgreSQL v3 TCP client connection (guarantees fd cleanup or explicit handoff).
+pub linear struct PgWireClient {
+    priv fd: std.os.Fd,
+    priv recv_buf: Vec<u8>,
+}
+
+priv fn pg_client_recv_frame(
+    mut client: PgWireClient,
+) -> Result<(u8, Vec<u8>, Vec<u8>), PgClientError> needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if client.recv_buf.len() >= 5u64 {
+            let tag = client.recv_buf[0u64]
+            let flen = read_u32_be(client.recv_buf, 1u64).to_u64()
+            if flen < 4u64 || flen > 67_108_864u64 {
+                return .Err(.Protocol("invalid PostgreSQL frame length: $flen"))
+            }
+            let total = 1u64 + flen
+            if client.recv_buf.len() >= total {
+                let raw_frame = copy_slice(client.recv_buf, 0u64, total)
+                let payload = copy_slice(client.recv_buf, 5u64, total)
+                client.recv_buf.consume(total)
+                return .Ok((tag, payload, raw_frame))
+            }
+        }
+        scratch.clear()
+        let n = std.sys.Net.recv_upto(client.fd, mut scratch, 16384u64) catch {
+            e => return .Err(.Io("pg backend recv failed: $e")),
+        }
+        if n == 0u64 {
+            return .Err(.Io("pg backend closed connection unexpectedly"))
+        }
+        let view_b = scratch.view_of()
+        for i in 0u64..view_b.len() {
+            client.recv_buf.push(view_b[i])
+        }
+    }
+}
+
+priv fn pg_client_send(fd: std.os.Fd, bytes: [u8]) -> Result<(), PgClientError> needs { std.sys.Net } {
+    std.sys.Net.send(fd, bytes) catch {
+        e => return .Err(.Io("pg backend send failed: $e")),
+    }
+    .Ok(())
+}
+
+priv fn sasl_has_scram_sha256(payload: Vec<u8>) -> bool {
+    let pos: u64 = 4u64
+    while pos < payload.len() {
+        let (mech, next_pos) = read_cstr(payload, pos)
+        if mech.is_empty() {
+            break
+        }
+        if mech == "SCRAM-SHA-256" {
+            return true
+        }
+        pos = next_pos
+    }
+    false
+}
+
+/// Dials a PostgreSQL v3 backend, authenticates (Cleartext, MD5, or SCRAM-SHA-256), and buffers
+/// all post-authentication startup frames (`ParameterStatus`, `BackendKeyData`, `NoticeResponse`,
+/// `ReadyForQuery`) for forwarding or query readiness.
+pub fn PgWireClient.connect_and_auth(
+    params: PgConnectParams,
+    timeout_ms: i64 = 5000i64,
+) -> Result<(PgWireClient, Vec<u8>), PgClientError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: params.host_ip },
+        port: params.port,
+    }
+    let ts: Option<std.os.Timespec> = if timeout_ms > 0i64 {
+        .Some(std.os.Timespec {
+            sec: timeout_ms / 1000i64,
+            nsec: (timeout_ms % 1000i64) * 1_000_000i64,
+        })
+    } else {
+        .None
+    }
+    let fd = std.sys.Net.connect(addr, ts) catch {
+        e => return .Err(.Io("pg connect 127.0.0.1:${params.port}: $e")),
+    }
+    let client = PgWireClient { fd: move fd, recv_buf: [] }
+
+    let startup = encode_pg_startup_message(params.user, params.database, params.extra_params)
+    if pg_client_send(client.fd, startup) is .Err(e) {
+        client.close_quiet()
+        return .Err(e)
+    }
+
+    let scram_nonce = ""
+    let scram_cf_bare = ""
+    let expected_server_sig: Vec<u8> = []
+    let startup_frames: Vec<u8> = []
+
+    loop {
+        let frame_res = pg_client_recv_frame(mut client)
+        let (tag, payload, raw_frame) = match frame_res {
+            .Ok(f) => f,
+            .Err(e) => {
+                client.close_quiet()
+                return .Err(e)
+            },
+        }
+        if tag == 'R' {
+            if payload.len() < 4u64 {
+                client.close_quiet()
+                return .Err(.Protocol("truncated Authentication frame"))
+            }
+            let auth_type = read_u32_be(payload, 0u64)
+            if auth_type == 0u32 {
+                // AuthenticationOk
+                continue
+            } else if auth_type == 3u32 {
+                // CleartextPassword
+                let pw_msg = encode_pg_password_msg(params.password)
+                if pg_client_send(client.fd, pw_msg) is .Err(e) {
+                    client.close_quiet()
+                    return .Err(e)
+                }
+            } else if auth_type == 5u32 {
+                // MD5Password (4-byte salt at payload[4..8])
+                if payload.len() < 8u64 {
+                    client.close_quiet()
+                    return .Err(.Protocol("truncated MD5 salt"))
+                }
+                let salt = copy_slice(payload, 4u64, 8u64)
+                let md5_pw = compute_pg_md5_password(params.user, params.password, salt)
+                let pw_msg = encode_pg_password_msg(md5_pw)
+                if pg_client_send(client.fd, pw_msg) is .Err(e) {
+                    client.close_quiet()
+                    return .Err(e)
+                }
+            } else if auth_type == 10u32 {
+                // AuthenticationSASL
+                if !sasl_has_scram_sha256(payload) {
+                    client.close_quiet()
+                    return .Err(.Auth("backend SASL mechanisms do not include SCRAM-SHA-256"))
+                }
+                scram_nonce = scram_generate_nonce(params.nonce_seed)
+                scram_cf_bare = scram_client_first_bare(scram_nonce)
+                let cf_msg = scram_client_first(scram_nonce)
+                let sasl_init = encode_pg_sasl_initial("SCRAM-SHA-256", cf_msg)
+                if pg_client_send(client.fd, sasl_init) is .Err(e) {
+                    client.close_quiet()
+                    return .Err(e)
+                }
+            } else if auth_type == 11u32 {
+                // AuthenticationSASLContinue
+                let sf_bytes = copy_slice(payload, 4u64, payload.len())
+                let sf_raw = std.text.from_utf8_lossy(sf_bytes)
+                let sf = match scram_parse_server_first(sf_raw, scram_nonce) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        client.close_quiet()
+                        return .Err(.Auth(msg))
+                    },
+                }
+                let cf = match scram_build_client_final(params.password, scram_cf_bare, sf_raw, sf) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        client.close_quiet()
+                        return .Err(.Auth(msg))
+                    },
+                }
+                expected_server_sig = cf.expected_server_sig
+                let sasl_resp = encode_pg_sasl_response(cf.message)
+                if pg_client_send(client.fd, sasl_resp) is .Err(e) {
+                    client.close_quiet()
+                    return .Err(e)
+                }
+            } else if auth_type == 12u32 {
+                // AuthenticationSASLFinal
+                let fin_bytes = copy_slice(payload, 4u64, payload.len())
+                let fin_raw = std.text.from_utf8_lossy(fin_bytes)
+                if scram_verify_server_final(fin_raw, expected_server_sig) is .Err(msg) {
+                    client.close_quiet()
+                    return .Err(.Auth(msg))
+                }
+            } else {
+                client.close_quiet()
+                return .Err(.Auth("unsupported PostgreSQL auth type: $auth_type"))
+            }
+        } else if tag == 'E' {
+            let err = parse_pg_error_payload(payload)
+            client.close_quiet()
+            return .Err(.ServerError { err, raw_frame })
+        } else if tag == 'Z' {
+            for i in 0u64..raw_frame.len() {
+                startup_frames.push(raw_frame[i])
+            }
+            return .Ok((move client, startup_frames))
+        } else {
+            // Buffer ParameterStatus ('S'), BackendKeyData ('K'), NoticeResponse ('N'), etc.
+            for i in 0u64..raw_frame.len() {
+                startup_frames.push(raw_frame[i])
+            }
+        }
+    }
+}
+
+/// Transfers ownership of the underlying authenticated socket and any buffered unread bytes
+/// out of `PgWireClient` (used for transparent full-duplex proxy relay).
+pub fn PgWireClient.into_fd(move client: PgWireClient) -> (std.os.Fd, Vec<u8>) {
+    let PgWireClient { fd, recv_buf } = move client
+    (move fd, recv_buf)
+}
+
+/// Gracefully closes a `PgWireClient` by sending `Terminate` ('X') before closing the socket.
+pub fn PgWireClient.close(move client: PgWireClient) needs { std.sys.Net } {
+    let PgWireClient { fd, .. } = move client
+    let _ = try std.sys.Net.send(fd, encode_pg_terminate_msg())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn PgWireClient.close_quiet(move client: PgWireClient) needs { std.sys.Net } {
+    let PgWireClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn pg_client_collect_query_result(
+    mut client: PgWireClient,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
+    let cols: Vec<SqlColMeta> = []
+    let rows: Vec<Vec<SqlValue>> = []
+    let command_tag = ""
+    let returns_rows = false
+    let first_err: Option<SqlExecError> = .None
+
+    loop {
+        let frame_res = pg_client_recv_frame(mut client)
+        let (tag, payload, _) = match frame_res {
+            .Ok(f) => f,
+            .Err(e) => return .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+        }
+        if tag == 'T' {
+            cols = parse_pg_row_description(payload)
+            rows.clear()
+            returns_rows = true
+        } else if tag == 'n' {
+            // NoData (for Extended Query Describe on DML/DDL)
+            returns_rows = false
+        } else if tag == 'D' {
+            rows.push(parse_pg_data_row(payload, cols))
+        } else if tag == 'C' {
+            command_tag = read_cstr(payload, 0u64).0
+        } else if tag == 'I' {
+            command_tag = ""
+        } else if tag == 'E' {
+            if first_err is .None {
+                first_err = .Some(parse_pg_error_payload(payload))
+            }
+        } else if tag == 'Z' {
+            break
+        }
+        // Ignore '1' (ParseComplete), '2' (BindComplete), 'N' (NoticeResponse), 'S' (ParameterStatus), 't' (ParamDesc)
+    }
+
+    if first_err is .Some(err) {
+        return .Err(err)
+    }
+    let affected = if returns_rows {
+        rows.len().to_i64()
+    } else {
+        parse_command_complete_count(command_tag)
+    }
+    .Ok(SqlQueryResult {
+        columns: cols,
+        rows,
+        rows_affected: affected,
+        last_insert_rowid: 0i64,
+        command_tag,
+        returns_rows,
+    })
+}
+
+/// Executes a Simple Query (`'Q'`) on an authenticated `PgWireClient`.
+pub fn PgWireClient.query_simple(
+    mut client: PgWireClient,
+    sql: str,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
+    if pg_client_send(client.fd, encode_pg_query_msg(sql)) is .Err(e) {
+        return .Err(SqlExecError { sqlstate: "08006", message: "$e" })
+    }
+    pg_client_collect_query_result(mut client)
+}
+
+/// Executes a parameterized SQL statement via Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`).
+pub fn PgWireClient.query_params(
+    mut client: PgWireClient,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
+    if params.is_empty() {
+        return client.query_simple(sql)
+    }
+    let wire = encode_pg_extended_query(sql, params)
+    if pg_client_send(client.fd, wire) is .Err(e) {
+        return .Err(SqlExecError { sqlstate: "08006", message: "$e" })
+    }
+    pg_client_collect_query_result(mut client)
+}

@@ -1,0 +1,114 @@
+/// Pure wire-codec, RFC 7677 SCRAM-SHA-256 vector, MD5 auth, and loopback TCP tests for `PgWireClient`.
+namespace floci_rds
+
+test "RFC 7677 SCRAM-SHA-256 test vector, MD5 auth, SQL quoting, and Extended Query encoding" {
+    // Official RFC 7677 Section 3 SCRAM-SHA-256 test vector:
+    // Password: "pencil", client nonce: "rOprNGfwEbeRWgbNEkqO",
+    // server-first: "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let c_nonce = "rOprNGfwEbeRWgbNEkqO"
+    let cf_bare = "n=user,r=$c_nonce"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let sf = match scram_parse_server_first(server_first, c_nonce) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert sf.iterations == 4096u32
+    assert sf.salt.len() == 16u64
+
+    let cf = match scram_build_client_final("pencil", cf_bare, server_first, sf) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cf.message == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert scram_verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", cf.expected_server_sig) is .Ok(_)
+    assert scram_verify_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", cf.expected_server_sig) is .Err(_)
+    assert scram_verify_server_final("e=invalid-proof", cf.expected_server_sig) is .Err(_)
+
+    // Generated nonce is non-empty base64 without commas
+    let gen_nonce = scram_generate_nonce(42u64)
+    assert gen_nonce.len() == 24u64
+    assert !gen_nonce.contains(",")
+    assert scram_client_first(gen_nonce).starts_with("n,,n=,r=")
+
+    // MD5 auth vector: md5(md5("secret" + "postgres") + [0x01,0x02,0x03,0x04])
+    let md5_pw = compute_pg_md5_password("postgres", "secret", [1u8, 2u8, 3u8, 4u8])
+    assert md5_pw.starts_with("md5")
+    assert md5_pw.len() == 35u64
+
+    // Identifier & literal quoting
+    assert quote_pg_ident("my\"role") == "\"my\"\"role\""
+    assert quote_pg_literal("p'w\\x") == "E'p''w\\\\x'"
+
+    // Question-mark rewrite outside strings and dollar-quotes
+    let rewritten = rewrite_qmarks_to_pg_params("SELECT '?' AS q, $$$$?$$$$ AS dq, a FROM t WHERE x = ? AND y = ?")
+    assert rewritten == "SELECT '?' AS q, $$$$?$$$$ AS dq, a FROM t WHERE x = $$1 AND y = $$2"
+
+    // Startup & Extended Query framing
+    let sm = encode_pg_startup_message("rdsadmin", "appdb", [("application_name", "floci"), ("user", "ignored")])
+    assert read_u32_be(sm, 4u64) == PG_PROTO_V3_CODE
+    let ext = encode_pg_extended_query("INSERT INTO pts(id, geom) VALUES (?, ?)", [.Int(7i64), .Text("POINT(1 2)")])
+    assert ext[0u64] == 'P'
+    assert ext[ext.len() - 5u64] == 'S'
+
+    // Cell & array decoding + command complete count
+    assert decode_pg_text_cell(std.bytes.of_str("t"), .Bool) == .Bool(true)
+    assert decode_pg_text_cell(std.bytes.of_str("42"), .Int4) == .Int(42i64)
+    assert decode_pg_text_cell(std.bytes.of_str("\\xdeadbeef"), .Bytea) == .Blob([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    let arr_val = decode_pg_text_cell(std.bytes.of_str("{1,NULL,3}"), .ArrayInt)
+    assert arr_val == .Array([.Int(1i64), .Null, .Int(3i64)])
+    assert parse_command_complete_count("INSERT 0 3") == 3i64
+    assert parse_command_complete_count("UPDATE 12") == 12i64
+    assert pg_oid_to_col_type(16u32) == .Bool
+    assert pg_oid_to_col_type(3802u32) == .Jsonb
+    assert pg_oid_to_col_type(16400u32) == .Text
+
+    // Indexed ?1/?2 Data API placeholder rewrite
+    assert rewrite_qmarks_to_pg_params("SELECT ST_MakePoint(?1, ?2) WHERE a = ?1") == "SELECT ST_MakePoint($$1, $$2) WHERE a = $$1"
+}
+
+test "Docker Postgres backend pure specs, bootstrap SQL, dump stripping, and resolution modes" {
+    provide { std.sys.Net.Live } {
+        assert is_postgres_docker_engine("postgres")
+        assert is_postgres_docker_engine("aurora-postgresql")
+        assert !is_postgres_docker_engine("mysql")
+        assert !is_postgres_docker_engine("neptune")
+
+        let spec = build_pg_container_spec("postgis/postgis:17-3.5", "rdsadmin", "adm-pw", "db:test")
+        assert spec.image == "postgis/postgis:17-3.5"
+        assert spec.port_bindings.len() == 1u64
+        assert spec.port_bindings[0u64].container_port == "5432/tcp"
+        assert spec.labels.get_cloned("floci.managed") == .Some("true")
+
+        let stmts = build_rds_bootstrap_sql("geo", "GeoPass!", "geodb")
+        assert stmts.len() == 5u64
+        assert stmts[0u64].contains("rds_iam")
+        assert stmts[1u64].contains("CREATE ROLE \"geo\"")
+        assert stmts[4u64].contains("CREATE DATABASE \"geodb\" OWNER \"geo\"")
+
+        let stripped = strip_pg_dump_meta_lines("\\restrict abc123\nCREATE TABLE t(id int);\n\\unrestrict abc123\n")
+        assert !stripped.contains("\\restrict")
+        assert !stripped.contains("\\unrestrict")
+        assert stripped.contains("CREATE TABLE t(id int);")
+
+        let err_frame = build_pg_error_frame("FATAL", "28000", "PAM authentication failed")
+        assert err_frame[0u64] == 'E'
+        let parsed = parse_pg_error_payload(copy_slice(err_frame, 5u64, err_frame.len()))
+        assert parsed.sqlstate == "28000"
+        assert parsed.message.contains("PAM authentication failed")
+
+        assert resolve_docker_client(RdsDockerBackendConfig.bsqlite()) is .Ok(.None)
+        let bad_cfg = RdsDockerBackendConfig {
+            mode: .Docker,
+            docker_socket: "/tmp/opencode/nonexistent-rds-docker.sock",
+            xdg_runtime_dir: "/tmp/opencode/nonexistent-xdg",
+            postgres_image: "postgres:17",
+        }
+        assert resolve_docker_client(bad_cfg) is .Err(_)
+    }
+}

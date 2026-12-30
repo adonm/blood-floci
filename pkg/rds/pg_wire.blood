@@ -231,6 +231,7 @@ pub enum PgConnPhase {
     Startup,
     AwaitingPassword,
     Ready,
+    Relay,
     Closed,
 }
 
@@ -258,6 +259,7 @@ pub struct PgStepResult {
     pub out_bytes: Vec<u8>,
     pub upgrade_tls: bool,
     pub close_conn: bool,
+    pub relay_connect: Option<PgProxyConnectRequest>,
 }
 
 /// Pure-Blood PostgreSQL v3 wire protocol connection state machine.
@@ -267,6 +269,7 @@ pub struct PgConnState {
     pub is_tls: bool,
     pub user: str,
     pub database: str,
+    pub startup_params: Vec<(str, str)>,
     pub wants_replication: bool,
     pub in_tx: bool,
     pub tx_failed: bool,
@@ -285,6 +288,7 @@ pub fn PgConnState.new(listener: PgListenerConfig, backend_pid: u32 = 1001u32, b
         is_tls: false,
         user: default_user,
         database: "postgres",
+        startup_params: [],
         wants_replication: false,
         in_tx: false,
         tx_failed: false,
@@ -303,15 +307,16 @@ pub fn PgConnState.process_bytes(
     mut rt: RdsSqlRuntime,
     iam_creds: Map<str, str>,
     now_ms: i64,
-) -> PgStepResult needs { std.sys.Fs } {
+) -> PgStepResult needs { std.sys.Fs, std.sys.Net } {
     for i in 0u64..incoming.len() {
         conn.recv_buf.push(incoming[i])
     }
     let out: Vec<u8> = []
     let upgrade_tls = false
     let close_conn = false
+    let relay_connect: Option<PgProxyConnectRequest> = .None
 
-    while conn.phase != .Closed {
+    while conn.phase != .Closed && conn.phase != .Relay {
         if conn.phase == .Startup {
             if conn.recv_buf.len() < 8u64 {
                 break
@@ -356,8 +361,13 @@ pub fn PgConnState.process_bytes(
             let user = params.get_cloned("user") ?? conn.listener.master_user.clone()
             let database = params.get_cloned("database") ?? user.clone()
             let repl = floci_core.ascii_lower(params.get_cloned("replication") ?? "")
+            let param_list: Vec<(str, str)> = []
+            for p in params.entries() {
+                param_list.push((p.0.clone(), p.1.clone()))
+            }
             conn.user = user
             conn.database = database
+            conn.startup_params = param_list
             conn.wants_replication = repl == "database" || repl == "true" || repl == "1" || repl == "on"
 
             // Refresh latest listener config from runtime if present.
@@ -443,6 +453,20 @@ pub fn PgConnState.process_bytes(
                     break
                 }
             }
+            if conn.listener.backend_port > 0u16 {
+                conn.phase = .Relay
+                relay_connect = .Some(PgProxyConnectRequest {
+                    listener: conn.listener.clone(),
+                    user: conn.user.clone(),
+                    password,
+                    database: conn.database.clone(),
+                    startup_params: conn.startup_params.clone(),
+                    is_iam_token: is_iam,
+                    wants_replication: conn.wants_replication,
+                    nonce_seed: now_ms.to_u64() ^ conn.backend_secret.to_u64(),
+                })
+                break
+            }
             let decision = rt.check_pg_auth(
                 conn.listener,
                 PgAuthRequest {
@@ -514,7 +538,7 @@ pub fn PgConnState.process_bytes(
         }
     }
 
-    PgStepResult { out_bytes: out, upgrade_tls, close_conn }
+    PgStepResult { out_bytes: out, upgrade_tls, close_conn, relay_connect }
 }
 
 priv fn tx_status_byte(conn: PgConnState) -> u8 {
@@ -532,7 +556,7 @@ priv fn handle_pg_simple_query(
     payload: Vec<u8>,
     mut rt: RdsSqlRuntime,
     mut out: Vec<u8>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Net } {
     let query_str = read_cstr(payload, 0u64).0
     let stmts = split_sql_statements(query_str)
     if stmts.is_empty() {
@@ -705,7 +729,7 @@ priv fn handle_pg_describe(
     payload: Vec<u8>,
     mut rt: RdsSqlRuntime,
     mut out: Vec<u8>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Net } {
     if payload.is_empty() {
         write_pg_error(mut out, "ERROR", "08P01", "empty Describe message")
         return
@@ -792,7 +816,7 @@ priv fn handle_pg_execute(
     payload: Vec<u8>,
     mut rt: RdsSqlRuntime,
     mut out: Vec<u8>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Net } {
     let portal_name = read_cstr(payload, 0u64).0
     let .Some(portal) = conn.portals.get_cloned(portal_name) else {
         write_pg_error(mut out, "ERROR", "34000", "portal \"$portal_name\" does not exist")
@@ -842,7 +866,7 @@ priv fn run_stmt_for_conn(
     sql: str,
     params: Vec<SqlValue>,
     mut rt: RdsSqlRuntime,
-) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs } {
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs, std.sys.Net } {
     let trimmed = sql.trim()
     let w0 = floci_core.ascii_upper(first_sql_word(trimmed))
     if w0 == "IDENTIFY_SYSTEM" {

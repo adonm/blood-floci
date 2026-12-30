@@ -1,0 +1,753 @@
+/// Pure-Blood Docker/Podman PostgreSQL container backend for AWS RDS, Aurora PostgreSQL,
+/// RDS Data API, snapshots, and auth-intercepting PostgreSQL v3 proxying.
+namespace floci_rds
+
+const RDS_DOCKER_ADMIN_USER: str = "rdsadmin"
+const RDS_DOCKER_LOOPBACK_IP: u32 = 0x7F00_0001u32
+
+/// Running Docker/Podman PostgreSQL container metadata tracked by `RdsSqlRuntime`.
+@derive(Eq, Show)
+pub struct DockerPgSlot {
+    pub db_key: str,
+    pub container_id: str,
+    pub host_ip: u32,
+    pub backend_port: u16,
+    pub admin_user: str,
+    pub admin_password: str,
+    pub master_user: str,
+    pub master_password: str,
+    pub db_name: str,
+    pub image: str,
+    pub logical_replication: bool,
+}
+
+/// Live linear slot owning an open PostgreSQL backend transaction for RDS Data API.
+pub linear struct PgTxSlot {
+    pub tx_id: str,
+    pub db_key: str,
+    pub client: PgWireClient,
+}
+
+/// Request from the gateway PostgreSQL v3 proxy to authenticate and connect to a live backend.
+@derive(Eq, Show)
+pub struct PgProxyConnectRequest {
+    pub listener: PgListenerConfig,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub startup_params: Vec<(str, str)>,
+    pub is_iam_token: bool,
+    pub wants_replication: bool,
+    pub nonce_seed: u64,
+}
+
+/// Returns true for PostgreSQL-family RDS/Aurora engines backed by a Postgres container.
+pub fn is_postgres_docker_engine(engine: str) -> bool {
+    let low = floci_core.ascii_lower(engine.trim())
+    low == "postgres" || low == "postgresql" || low == "aurora-postgresql"
+}
+
+/// Builds the Docker/Podman container specification for a managed PostgreSQL backend.
+pub fn build_pg_container_spec(
+    image: str,
+    admin_user: str,
+    admin_password: str,
+    db_key: str,
+) -> floci_docker.DockerContainerSpec {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("floci.managed", "true")
+    labels.insert("floci.service", "rds")
+    labels.insert("floci.rds.db_key", db_key.clone())
+    floci_docker.DockerContainerSpec {
+        image: image.clone(),
+        cmd: [
+            "postgres",
+            "-c", "listen_addresses=*",
+            "-c", "max_wal_senders=10",
+            "-c", "max_replication_slots=10",
+            "-c", "max_connections=200",
+        ],
+        env: [
+            "POSTGRES_USER=$admin_user",
+            "POSTGRES_PASSWORD=$admin_password",
+            "POSTGRES_DB=postgres",
+        ],
+        binds: [],
+        working_dir: "",
+        memory_bytes: 0i64,
+        port_bindings: [
+            floci_docker.DockerPortBinding {
+                container_port: "5432/tcp",
+                host_ip: "127.0.0.1",
+                host_port: "0",
+            },
+        ],
+        labels,
+        auto_remove: false,
+    }
+}
+
+/// Builds idempotent RDS bootstrap SQL statements that create predefined RDS roles
+/// (`rds_superuser`, `rds_iam`, `rds_replication`, `rds_password`) and the master user role.
+pub fn build_rds_bootstrap_sql(master_user: str, master_password: str, db_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let roles_do = """
+DO $$floci$$
+DECLARE
+    predefined text;
+BEGIN
+    FOREACH predefined IN ARRAY ARRAY['rds_superuser', 'rds_password', 'rds_replication', 'rds_iam']
+    LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = predefined) THEN
+            EXECUTE pg_catalog.format('CREATE ROLE %I', predefined);
+        END IF;
+    END LOOP;
+END
+$$floci$$;
+"""
+    out.push(roles_do)
+
+    let effective_master = if master_user.trim().is_empty() { "postgres" } else { master_user.trim() }
+    if effective_master != RDS_DOCKER_ADMIN_USER {
+        let q_ident = quote_pg_ident(effective_master)
+        let q_name_lit = quote_pg_literal(effective_master)
+        let q_pw_lit = quote_pg_literal(master_password)
+        let create_or_alter = """
+DO $$floci$$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $q_name_lit) THEN
+        CREATE ROLE $q_ident WITH LOGIN SUPERUSER CREATEDB CREATEROLE REPLICATION PASSWORD $q_pw_lit;
+    ELSE
+        ALTER ROLE $q_ident WITH LOGIN SUPERUSER CREATEDB CREATEROLE REPLICATION PASSWORD $q_pw_lit;
+    END IF;
+END
+$$floci$$;
+"""
+        out.push(create_or_alter)
+        out.push("GRANT rds_superuser TO $q_ident WITH ADMIN OPTION;")
+        out.push("GRANT rds_replication TO $q_ident WITH ADMIN OPTION;")
+    }
+    let clean_db = db_name.trim()
+    if !clean_db.is_empty() && !floci_core.eq_ascii_ci(clean_db, "postgres") {
+        let q_db = quote_pg_ident(clean_db)
+        let q_owner = quote_pg_ident(effective_master)
+        out.push("CREATE DATABASE $q_db OWNER $q_owner;")
+    }
+    out
+}
+
+/// Strips `psql` backslash meta-commands (e.g. `\restrict` / `\unrestrict` from PG 17.6+/18 `pg_dump`)
+/// so a SQL dump can be executed directly over the PostgreSQL wire protocol.
+pub fn strip_pg_dump_meta_lines(dump_sql: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dump_sql.len())
+    for line in dump_sql.lines() {
+        let t = line.trim()
+        if t.starts_with("\\") {
+            continue
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds a raw PostgreSQL wire `ErrorResponse` ('E') frame for proxy auth rejections.
+pub fn build_pg_error_frame(severity: str, sqlstate: str, message: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_pg_error(mut out, severity, sqlstate, message)
+    out
+}
+
+/// Resolves a live Docker/Podman client according to `cfg.mode`.
+pub fn resolve_docker_client(
+    cfg: RdsDockerBackendConfig,
+) -> Result<Option<floci_docker.DockerClient>, SqlExecError> needs { std.sys.Net } {
+    if cfg.mode is .Bsqlite {
+        return .Ok(.None)
+    }
+    let candidates = floci_docker.docker_socket_candidates(floci_docker.DockerSocketEnv {
+        configured: cfg.docker_socket.clone(),
+        docker_host: "",
+        xdg_runtime_dir: cfg.xdg_runtime_dir.clone(),
+    })
+    match floci_docker.DockerClient.detect(candidates.clone()) {
+        .Some(client) => .Ok(.Some(client)),
+        .None => {
+            if cfg.mode is .Auto {
+                .Ok(.None)
+            } else {
+                let tried = std.text.join(candidates, ", ")
+                .Err(SqlExecError {
+                    sqlstate: "08006",
+                    message: "RDS docker backend enabled, but no Docker/Podman daemon responded (tried: $tried)",
+                })
+            }
+        },
+    }
+}
+
+priv fn wait_and_bootstrap_postgres(
+    client: floci_docker.DockerClient,
+    cid: str,
+    backend_port: u16,
+    admin_password: str,
+    open_cfg: DbOpenConfig,
+    mut rng: floci_core.Rng64,
+) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let last_err = "timed out waiting for PostgreSQL container to accept connections"
+    for attempt in 0u64..200u64 {
+        let seed = rng.next_u64()
+        let conn_res = PgWireClient.connect_and_auth(
+            PgConnectParams {
+                host_ip: RDS_DOCKER_LOOPBACK_IP,
+                port: backend_port,
+                user: RDS_DOCKER_ADMIN_USER,
+                password: admin_password.clone(),
+                database: "postgres",
+                extra_params: [("application_name", "blood-floci-bootstrap")],
+                nonce_seed: seed,
+            },
+            1000i64,
+        )
+        match move conn_res {
+            .Ok((pg, _)) => {
+                // Allow logical replication connections from host through Docker/Podman NAT.
+                let _ = try client.exec_run(
+                    cid,
+                    ["sh", "-c", "printf '\\nhost replication all all scram-sha-256\\n' >> \"$$PGDATA/pg_hba.conf\""],
+                )
+                let _ = pg.query_simple("SELECT pg_catalog.pg_reload_conf()")
+                let stmts = build_rds_bootstrap_sql(open_cfg.master_user, open_cfg.master_password, open_cfg.db_name)
+                for stmt in stmts {
+                    let qres = pg.query_simple(stmt)
+                    if qres is .Err(e) {
+                        // Ignore duplicate_database (42P04) if DB already exists.
+                        if e.sqlstate != "42P04" {
+                            pg.close()
+                            return .Err(e)
+                        }
+                    }
+                }
+                pg.close()
+                return .Ok(())
+            },
+            .Err(e) => {
+                last_err = "$e"
+            },
+        }
+        if attempt > 0u64 && attempt % 10u64 == 0u64 {
+            if (try client.inspect_container(cid)) is .Ok(info) {
+                if !info.running {
+                    let (out_s, err_s) = client.container_logs(cid) catch {
+                        floci_docker.DockerError.Io(_) => ("", ""),
+                        floci_docker.DockerError.Http(_, _) => ("", ""),
+                        floci_docker.DockerError.Protocol(_) => ("", ""),
+                        floci_docker.DockerError.InvalidEndpoint(_) => ("", ""),
+                    }
+                    return .Err(SqlExecError {
+                        sqlstate: "08006",
+                        message: "PostgreSQL container exited early (code ${info.exit_code}): $err_s $out_s",
+                    })
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+    }
+    .Err(SqlExecError { sqlstate: "08006", message: last_err })
+}
+
+/// Starts a managed PostgreSQL container via the pure-Blood Docker/Podman client, waits until
+/// it accepts PostgreSQL v3 connections, and runs RDS role/database bootstrap SQL.
+pub fn docker_start_postgres(
+    client: floci_docker.DockerClient,
+    cfg: RdsDockerBackendConfig,
+    open_cfg: DbOpenConfig,
+    mut rng: floci_core.Rng64,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let image = if cfg.postgres_image.trim().is_empty() { "postgres:17" } else { cfg.postgres_image.trim() }
+    if !client.image_exists(image) {
+        client.pull_image(image) catch {
+            e => return .Err(SqlExecError {
+                sqlstate: "08006",
+                message: "failed to pull Postgres image '$image': $e",
+            }),
+        }
+    }
+    let admin_pw = "floci-admin-${std.enc.hex_str(rng.next_bytes(12u64))}"
+    let spec = build_pg_container_spec(image, RDS_DOCKER_ADMIN_USER, admin_pw, open_cfg.db_key)
+    let cid = client.create_container(spec) catch {
+        e => return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to create Postgres container ($image): $e",
+        }),
+    }
+    if (try client.start_container(cid)) is .Err(e) {
+        let _ = try client.remove_container(cid)
+        return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to start Postgres container: $e",
+        })
+    }
+    let info = client.inspect_container(cid) catch {
+        e => {
+            let _ = try client.remove_container(cid)
+            return .Err(SqlExecError {
+                sqlstate: "08006",
+                message: "failed to inspect Postgres container: $e",
+            })
+        },
+    }
+    let .Some(backend_port) = info.mapped_ports.get_cloned("5432/tcp") else {
+        let _ = try client.remove_container(cid)
+        return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "Postgres container missing mapped 5432/tcp port",
+        })
+    }
+
+    if wait_and_bootstrap_postgres(client, cid, backend_port, admin_pw, open_cfg, mut rng) is .Err(e) {
+        let _ = try client.remove_container(cid)
+        return .Err(e)
+    }
+
+    let eff_master = if open_cfg.master_user.trim().is_empty() { "postgres" } else { open_cfg.master_user.trim() }
+    let eff_db = if open_cfg.db_name.trim().is_empty() { "postgres" } else { open_cfg.db_name.trim() }
+    let slot = DockerPgSlot {
+        db_key: open_cfg.db_key.clone(),
+        container_id: cid,
+        host_ip: RDS_DOCKER_LOOPBACK_IP,
+        backend_port,
+        admin_user: RDS_DOCKER_ADMIN_USER,
+        admin_password: admin_pw,
+        master_user: eff_master,
+        master_password: open_cfg.master_password.clone(),
+        db_name: eff_db,
+        image,
+        logical_replication: false,
+    }
+    if open_cfg.logical_replication {
+        match docker_set_logical_replication(client, slot, true, mut rng) {
+            .Ok(updated) => return .Ok(updated),
+            .Err(e) => {
+                let _ = try client.remove_container(slot.container_id)
+                return .Err(e)
+            },
+        }
+    }
+    .Ok(slot)
+}
+
+/// Applies `ALTER SYSTEM SET wal_level = 'logical' | 'replica'`, restarts the PostgreSQL
+/// container, re-inspects its mapped host port, and waits for PostgreSQL readiness.
+pub fn docker_set_logical_replication(
+    client: floci_docker.DockerClient,
+    slot: DockerPgSlot,
+    enabled: bool,
+    mut rng: floci_core.Rng64,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let wal_val = if enabled { "logical" } else { "replica" }
+    let conn_res = PgWireClient.connect_and_auth(
+        PgConnectParams {
+            host_ip: slot.host_ip,
+            port: slot.backend_port,
+            user: slot.admin_user.clone(),
+            password: slot.admin_password.clone(),
+            database: "postgres",
+            extra_params: [],
+            nonce_seed: rng.next_u64(),
+        },
+        3000i64,
+    )
+    match move conn_res {
+        .Err(e) => return .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+        .Ok((pg, _)) => {
+            let qres = pg.query_simple("ALTER SYSTEM SET wal_level = '$wal_val';")
+            pg.close()
+            if qres is .Err(e) {
+                return .Err(e)
+            }
+        },
+    }
+    if (try client.restart_container(slot.container_id, 5u64)) is .Err(e) {
+        return .Err(SqlExecError { sqlstate: "08006", message: "failed to restart Postgres container: $e" })
+    }
+    let new_port = slot.backend_port
+    if (try client.inspect_container(slot.container_id)) is .Ok(info) {
+        if info.mapped_ports.get_cloned("5432/tcp") is .Some(p) {
+            new_port = p
+        }
+    }
+    for _ in 0u64..150u64 {
+        let probe = PgWireClient.connect_and_auth(
+            PgConnectParams {
+                host_ip: slot.host_ip,
+                port: new_port,
+                user: slot.admin_user.clone(),
+                password: slot.admin_password.clone(),
+                database: "postgres",
+                extra_params: [],
+                nonce_seed: rng.next_u64(),
+            },
+            1000i64,
+        )
+        if move probe is .Ok((pg, _)) {
+            pg.close()
+            let updated = slot.clone()
+            updated.backend_port = new_port
+            updated.logical_replication = enabled
+            return .Ok(updated)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+    }
+    .Err(SqlExecError { sqlstate: "08006", message: "timed out waiting for Postgres restart after wal_level change" })
+}
+
+/// Updates the master user's password inside a live PostgreSQL container via `ALTER ROLE`.
+pub fn docker_update_master_password(
+    slot: DockerPgSlot,
+    new_password: str,
+    nonce_seed: u64,
+) -> Result<(), SqlExecError> needs { std.sys.Net } {
+    let conn_res = PgWireClient.connect_and_auth(
+        PgConnectParams {
+            host_ip: slot.host_ip,
+            port: slot.backend_port,
+            user: slot.admin_user.clone(),
+            password: slot.admin_password.clone(),
+            database: "postgres",
+            extra_params: [],
+            nonce_seed,
+        },
+        3000i64,
+    )
+    match move conn_res {
+        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+        .Ok((pg, _)) => {
+            let sql = "ALTER ROLE ${quote_pg_ident(slot.master_user)} WITH PASSWORD ${quote_pg_literal(new_password)};"
+            let qres = pg.query_simple(sql)
+            pg.close()
+            match qres {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+/// Force-removes a managed PostgreSQL container and its anonymous volumes.
+pub fn docker_stop_and_remove(client: floci_docker.DockerClient, container_id: str) needs { std.sys.Net } {
+    if container_id.is_empty() {
+        return
+    }
+    let _ = try client.remove_container(container_id, floci_docker.DockerRemoveOptions.force_all())
+}
+
+/// Captures a pure-SQL snapshot of a running PostgreSQL container using `pg_dump --inserts`
+/// via the Docker Exec API.
+pub fn docker_capture_snapshot(
+    client: floci_docker.DockerClient,
+    slot: DockerPgSlot,
+) -> Result<str, SqlExecError> needs { std.sys.Net } {
+    let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
+    let exec_res = client.exec_run(
+        slot.container_id,
+        ["pg_dump", "-U", slot.admin_user.clone(), "-d", target_db, "--inserts", "--no-owner", "--no-privileges"],
+        ["PGPASSWORD=${slot.admin_password}"],
+    ) catch {
+        e => return .Err(SqlExecError { sqlstate: "08006", message: "pg_dump exec failed: $e" }),
+    }
+    if exec_res.exit_code != 0i64 {
+        return .Err(SqlExecError {
+            sqlstate: "XX000",
+            message: "pg_dump exited with code ${exec_res.exit_code}: ${exec_res.stderr}",
+        })
+    }
+    .Ok(strip_pg_dump_meta_lines(exec_res.stdout))
+}
+
+/// Replays a captured SQL dump into a freshly started target PostgreSQL container.
+pub fn docker_restore_snapshot(
+    slot: DockerPgSlot,
+    dump_sql: str,
+    nonce_seed: u64,
+) -> Result<(), SqlExecError> needs { std.sys.Net } {
+    if dump_sql.trim().is_empty() {
+        return .Ok(())
+    }
+    let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
+    let conn_res = PgWireClient.connect_and_auth(
+        PgConnectParams {
+            host_ip: slot.host_ip,
+            port: slot.backend_port,
+            user: slot.admin_user.clone(),
+            password: slot.admin_password.clone(),
+            database: target_db,
+            extra_params: [],
+            nonce_seed,
+        },
+        5000i64,
+    )
+    match move conn_res {
+        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+        .Ok((pg, _)) => {
+            let res = pg.query_simple(dump_sql)
+            pg.close()
+            match res {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+/// Executes a single SQL statement (simple or parameterized) directly against a live Docker Postgres slot.
+pub fn docker_execute_sql(
+    slot: DockerPgSlot,
+    sql: str,
+    params: Vec<SqlValue>,
+    session_user: str,
+    session_db: str,
+    nonce_seed: u64,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
+    let eff_user = if session_user.trim().is_empty() { slot.master_user.clone() } else { session_user.trim() }
+    let eff_pw = if floci_core.eq_ascii_ci(eff_user, slot.admin_user) {
+        slot.admin_password.clone()
+    } else {
+        slot.master_password.clone()
+    }
+    let eff_db = if session_db.trim().is_empty() { slot.db_name.clone() } else { session_db.trim() }
+    let conn_res = PgWireClient.connect_and_auth(
+        PgConnectParams {
+            host_ip: slot.host_ip,
+            port: slot.backend_port,
+            user: eff_user,
+            password: eff_pw,
+            database: eff_db,
+            extra_params: [("application_name", "blood-floci-data-api")],
+            nonce_seed,
+        },
+        5000i64,
+    )
+    match move conn_res {
+        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+        .Ok((pg, _)) => {
+            let res = pg.query_params(sql, params)
+            pg.close()
+            res
+        },
+    }
+}
+
+priv struct PgRoleLookup {
+    priv can_login: bool,
+    priv is_super: bool,
+    priv has_repl: bool,
+    priv has_rds_iam: bool,
+    priv has_rds_repl: bool,
+    priv orig_password: Option<str>,
+}
+
+priv fn cell_is_true(v: SqlValue) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Text(s) => s == "t" || s == "true" || s == "1",
+        .Int(n) => n != 0i64,
+        _ => false,
+    }
+}
+
+priv fn lookup_pg_role_via_admin(
+    mut admin: PgWireClient,
+    user: str,
+) -> Result<Option<PgRoleLookup>, SqlExecError> needs { std.sys.Net } {
+    let u_lit = quote_pg_literal(user)
+    let sql = """
+SELECT r.rolcanlogin, r.rolsuper, r.rolreplication,
+       EXISTS (
+           WITH RECURSIVE m(roleid) AS (
+               SELECT roleid FROM pg_catalog.pg_auth_members WHERE member = r.oid
+               UNION
+               SELECT am.roleid FROM pg_catalog.pg_auth_members am JOIN m ON am.member = m.roleid
+           )
+           SELECT 1 FROM m JOIN pg_catalog.pg_roles gr ON gr.oid = m.roleid WHERE gr.rolname = 'rds_iam'
+       ),
+       EXISTS (
+           WITH RECURSIVE m(roleid) AS (
+               SELECT roleid FROM pg_catalog.pg_auth_members WHERE member = r.oid
+               UNION
+               SELECT am.roleid FROM pg_catalog.pg_auth_members am JOIN m ON am.member = m.roleid
+           )
+           SELECT 1 FROM m JOIN pg_catalog.pg_roles gr ON gr.oid = m.roleid WHERE gr.rolname = 'rds_replication'
+       ),
+       a.rolpassword
+FROM pg_catalog.pg_roles r
+JOIN pg_catalog.pg_authid a ON a.oid = r.oid
+WHERE r.rolname = $u_lit
+"""
+    let res = admin.query_simple(sql)
+    match res {
+        .Err(e) => .Err(e),
+        .Ok(qr) => {
+            if qr.rows.is_empty() || qr.rows[0u64].len() < 6u64 {
+                return .Ok(.None)
+            }
+            let row = qr.rows[0u64].clone()
+            let orig_pw: Option<str> = match row[5u64] {
+                .Null => .None,
+                .Text(s) => .Some(s.clone()),
+                _ => .None,
+            }
+            .Ok(.Some(PgRoleLookup {
+                can_login: cell_is_true(row[0u64]),
+                is_super: cell_is_true(row[1u64]),
+                has_repl: cell_is_true(row[2u64]),
+                has_rds_iam: cell_is_true(row[3u64]),
+                has_rds_repl: cell_is_true(row[4u64]),
+                orig_password: orig_pw,
+            }))
+        },
+    }
+}
+
+priv fn pg_auth_reject(sqlstate: str, message: str) -> PgClientError {
+    PgClientError.ServerError {
+        err: SqlExecError { sqlstate: sqlstate.clone(), message: message.clone() },
+        raw_frame: build_pg_error_frame("FATAL", sqlstate, message),
+    }
+}
+
+priv fn restore_role_after_iam_handover(
+    mut admin: PgWireClient,
+    user: str,
+    orig_pw: Option<str>,
+    granted_temp_repl: bool,
+) needs { std.sys.Net } {
+    let q_user = quote_pg_ident(user)
+    let pw_clause = match orig_pw {
+        .Some(h) => "WITH PASSWORD ${quote_pg_literal(h)}",
+        .None => "WITH PASSWORD NULL",
+    }
+    let repl_clause = if granted_temp_repl { " NOREPLICATION" } else { "" }
+    let _ = admin.query_simple("ALTER ROLE $q_user $pw_clause$repl_clause;")
+}
+
+/// Authenticates a client against a live Docker PostgreSQL backend (handling both direct
+/// password authentication and RDS IAM SigV4 role-lending handover) and returns the ready
+/// `PgWireClient` plus buffered backend startup frames.
+pub fn pg_backend_authenticate_and_connect(
+    req: PgProxyConnectRequest,
+) -> Result<(PgWireClient, Vec<u8>), PgClientError> needs { std.sys.Net } {
+    let host_ip = req.listener.backend_host_ip
+    let port = req.listener.backend_port
+    let eff_db = if req.database.trim().is_empty() {
+        req.listener.default_db_name.clone()
+    } else {
+        req.database.clone()
+    }
+
+    if req.is_iam_token {
+        if !req.listener.iam_enabled {
+            return .Err(pg_auth_reject("28P01", "password authentication failed for user \"${req.user}\""))
+        }
+        let admin_res = PgWireClient.connect_and_auth(
+            PgConnectParams {
+                host_ip,
+                port,
+                user: req.listener.backend_admin_user.clone(),
+                password: req.listener.backend_admin_password.clone(),
+                database: "postgres",
+                extra_params: [("application_name", "blood-floci-iam-proxy")],
+                nonce_seed: req.nonce_seed ^ 0xA1B2_C3D4u64,
+            },
+            5000i64,
+        )
+        match move admin_res {
+            .Err(e) => return .Err(e),
+            .Ok((admin, _)) => {
+                let role_opt = match lookup_pg_role_via_admin(mut admin, req.user) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        admin.close()
+                        return .Err(pg_auth_reject("28P01", "password authentication failed for user \"${req.user}\""))
+                    },
+                }
+                let .Some(role) = role_opt else {
+                    admin.close()
+                    return .Err(pg_auth_reject("28P01", "password authentication failed for user \"${req.user}\""))
+                }
+                if !role.can_login || !role.has_rds_iam {
+                    admin.close()
+                    return .Err(pg_auth_reject("28P01", "password authentication failed for user \"${req.user}\""))
+                }
+                if req.wants_replication && !role.is_super && !role.has_repl && !role.has_rds_repl {
+                    admin.close()
+                    return .Err(pg_auth_reject("42501", "permission denied to start WAL sender"))
+                }
+
+                let rng = floci_core.Rng64.new(req.nonce_seed ^ 0x7777_9999u64)
+                let temp_pw = "floci-iam-${std.enc.hex_str(rng.next_bytes(16u64))}"
+                let grant_temp_repl = req.wants_replication && !role.is_super && !role.has_repl && role.has_rds_repl
+                let repl_sql = if grant_temp_repl { " REPLICATION" } else { "" }
+                let lend_sql = "ALTER ROLE ${quote_pg_ident(req.user)} WITH PASSWORD ${quote_pg_literal(temp_pw)}$repl_sql;"
+                if admin.query_simple(lend_sql) is .Err(_) {
+                    admin.close()
+                    return .Err(pg_auth_reject("28P01", "password authentication failed for user \"${req.user}\""))
+                }
+
+                let backend_res = PgWireClient.connect_and_auth(
+                    PgConnectParams {
+                        host_ip,
+                        port,
+                        user: req.user.clone(),
+                        password: temp_pw,
+                        database: eff_db,
+                        extra_params: req.startup_params.clone(),
+                        nonce_seed: req.nonce_seed,
+                    },
+                    5000i64,
+                )
+                restore_role_after_iam_handover(mut admin, req.user, role.orig_password, grant_temp_repl)
+                admin.close()
+                return move backend_res
+            },
+        }
+    }
+
+    // Password authentication: when RDS IAM auth is enabled, roles granted `rds_iam` use PAM/IAM auth.
+    if req.listener.iam_enabled && !req.listener.backend_admin_user.is_empty() {
+        let admin_res = PgWireClient.connect_and_auth(
+            PgConnectParams {
+                host_ip,
+                port,
+                user: req.listener.backend_admin_user.clone(),
+                password: req.listener.backend_admin_password.clone(),
+                database: "postgres",
+                extra_params: [("application_name", "blood-floci-pam-check")],
+                nonce_seed: req.nonce_seed ^ 0x55AA_1234u64,
+            },
+            3000i64,
+        )
+        if move admin_res is .Ok((admin, _)) {
+            let role_opt = lookup_pg_role_via_admin(mut admin, req.user)
+            admin.close()
+            if role_opt is .Ok(.Some(role)) {
+                if role.has_rds_iam {
+                    return .Err(pg_auth_reject("28000", "PAM authentication failed for user \"${req.user}\""))
+                }
+            }
+        }
+    }
+
+    PgWireClient.connect_and_auth(
+        PgConnectParams {
+            host_ip,
+            port,
+            user: req.user.clone(),
+            password: req.password.clone(),
+            database: eff_db,
+            extra_params: req.startup_params.clone(),
+            nonce_seed: req.nonce_seed,
+        },
+        5000i64,
+    )
+}

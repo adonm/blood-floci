@@ -1,10 +1,15 @@
-/// Pure-Blood multi-port PostgreSQL v3 wire-protocol TCP + TLS 1.3 server for AWS RDS/Aurora.
+/// Pure-Blood multi-port PostgreSQL v3 wire-protocol TCP + TLS 1.3 server and
+/// auth-intercepting full-duplex proxy for AWS RDS and Aurora PostgreSQL.
 ///
 /// Dynamically binds/unbinds local TCP ports (7000..=7099) matching active `PgListenerConfig`
 /// entries inside `RdsSqlRuntime`, upgrades `SSLRequest` connections in-place to TLS 1.3 using
-/// `blood-floci`'s P-256 CA bundle (`build_pg_tls_server`), and executes SQL/auth against the
-/// shared `bsqlite`-backed `RdsSqlRuntime` and IAM credential map.
+/// `blood-floci`'s P-256 CA bundle (`build_pg_tls_server`), validates `rds.force_ssl` and SigV4
+/// `rds-db` IAM tokens, and either executes SQL against embedded `bsqlite` OR relays full-duplex
+/// PostgreSQL v3 wire traffic directly to a live Docker/Podman PostgreSQL container.
 namespace floci_gateway
+
+const PG_TLS_SEAL_CHUNK: u64 = 16384u64
+const PG_TX_COMPACT_THRESHOLD: u64 = 65536u64
 
 /// Shared linear bridge between the HTTP gateway (`rds` / `rds-data`) and the PG wire server thread.
 pub linear struct PgRuntimeBridge {
@@ -14,16 +19,20 @@ pub linear struct PgRuntimeBridge {
 }
 
 pub fn PgRuntimeBridge.new() -> PgRuntimeBridge {
+    PgRuntimeBridge.new_with_config(floci_rds.RdsDockerBackendConfig.bsqlite())
+}
+
+pub fn PgRuntimeBridge.new_with_config(docker_cfg: floci_rds.RdsDockerBackendConfig) -> PgRuntimeBridge {
     let creds: Map<str, str> = Map.new()
     let _ = creds.put("test", "test")
     PgRuntimeBridge {
-        rt: floci_rds.RdsSqlRuntime.new(),
+        rt: floci_rds.RdsSqlRuntime.new_with_config(docker_cfg),
         iam_creds: creds,
         stop: false,
     }
 }
 
-pub fn PgRuntimeBridge.close(move b: PgRuntimeBridge) needs { std.sys.Fs } {
+pub fn PgRuntimeBridge.close(move b: PgRuntimeBridge) needs { std.sys.Fs, std.sys.Net } {
     let PgRuntimeBridge { rt, .. } = move b
     rt.close()
 }
@@ -35,7 +44,7 @@ pub linear struct PgServerHandle {
 }
 
 /// Requests graceful shutdown of the PG wire server thread, joins it, and releases the shared bridge.
-pub fn PgServerHandle.stop_and_join(move h: PgServerHandle) needs { std.sys.Fs } {
+pub fn PgServerHandle.stop_and_join(move h: PgServerHandle) needs { std.sys.Fs, std.sys.Net } {
     let PgServerHandle { bridge, thread } = move h
     std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(bridge, { mut b =>
         b.stop = true
@@ -57,6 +66,14 @@ priv linear struct BoundPgListener {
     priv fd: std.os.Fd,
 }
 
+priv linear struct PgBackendLink {
+    priv token: u64,
+    priv fd: std.os.Fd,
+    priv tx_buf: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv poll_writable: bool,
+}
+
 priv linear struct PgClientConn {
     priv token: u64,
     priv port: u16,
@@ -65,7 +82,10 @@ priv linear struct PgClientConn {
     priv tls_state: PgTlsState,
     priv tls_rx: std.bytes.Bytes,
     priv tls_tx: std.bytes.Bytes,
-    priv tx_buf: Vec<u8>,
+    priv tx_buf: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv poll_writable: bool,
+    priv backend: Option<PgBackendLink>,
     priv should_close: bool,
 }
 
@@ -87,15 +107,72 @@ priv fn PgServerState.new(seed: u64) -> PgServerState {
     }
 }
 
-priv fn pg_append_vec(mut dst: Vec<u8>, src: [u8]) {
-    for i in 0u64..src.len() {
-        dst.push(src[i])
+priv fn pg_append_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if !src.is_empty() {
+        dst.push_bytes(src)
     }
 }
 
-priv fn pg_append_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
-    for i in 0u64..src.len() {
-        dst.push_byte(src[i])
+priv fn pg_tx_has_pending(buf: std.bytes.Bytes, off: u64) -> bool {
+    off < buf.len()
+}
+
+priv fn pg_compact_tx(mut buf: std.bytes.Bytes, mut off: u64) {
+    if off >= buf.len() {
+        buf.clear()
+        off = 0u64
+        return
+    }
+    if off >= PG_TX_COMPACT_THRESHOLD {
+        let rem_len = buf.len() - off
+        let fresh = std.bytes.Bytes.with_capacity(rem_len)
+        fresh.push_bytes(buf.view_of()[off..buf.len()])
+        let _ = std.mem.replace(mut buf, move fresh)
+        off = 0u64
+    }
+}
+
+priv fn pg_flush_client_tx(mut c: PgClientConn) -> bool needs { std.sys.Net } {
+    pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off)
+}
+
+priv fn pg_flush_fd_tx(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut off: u64) -> bool needs { std.sys.Net } {
+    while off < buf.len() {
+        let wrote_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, buf, off)
+        match wrote_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                off += n
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    pg_compact_tx(mut buf, mut off)
+                    return true
+                }
+                return false
+            },
+        }
+    }
+    pg_compact_tx(mut buf, mut off)
+    true
+}
+
+priv fn pg_sync_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    token: u64,
+    want_writable: bool,
+    mut cur_writable: bool,
+) needs { std.sys.Poll } {
+    if want_writable == cur_writable {
+        return
+    }
+    let base = std.sys.Interest.of(.Readable)
+    let interest = if want_writable { base.with(.Writable) } else { base }
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)) is .Ok(_) {
+        cur_writable = want_writable
     }
 }
 
@@ -126,8 +203,74 @@ priv fn pg_close_tls_state(move st: PgTlsState) {
     }
 }
 
+priv fn pg_close_backend(move b_opt: Option<PgBackendLink>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    match move b_opt {
+        .None => (),
+        .Some(b) => {
+            let PgBackendLink { fd, .. } = move b
+            match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) { .Ok(_) => (), .Err(_) => () }
+            match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () }
+        },
+    }
+}
+
+priv fn pg_queue_to_backend(mut c: PgClientConn, data: [u8]) -> bool needs { std.sys.Net } {
+    let cur = std.mem.replace(mut c.backend, .None)
+    match move cur {
+        .None => false,
+        .Some(b) => {
+            pg_append_bytes(mut b.tx_buf, data)
+            let prev = std.mem.replace(mut c.backend, .Some(move b))
+            match move prev {
+                .None => (),
+                .Some(extra) => {
+                    let PgBackendLink { fd, .. } = move extra
+                    std.sys.Net.close_quiet(move fd)
+                },
+            }
+            true
+        },
+    }
+}
+
+priv fn pg_flush_backend_tx(mut c: PgClientConn) -> bool needs { std.sys.Net } {
+    let cur = std.mem.replace(mut c.backend, .None)
+    match move cur {
+        .None => true,
+        .Some(b) => {
+            let ok = pg_flush_fd_tx(b.fd, mut b.tx_buf, mut b.tx_off)
+            let prev = std.mem.replace(mut c.backend, .Some(move b))
+            match move prev {
+                .None => (),
+                .Some(extra) => {
+                    let PgBackendLink { fd, .. } = move extra
+                    let _ = try std.sys.Net.close(move fd)
+                },
+            }
+            ok
+        },
+    }
+}
+
+priv fn pg_flush_and_sync_backend(mut c: PgClientConn, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let cur = std.mem.replace(mut c.backend, .None)
+    match move cur {
+        .None => true,
+        .Some(b) => {
+            let ok = pg_flush_fd_tx(b.fd, mut b.tx_buf, mut b.tx_off)
+            if ok {
+                pg_sync_fd_interest(mut poller, b.fd, b.token, pg_tx_has_pending(b.tx_buf, b.tx_off), mut b.poll_writable)
+            }
+            let prev = std.mem.replace(mut c.backend, .Some(move b))
+            pg_close_backend(move prev, mut poller)
+            ok
+        },
+    }
+}
+
 priv fn pg_close_conn(move c: PgClientConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    let PgClientConn { fd, tls_state, .. } = move c
+    let PgClientConn { fd, tls_state, backend, .. } = move c
+    pg_close_backend(move backend, mut poller)
     pg_close_tls_state(move tls_state)
     match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) { .Ok(_) => (), .Err(_) => () }
     match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () }
@@ -170,6 +313,18 @@ priv fn pg_find_conn_by_token(st: PgServerState, token: u64) -> Option<u64> {
     for i in 0u64..n {
         if st.conns[i].token == token {
             return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pg_find_conn_by_backend_token(st: PgServerState, token: u64) -> Option<u64> {
+    let n = st.conns.len_linear()
+    for i in 0u64..n {
+        if st.conns[i].backend is .Some(b) {
+            if b.token == token {
+                return .Some(i)
+            }
         }
     }
     .None
@@ -239,42 +394,117 @@ priv fn sync_pg_listeners(
     }
 }
 
-priv fn pg_flush_conn_tx(mut c: PgClientConn) -> bool needs { std.sys.Net } {
-    if c.tx_buf.is_empty() {
+/// Seals plaintext bytes into TLS 1.3 records (chunked at 16 KiB max per RFC 8446)
+/// and appends them onto `tx_buf`.
+priv fn pg_seal_and_queue(mut sess: tls.Session, plain: [u8], mut tx_buf: std.bytes.Bytes) -> bool {
+    if plain.is_empty() {
         return true
     }
-    let to_send = c.tx_buf.clone()
-    let sent_res: Result<(), std.sys.IoError> = try std.sys.Net.send(c.fd, to_send)
-    match sent_res {
-        .Ok(_) => {
-            c.tx_buf.clear()
-            true
-        },
-        .Err(err) => {
-            if err.kind is .WouldBlock {
-                true
-            } else {
-                false
+    let off: u64 = 0u64
+    let total = plain.len()
+    while off < total {
+        let rem = total - off
+        let step = if rem > PG_TLS_SEAL_CHUNK { PG_TLS_SEAL_CHUNK } else { rem }
+        let chunk = plain[off..off + step]
+        let need = tls.sealed_len(chunk.len())
+        let sealed = std.bytes.Bytes.with_capacity(need)
+        if sealed.cap() - sealed.len() < need {
+            return false
+        }
+        match sess.seal(chunk, mut sealed) {
+            .Ok(_) => pg_append_bytes(mut tx_buf, sealed.view_of()),
+            .Err(_) => return false,
+        }
+        off += step
+    }
+    true
+}
+
+/// Appends plaintext bytes destined for the PostgreSQL client, sealing through TLS 1.3 if active.
+priv fn pg_queue_to_client(mut c: PgClientConn, plain: [u8]) {
+    if plain.is_empty() {
+        return
+    }
+    let cur_tls = std.mem.replace(mut c.tls_state, PgTlsState.Plain)
+    match move cur_tls {
+        .Tls(sess) => {
+            if !pg_seal_and_queue(mut sess, plain, mut c.tx_buf) {
+                c.should_close = true
             }
+            pg_set_tls_state(mut c, PgTlsState.Tls(move sess))
+        },
+        other => {
+            pg_append_bytes(mut c.tx_buf, plain)
+            pg_set_tls_state(mut c, move other)
         },
     }
 }
 
-priv fn pg_seal_and_queue(mut sess: tls.Session, plain: [u8], mut tx_buf: Vec<u8>) -> bool {
-    if plain.is_empty() {
-        return true
-    }
-    let need = tls.sealed_len(plain.len())
-    let sealed = std.bytes.Bytes.with_capacity(need)
-    if sealed.cap() - sealed.len() < need {
-        return false
-    }
-    match sess.seal(plain, mut sealed) {
-        .Ok(_) => {
-            pg_append_vec(mut tx_buf, sealed.view_of())
-            true
+/// Dials and authenticates against a live Docker/Podman PostgreSQL container outside the
+/// bridge mutex, sends `AuthenticationOk` + startup frames to the client, and attaches
+/// the non-blocking backend socket for transparent full-duplex proxying.
+priv fn pg_complete_relay_connect(
+    mut c: PgClientConn,
+    req: floci_rds.PgProxyConnectRequest,
+    mut poller: std.sys.Poller,
+    mut next_token: u64,
+    mut rng: floci_core.Rng64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let connect_req = req
+    connect_req.nonce_seed = rng.next_u64()
+    let res = floci_rds.pg_backend_authenticate_and_connect(connect_req)
+    match move res {
+        .Err(err) => {
+            let err_frame = match err {
+                .ServerError { raw_frame, .. } => raw_frame,
+                other => floci_rds.build_pg_error_frame("FATAL", "08006", "could not connect to backend database: $other"),
+            }
+            pg_queue_to_client(mut c, err_frame)
+            c.should_close = true
         },
-        .Err(_) => false,
+        .Ok((pg_client, startup_frames)) => {
+            let auth_and_startup = std.bytes.Bytes.with_capacity(9u64 + startup_frames.len())
+            auth_and_startup.push_byte('R')
+            auth_and_startup.push_u32_be(8u32)
+            auth_and_startup.push_u32_be(0u32)
+            auth_and_startup.push_bytes(startup_frames)
+            pg_queue_to_client(mut c, auth_and_startup.view_of())
+
+            let (bfd, leftover_backend) = pg_client.into_fd()
+            if !leftover_backend.is_empty() {
+                pg_queue_to_client(mut c, leftover_backend)
+            }
+            match try std.sys.Net.set_nonblocking(bfd, true) { .Ok(_) => (), .Err(_) => () }
+            let btok = next_token
+            next_token += 1u64
+            if (try std.sys.Poll.register_fd(
+                mut poller,
+                bfd.borrow(),
+                std.sys.Token { raw: btok },
+                std.sys.Interest.of(.Readable),
+            )) is .Err(_) {
+                match try std.sys.Net.close(move bfd) { .Ok(_) => (), .Err(_) => () }
+                c.should_close = true
+                return
+            }
+
+            let backend_tx = std.bytes.Bytes.new()
+            if !c.pg.recv_buf.is_empty() {
+                backend_tx.push_bytes(c.pg.recv_buf)
+                c.pg.recv_buf.clear()
+            }
+            let prev_b = std.mem.replace(
+                mut c.backend,
+                .Some(PgBackendLink {
+                    token: btok,
+                    fd: move bfd,
+                    tx_buf: move backend_tx,
+                    tx_off: 0u64,
+                    poll_writable: false,
+                }),
+            )
+            pg_close_backend(move prev_b, mut poller)
+        },
     }
 }
 
@@ -283,12 +513,12 @@ priv fn pg_step_session_data(
     mut c: PgClientConn,
     bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
     now_ms: i64,
-) needs { std.sys.Fs } {
+) -> Option<floci_rds.PgProxyConnectRequest> needs { std.sys.Fs, std.sys.Net } {
     let plain_in = std.bytes.Bytes.new()
     loop {
         let open_res: Result<tls.Opened, tls.Error> = try sess.open(mut c.tls_rx, mut plain_in, mut c.tls_tx)
         if !c.tls_tx.is_empty() {
-            pg_append_vec(mut c.tx_buf, c.tls_tx.view_of())
+            pg_append_bytes(mut c.tx_buf, c.tls_tx.view_of())
             c.tls_tx.clear()
         }
         match open_res {
@@ -308,6 +538,9 @@ priv fn pg_step_session_data(
         }
     }
     if !plain_in.is_empty() && !c.should_close {
+        if pg_queue_to_backend(mut c, plain_in.view_of()) {
+            return .None
+        }
         let step = std.sync.Shared.with_mutex<PgRuntimeBridge, floci_rds.PgStepResult>(bridge, { mut b =>
             c.pg.process_bytes(plain_in.view_of(), mut b.rt, b.iam_creds, now_ms)
         })
@@ -319,7 +552,9 @@ priv fn pg_step_session_data(
         if step.close_conn {
             c.should_close = true
         }
+        return step.relay_connect
     }
+    .None
 }
 
 priv fn pg_maybe_promote_pending_tls(
@@ -328,15 +563,17 @@ priv fn pg_maybe_promote_pending_tls(
     mut rng: floci_core.Rng64,
     bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
     now_ms: i64,
-) needs { std.sys.Net, std.sys.Fs } {
+    mut poller: std.sys.Poller,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
     if !(c.tls_state is .PendingTlsUpgrade) {
         return
     }
-    if !pg_flush_conn_tx(mut c) {
+    if !pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off) {
         c.should_close = true
         return
     }
-    if !c.tx_buf.is_empty() {
+    if pg_tx_has_pending(c.tx_buf, c.tx_off) {
         return
     }
     // Plaintext 'S' has been flushed to the socket; start TLS 1.3 server handshake!
@@ -349,7 +586,7 @@ priv fn pg_maybe_promote_pending_tls(
     let hs = tls_srv.handshake(seed)
     let step_res: Result<tls.ServerProgress, tls.Error> = try hs.step(mut c.tls_rx, mut c.tls_tx)
     if !c.tls_tx.is_empty() {
-        pg_append_vec(mut c.tx_buf, c.tls_tx.view_of())
+        pg_append_bytes(mut c.tx_buf, c.tls_tx.view_of())
         c.tls_tx.clear()
     }
     match move step_res {
@@ -358,8 +595,11 @@ priv fn pg_maybe_promote_pending_tls(
                 pg_set_tls_state(mut c, PgTlsState.Handshaking(move next_hs))
             },
             .Established { session, peer: _ } => {
-                pg_step_session_data(mut session, mut c, bridge, now_ms)
+                let relay_opt = pg_step_session_data(mut session, mut c, bridge, now_ms)
                 pg_set_tls_state(mut c, PgTlsState.Tls(move session))
+                if relay_opt is .Some(req) {
+                    pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
+                }
             },
         },
         .Err(_) => {
@@ -375,34 +615,41 @@ priv fn pg_handle_conn_bytes(
     mut rng: floci_core.Rng64,
     bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
     now_ms: i64,
-) needs { std.sys.Net, std.sys.Fs } {
+    mut poller: std.sys.Poller,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
     let cur_tls = std.mem.replace(mut c.tls_state, PgTlsState.Plain)
     match move cur_tls {
         .Plain => {
+            if pg_queue_to_backend(mut c, incoming) {
+                return
+            }
             let step = std.sync.Shared.with_mutex<PgRuntimeBridge, floci_rds.PgStepResult>(bridge, { mut b =>
                 c.pg.process_bytes(incoming, mut b.rt, b.iam_creds, now_ms)
             })
             if !step.out_bytes.is_empty() {
-                pg_append_vec(mut c.tx_buf, step.out_bytes)
+                pg_append_bytes(mut c.tx_buf, step.out_bytes)
             }
             if step.close_conn {
                 c.should_close = true
             }
             if step.upgrade_tls {
                 pg_set_tls_state(mut c, PgTlsState.PendingTlsUpgrade)
-                pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, bridge, now_ms)
+                pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, bridge, now_ms, mut poller, mut next_token)
+            } else if step.relay_connect is .Some(req) {
+                pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
             }
         },
         .PendingTlsUpgrade => {
             pg_append_bytes(mut c.tls_rx, incoming)
             pg_set_tls_state(mut c, PgTlsState.PendingTlsUpgrade)
-            pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, bridge, now_ms)
+            pg_maybe_promote_pending_tls(mut c, tls_srv, mut rng, bridge, now_ms, mut poller, mut next_token)
         },
         .Handshaking(hs) => {
             pg_append_bytes(mut c.tls_rx, incoming)
             let step_res: Result<tls.ServerProgress, tls.Error> = try hs.step(mut c.tls_rx, mut c.tls_tx)
             if !c.tls_tx.is_empty() {
-                pg_append_vec(mut c.tx_buf, c.tls_tx.view_of())
+                pg_append_bytes(mut c.tx_buf, c.tls_tx.view_of())
                 c.tls_tx.clear()
             }
             match move step_res {
@@ -411,8 +658,11 @@ priv fn pg_handle_conn_bytes(
                         pg_set_tls_state(mut c, PgTlsState.Handshaking(move next_hs))
                     },
                     .Established { session, peer: _ } => {
-                        pg_step_session_data(mut session, mut c, bridge, now_ms)
+                        let relay_opt = pg_step_session_data(mut session, mut c, bridge, now_ms)
                         pg_set_tls_state(mut c, PgTlsState.Tls(move session))
+                        if relay_opt is .Some(req) {
+                            pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
+                        }
                     },
                 },
                 .Err(_) => {
@@ -422,8 +672,11 @@ priv fn pg_handle_conn_bytes(
         },
         .Tls(session) => {
             pg_append_bytes(mut c.tls_rx, incoming)
-            pg_step_session_data(mut session, mut c, bridge, now_ms)
+            let relay_opt = pg_step_session_data(mut session, mut c, bridge, now_ms)
             pg_set_tls_state(mut c, PgTlsState.Tls(move session))
+            if relay_opt is .Some(req) {
+                pg_complete_relay_connect(mut c, req, mut poller, mut next_token, mut rng)
+            }
         },
     }
 }
@@ -463,7 +716,10 @@ priv fn pg_accept_pending(
                         tls_state: PgTlsState.Plain,
                         tls_rx: std.bytes.Bytes.new(),
                         tls_tx: std.bytes.Bytes.new(),
-                        tx_buf: [],
+                        tx_buf: std.bytes.Bytes.new(),
+                        tx_off: 0u64,
+                        poll_writable: false,
+                        backend: .None,
                         should_close: false,
                     })
                 } else {
@@ -485,14 +741,20 @@ priv fn pg_flush_all_and_gc(
     let old = std.mem.replace(mut st.conns, Vec.new_linear<PgClientConn>())
     let kept = Vec.new_linear<PgClientConn>()
     old.drain_with { move c =>
-        let ok = pg_flush_conn_tx(mut c)
+        let ok = pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off)
         if ok && (c.tls_state is .PendingTlsUpgrade) {
-            pg_maybe_promote_pending_tls(mut c, tls_srv, mut st.rng, bridge, now_ms)
-            ok = pg_flush_conn_tx(mut c)
+            pg_maybe_promote_pending_tls(mut c, tls_srv, mut st.rng, bridge, now_ms, mut poller, mut st.next_token)
+            ok = pg_flush_fd_tx(c.fd, mut c.tx_buf, mut c.tx_off)
         }
-        if !ok || (c.should_close && c.tx_buf.is_empty()) {
+        if ok {
+            if !pg_flush_and_sync_backend(mut c, mut poller) {
+                c.should_close = true
+            }
+        }
+        if !ok || (c.should_close && !pg_tx_has_pending(c.tx_buf, c.tx_off)) {
             pg_close_conn(move c, mut poller)
         } else {
+            pg_sync_fd_interest(mut poller, c.fd, c.token, pg_tx_has_pending(c.tx_buf, c.tx_off), mut c.poll_writable)
             kept.push_linear(move c)
         }
     }
@@ -505,6 +767,54 @@ priv linear struct PgThreadArgs {
     priv bridge: std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
     priv ca: FlociCaBundle,
     priv seed: u64,
+}
+
+priv fn pg_handle_backend_event(
+    mut st: PgServerState,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Net } {
+    if ev.writable {
+        if pg_find_conn_by_backend_token(st, ev.token.raw) is .Some(cur_idx) {
+            if !pg_flush_backend_tx(mut st.conns[cur_idx]) {
+                st.conns[cur_idx].should_close = true
+            }
+        }
+    }
+    let eof = false
+    if ev.readable {
+        loop {
+            let .Some(cur_idx) = pg_find_conn_by_backend_token(st, ev.token.raw) else { break }
+            let chunk = std.bytes.Bytes.with_capacity(65536u64)
+            let got: Result<u64, std.sys.IoError> = match st.conns[cur_idx].backend {
+                .Some(b) => try std.sys.Net.recv_upto(b.fd, mut chunk, 65536u64),
+                .None => break,
+            }
+            match got {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        eof = true
+                        break
+                    }
+                    pg_queue_to_client(mut st.conns[cur_idx], chunk.view_of())
+                    if st.conns[cur_idx].should_close {
+                        break
+                    }
+                },
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        break
+                    }
+                    eof = true
+                    break
+                },
+            }
+        }
+    }
+    if eof || ev.hangup || ev.error {
+        if pg_find_conn_by_backend_token(st, ev.token.raw) is .Some(cur_idx) {
+            st.conns[cur_idx].should_close = true
+        }
+    }
 }
 
 priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -549,13 +859,20 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
         for ev in events {
             if pg_find_listener_by_token(st, ev.token.raw) is .Some(lidx) {
                 pg_accept_pending(mut st, mut poller, lidx, desired)
-            } else if pg_find_conn_by_token(st, ev.token.raw) is .Some(cidx) {
+            } else if pg_find_conn_by_token(st, ev.token.raw) is .Some(_) {
+                if ev.writable {
+                    if pg_find_conn_by_token(st, ev.token.raw) is .Some(cur_idx) {
+                        if !pg_flush_client_tx(mut st.conns[cur_idx]) {
+                            st.conns[cur_idx].should_close = true
+                        }
+                    }
+                }
                 let eof = false
                 if ev.readable {
                     loop {
                         let .Some(cur_idx) = pg_find_conn_by_token(st, ev.token.raw) else { break }
-                        let chunk = std.bytes.Bytes.with_capacity(8192u64)
-                        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(st.conns[cur_idx].fd, mut chunk, 8192u64)
+                        let chunk = std.bytes.Bytes.with_capacity(65536u64)
+                        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(st.conns[cur_idx].fd, mut chunk, 65536u64)
                         match got {
                             .Ok(n) => {
                                 if n == 0u64 {
@@ -569,6 +886,8 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
                                     mut st.rng,
                                     bridge,
                                     now_ms,
+                                    mut poller,
+                                    mut st.next_token,
                                 )
                                 if st.conns[cur_idx].should_close {
                                     break
@@ -589,6 +908,8 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
                         st.conns[cur_idx].should_close = true
                     }
                 }
+            } else if pg_find_conn_by_backend_token(st, ev.token.raw) is .Some(_) {
+                pg_handle_backend_event(mut st, ev)
             }
         }
 
