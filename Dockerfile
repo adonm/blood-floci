@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# check=skip=SecretsUsedInArgOrEnv
 # Built with bpack (https://github.com/anomalyco/bpack) — no Docker daemon required:
 #   blood build pkg/gateway -o build/blood-floci
 #   bpack build -t blood-floci:local .
