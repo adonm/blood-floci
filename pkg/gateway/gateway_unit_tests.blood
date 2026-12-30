@@ -145,3 +145,134 @@ test "CLI and env parsing for RDS docker backend and Postgres image" {
     assert floci_core.RdsBackendMode.parse("container").as_str() == "docker"
     assert floci_core.RdsBackendMode.parse("auto").as_str() == "auto"
 }
+
+
+test "CLI and env parsing for global and per-service container backends" {
+    let env_map: Map<str, str> = Map.new()
+    let _ = env_map.put("FLOCI_DOCKER_BACKENDS", "auto")
+    let _ = env_map.put("FLOCI_ELASTICACHE_BACKEND", "docker")
+    let _ = env_map.put("FLOCI_OPENSEARCH_IMAGE", "opensearchproject/opensearch:2.19.0")
+    let _ = env_map.put("FLOCI_DOCKER_HOST_ALIAS", "host.containers.internal")
+    match parse_cli_config(["--msk-backend", "docker", "--athena-backend", "native", "--lambda-warm-pool", "false"], env_map) {
+        .Run { config } => {
+            assert config.docker_backends == .Auto
+            assert config.effective_elasticache_backend() == .Docker
+            assert config.effective_msk_backend() == .Docker
+            assert config.effective_athena_backend() == .Native
+            assert config.effective_ecs_backend() == .Auto
+            assert config.effective_rds_backend() == .Auto
+            assert config.effective_lambda_mode() == .Auto
+            assert config.opensearch_image == "opensearchproject/opensearch:2.19.0"
+            assert config.docker_host_alias == "host.containers.internal"
+            assert !config.lambda_warm_pool
+            assert config.any_docker_backend_enabled()
+        },
+        _ => assert false,
+    }
+}
+
+test "container spec builders and parsers for ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, Athena" {
+    let ec_valkey = build_elasticache_container_spec("redis", "valkey/valkey:8-alpine", "inst-1", "my-cache")
+    assert ec_valkey.port_bindings.len() == 1u64
+    assert ec_valkey.port_bindings[0u64].container_port == "6379/tcp"
+    assert ec_valkey.labels.get_cloned(floci_docker.FLOCI_LABEL_SERVICE) == .Some("elasticache")
+
+    let ec_mc = build_elasticache_container_spec("memcached", "memcached:1.6-alpine", "inst-1", "my-mc")
+    assert ec_mc.port_bindings[0u64].container_port == "11211/tcp"
+
+    let ecr_spec = build_ecr_registry_container_spec("registry:2", "inst-1")
+    assert ecr_spec.port_bindings[0u64].container_port == "5000/tcp"
+    assert ecr_spec.env.contains("REGISTRY_STORAGE_DELETE_ENABLED=true")
+    assert rewrite_ecr_location_header("http://127.0.0.1:41234/v2/repo/blobs/uploads/abc", 41234u16, "http://localhost:4566")
+        == "http://localhost:4566/v2/repo/blobs/uploads/abc"
+
+    let os_spec = build_opensearch_container_spec("opensearchproject/opensearch:2.18.0", "inst-1", "search-prod")
+    assert os_spec.port_bindings[0u64].container_port == "9200/tcp"
+    assert os_spec.env.contains("DISABLE_SECURITY_PLUGIN=true")
+
+    let msk_spec = build_msk_container_spec("redpandadata/redpanda:latest", 19092u16, "inst-1", "events-msk")
+    assert msk_spec.port_bindings[0u64].host_port == "19092"
+    assert msk_spec.cmd.contains("PLAINTEXT://127.0.0.1:19092")
+
+    let mq_spec = build_mq_container_spec("rabbitmq:4-management-alpine", "alice", "secret", "inst-1", "orders-mq")
+    assert mq_spec.port_bindings.len() == 2u64
+    assert mq_spec.env.contains("RABBITMQ_DEFAULT_USER=alice")
+    assert mq_spec.env.contains("RABBITMQ_DEFAULT_PASS=secret")
+
+    // ECS container definitions parsing + spec building
+    let ecs_json = "[{\"name\":\"web\",\"image\":\"nginx:alpine\",\"command\":[\"nginx\",\"-g\",\"daemon off;\"],\"memory\":128,\"environment\":[{\"name\":\"APP_ENV\",\"value\":\"dev\"}],\"portMappings\":[{\"containerPort\":80}],\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/ecs/web\",\"awslogs-stream-prefix\":\"app\"}}}]"
+    let cdefs = parse_ecs_container_defs(ecs_json)
+    assert cdefs.len() == 1u64
+    assert cdefs[0u64].name == "web"
+    assert cdefs[0u64].container_ports == [80u16]
+    assert cdefs[0u64].awslogs_group == "/ecs/web"
+    let reach = floci_docker.build_host_reachability(.Podman, "", "/tmp/ca.pem")
+    let ecs_spec = build_ecs_container_spec(cdefs[0u64], "docker.io/library/nginx:alpine", reach, "http://localhost:4566", "us-east-1", "inst-1", "default", "task-1")
+    assert ecs_spec.port_bindings.len() == 1u64
+    assert ecs_spec.env.contains("APP_ENV=dev")
+    assert ecs_spec.env.contains("AWS_ENDPOINT_URL=http://host.containers.internal:4566")
+    assert ecs_spec.binds.contains("/tmp/ca.pem:/etc/floci/ca.pem:ro")
+
+    // Batch container spec
+    let b_env: Map<str, str> = Map.new()
+    let _ = b_env.put("BATCH_STEP", "etl")
+    let batch_spec = build_batch_container_spec("alpine:3.21", ["echo", "hi"], b_env, 256i64, reach, "http://localhost:4566", "us-east-1", "inst-1", "job-99")
+    assert batch_spec.env.contains("AWS_BATCH_JOB_ID=job-99")
+    assert batch_spec.env.contains("BATCH_STEP=etl")
+    assert batch_spec.memory_bytes == 256i64 * 1_048_576i64
+
+    // CodeBuild YAML buildspec command extraction & spec
+    let buildspec = "version: 0.2\nphases:\n  install:\n    commands:\n      - echo install\n  build:\n    commands:\n      - echo build-ok\n      - test 1 -eq 1\n"
+    let cmds = parse_buildspec_commands(buildspec)
+    assert cmds == ["echo install", "echo build-ok", "test 1 -eq 1"]
+    let cb_spec = build_codebuild_container_spec("alpine:3.21", cmds, "/tmp/cb-src", Map.new(), reach, "http://localhost:4566", "us-east-1", "inst-1", "proj:1")
+    assert cb_spec.entrypoint == ["/bin/sh"]
+    assert cb_spec.binds.contains("/tmp/cb-src:/codebuild/output/src")
+    assert cb_spec.env.contains("CODEBUILD_BUILD_ID=proj:1")
+
+    // Athena SQL S3 bucket extraction, staging rewrite, DuckDB spec, and CSV parser
+    let sql = "SELECT k, v FROM read_csv_auto('s3://data-bkt/items.csv') JOIN read_parquet('s3://lookup-bkt/dim.parquet') USING (k)"
+    let bkts = extract_s3_buckets_in_sql(sql)
+    assert bkts == ["data-bkt", "lookup-bkt"]
+    let rewritten = rewrite_athena_sql_for_staged_s3(sql, bkts)
+    assert rewritten.contains("/work/s3/data-bkt/items.csv")
+    assert rewritten.contains("/work/s3/lookup-bkt/dim.parquet")
+    let ath_spec = build_athena_duckdb_spec("datacatering/duckdb:v1.2.1", rewritten, "/tmp/ath", "inst-1", "q-1")
+    assert ath_spec.binds == ["/tmp/ath:/work:ro"]
+    let (cols, rows) = parse_csv_result_set("id,name,note\n1,\"Alice, Inc.\",\"says \"\"hi\"\"\"\n2,Bob,ok\n")
+    assert cols == ["id", "name", "note"]
+    assert rows.len() == 2u64
+    assert rows[0u64] == ["1", "Alice, Inc.", "says \"hi\""]
+    assert rows[1u64] == ["2", "Bob", "ok"]
+}
+
+test "protocol routing for ECR registry v2, OpenSearch proxy, Lambda invoke path, and /_floci/containers" {
+    let reg_req = floci_core.AwsRequest.new(.Get, "/v2/")
+    assert floci_core.claim_protocol(reg_req).service == "ecr-registry"
+    let blob_req = floci_core.AwsRequest.new(.Post, "/v2/my-app/blobs/uploads/")
+    assert floci_core.claim_protocol(blob_req).service == "ecr-registry"
+    // Ensure API Gateway v2 /v2/apis is NOT hijacked by ECR registry
+    let apigw_req = floci_core.AwsRequest.new(.Get, "/v2/apis")
+    assert floci_core.claim_protocol(apigw_req).service != "ecr-registry"
+
+    let os_req = floci_core.AwsRequest.new(.Get, "/_cluster/health")
+        .with_header("Host", "orders.us-east-1.opensearch.localhost:4566")
+    assert floci_core.claim_protocol(os_req).service == "opensearch-proxy"
+    assert floci_core.extract_opensearch_host_domain("orders.us-east-1.opensearch.localhost:4566") == .Some("orders")
+
+    let lam_req = floci_core.AwsRequest.new(.Post, "/2015-03-31/functions/my-fn/invocations")
+    assert extract_lambda_invoke_path_name(lam_req) == .Some("my-fn")
+    let non_lam = floci_core.AwsRequest.new(.Get, "/2015-03-31/functions/my-fn")
+    assert extract_lambda_invoke_path_name(non_lam) == .None
+
+    provide { std.sys.Host } {
+        let cfg = floci_core.EmulatorConfig.default()
+        let gw = FlociGateway.open(cfg, 1_700_000_000_000i64) catch { _ => { assert false; return } }
+        defer gw.close()
+        let cp_resp = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/containers"), 1_700_000_000_000i64)
+        assert cp_resp.status == 200u16
+        let body_txt = std.text.from_utf8_lossy(cp_resp.body)
+        assert body_txt.contains("\"containers\":[]")
+        assert body_txt.contains("\"instanceId\"")
+    }
+}

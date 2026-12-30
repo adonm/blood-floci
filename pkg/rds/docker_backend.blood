@@ -5,7 +5,7 @@ namespace floci_rds
 const RDS_DOCKER_ADMIN_USER: str = "rdsadmin"
 const RDS_DOCKER_LOOPBACK_IP: u32 = 0x7F00_0001u32
 
-/// Running Docker/Podman PostgreSQL container metadata tracked by `RdsSqlRuntime`.
+/// Running Docker/Podman database container metadata tracked by `RdsSqlRuntime`.
 @derive(Eq, Show)
 pub struct DockerPgSlot {
     pub db_key: str,
@@ -19,6 +19,7 @@ pub struct DockerPgSlot {
     pub db_name: str,
     pub image: str,
     pub logical_replication: bool,
+    pub engine_kind: DockerDbEngine = .Postgres,
 }
 
 /// Live linear slot owning an open PostgreSQL backend transaction for RDS Data API.
@@ -41,10 +42,42 @@ pub struct PgProxyConnectRequest {
     pub nonce_seed: u64,
 }
 
+/// Classifies an AWS RDS / Aurora / DocDB / Neptune engine name into a containerized engine family.
+pub fn classify_docker_db_engine(engine: str) -> Option<DockerDbEngine> {
+    let low = floci_core.ascii_lower(engine.trim())
+    if low == "postgres" || low == "postgresql" || low == "aurora-postgresql" {
+        .Some(.Postgres)
+    } else if low == "mysql" || low == "aurora-mysql" || low == "aurora" {
+        .Some(.Mysql)
+    } else if low == "mariadb" {
+        .Some(.Mariadb)
+    } else if low == "docdb" {
+        .Some(.Docdb)
+    } else if low == "neptune" {
+        .Some(.Neptune)
+    } else {
+        .None
+    }
+}
+
 /// Returns true for PostgreSQL-family RDS/Aurora engines backed by a Postgres container.
 pub fn is_postgres_docker_engine(engine: str) -> bool {
-    let low = floci_core.ascii_lower(engine.trim())
-    low == "postgres" || low == "postgresql" || low == "aurora-postgresql"
+    classify_docker_db_engine(engine) is .Some(.Postgres)
+}
+
+/// Returns the `floci.service` label value for a containerized database engine family.
+pub fn docker_db_service_name(kind: DockerDbEngine) -> str {
+    match kind {
+        .Docdb => "docdb",
+        .Neptune => "neptune",
+        .Postgres | .Mysql | .Mariadb => "rds",
+    }
+}
+
+priv fn build_db_labels(kind: DockerDbEngine, instance_id: str, db_key: str) -> Map<str, str> {
+    let labels = floci_docker.managed_labels(docker_db_service_name(kind), instance_id, db_key)
+    labels.insert("floci.rds.db_key", db_key.clone())
+    labels
 }
 
 /// Builds the Docker/Podman container specification for a managed PostgreSQL backend.
@@ -53,37 +86,418 @@ pub fn build_pg_container_spec(
     admin_user: str,
     admin_password: str,
     db_key: str,
+    instance_id: str = "",
 ) -> floci_docker.DockerContainerSpec {
-    let labels: Map<str, str> = Map.new()
-    labels.insert("floci.managed", "true")
-    labels.insert("floci.service", "rds")
-    labels.insert("floci.rds.db_key", db_key.clone())
-    floci_docker.DockerContainerSpec {
-        image: image.clone(),
-        cmd: [
-            "postgres",
-            "-c", "listen_addresses=*",
-            "-c", "max_wal_senders=10",
-            "-c", "max_replication_slots=10",
-            "-c", "max_connections=200",
-        ],
-        env: [
-            "POSTGRES_USER=$admin_user",
-            "POSTGRES_PASSWORD=$admin_password",
-            "POSTGRES_DB=postgres",
-        ],
-        binds: [],
-        working_dir: "",
-        memory_bytes: 0i64,
-        port_bindings: [
-            floci_docker.DockerPortBinding {
-                container_port: "5432/tcp",
-                host_ip: "127.0.0.1",
-                host_port: "0",
-            },
-        ],
-        labels,
-        auto_remove: false,
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.cmd = [
+        "postgres",
+        "-c", "listen_addresses=*",
+        "-c", "max_wal_senders=10",
+        "-c", "max_replication_slots=10",
+        "-c", "max_connections=200",
+    ]
+    spec.env = [
+        "POSTGRES_USER=$admin_user",
+        "POSTGRES_PASSWORD=$admin_password",
+        "POSTGRES_DB=postgres",
+    ]
+    spec.port_bindings = [
+        floci_docker.DockerPortBinding {
+            container_port: "5432/tcp",
+            host_ip: "127.0.0.1",
+            host_port: "0",
+        },
+    ]
+    spec.labels = build_db_labels(.Postgres, instance_id, db_key)
+    spec
+}
+
+priv fn build_mysql_family_container_spec(
+    kind: DockerDbEngine,
+    image: str,
+    root_password: str,
+    master_user: str,
+    master_password: str,
+    db_name: str,
+    db_key: str,
+    instance_id: str = "",
+) -> floci_docker.DockerContainerSpec {
+    let prefix = if kind is .Mariadb { "MARIADB" } else { "MYSQL" }
+    let env: Vec<str> = [
+        "${prefix}_ROOT_PASSWORD=$root_password",
+    ]
+    let clean_db = db_name.trim()
+    if !clean_db.is_empty() {
+        env.push("${prefix}_DATABASE=$clean_db")
+    }
+    let clean_user = master_user.trim()
+    if !clean_user.is_empty() && !floci_core.eq_ascii_ci(clean_user, "root") {
+        env.push("${prefix}_USER=$clean_user")
+        env.push("${prefix}_PASSWORD=$master_password")
+    }
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.env = env
+    spec.port_bindings = [
+        floci_docker.DockerPortBinding {
+            container_port: "3306/tcp",
+            host_ip: "127.0.0.1",
+            host_port: "0",
+        },
+    ]
+    spec.labels = build_db_labels(kind, instance_id, db_key)
+    spec
+}
+
+/// Builds the Docker/Podman container specification for a managed MySQL backend.
+pub fn build_mysql_container_spec(
+    image: str,
+    root_password: str,
+    master_user: str,
+    master_password: str,
+    db_name: str,
+    db_key: str,
+    instance_id: str = "",
+) -> floci_docker.DockerContainerSpec {
+    build_mysql_family_container_spec(.Mysql, image, root_password, master_user, master_password, db_name, db_key, instance_id)
+}
+
+/// Builds the Docker/Podman container specification for a managed MariaDB backend.
+pub fn build_mariadb_container_spec(
+    image: str,
+    root_password: str,
+    master_user: str,
+    master_password: str,
+    db_name: str,
+    db_key: str,
+    instance_id: str = "",
+) -> floci_docker.DockerContainerSpec {
+    build_mysql_family_container_spec(.Mariadb, image, root_password, master_user, master_password, db_name, db_key, instance_id)
+}
+
+/// Builds the Docker/Podman container specification for a managed DocumentDB (MongoDB) backend.
+pub fn build_docdb_container_spec(
+    image: str,
+    master_user: str,
+    master_password: str,
+    db_key: str,
+    instance_id: str = "",
+) -> floci_docker.DockerContainerSpec {
+    let env: Vec<str> = []
+    let clean_user = master_user.trim()
+    if !clean_user.is_empty() && !master_password.is_empty() {
+        env.push("MONGO_INITDB_ROOT_USERNAME=$clean_user")
+        env.push("MONGO_INITDB_ROOT_PASSWORD=$master_password")
+    }
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.env = env
+    spec.port_bindings = [
+        floci_docker.DockerPortBinding {
+            container_port: "27017/tcp",
+            host_ip: "127.0.0.1",
+            host_port: "0",
+        },
+    ]
+    spec.labels = build_db_labels(.Docdb, instance_id, db_key)
+    spec
+}
+
+/// Builds the Docker/Podman container specification for a managed Neptune (Gremlin Server) backend.
+pub fn build_neptune_container_spec(
+    image: str,
+    db_key: str,
+    instance_id: str = "",
+) -> floci_docker.DockerContainerSpec {
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.port_bindings = [
+        floci_docker.DockerPortBinding {
+            container_port: "8182/tcp",
+            host_ip: "127.0.0.1",
+            host_port: "0",
+        },
+    ]
+    spec.labels = build_db_labels(.Neptune, instance_id, db_key)
+    spec
+}
+
+/// Quotes a MySQL/MariaDB identifier using backticks.
+pub fn quote_mysql_ident(ident: str) -> str {
+    let escaped = ident.replace("`", "``")
+    "`$escaped`"
+}
+
+/// Quotes a MySQL/MariaDB string literal using single quotes with backslash/newline escaping.
+pub fn quote_mysql_literal(val: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(val.len() + 2u64)
+    out.push_byte('\'')
+    for i in 0u64..val.len() {
+        let b = val.byte(i)
+        if b == '\'' {
+            out.push_str("''")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == 0u8 {
+            out.push_str("\\0")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds idempotent MySQL/MariaDB bootstrap SQL ensuring the initial database exists and
+/// granting `%` privileges to the RDS master user when distinct from `root`.
+pub fn build_mysql_bootstrap_sql(master_user: str, master_password: str, db_name: str) -> str {
+    let stmts: Vec<str> = []
+    let clean_db = db_name.trim()
+    if !clean_db.is_empty() {
+        stmts.push("CREATE DATABASE IF NOT EXISTS ${quote_mysql_ident(clean_db)};")
+    }
+    let clean_user = master_user.trim()
+    if !clean_user.is_empty() && !floci_core.eq_ascii_ci(clean_user, "root") {
+        let u_lit = quote_mysql_literal(clean_user)
+        let p_lit = quote_mysql_literal(master_password)
+        stmts.push("CREATE USER IF NOT EXISTS $u_lit@'%' IDENTIFIED BY $p_lit;")
+        stmts.push("ALTER USER $u_lit@'%' IDENTIFIED BY $p_lit;")
+        stmts.push("GRANT ALL PRIVILEGES ON *.* TO $u_lit@'%' WITH GRANT OPTION;")
+        stmts.push("FLUSH PRIVILEGES;")
+    }
+    std.text.join(stmts, " ")
+}
+
+priv fn mysql_sql_value_literal(v: SqlValue) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "1" } else { "0" },
+        .Int(n) => "$n",
+        .Float(f) => "${std.text.show(f)}",
+        .Text(s) => quote_mysql_literal(s),
+        .Blob(bs) => "X'${std.enc.hex_str(bs)}'",
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for item in items {
+                parts.push(mysql_sql_value_literal(item))
+            }
+            quote_mysql_literal("[${std.text.join(parts, ",")}]")
+        },
+        .Unsupported(s) => quote_mysql_literal(s),
+    }
+}
+
+priv fn scan_mysql_quoted(sql: str, start: u64, quote: u8, allow_bs: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = sql.len()
+    out.push_byte(quote)
+    let i = start + 1u64
+    while i < n {
+        let ch = sql.byte(i)
+        out.push_byte(ch)
+        if allow_bs && ch == '\\' && i + 1u64 < n {
+            out.push_byte(sql.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if ch == quote {
+            if i + 1u64 < n && sql.byte(i + 1u64) == quote {
+                out.push_byte(quote)
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn scan_mysql_comment(sql: str, start: u64, block: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = sql.len()
+    let i = start
+    if block {
+        out.push_byte('/')
+        out.push_byte('*')
+        i += 2u64
+        while i < n {
+            let ch = sql.byte(i)
+            out.push_byte(ch)
+            if ch == '*' && i + 1u64 < n && sql.byte(i + 1u64) == '/' {
+                out.push_byte('/')
+                return i + 2u64
+            }
+            i += 1u64
+        }
+        return n
+    }
+    while i < n {
+        let ch = sql.byte(i)
+        out.push_byte(ch)
+        i += 1u64
+        if ch == '\n' {
+            return i
+        }
+    }
+    n
+}
+
+priv fn emit_mysql_placeholder(
+    sql: str,
+    start: u64,
+    params: Vec<SqlValue>,
+    mut next_pos: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let n = sql.len()
+    let j = start + 1u64
+    let parsed_idx: u64 = 0u64
+    while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
+        parsed_idx = parsed_idx * 10u64 + (sql.byte(j) - '0').to_u64()
+        j += 1u64
+    }
+    if j > start + 1u64 && parsed_idx >= 1u64 && parsed_idx <= params.len() {
+        out.push_str(mysql_sql_value_literal(params[parsed_idx - 1u64]))
+        return j
+    }
+    if j == start + 1u64 && next_pos < params.len() {
+        out.push_str(mysql_sql_value_literal(params[next_pos]))
+        next_pos += 1u64
+        return start + 1u64
+    }
+    out.push_byte('?')
+    start + 1u64
+}
+
+/// Interpolates `?` and indexed `?1`, `?2`, ... placeholders into a MySQL/MariaDB SQL string
+/// while respecting single-quoted, double-quoted, backtick-quoted segments, and SQL comments.
+pub fn interpolate_mysql_params(sql: str, params: Vec<SqlValue>) -> str {
+    if params.is_empty() {
+        return sql.clone()
+    }
+    let n = sql.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    let next_pos: u64 = 0u64
+
+    while i < n {
+        let b = sql.byte(i)
+        let nb = if i + 1u64 < n { sql.byte(i + 1u64) } else { 0u8 }
+        if b == '\'' || b == '"' {
+            i = scan_mysql_quoted(sql, i, b, true, mut out)
+        } else if b == '`' {
+            i = scan_mysql_quoted(sql, i, '`', false, mut out)
+        } else if (b == '-' && nb == '-') || b == '#' {
+            i = scan_mysql_comment(sql, i, false, mut out)
+        } else if b == '/' && nb == '*' {
+            i = scan_mysql_comment(sql, i, true, mut out)
+        } else if b == '?' {
+            i = emit_mysql_placeholder(sql, i, params, mut next_pos, mut out)
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn unescape_mysql_batch_cell(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let nb = raw.byte(i + 1u64)
+            if nb == 't' {
+                out.push_byte('\t')
+                i += 2u64
+                continue
+            } else if nb == 'n' {
+                out.push_byte('\n')
+                i += 2u64
+                continue
+            } else if nb == 'r' {
+                out.push_byte('\r')
+                i += 2u64
+                continue
+            } else if nb == '\\' {
+                out.push_byte('\\')
+                i += 2u64
+                continue
+            } else if nb == '0' {
+                out.push_byte(0u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses tab-separated output produced by `mysql --batch` / `mariadb --batch` into a `SqlQueryResult`.
+pub fn parse_mysql_batch_output(stdout: str, sql: str) -> SqlQueryResult {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        let word = floci_core.ascii_upper(first_sql_word(sql.trim()))
+        let tag = if word.is_empty() { "OK" } else { word }
+        return SqlQueryResult {
+            columns: [],
+            rows: [],
+            rows_affected: 0i64,
+            last_insert_rowid: 0i64,
+            command_tag: tag,
+            returns_rows: false,
+        }
+    }
+    let raw_lines = stdout.lines()
+    let non_empty: Vec<str> = []
+    for line in raw_lines {
+        let clean = if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+        if !clean.is_empty() || !non_empty.is_empty() {
+            non_empty.push(clean)
+        }
+    }
+    while !non_empty.is_empty() && non_empty[non_empty.len() - 1u64].is_empty() {
+        match try non_empty.pop() { .Ok(_) => (), .Err(_) => () }
+    }
+    if non_empty.is_empty() {
+        return SqlQueryResult {
+            columns: [],
+            rows: [],
+            rows_affected: 0i64,
+            last_insert_rowid: 0i64,
+            command_tag: "OK",
+            returns_rows: false,
+        }
+    }
+    let header_cols = non_empty[0u64].split("\t")
+    let columns: Vec<SqlColMeta> = []
+    for col_name in header_cols {
+        columns.push(SqlColMeta.simple(col_name, .Text))
+    }
+    let rows: Vec<Vec<SqlValue>> = []
+    for li in 1u64..non_empty.len() {
+        let fields = non_empty[li].split("\t")
+        let row: Vec<SqlValue> = []
+        for f in fields {
+            if f == "NULL" {
+                row.push(.Null)
+            } else {
+                row.push(.Text(unescape_mysql_batch_cell(f)))
+            }
+        }
+        rows.push(row)
+    }
+    SqlQueryResult {
+        columns,
+        rows: rows.clone(),
+        rows_affected: 0i64,
+        last_insert_rowid: 0i64,
+        command_tag: "SELECT ${rows.len()}",
+        returns_rows: true,
     }
 }
 
@@ -236,24 +650,118 @@ priv fn wait_and_bootstrap_postgres(
             },
         }
         if attempt > 0u64 && attempt % 10u64 == 0u64 {
-            if (try client.inspect_container(cid)) is .Ok(info) {
-                if !info.running {
-                    let (out_s, err_s) = client.container_logs(cid) catch {
-                        floci_docker.DockerError.Io(_) => ("", ""),
-                        floci_docker.DockerError.Http(_, _) => ("", ""),
-                        floci_docker.DockerError.Protocol(_) => ("", ""),
-                        floci_docker.DockerError.InvalidEndpoint(_) => ("", ""),
-                    }
-                    return .Err(SqlExecError {
-                        sqlstate: "08006",
-                        message: "PostgreSQL container exited early (code ${info.exit_code}): $err_s $out_s",
-                    })
-                }
+            if docker_check_container_exited(client, cid, "PostgreSQL") is .Some(err) {
+                return .Err(err)
             }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
     }
     .Err(SqlExecError { sqlstate: "08006", message: last_err })
+}
+
+priv fn docker_check_container_exited(
+    client: floci_docker.DockerClient,
+    cid: str,
+    label: str,
+) -> Option<SqlExecError> needs { std.sys.Net } {
+    if (try client.inspect_container(cid)) is .Ok(info) {
+        if !info.running {
+            let (out_s, err_s) = match try client.container_logs(cid) {
+                .Ok(pair) => pair,
+                .Err(_) => ("", ""),
+            }
+            return .Some(SqlExecError {
+                sqlstate: "08006",
+                message: "$label container exited early (code ${info.exit_code}): $err_s $out_s",
+            })
+        }
+    }
+    .None
+}
+
+priv fn docker_ensure_image_or_err(
+    client: floci_docker.DockerClient,
+    image: str,
+    label: str,
+) -> Result<str, SqlExecError> needs { std.sys.Net } {
+    let resolved = client.ensure_image(image) catch {
+        e => return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to ensure $label image '$image': $e",
+        }),
+    }
+    .Ok(resolved)
+}
+
+priv fn docker_launch_container_port(
+    client: floci_docker.DockerClient,
+    spec: floci_docker.DockerContainerSpec,
+    container_port: str,
+    label: str,
+) -> Result<(str, u16), SqlExecError> needs { std.sys.Net } {
+    let cid = client.create_container(spec) catch {
+        e => return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to create $label container (${spec.image}): $e",
+        }),
+    }
+    if (try client.start_container(cid)) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to start $label container: $e",
+        })
+    }
+    let info = client.inspect_container(cid) catch {
+        e => {
+            docker_stop_and_remove(client, cid)
+            return .Err(SqlExecError {
+                sqlstate: "08006",
+                message: "failed to inspect $label container: $e",
+            })
+        },
+    }
+    let .Some(backend_port) = info.mapped_ports.get_cloned(container_port) else {
+        docker_stop_and_remove(client, cid)
+        return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "$label container missing mapped $container_port port",
+        })
+    }
+    .Ok((cid, backend_port))
+}
+
+priv fn wait_container_tcp_ready(
+    client: floci_docker.DockerClient,
+    cid: str,
+    backend_port: u16,
+    label: str,
+    rounds: u64 = 20u64,
+) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..rounds {
+        if floci_docker.wait_tcp_ready("127.0.0.1", backend_port, 10u64, 150u64) {
+            return .Ok(())
+        }
+        if docker_check_container_exited(client, cid, label) is .Some(err) {
+            return .Err(err)
+        }
+    }
+    .Err(SqlExecError {
+        sqlstate: "08006",
+        message: "timed out waiting for $label container TCP port $backend_port",
+    })
+}
+
+priv fn mysql_cli_bin(kind: DockerDbEngine) -> str {
+    if kind is .Mariadb { "mariadb" } else { "mysql" }
+}
+
+priv fn mysql_admin_bin(kind: DockerDbEngine) -> str {
+    if kind is .Mariadb { "mariadb-admin" } else { "mysqladmin" }
+}
+
+priv fn mysql_dump_bin(kind: DockerDbEngine) -> str {
+    if kind is .Mariadb { "mariadb-dump" } else { "mysqldump" }
 }
 
 /// Starts a managed PostgreSQL container via the pure-Blood Docker/Podman client, waits until
@@ -264,45 +772,16 @@ pub fn docker_start_postgres(
     open_cfg: DbOpenConfig,
     mut rng: floci_core.Rng64,
 ) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
-    let image = if cfg.postgres_image.trim().is_empty() { "postgres:17" } else { cfg.postgres_image.trim() }
-    if !client.image_exists(image) {
-        client.pull_image(image) catch {
-            e => return .Err(SqlExecError {
-                sqlstate: "08006",
-                message: "failed to pull Postgres image '$image': $e",
-            }),
-        }
+    let raw_image = if cfg.postgres_image.trim().is_empty() { "postgres:17" } else { cfg.postgres_image.trim() }
+    let image = match docker_ensure_image_or_err(client, raw_image, "Postgres") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
     }
     let admin_pw = "floci-admin-${std.enc.hex_str(rng.next_bytes(12u64))}"
-    let spec = build_pg_container_spec(image, RDS_DOCKER_ADMIN_USER, admin_pw, open_cfg.db_key)
-    let cid = client.create_container(spec) catch {
-        e => return .Err(SqlExecError {
-            sqlstate: "08006",
-            message: "failed to create Postgres container ($image): $e",
-        }),
-    }
-    if (try client.start_container(cid)) is .Err(e) {
-        let _ = try client.remove_container(cid)
-        return .Err(SqlExecError {
-            sqlstate: "08006",
-            message: "failed to start Postgres container: $e",
-        })
-    }
-    let info = client.inspect_container(cid) catch {
-        e => {
-            let _ = try client.remove_container(cid)
-            return .Err(SqlExecError {
-                sqlstate: "08006",
-                message: "failed to inspect Postgres container: $e",
-            })
-        },
-    }
-    let .Some(backend_port) = info.mapped_ports.get_cloned("5432/tcp") else {
-        let _ = try client.remove_container(cid)
-        return .Err(SqlExecError {
-            sqlstate: "08006",
-            message: "Postgres container missing mapped 5432/tcp port",
-        })
+    let spec = build_pg_container_spec(image, RDS_DOCKER_ADMIN_USER, admin_pw, open_cfg.db_key, cfg.instance_id)
+    let (cid, backend_port) = match docker_launch_container_port(client, spec, "5432/tcp", "Postgres") {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
     }
 
     if wait_and_bootstrap_postgres(client, cid, backend_port, admin_pw, open_cfg, mut rng) is .Err(e) {
@@ -324,6 +803,7 @@ pub fn docker_start_postgres(
         db_name: eff_db,
         image,
         logical_replication: false,
+        engine_kind: .Postgres,
     }
     if open_cfg.logical_replication {
         match docker_set_logical_replication(client, slot, true, mut rng) {
@@ -335,6 +815,269 @@ pub fn docker_start_postgres(
         }
     }
     .Ok(slot)
+}
+
+priv fn wait_mysql_admin_ping(
+    client: floci_docker.DockerClient,
+    cid: str,
+    kind: DockerDbEngine,
+    root_pw: str,
+    label: str,
+) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let admin_bin = mysql_admin_bin(kind)
+    for attempt in 0u64..150u64 {
+        let res = try client.exec_run(
+            cid,
+            [admin_bin.clone(), "ping", "-h", "127.0.0.1", "-uroot", "-p$root_pw"],
+        )
+        if res is .Ok(er) && er.exit_code == 0i64 {
+            return .Ok(())
+        }
+        if attempt > 0u64 && attempt % 10u64 == 0u64 {
+            if docker_check_container_exited(client, cid, label) is .Some(err) {
+                return .Err(err)
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+    }
+    .Err(SqlExecError {
+        sqlstate: "08006",
+        message: "timed out waiting for $label readiness via $admin_bin ping",
+    })
+}
+
+priv fn run_mysql_master_bootstrap(
+    client: floci_docker.DockerClient,
+    cid: str,
+    kind: DockerDbEngine,
+    root_pw: str,
+    eff_master: str,
+    open_cfg: DbOpenConfig,
+    label: str,
+) -> Result<(), SqlExecError> needs { std.sys.Net } {
+    let bootstrap_sql = build_mysql_bootstrap_sql(eff_master, open_cfg.master_password, open_cfg.db_name)
+    if bootstrap_sql.is_empty() {
+        return .Ok(())
+    }
+    let cli_bin = mysql_cli_bin(kind)
+    let grant_res = client.exec_run(
+        cid,
+        [cli_bin, "-h", "127.0.0.1", "-uroot", "-p$root_pw", "-e", bootstrap_sql],
+    ) catch {
+        e => return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "failed to bootstrap $label master privileges: $e",
+        }),
+    }
+    if grant_res.exit_code != 0i64 {
+        return .Err(SqlExecError {
+            sqlstate: "08006",
+            message: "$label master bootstrap failed (exit ${grant_res.exit_code}): ${grant_res.stderr}",
+        })
+    }
+    .Ok(())
+}
+
+/// Starts a managed MySQL or MariaDB container, waits for TCP + admin ping readiness, and grants
+/// full `%` privileges to the configured RDS master user when distinct from `root`.
+pub fn docker_start_mysql(
+    client: floci_docker.DockerClient,
+    cfg: RdsDockerBackendConfig,
+    open_cfg: DbOpenConfig,
+    mut rng: floci_core.Rng64,
+    kind: DockerDbEngine = .Mysql,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let is_maria = kind is .Mariadb
+    let label = if is_maria { "MariaDB" } else { "MySQL" }
+    let raw_image = if is_maria {
+        if cfg.mariadb_image.trim().is_empty() { "mariadb:11" } else { cfg.mariadb_image.trim() }
+    } else {
+        if cfg.mysql_image.trim().is_empty() { "mysql:8.4" } else { cfg.mysql_image.trim() }
+    }
+    let image = match docker_ensure_image_or_err(client, raw_image, label) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let eff_master = if open_cfg.master_user.trim().is_empty() { "admin" } else { open_cfg.master_user.trim() }
+    let eff_db = if open_cfg.db_name.trim().is_empty() { "mysql" } else { open_cfg.db_name.trim() }
+    let root_pw = if floci_core.eq_ascii_ci(eff_master, "root") && !open_cfg.master_password.is_empty() {
+        open_cfg.master_password.clone()
+    } else {
+        "floci-root-${std.enc.hex_str(rng.next_bytes(12u64))}"
+    }
+    let spec = build_mysql_family_container_spec(kind, image, root_pw, eff_master, open_cfg.master_password, open_cfg.db_name, open_cfg.db_key, cfg.instance_id)
+    let (cid, backend_port) = match docker_launch_container_port(client, spec, "3306/tcp", label) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+
+    if wait_container_tcp_ready(client, cid, backend_port, label, 30u64) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(e)
+    }
+    if wait_mysql_admin_ping(client, cid, kind, root_pw, label) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(e)
+    }
+    if run_mysql_master_bootstrap(client, cid, kind, root_pw, eff_master, open_cfg, label) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(e)
+    }
+
+    .Ok(DockerPgSlot {
+        db_key: open_cfg.db_key.clone(),
+        container_id: cid,
+        host_ip: RDS_DOCKER_LOOPBACK_IP,
+        backend_port,
+        admin_user: "root",
+        admin_password: root_pw,
+        master_user: eff_master,
+        master_password: open_cfg.master_password.clone(),
+        db_name: eff_db,
+        image,
+        logical_replication: false,
+        engine_kind: kind,
+    })
+}
+
+/// Starts a managed DocumentDB (MongoDB) container and waits for TCP (+ optional `mongosh` ping) readiness.
+pub fn docker_start_docdb(
+    client: floci_docker.DockerClient,
+    cfg: RdsDockerBackendConfig,
+    open_cfg: DbOpenConfig,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let raw_image = if cfg.docdb_image.trim().is_empty() { "mongo:7" } else { cfg.docdb_image.trim() }
+    let image = match docker_ensure_image_or_err(client, raw_image, "DocumentDB") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let eff_master = open_cfg.master_user.trim()
+    let spec = build_docdb_container_spec(image, eff_master, open_cfg.master_password, open_cfg.db_key, cfg.instance_id)
+    let (cid, backend_port) = match docker_launch_container_port(client, spec, "27017/tcp", "DocumentDB") {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+
+    if wait_container_tcp_ready(client, cid, backend_port, "DocumentDB", 25u64) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(e)
+    }
+
+    // Optional mongosh readiness ping (tolerates custom images without mongosh).
+    for attempt in 0u64..40u64 {
+        let ping_res = try client.exec_run(
+            cid,
+            ["mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"],
+        )
+        match ping_res {
+            .Ok(er) => {
+                if er.exit_code == 0i64 || er.stdout.contains("1") || er.exit_code == 126i64 || er.exit_code == 127i64 {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+        if attempt > 0u64 && attempt % 10u64 == 0u64 {
+            if docker_check_container_exited(client, cid, "DocumentDB") is .Some(err) {
+                docker_stop_and_remove(client, cid)
+                return .Err(err)
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+    }
+
+    let eff_db = if open_cfg.db_name.trim().is_empty() { "admin" } else { open_cfg.db_name.trim() }
+    .Ok(DockerPgSlot {
+        db_key: open_cfg.db_key.clone(),
+        container_id: cid,
+        host_ip: RDS_DOCKER_LOOPBACK_IP,
+        backend_port,
+        admin_user: eff_master.clone(),
+        admin_password: open_cfg.master_password.clone(),
+        master_user: eff_master,
+        master_password: open_cfg.master_password.clone(),
+        db_name: eff_db,
+        image,
+        logical_replication: false,
+        engine_kind: .Docdb,
+    })
+}
+
+/// Starts a managed Neptune (Apache TinkerPop Gremlin Server) container and waits for TCP + HTTP readiness.
+pub fn docker_start_neptune(
+    client: floci_docker.DockerClient,
+    cfg: RdsDockerBackendConfig,
+    open_cfg: DbOpenConfig,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let raw_image = if cfg.neptune_image.trim().is_empty() { "tinkerpop/gremlin-server:3.7" } else { cfg.neptune_image.trim() }
+    let image = match docker_ensure_image_or_err(client, raw_image, "Neptune") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let spec = build_neptune_container_spec(image, open_cfg.db_key, cfg.instance_id)
+    let (cid, backend_port) = match docker_launch_container_port(client, spec, "8182/tcp", "Neptune") {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+
+    if wait_container_tcp_ready(client, cid, backend_port, "Neptune", 25u64) is .Err(e) {
+        docker_stop_and_remove(client, cid)
+        return .Err(e)
+    }
+
+    // Prefer HTTP Gremlin probe, falling back to TCP readiness if WebSocket-only or slower to answer HTTP.
+    let http_ok = floci_docker.wait_http_ready("127.0.0.1", backend_port, "/gremlin?gremlin=1%2B1", 40u64, 250u64)
+    if !http_ok {
+        if docker_check_container_exited(client, cid, "Neptune") is .Some(err) {
+            docker_stop_and_remove(client, cid)
+            return .Err(err)
+        }
+        if !floci_docker.probe_tcp_once("127.0.0.1", backend_port) {
+            docker_stop_and_remove(client, cid)
+            return .Err(SqlExecError {
+                sqlstate: "08006",
+                message: "Neptune Gremlin Server container unreachable on port $backend_port",
+            })
+        }
+    }
+
+    .Ok(DockerPgSlot {
+        db_key: open_cfg.db_key.clone(),
+        container_id: cid,
+        host_ip: RDS_DOCKER_LOOPBACK_IP,
+        backend_port,
+        admin_user: "",
+        admin_password: "",
+        master_user: open_cfg.master_user.clone(),
+        master_password: open_cfg.master_password.clone(),
+        db_name: "",
+        image,
+        logical_replication: false,
+        engine_kind: .Neptune,
+    })
+}
+
+/// Dispatches container startup for any supported RDS, Aurora, DocumentDB, or Neptune engine.
+pub fn docker_start_engine(
+    client: floci_docker.DockerClient,
+    cfg: RdsDockerBackendConfig,
+    open_cfg: DbOpenConfig,
+    mut rng: floci_core.Rng64,
+) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(kind) = classify_docker_db_engine(open_cfg.engine) else {
+        return .Err(SqlExecError {
+            sqlstate: "0A000",
+            message: "Unsupported Docker database engine: ${open_cfg.engine}",
+        })
+    }
+    match kind {
+        .Postgres => docker_start_postgres(client, cfg, open_cfg, mut rng),
+        .Mysql => docker_start_mysql(client, cfg, open_cfg, mut rng, .Mysql),
+        .Mariadb => docker_start_mysql(client, cfg, open_cfg, mut rng, .Mariadb),
+        .Docdb => docker_start_docdb(client, cfg, open_cfg),
+        .Neptune => docker_start_neptune(client, cfg, open_cfg),
+    }
 }
 
 /// Applies `ALTER SYSTEM SET wal_level = 'logical' | 'replica'`, restarts the PostgreSQL
@@ -402,39 +1145,72 @@ pub fn docker_set_logical_replication(
     .Err(SqlExecError { sqlstate: "08006", message: "timed out waiting for Postgres restart after wal_level change" })
 }
 
-/// Updates the master user's password inside a live PostgreSQL container via `ALTER ROLE`.
+/// Updates the master user's password inside a live database container (`ALTER ROLE` for PostgreSQL,
+/// `ALTER USER` for MySQL/MariaDB, graceful no-op for DocumentDB/Neptune).
 pub fn docker_update_master_password(
     slot: DockerPgSlot,
     new_password: str,
     nonce_seed: u64,
+    client_opt: Option<floci_docker.DockerClient> = .None,
 ) -> Result<(), SqlExecError> needs { std.sys.Net } {
-    let conn_res = PgWireClient.connect_and_auth(
-        PgConnectParams {
-            host_ip: slot.host_ip,
-            port: slot.backend_port,
-            user: slot.admin_user.clone(),
-            password: slot.admin_password.clone(),
-            database: "postgres",
-            extra_params: [],
-            nonce_seed,
+    match slot.engine_kind {
+        .Docdb | .Neptune => .Ok(()),
+        .Mysql | .Mariadb => {
+            let .Some(client) = client_opt else {
+                return .Err(SqlExecError { sqlstate: "08006", message: "Docker client unavailable for MySQL/MariaDB password update." })
+            }
+            let cli_bin = mysql_cli_bin(slot.engine_kind)
+            let p_lit = quote_mysql_literal(new_password)
+            let sql = if floci_core.eq_ascii_ci(slot.master_user, "root") {
+                "ALTER USER 'root'@'%' IDENTIFIED BY $p_lit; ALTER USER 'root'@'localhost' IDENTIFIED BY $p_lit; FLUSH PRIVILEGES;"
+            } else {
+                let u_lit = quote_mysql_literal(slot.master_user)
+                "ALTER USER $u_lit@'%' IDENTIFIED BY $p_lit; FLUSH PRIVILEGES;"
+            }
+            let exec_res = client.exec_run(
+                slot.container_id,
+                [cli_bin, "-h", "127.0.0.1", "-u", slot.admin_user.clone(), "-p${slot.admin_password}", "-e", sql],
+            ) catch {
+                e => return .Err(SqlExecError { sqlstate: "08006", message: "ALTER USER exec failed: $e" }),
+            }
+            if exec_res.exit_code != 0i64 {
+                return .Err(SqlExecError {
+                    sqlstate: "28000",
+                    message: "ALTER USER failed (exit ${exec_res.exit_code}): ${exec_res.stderr.trim()}",
+                })
+            }
+            .Ok(())
         },
-        3000i64,
-    )
-    match move conn_res {
-        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
-        .Ok((pg, _)) => {
-            let sql = "ALTER ROLE ${quote_pg_ident(slot.master_user)} WITH PASSWORD ${quote_pg_literal(new_password)};"
-            let qres = pg.query_simple(sql)
-            pg.close()
-            match qres {
-                .Ok(_) => .Ok(()),
-                .Err(e) => .Err(e),
+        .Postgres => {
+            let conn_res = PgWireClient.connect_and_auth(
+                PgConnectParams {
+                    host_ip: slot.host_ip,
+                    port: slot.backend_port,
+                    user: slot.admin_user.clone(),
+                    password: slot.admin_password.clone(),
+                    database: "postgres",
+                    extra_params: [],
+                    nonce_seed,
+                },
+                3000i64,
+            )
+            match move conn_res {
+                .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+                .Ok((pg, _)) => {
+                    let sql = "ALTER ROLE ${quote_pg_ident(slot.master_user)} WITH PASSWORD ${quote_pg_literal(new_password)};"
+                    let qres = pg.query_simple(sql)
+                    pg.close()
+                    match qres {
+                        .Ok(_) => .Ok(()),
+                        .Err(e) => .Err(e),
+                    }
+                },
             }
         },
     }
 }
 
-/// Force-removes a managed PostgreSQL container and its anonymous volumes.
+/// Force-removes a managed database container and its anonymous volumes.
 pub fn docker_stop_and_remove(client: floci_docker.DockerClient, container_id: str) needs { std.sys.Net } {
     if container_id.is_empty() {
         return
@@ -442,65 +1218,225 @@ pub fn docker_stop_and_remove(client: floci_docker.DockerClient, container_id: s
     let _ = try client.remove_container(container_id, floci_docker.DockerRemoveOptions.force_all())
 }
 
-/// Captures a pure-SQL snapshot of a running PostgreSQL container using `pg_dump --inserts`
-/// via the Docker Exec API.
+/// Captures a pure-SQL snapshot of a running PostgreSQL (`pg_dump`), MySQL (`mysqldump`),
+/// or MariaDB (`mariadb-dump`) container via the Docker Exec API. Gracefully returns empty
+/// for DocumentDB and Neptune containers where SQL dumps do not apply.
 pub fn docker_capture_snapshot(
     client: floci_docker.DockerClient,
     slot: DockerPgSlot,
 ) -> Result<str, SqlExecError> needs { std.sys.Net } {
-    let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
-    let exec_res = client.exec_run(
-        slot.container_id,
-        ["pg_dump", "-U", slot.admin_user.clone(), "-d", target_db, "--inserts", "--no-owner", "--no-privileges"],
-        ["PGPASSWORD=${slot.admin_password}"],
-    ) catch {
-        e => return .Err(SqlExecError { sqlstate: "08006", message: "pg_dump exec failed: $e" }),
+    match slot.engine_kind {
+        .Docdb | .Neptune => .Ok(""),
+        .Mysql | .Mariadb => {
+            let dump_bin = mysql_dump_bin(slot.engine_kind)
+            let target_db = if slot.db_name.is_empty() { "mysql" } else { slot.db_name.clone() }
+            let exec_res = client.exec_run(
+                slot.container_id,
+                [
+                    dump_bin.clone(),
+                    "-h", "127.0.0.1",
+                    "-u", slot.admin_user.clone(),
+                    "-p${slot.admin_password}",
+                    "--single-transaction",
+                    "--skip-comments",
+                    target_db,
+                ],
+            ) catch {
+                e => return .Err(SqlExecError { sqlstate: "08006", message: "$dump_bin exec failed: $e" }),
+            }
+            if exec_res.exit_code != 0i64 {
+                return .Err(SqlExecError {
+                    sqlstate: "XX000",
+                    message: "$dump_bin exited with code ${exec_res.exit_code}: ${exec_res.stderr}",
+                })
+            }
+            .Ok(exec_res.stdout)
+        },
+        .Postgres => {
+            let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
+            let exec_res = client.exec_run(
+                slot.container_id,
+                ["pg_dump", "-U", slot.admin_user.clone(), "-d", target_db, "--inserts", "--no-owner", "--no-privileges"],
+                ["PGPASSWORD=${slot.admin_password}"],
+            ) catch {
+                e => return .Err(SqlExecError { sqlstate: "08006", message: "pg_dump exec failed: $e" }),
+            }
+            if exec_res.exit_code != 0i64 {
+                return .Err(SqlExecError {
+                    sqlstate: "XX000",
+                    message: "pg_dump exited with code ${exec_res.exit_code}: ${exec_res.stderr}",
+                })
+            }
+            .Ok(strip_pg_dump_meta_lines(exec_res.stdout))
+        },
     }
-    if exec_res.exit_code != 0i64 {
-        return .Err(SqlExecError {
-            sqlstate: "XX000",
-            message: "pg_dump exited with code ${exec_res.exit_code}: ${exec_res.stderr}",
-        })
-    }
-    .Ok(strip_pg_dump_meta_lines(exec_res.stdout))
 }
 
-/// Replays a captured SQL dump into a freshly started target PostgreSQL container.
+priv fn docker_restore_mysql_dump(
+    client: floci_docker.DockerClient,
+    slot: DockerPgSlot,
+    dump_sql: str,
+) -> Result<(), SqlExecError> needs { std.sys.Net } {
+    let cli_bin = mysql_cli_bin(slot.engine_kind)
+    let target_db = if slot.db_name.is_empty() { "mysql" } else { slot.db_name.clone() }
+    if dump_sql.len() <= 49152u64 {
+        let exec_res = client.exec_run(
+            slot.container_id,
+            [
+                "sh",
+                "-c",
+                "printf '%s\\n' \"$$FLOCI_SQL\" | $cli_bin -h 127.0.0.1 -u \"$$FLOCI_USER\" -p\"$$FLOCI_PW\" \"$$FLOCI_DB\"",
+            ],
+            [
+                "FLOCI_SQL=$dump_sql",
+                "FLOCI_USER=${slot.admin_user}",
+                "FLOCI_PW=${slot.admin_password}",
+                "FLOCI_DB=$target_db",
+            ],
+        ) catch {
+            e => return .Err(SqlExecError { sqlstate: "08006", message: "$cli_bin restore exec failed: $e" }),
+        }
+        if exec_res.exit_code != 0i64 {
+            return .Err(SqlExecError {
+                sqlstate: "XX000",
+                message: "$cli_bin restore failed (exit ${exec_res.exit_code}): ${exec_res.stderr.trim()}",
+            })
+        }
+        return .Ok(())
+    }
+
+    // Chunk larger dumps into a temp file inside the container before piping to mysql/mariadb.
+    match try client.exec_run(slot.container_id, ["rm", "-f", "/tmp/floci_restore.sql"]) { .Ok(_) => (), .Err(_) => () }
+    let off: u64 = 0u64
+    let total = dump_sql.len()
+    while off < total {
+        let raw_end = if off + 49152u64 < total { off + 49152u64 } else { total }
+        let end = dump_sql.floor_char_boundary(raw_end)
+        let safe_end = if end <= off { total } else { end }
+        let chunk = dump_sql[off..safe_end].clone()
+        let wres = client.exec_run(
+            slot.container_id,
+            ["sh", "-c", "printf '%s' \"$$FLOCI_CHUNK\" >> /tmp/floci_restore.sql"],
+            ["FLOCI_CHUNK=$chunk"],
+        ) catch {
+            e => return .Err(SqlExecError { sqlstate: "08006", message: "failed to stage SQL dump chunk: $e" }),
+        }
+        if wres.exit_code != 0i64 {
+            return .Err(SqlExecError { sqlstate: "XX000", message: "failed to stage SQL dump chunk: ${wres.stderr}" })
+        }
+        off = safe_end
+    }
+    let run_res = client.exec_run(
+        slot.container_id,
+        [
+            "sh",
+            "-c",
+            "$cli_bin -h 127.0.0.1 -u \"$$FLOCI_USER\" -p\"$$FLOCI_PW\" \"$$FLOCI_DB\" < /tmp/floci_restore.sql; rc=$$?; rm -f /tmp/floci_restore.sql; exit $$rc",
+        ],
+        [
+            "FLOCI_USER=${slot.admin_user}",
+            "FLOCI_PW=${slot.admin_password}",
+            "FLOCI_DB=$target_db",
+        ],
+    ) catch {
+        e => return .Err(SqlExecError { sqlstate: "08006", message: "$cli_bin restore failed: $e" }),
+    }
+    if run_res.exit_code != 0i64 {
+        return .Err(SqlExecError {
+            sqlstate: "XX000",
+            message: "$cli_bin restore failed (exit ${run_res.exit_code}): ${run_res.stderr.trim()}",
+        })
+    }
+    .Ok(())
+}
+
+/// Replays a captured SQL dump into a freshly started target database container.
 pub fn docker_restore_snapshot(
     slot: DockerPgSlot,
     dump_sql: str,
     nonce_seed: u64,
+    client_opt: Option<floci_docker.DockerClient> = .None,
 ) -> Result<(), SqlExecError> needs { std.sys.Net } {
     if dump_sql.trim().is_empty() {
         return .Ok(())
     }
-    let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
-    let conn_res = PgWireClient.connect_and_auth(
-        PgConnectParams {
-            host_ip: slot.host_ip,
-            port: slot.backend_port,
-            user: slot.admin_user.clone(),
-            password: slot.admin_password.clone(),
-            database: target_db,
-            extra_params: [],
-            nonce_seed,
+    match slot.engine_kind {
+        .Docdb | .Neptune => .Ok(()),
+        .Mysql | .Mariadb => {
+            let .Some(client) = client_opt else {
+                return .Err(SqlExecError { sqlstate: "08006", message: "Docker client unavailable for MySQL/MariaDB snapshot restore." })
+            }
+            docker_restore_mysql_dump(client, slot, dump_sql)
         },
-        5000i64,
-    )
-    match move conn_res {
-        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
-        .Ok((pg, _)) => {
-            let res = pg.query_simple(dump_sql)
-            pg.close()
-            match res {
-                .Ok(_) => .Ok(()),
-                .Err(e) => .Err(e),
+        .Postgres => {
+            let target_db = if slot.db_name.is_empty() { "postgres" } else { slot.db_name.clone() }
+            let conn_res = PgWireClient.connect_and_auth(
+                PgConnectParams {
+                    host_ip: slot.host_ip,
+                    port: slot.backend_port,
+                    user: slot.admin_user.clone(),
+                    password: slot.admin_password.clone(),
+                    database: target_db,
+                    extra_params: [],
+                    nonce_seed,
+                },
+                5000i64,
+            )
+            match move conn_res {
+                .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+                .Ok((pg, _)) => {
+                    let res = pg.query_simple(dump_sql)
+                    pg.close()
+                    match res {
+                        .Ok(_) => .Ok(()),
+                        .Err(e) => .Err(e),
+                    }
+                },
             }
         },
     }
 }
 
-/// Executes a single SQL statement (simple or parameterized) directly against a live Docker Postgres slot.
+priv fn docker_execute_mysql_sql(
+    client: floci_docker.DockerClient,
+    slot: DockerPgSlot,
+    sql: str,
+    params: Vec<SqlValue>,
+    eff_user: str,
+    eff_pw: str,
+    eff_db: str,
+) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
+    let cli_bin = mysql_cli_bin(slot.engine_kind)
+    let rendered_sql = interpolate_mysql_params(sql, params)
+    let cmd: Vec<str> = [
+        cli_bin.clone(),
+        "--batch",
+        "-h", "127.0.0.1",
+        "-u", eff_user.clone(),
+        "-p$eff_pw",
+    ]
+    if !eff_db.is_empty() {
+        cmd.push(eff_db.clone())
+    }
+    cmd.push("-e")
+    cmd.push(rendered_sql.clone())
+    let exec_res = client.exec_run(slot.container_id, cmd) catch {
+        e => return .Err(SqlExecError { sqlstate: "08006", message: "$cli_bin exec failed: $e" }),
+    }
+    if exec_res.exit_code != 0i64 {
+        let err_msg = if exec_res.stderr.trim().is_empty() {
+            "$cli_bin exited with code ${exec_res.exit_code}"
+        } else {
+            exec_res.stderr.trim()
+        }
+        return .Err(SqlExecError { sqlstate: "HY000", message: err_msg })
+    }
+    .Ok(parse_mysql_batch_output(exec_res.stdout, rendered_sql))
+}
+
+/// Executes a single SQL statement directly against a live Docker database slot
+/// (PostgreSQL wire client for `.Postgres`, `mysql`/`mariadb --batch` for `.Mysql`/`.Mariadb`,
+/// and clear unsupported error for `.Docdb`/`.Neptune`).
 pub fn docker_execute_sql(
     slot: DockerPgSlot,
     sql: str,
@@ -508,6 +1444,7 @@ pub fn docker_execute_sql(
     session_user: str,
     session_db: str,
     nonce_seed: u64,
+    client_opt: Option<floci_docker.DockerClient> = .None,
 ) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Net } {
     let eff_user = if session_user.trim().is_empty() { slot.master_user.clone() } else { session_user.trim() }
     let eff_pw = if floci_core.eq_ascii_ci(eff_user, slot.admin_user) {
@@ -516,24 +1453,38 @@ pub fn docker_execute_sql(
         slot.master_password.clone()
     }
     let eff_db = if session_db.trim().is_empty() { slot.db_name.clone() } else { session_db.trim() }
-    let conn_res = PgWireClient.connect_and_auth(
-        PgConnectParams {
-            host_ip: slot.host_ip,
-            port: slot.backend_port,
-            user: eff_user,
-            password: eff_pw,
-            database: eff_db,
-            extra_params: [("application_name", "blood-floci-data-api")],
-            nonce_seed,
+    match slot.engine_kind {
+        .Docdb | .Neptune => .Err(SqlExecError {
+            sqlstate: "0A000",
+            message: "SQL execution is not supported for ${docker_db_service_name(slot.engine_kind)} (${slot.engine_kind}) containers.",
+        }),
+        .Mysql | .Mariadb => {
+            let .Some(client) = client_opt else {
+                return .Err(SqlExecError { sqlstate: "08006", message: "Docker client unavailable for MySQL/MariaDB SQL execution." })
+            }
+            docker_execute_mysql_sql(client, slot, sql, params, eff_user, eff_pw, eff_db)
         },
-        5000i64,
-    )
-    match move conn_res {
-        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
-        .Ok((pg, _)) => {
-            let res = pg.query_params(sql, params)
-            pg.close()
-            res
+        .Postgres => {
+            let conn_res = PgWireClient.connect_and_auth(
+                PgConnectParams {
+                    host_ip: slot.host_ip,
+                    port: slot.backend_port,
+                    user: eff_user,
+                    password: eff_pw,
+                    database: eff_db,
+                    extra_params: [("application_name", "blood-floci-data-api")],
+                    nonce_seed,
+                },
+                5000i64,
+            )
+            match move conn_res {
+                .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "$e" }),
+                .Ok((pg, _)) => {
+                    let res = pg.query_params(sql, params)
+                    pg.close()
+                    res
+                },
+            }
         },
     }
 }

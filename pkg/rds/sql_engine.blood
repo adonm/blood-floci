@@ -452,8 +452,8 @@ pub fn RdsSqlRuntime.close(move rt: RdsSqlRuntime) needs { std.sys.Fs, std.sys.N
     stop_all_docker_containers(docker_client, docker_slots)
 }
 
-/// Registers or updates a live PostgreSQL listener configuration, enriching it with
-/// Docker/Podman container endpoint metadata when `config.db_key` is container-backed.
+/// Registers or updates a live DB listener configuration, enriching it with
+/// Docker/Podman container endpoint metadata and proxy protocol when `config.db_key` is container-backed.
 pub fn RdsSqlRuntime.set_listener(mut rt: RdsSqlRuntime, config: PgListenerConfig) {
     let enriched = config.clone()
     if rt.docker_slots.get_view(config.db_key) is .Some(dslot) {
@@ -462,6 +462,13 @@ pub fn RdsSqlRuntime.set_listener(mut rt: RdsSqlRuntime, config: PgListenerConfi
         enriched.backend_admin_user = dslot.admin_user.clone()
         enriched.backend_admin_password = dslot.admin_password.clone()
         enriched.default_db_name = dslot.db_name.clone()
+        enriched.proxy_protocol = if dslot.engine_kind is .Postgres {
+            .Postgres
+        } else if enriched.force_ssl {
+            .TlsTcp
+        } else {
+            .RawTcp
+        }
     }
     rt.listeners.insert(enriched.port, enriched)
 }
@@ -474,6 +481,15 @@ pub fn RdsSqlRuntime.remove_listener(mut rt: RdsSqlRuntime, port: u16) {
 /// Looks up a live listener configuration by port.
 pub fn RdsSqlRuntime.get_listener(rt: RdsSqlRuntime, port: u16) -> Option<PgListenerConfig> {
     rt.listeners.get_cloned(port)
+}
+
+/// Returns a snapshot list of all active Docker/Podman database container slots.
+pub fn RdsSqlRuntime.list_docker_slots(rt: RdsSqlRuntime) -> Vec<DockerPgSlot> {
+    let out: Vec<DockerPgSlot> = []
+    for slot in rt.docker_slots.values() {
+        out.push(slot.clone())
+    }
+    out
 }
 
 /// Finds the slot index for `db_key`, or returns `.None`.
@@ -544,37 +560,53 @@ pub struct PgAuthRequest {
     pub wants_replication: bool,
 }
 
-/// Ensures a live SQL backend (Docker/Podman PostgreSQL container when configured for
-/// PostgreSQL engines, otherwise embedded in-memory `bsqlite.Database`) exists for `config.db_key`.
+priv fn ensure_docker_db(
+    mut rt: RdsSqlRuntime,
+    config: DbOpenConfig,
+) -> Result<bool, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+    if rt.docker_slots.get_cloned(config.db_key) is .Some(existing) {
+        let updated = existing
+        if updated.master_password != config.master_password {
+            let seed = rt.rng.next_u64()
+            let _ = docker_update_master_password(updated, config.master_password, seed, rt.docker_client)
+            if floci_core.eq_ascii_ci(updated.master_user, updated.admin_user) {
+                updated.admin_password = config.master_password.clone()
+            }
+            updated.master_password = config.master_password.clone()
+        }
+        if !config.db_name.is_empty() {
+            updated.db_name = config.db_name.clone()
+        }
+        rt.docker_slots.insert(config.db_key.clone(), updated)
+        return .Ok(true)
+    }
+    let client_opt = match ensure_docker_client(mut rt) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(client) = client_opt else {
+        return .Ok(false)
+    }
+    let slot = match docker_start_engine(client, rt.docker_cfg, config, mut rt.rng) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    rt.docker_slots.insert(config.db_key.clone(), slot)
+    .Ok(true)
+}
+
+/// Ensures a live database backend (Docker/Podman container for PostgreSQL/MySQL/MariaDB/DocDB/Neptune
+/// when configured, otherwise embedded in-memory `bsqlite.Database`) exists for `config.db_key`.
 pub fn RdsSqlRuntime.ensure_db(
     mut rt: RdsSqlRuntime,
     config: DbOpenConfig,
 ) -> Result<(), SqlExecError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    if !(rt.docker_cfg.mode is .Bsqlite) && is_postgres_docker_engine(config.engine) {
-        if rt.docker_slots.get_cloned(config.db_key) is .Some(existing) {
-            let updated = existing
-            if updated.master_password != config.master_password {
-                let seed = rt.rng.next_u64()
-                let _ = docker_update_master_password(updated, config.master_password, seed)
-                updated.master_password = config.master_password.clone()
-            }
-            if !config.db_name.is_empty() {
-                updated.db_name = config.db_name.clone()
-            }
-            rt.docker_slots.insert(config.db_key.clone(), updated)
-            return .Ok(())
-        }
-        let client_opt = match ensure_docker_client(mut rt) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        }
-        if client_opt is .Some(client) {
-            let slot = match docker_start_postgres(client, rt.docker_cfg, config, mut rt.rng) {
-                .Ok(s) => s,
-                .Err(e) => return .Err(e),
-            }
-            rt.docker_slots.insert(config.db_key.clone(), slot)
-            return .Ok(())
+    if !(rt.docker_cfg.mode is .Bsqlite) && classify_docker_db_engine(config.engine) is .Some(_) {
+        let docker_res = ensure_docker_db(mut rt, config)
+        match docker_res {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(e.clone()),
         }
     }
     if find_slot_index(rt, config.db_key) is .Some(idx) {
@@ -673,11 +705,14 @@ pub fn RdsSqlRuntime.update_db_auth(
         let changed = false
         if cur.master_password != master_password {
             let seed = rt.rng.next_u64()
-            let _ = docker_update_master_password(cur, master_password, seed)
+            let _ = docker_update_master_password(cur, master_password, seed, rt.docker_client)
+            if floci_core.eq_ascii_ci(cur.master_user, cur.admin_user) {
+                cur.admin_password = master_password.clone()
+            }
             cur.master_password = master_password.clone()
             changed = true
         }
-        if cur.logical_replication != logical_replication {
+        if cur.logical_replication != logical_replication && (cur.engine_kind is .Postgres) {
             if rt.docker_client is .Some(client) {
                 if docker_set_logical_replication(client, cur, logical_replication, mut rt.rng) is .Ok(restarted) {
                     cur = restarted
@@ -820,7 +855,7 @@ pub fn RdsSqlRuntime.restore_snapshot(
             return .Ok(())
         }
         let seed = rt.rng.next_u64()
-        return docker_restore_snapshot(dslot, dump_sql, seed)
+        return docker_restore_snapshot(dslot, dump_sql, seed, rt.docker_client)
     }
     let .Some(snap_view) = rt.snapshots.get_view(snap_key) else {
         return .Ok(())
@@ -836,6 +871,12 @@ pub fn RdsSqlRuntime.restore_snapshot(
 /// or cloned in-memory `bsqlite.Database` in embedded mode).
 pub fn RdsSqlRuntime.begin_transaction(mut rt: RdsSqlRuntime, db_key: str) -> Result<str, SqlExecError> needs { std.sys.Fs, std.sys.Net } {
     if rt.docker_slots.get_cloned(db_key) is .Some(dslot) {
+        if !(dslot.engine_kind is .Postgres) {
+            return .Err(SqlExecError {
+                sqlstate: "0A000",
+                message: "RDS Data API transactions over Docker are only supported for PostgreSQL containers (got ${dslot.engine_kind}).",
+            })
+        }
         let seed = rt.rng.next_u64()
         let conn_res = PgWireClient.connect_and_auth(
             PgConnectParams {
@@ -1087,7 +1128,7 @@ pub fn RdsSqlRuntime.execute_sql(
 ) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs, std.sys.Net } {
     if rt.docker_slots.get_cloned(db_key) is .Some(dslot) {
         let seed = rt.rng.next_u64()
-        return docker_execute_sql(dslot, sql, params, session_user, session_db, seed)
+        return docker_execute_sql(dslot, sql, params, session_user, session_db, seed, rt.docker_client)
     }
     let .Some(idx) = find_slot_index(rt, db_key) else {
         return .Err(SqlExecError { sqlstate: "08006", message: "Database $db_key is not available." })

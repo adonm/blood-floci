@@ -721,91 +721,7 @@ priv fn run_provided_runtime(
     }
 }
 
-priv fn docker_image_for_function(fn_cfg: LambdaFunction) -> str {
-    if fn_cfg.package_type == "Image" {
-        if fn_cfg.image_uri is .Some(uri) {
-            return uri.clone()
-        }
-    }
-    let rt = floci_core.ascii_lower(fn_cfg.runtime)
-    if rt.starts_with("python") {
-        let ver = rt[6u64..rt.len()].clone()
-        if ver.is_empty() { "public.ecr.aws/lambda/python:3.12" } else { "public.ecr.aws/lambda/python:$ver" }
-    } else if rt.starts_with("nodejs") {
-        let ver = rt[6u64..rt.len()].clone()
-        let clean = ver.replace(".x", "")
-        if clean.is_empty() { "public.ecr.aws/lambda/nodejs:20" } else { "public.ecr.aws/lambda/nodejs:$clean" }
-    } else {
-        "public.ecr.aws/lambda/provided:al2023"
-    }
-}
 
-priv fn run_docker_mode(
-    docker_socket: str,
-    task_dir: str,
-    opt_dir: str,
-    fn_cfg: LambdaFunction,
-    env_map: Map<str, str>,
-    payload: [u8],
-) -> (Vec<u8>, Option<str>, Vec<str>) needs { std.sys.Net } {
-    let client = floci_docker.DockerClient.new(docker_socket)
-    let env_list: Vec<str> = []
-    let pairs = env_map.entries()
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    for p in pairs {
-        env_list.push("${p.0}=${p.1}")
-    }
-    let payload_str = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "{}" }
-    env_list.push("FLOCI_LAMBDA_EVENT=$payload_str")
-    let spec = floci_docker.DockerContainerSpec {
-        image: docker_image_for_function(fn_cfg),
-        cmd: if fn_cfg.handler.is_empty() { [] } else { [fn_cfg.handler.clone()] },
-        env: env_list,
-        binds: ["$task_dir:/var/task:ro", "$opt_dir:/opt:ro"],
-        working_dir: "/var/task",
-        memory_bytes: fn_cfg.memory_size * 1_048_576i64,
-        port_bindings: [],
-        labels: Map.new(),
-        auto_remove: false,
-    }
-    let cid_res = try client.create_container(spec)
-    match cid_res {
-        .Err(e) => {
-            let msg = "Docker container creation failed: $e"
-            (build_error_payload("Runtime.DockerError", msg, []), .Some("Unhandled"), [msg])
-        },
-        .Ok(cid) => {
-            defer { let _ = try client.remove_container(cid) }
-            if (try client.start_container(cid)) is .Err(e) {
-                let msg = "Docker container start failed: $e"
-                return (build_error_payload("Runtime.DockerError", msg, []), .Some("Unhandled"), [msg])
-            }
-            let wait_res = try client.wait_container(cid)
-            let (out_s, err_s) = client.container_logs(cid) catch {
-                floci_docker.DockerError.Io(_) => ("", ""),
-                floci_docker.DockerError.Http(_, _) => ("", ""),
-                floci_docker.DockerError.Protocol(_) => ("", ""),
-                floci_docker.DockerError.InvalidEndpoint(_) => ("", ""),
-            }
-            let lines: Vec<str> = []
-            append_nonempty_lines(mut lines, err_s)
-            match wait_res {
-                .Ok(wr) => {
-                    if wr.status_code == 0i64 {
-                        (std.bytes.of_str(out_s), .None, lines)
-                    } else {
-                        let msg = wr.error_message ?? "Container exited with status ${wr.status_code}"
-                        (build_error_payload("Runtime.ExitError", msg, []), .Some("Unhandled"), lines)
-                    }
-                },
-                .Err(e) => {
-                    let msg = "Docker wait failed: $e"
-                    (build_error_payload("Runtime.DockerError", msg, []), .Some("Unhandled"), lines)
-                },
-            }
-        },
-    }
-}
 
 priv fn make_work_dir(request_id: str) -> str needs { std.sys.Process, std.sys.Random } {
     let pid = std.sys.Process.pid()
@@ -816,13 +732,45 @@ priv fn make_work_dir(request_id: str) -> str needs { std.sys.Process, std.sys.R
     "/tmp/floci-lambda-${pid}-${rand_hex}"
 }
 
-/// Executes a Lambda function under `.Mock`, `.Process`, or `.Docker` mode.
+/// Executes a Lambda function under `.Mock`, `.Process`, `.Auto`, or `.Docker` mode.
 pub fn execute_function(
     fn_cfg: LambdaFunction,
     layer_zips: Vec<Vec<u8>>,
     payload: [u8],
     mode: floci_core.LambdaExecutorMode,
     docker_socket: str,
+    endpoint_url: str,
+    request_id: str,
+    now_ms: i64,
+    invoked_arn: str,
+) -> ExecutionOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let ephem_pool = LambdaWarmPool.new(0u64)
+    let cfg = LambdaDockerConfig {
+        docker_socket: docker_socket.clone(),
+        warm_pool_enabled: false,
+    }
+    execute_function_with_pool(
+        fn_cfg,
+        layer_zips,
+        payload,
+        mode,
+        cfg,
+        mut ephem_pool,
+        endpoint_url,
+        request_id,
+        now_ms,
+        invoked_arn,
+    )
+}
+
+/// Executes a Lambda function using a persistent [[LambdaWarmPool]] and [[LambdaDockerConfig]].
+pub fn execute_function_with_pool(
+    fn_cfg: LambdaFunction,
+    layer_zips: Vec<Vec<u8>>,
+    payload: [u8],
+    mode: floci_core.LambdaExecutorMode,
+    docker_cfg: LambdaDockerConfig,
+    mut warm_pool: LambdaWarmPool,
     endpoint_url: str,
     request_id: str,
     now_ms: i64,
@@ -867,6 +815,50 @@ pub fn execute_function(
         }
     }
 
+    // Check container execution path (.Docker, .Auto when daemon reachable, or PackageType=Image in .Auto/.Docker)
+    let want_docker = mode == .Docker || mode == .Auto
+    if want_docker {
+        let client_opt = resolve_lambda_docker_client(docker_cfg)
+        if client_opt is .Some(client) {
+            let env_map = build_runtime_env_map(fn_cfg, "/var/task", "/opt", log_group, log_stream, endpoint_url)
+            let (resp_payload, fn_error, captured_lines) = run_docker_lambda(
+                client,
+                docker_cfg,
+                mut warm_pool,
+                fn_cfg,
+                layer_zips,
+                env_map,
+                payload,
+                endpoint_url,
+                request_id,
+                now_ms,
+                invoked_arn,
+            )
+            let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+            let (tail, logs) = build_logs_and_tail(
+                fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, captured_lines,
+            )
+            return ExecutionOutput {
+                payload: resp_payload,
+                function_error: fn_error,
+                log_tail: tail,
+                logs,
+            }
+        } else if mode == .Docker {
+            let msg = "Docker/Podman daemon not reachable at ${docker_cfg.docker_socket}"
+            let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+            let (tail, logs) = build_logs_and_tail(
+                fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, [msg.clone()],
+            )
+            return ExecutionOutput {
+                payload: build_error_payload("Runtime.DockerUnavailable", msg, []),
+                function_error: .Some("Unhandled"),
+                log_tail: tail,
+                logs,
+            }
+        }
+    }
+
     let work_dir = make_work_dir(request_id)
     let task_dir = "$work_dir/task"
     let opt_dir = "$work_dir/opt"
@@ -906,9 +898,7 @@ pub fn execute_function(
 
     let env_map = build_runtime_env_map(fn_cfg, task_dir, opt_dir, log_group, log_stream, endpoint_url)
 
-    let (resp_payload, fn_error, captured_lines): (Vec<u8>, Option<str>, Vec<str>) = if mode == .Docker {
-        run_docker_mode(docker_socket, task_dir, opt_dir, fn_cfg, env_map, payload)
-    } else if rt_lower.starts_with("python") {
+    let (resp_payload, fn_error, captured_lines): (Vec<u8>, Option<str>, Vec<str>) = if rt_lower.starts_with("python") {
         run_script_runtime(
             "python3", "-c", PYTHON_SHIM, "python3",
             work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,

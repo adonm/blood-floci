@@ -1,4 +1,5 @@
-/// Pure-Blood P-256 Local Root CA and leaf certificate generator for blood-floci HTTPS & /_floci/ca.pem.
+/// Pure-Blood P-256 Local Root CA and multi-host SNI leaf certificate generator for blood-floci HTTPS,
+/// container-to-host TLS (`host.docker.internal` / `host.containers.internal`), and `/_floci/ca.pem`.
 namespace floci_gateway
 
 @derive(Eq, Show)
@@ -6,6 +7,10 @@ pub struct FlociCaBundle {
     pub ca_pem: str,
     pub leaf_chain_pem: str,
     pub leaf_key_pem: str,
+    pub docker_host_chain_pem: str = "",
+    pub docker_host_key_pem: str = "",
+    pub podman_host_chain_pem: str = "",
+    pub podman_host_key_pem: str = "",
 }
 
 @derive(Eq, Show)
@@ -37,13 +42,38 @@ priv fn make_serial(mut rng: floci_core.Rng64) -> [u8; 16] {
     serial
 }
 
-/// Generates a fresh pure-Blood P-256 local Root CA and leaf certificate for `localhost`.
+priv fn sign_leaf_pem(
+    host: str,
+    validity: tls.CertValidity,
+    ca_der: [u8],
+    ca_pem: str,
+    ca_key: [u8; 32],
+    mut rng: floci_core.Rng64,
+) -> (str, str) fails { CaError } {
+    let leaf_key = make_valid_p256_scalar(mut rng)
+    let leaf_serial = make_serial(mut rng)
+    let leaf_der = tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, leaf_serial) catch {
+        e => fail CaError.CertWrite("leaf $host: $e"),
+    }
+    let leaf_pem_bytes = tls.cert_pem(leaf_der)
+    let key_pem_bytes = tls.p256_pkcs8_pem(leaf_key) catch {
+        e => fail CaError.CertWrite("key $host: $e"),
+    }
+    let leaf_pem = std.text.from_utf8_slice(leaf_pem_bytes) catch {
+        e => fail CaError.CertWrite("leaf utf8 $host: $e"),
+    }
+    let leaf_key_pem = std.text.from_utf8_slice(key_pem_bytes) catch {
+        e => fail CaError.CertWrite("key utf8 $host: $e"),
+    }
+    ("$leaf_pem$ca_pem", leaf_key_pem)
+}
+
+/// Generates a fresh pure-Blood P-256 local Root CA and SNI leaf certificates for `localhost`,
+/// `host.docker.internal`, and `host.containers.internal`.
 pub fn generate_local_ca(seed: u64, now_epoch_ms: i64) -> FlociCaBundle fails { CaError } {
     let rng = floci_core.Rng64.new(seed)
     let ca_key = make_valid_p256_scalar(mut rng)
-    let leaf_key = make_valid_p256_scalar(mut rng)
     let ca_serial = make_serial(mut rng)
-    let leaf_serial = make_serial(mut rng)
 
     let now_secs = now_epoch_ms / 1000i64
     let ten_years_secs: i64 = 10i64 * 365i64 * 86_400i64
@@ -58,31 +88,93 @@ pub fn generate_local_ca(seed: u64, now_epoch_ms: i64) -> FlociCaBundle fails { 
         validity,
     }
     let ca_der = tls.cert_ca_p256(move ca_auth) catch { e => fail CaError.CertWrite("ca: $e") }
-    let leaf_der = tls.cert_leaf_p256("localhost", validity, ca_der, ca_key, leaf_key, leaf_serial) catch {
-        e => fail CaError.CertWrite("leaf: $e")
-    }
     let ca_pem_bytes = tls.cert_pem(ca_der)
-    let leaf_pem_bytes = tls.cert_pem(leaf_der)
-    let key_pem_bytes = tls.p256_pkcs8_pem(leaf_key) catch { e => fail CaError.CertWrite("key: $e") }
-
     let ca_pem = std.text.from_utf8_slice(ca_pem_bytes) catch { e => fail CaError.CertWrite("ca utf8: $e") }
-    let leaf_pem = std.text.from_utf8_slice(leaf_pem_bytes) catch { e => fail CaError.CertWrite("leaf utf8: $e") }
-    let leaf_key_pem = std.text.from_utf8_slice(key_pem_bytes) catch { e => fail CaError.CertWrite("key utf8: $e") }
-    let leaf_chain_pem = "$leaf_pem$ca_pem"
-    FlociCaBundle { ca_pem, leaf_chain_pem, leaf_key_pem }
+
+    let (leaf_chain_pem, leaf_key_pem) = sign_leaf_pem("localhost", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let (docker_host_chain_pem, docker_host_key_pem) = sign_leaf_pem(
+        "host.docker.internal",
+        validity,
+        ca_der,
+        ca_pem,
+        ca_key,
+        mut rng,
+    )?
+    let (podman_host_chain_pem, podman_host_key_pem) = sign_leaf_pem(
+        "host.containers.internal",
+        validity,
+        ca_der,
+        ca_pem,
+        ca_key,
+        mut rng,
+    )?
+    FlociCaBundle {
+        ca_pem,
+        leaf_chain_pem,
+        leaf_key_pem,
+        docker_host_chain_pem,
+        docker_host_key_pem,
+        podman_host_chain_pem,
+        podman_host_key_pem,
+    }
+}
+
+priv fn build_tls_identities(bundle: FlociCaBundle) -> Vec<tls.ServerIdentity> fails { CaError } {
+    let localhost_id = tls.ServerIdentity.from_pem(
+        std.bytes.of_str(bundle.leaf_chain_pem),
+        std.bytes.of_str(bundle.leaf_key_pem),
+        ["localhost"],
+    ) catch {
+        e => fail CaError.ServerConfig("identity localhost: $e"),
+    }
+    let docker_id_opt: Option<tls.ServerIdentity> = if !bundle.docker_host_chain_pem.is_empty() && !bundle.docker_host_key_pem.is_empty() {
+        let id = tls.ServerIdentity.from_pem(
+            std.bytes.of_str(bundle.docker_host_chain_pem),
+            std.bytes.of_str(bundle.docker_host_key_pem),
+            ["host.docker.internal"],
+        ) catch {
+            e => {
+                tls.ServerIdentity.wipe(move localhost_id)
+                fail CaError.ServerConfig("identity host.docker.internal: $e")
+            },
+        }
+        .Some(move id)
+    } else {
+        .None
+    }
+    let podman_id_opt: Option<tls.ServerIdentity> = if !bundle.podman_host_chain_pem.is_empty() && !bundle.podman_host_key_pem.is_empty() {
+        let id = tls.ServerIdentity.from_pem(
+            std.bytes.of_str(bundle.podman_host_chain_pem),
+            std.bytes.of_str(bundle.podman_host_key_pem),
+            ["host.containers.internal"],
+        ) catch {
+            e => {
+                tls.ServerIdentity.wipe(move localhost_id)
+                if move docker_id_opt is .Some(d_id) {
+                    tls.ServerIdentity.wipe(move d_id)
+                }
+                fail CaError.ServerConfig("identity host.containers.internal: $e")
+            },
+        }
+        .Some(move id)
+    } else {
+        .None
+    }
+    let ids: Vec<tls.ServerIdentity> = []
+    ids.push(move localhost_id)
+    if move docker_id_opt is .Some(d_id) {
+        ids.push(move d_id)
+    }
+    if move podman_id_opt is .Some(p_id) {
+        ids.push(move p_id)
+    }
+    ids
 }
 
 /// Builds a `tls.TlsServer` ready for `http.BoundServer.run_tls` from the generated CA bundle
 /// (or custom user-supplied PEM files if configured).
 pub fn build_tls_server(bundle: FlociCaBundle) -> tls.TlsServer fails { CaError } {
-    let chain_bytes = std.bytes.of_str(bundle.leaf_chain_pem)
-    let key_bytes = std.bytes.of_str(bundle.leaf_key_pem)
-    let names: Vec<str> = ["localhost"]
-    let identity = tls.ServerIdentity.from_pem(chain_bytes, key_bytes, move names) catch {
-        e => fail CaError.ServerConfig("identity: $e")
-    }
-    let ids: Vec<tls.ServerIdentity> = []
-    ids.push(move identity)
+    let ids = build_tls_identities(bundle)?
     let cfg = tls.ServerConfig {
         identities: move ids,
         fallback: .Some(0u64),
@@ -91,20 +183,21 @@ pub fn build_tls_server(bundle: FlociCaBundle) -> tls.TlsServer fails { CaError 
     tls.TlsServer.from_config(move cfg) catch { e => fail CaError.ServerConfig("server: $e") }
 }
 
-/// Builds a `tls.TlsServer` with no HTTP ALPN restriction for PostgreSQL wire-protocol TLS upgrade.
+/// Builds a `tls.TlsServer` with no HTTP ALPN restriction for PostgreSQL/TCP wire-protocol TLS upgrade.
 pub fn build_pg_tls_server(bundle: FlociCaBundle) -> tls.TlsServer fails { CaError } {
-    let chain_bytes = std.bytes.of_str(bundle.leaf_chain_pem)
-    let key_bytes = std.bytes.of_str(bundle.leaf_key_pem)
-    let names: Vec<str> = ["localhost"]
-    let identity = tls.ServerIdentity.from_pem(chain_bytes, key_bytes, move names) catch {
-        e => fail CaError.ServerConfig("identity: $e")
-    }
-    let ids: Vec<tls.ServerIdentity> = []
-    ids.push(move identity)
+    let ids = build_tls_identities(bundle)?
     let cfg = tls.ServerConfig {
         identities: move ids,
         fallback: .Some(0u64),
         alpn: [],
     }
     tls.TlsServer.from_config(move cfg) catch { e => fail CaError.ServerConfig("server: $e") }
+}
+
+/// Writes the local CA PEM file to `path` so managed containers can mount it read-only at `/etc/floci/ca.pem`.
+pub fn write_ca_bundle_file(ca_pem: str, path: str) -> bool needs { std.sys.Fs } {
+    if ca_pem.is_empty() || path.is_empty() {
+        return false
+    }
+    (try std.sys.write_text(path, ca_pem)) is .Ok(_)
 }

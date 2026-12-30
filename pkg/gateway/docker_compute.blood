@@ -1,0 +1,1558 @@
+/// Gateway Docker/Podman container backends for compute & analytical query services:
+/// ECS (`RunTask`/`DescribeTasks`/`StopTask`), AWS Batch (`SubmitJob`/`DescribeJobs`/`TerminateJob`),
+/// AWS CodeBuild (`StartBuild`/`BatchGetBuilds`/`StopBuild`), and AWS Athena (DuckDB over S3).
+namespace floci_gateway
+
+// ---------------------------------------------------------------------------
+// Shared container helpers for compute services
+// ---------------------------------------------------------------------------
+
+priv fn split_log_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        return out
+    }
+    let raw = text.split("\n")
+    let n = raw.len()
+    for i in 0u64..n {
+        let line = raw[i]
+        if i + 1u64 == n && line.is_empty() {
+            continue
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn ingest_container_logs_to_cw(
+    mut cw: floci_cloudwatch.CloudWatchState,
+    account_id: str,
+    aws_region: str,
+    log_group: str,
+    log_stream: str,
+    out_s: str,
+    err_s: str,
+    now_ms: i64,
+) {
+    if log_group.is_empty() || log_stream.is_empty() {
+        return
+    }
+    for line in split_log_lines(out_s) {
+        cw.ingest_log_line(account_id, aws_region, log_group, log_stream, now_ms, line)
+    }
+    for line in split_log_lines(err_s) {
+        cw.ingest_log_line(account_id, aws_region, log_group, log_stream, now_ms, line)
+    }
+}
+
+priv fn merge_env_list(base: Vec<str>, overrides: Map<str, str>) -> Vec<str> {
+    let m: Map<str, str> = Map.new()
+    for kv in base {
+        match try kv.find("=") {
+            .Ok(eq) => {
+                let _ = m.put(kv[0u64..eq].clone(), kv[eq + 1u64..kv.len()].clone())
+            },
+            .Err(_) => (),
+        }
+    }
+    for pair in overrides.entries() {
+        let _ = m.put(pair.0.clone(), pair.1.clone())
+    }
+    let entries = m.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<str> = []
+    for p in entries {
+        out.push("${p.0}=${p.1}")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ECS (`RunTask`, `DescribeTasks`, `StopTask`) container execution
+// ---------------------------------------------------------------------------
+
+/// Parsed subset of one entry in an ECS TaskDefinition `containerDefinitions` array.
+@derive(Eq, Show)
+pub struct ParsedEcsContainerDef {
+    pub name: str,
+    pub image: str,
+    pub entrypoint: Vec<str>,
+    pub command: Vec<str>,
+    pub working_dir: str,
+    pub memory_mb: i64,
+    pub env: Map<str, str>,
+    pub container_ports: Vec<u16>,
+    pub awslogs_group: str,
+    pub awslogs_prefix: str,
+}
+
+/// Parses an ECS `containerDefinitions` JSON string into structured definitions.
+pub fn parse_ecs_container_defs(cd_json: str) -> Vec<ParsedEcsContainerDef> {
+    let out: Vec<ParsedEcsContainerDef> = []
+    let .Some(root) = floci_core.parse_json_str(cd_json) else { return out }
+    let .List { items } = root else { return out }
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let name = floci_core.json_str_or(item, "name", "container-$i")
+        let image = floci_core.json_str_or(item, "image", "")
+        if image.is_empty() {
+            continue
+        }
+        let entrypoint = floci_core.json_str_list(item, "entryPoint")
+        let command = floci_core.json_str_list(item, "command")
+        let working_dir = floci_core.json_str_or(item, "workingDirectory", "")
+        let mem = floci_core.json_i64(item, "memory") ?? floci_core.json_i64(item, "memoryReservation") ?? 0i64
+        let env: Map<str, str> = Map.new()
+        if floci_core.json_get(item, "environment") is .Some(.List { items: env_items }) {
+            for ei in 0u64..env_items.len() {
+                let ek = floci_core.json_str_or(env_items[ei], "name", "")
+                let ev = floci_core.json_str_or(env_items[ei], "value", "")
+                if !ek.is_empty() {
+                    let _ = env.put(ek, ev)
+                }
+            }
+        }
+        let cports: Vec<u16> = []
+        if floci_core.json_get(item, "portMappings") is .Some(.List { items: pm_items }) {
+            for pi in 0u64..pm_items.len() {
+                if floci_core.json_i64(pm_items[pi], "containerPort") is .Some(cp) {
+                    if cp > 0i64 && cp <= 65535i64 {
+                        cports.push(cp.to_u16())
+                    }
+                }
+            }
+        }
+        let awslogs_group = ""
+        let awslogs_prefix = ""
+        if floci_core.json_get(item, "logConfiguration") is .Some(lc) {
+            if floci_core.json_str_or(lc, "logDriver", "") == "awslogs" {
+                if floci_core.json_get(lc, "options") is .Some(opts) {
+                    awslogs_group = floci_core.json_str_or(opts, "awslogs-group", "")
+                    awslogs_prefix = floci_core.json_str_or(opts, "awslogs-stream-prefix", "ecs")
+                }
+            }
+        }
+        out.push(ParsedEcsContainerDef {
+            name,
+            image,
+            entrypoint,
+            command,
+            working_dir,
+            memory_mb: mem,
+            env,
+            container_ports: cports,
+            awslogs_group,
+            awslogs_prefix,
+        })
+    }
+    out
+}
+
+/// Builds a Docker/Podman container spec for one ECS container definition.
+pub fn build_ecs_container_spec(
+    cdef: ParsedEcsContainerDef,
+    resolved_image: str,
+    reach: floci_docker.ContainerHostReachability,
+    base_url: str,
+    aws_region: str,
+    instance_id: str,
+    cluster_name: str,
+    task_id: str,
+) -> floci_docker.DockerContainerSpec {
+    let spec = floci_docker.DockerContainerSpec.basic(resolved_image)
+    spec.entrypoint = cdef.entrypoint.clone()
+    spec.cmd = cdef.command.clone()
+    spec.working_dir = cdef.working_dir.clone()
+    if cdef.memory_mb > 0i64 {
+        spec.memory_bytes = cdef.memory_mb * 1_048_576i64
+    }
+    let aws_env = floci_docker.build_container_aws_env(reach, base_url, aws_region)
+    spec.env = merge_env_list(aws_env, cdef.env)
+    let bindings: Vec<floci_docker.DockerPortBinding> = []
+    for cp in cdef.container_ports {
+        bindings.push(floci_docker.DockerPortBinding {
+            container_port: "$cp/tcp",
+            host_ip: "127.0.0.1",
+            host_port: "0",
+        })
+    }
+    spec.port_bindings = bindings
+    spec.labels = floci_docker.managed_labels("ecs", instance_id, "$cluster_name/$task_id/${cdef.name}")
+    floci_docker.apply_reachability_to_spec(mut spec, reach)
+    spec
+}
+
+priv fn write_ecs_enriched_task(
+    mut w: std.json.Writer,
+    task: floci_platform.EcsTask,
+    slot_opt: Option<EcsTaskContainerSlot>,
+) {
+    w.begin_object()
+    w.field_str("taskArn", task.arn)
+    w.field_str("clusterArn", task.cluster_arn)
+    w.field_str("taskDefinitionArn", task.task_definition_arn)
+    w.field_str("lastStatus", task.last_status)
+    w.field_str("desiredStatus", task.desired_status)
+    w.field_str("launchType", task.launch_type)
+    w.field_str("startedBy", task.started_by)
+    if !task.stopped_reason.is_empty() {
+        w.field_str("stoppedReason", task.stopped_reason)
+    }
+    w.field_i64("createdAt", task.created_at)
+    w.key("containers")
+    w.begin_array()
+    if slot_opt is .Some(slot) {
+        for c in slot.containers {
+            w.begin_object()
+            w.field_str("containerArn", "${task.arn}/${c.name}")
+            w.field_str("taskArn", task.arn)
+            w.field_str("name", c.name)
+            w.field_str("image", c.image)
+            w.field_str("runtimeId", c.container_id)
+            w.field_str("lastStatus", c.last_status)
+            if c.exit_code is .Some(ec) {
+                w.field_i64("exitCode", ec)
+            }
+            w.key("networkBindings")
+            w.begin_array()
+            for hp in c.host_ports {
+                w.begin_object()
+                w.field_str("bindIP", "127.0.0.1")
+                w.field_u64("hostPort", hp.0.to_u64())
+                w.field_u64("containerPort", hp.1.to_u64())
+                w.field_str("protocol", "tcp")
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Launches real Docker/Podman containers for newly created ECS tasks after `RunTask` / `StartTask`.
+pub fn ContainerBackendManager.start_ecs_tasks_for_response(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    platform: floci_platform.PlatformState,
+    move resp: floci_core.AwsResponse,
+    req_id: str,
+) -> floci_core.AwsResponse needs { std.sys.Net } {
+    let client_opt = match m.resolve_for_mode(cfg, cfg.effective_ecs_backend()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return floci_core.AwsError.new("ServerException", msg, 500u16)
+                .to_json_response("application/x-amz-json-1.1", req_id)
+        },
+    }
+    let .Some(client) = client_opt else { return resp }
+    let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
+    let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
+    if items.len() == 0u64 {
+        return resp
+    }
+    let reach = m.host_reachability(cfg, client)
+    let base_url = cfg.effective_base_url()
+    let enriched: Vec<(floci_platform.EcsTask, Option<EcsTaskContainerSlot>)> = []
+
+    for i in 0u64..items.len() {
+        let task_arn = floci_core.json_str_or(items[i], "taskArn", "")
+        let found_task: Option<(str, floci_platform.EcsTask)> = .None
+        for pair in platform.containers.ecs_tasks.entries() {
+            if pair.1.arn == task_arn {
+                found_task = .Some((pair.0.clone(), pair.1.clone()))
+                break
+            }
+        }
+        let .Some((tkey, task)) = found_task else { continue }
+        let found_td: Option<floci_platform.EcsTaskDefinition> = .None
+        for pair in platform.containers.ecs_task_defs.entries() {
+            if pair.1.arn == task.task_definition_arn {
+                found_td = .Some(pair.1.clone())
+                break
+            }
+        }
+        let .Some(td) = found_td else {
+            enriched.push((task, .None))
+            continue
+        }
+        let cdefs = parse_ecs_container_defs(td.container_definitions_json)
+        let instances: Vec<EcsContainerInstance> = []
+        for cdef in cdefs {
+            let resolved_img = match try client.ensure_image(cdef.image) {
+                .Ok(img) => img,
+                .Err(_) => cdef.image.clone(),
+            }
+            let spec = build_ecs_container_spec(
+                cdef,
+                resolved_img,
+                reach,
+                base_url,
+                task.aws_region,
+                m.instance_id,
+                task.cluster_name,
+                task.task_id,
+            )
+            let .Ok(cid) = try client.create_container(spec) else { continue }
+            if (try client.start_container(cid)) is .Err(_) {
+                stop_and_remove_quiet(client, cid)
+                continue
+            }
+            let hports: Vec<(u16, u16)> = []
+            if (try client.inspect_container(cid)) is .Ok(info) {
+                for cp in cdef.container_ports {
+                    if info.mapped_ports.get_cloned("$cp/tcp") is .Some(hp) {
+                        hports.push((hp, cp))
+                    }
+                }
+            }
+            let log_stream = if !cdef.awslogs_group.is_empty() {
+                "${cdef.awslogs_prefix}/${cdef.name}/${task.task_id}"
+            } else {
+                ""
+            }
+            instances.push(EcsContainerInstance {
+                name: cdef.name.clone(),
+                container_id: cid,
+                image: resolved_img,
+                host_ports: hports,
+                log_group: cdef.awslogs_group.clone(),
+                log_stream,
+                last_log_unix_secs: 0i64,
+                last_status: "RUNNING",
+                exit_code: .None,
+            })
+        }
+        let slot = EcsTaskContainerSlot {
+            task_key: tkey.clone(),
+            cluster_name: task.cluster_name.clone(),
+            task_id: task.task_id.clone(),
+            task_arn: task.arn.clone(),
+            account_id: task.account_id.clone(),
+            aws_region: task.aws_region.clone(),
+            containers: instances,
+        }
+        m.ecs_tasks.insert(tkey, slot.clone())
+        enriched.push((task, .Some(slot)))
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tasks")
+    w.begin_array()
+    for pair in enriched {
+        write_ecs_enriched_task(mut w, pair.0, pair.1)
+    }
+    w.end_array()
+    w.key("failures")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id)
+}
+
+/// Refreshes live container status & CloudWatch `awslogs` during ECS `DescribeTasks`.
+pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    mut platform: floci_platform.PlatformState,
+    mut cw: floci_cloudwatch.CloudWatchState,
+    move resp: floci_core.AwsResponse,
+    req_id: str,
+    now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Net } {
+    if m.ecs_tasks.is_empty() {
+        return resp
+    }
+    let .Some(client) = m.resolve_client(cfg) else { return resp }
+    let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
+    let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
+    let failures_val = floci_core.json_get(root, "failures")
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tasks")
+    w.begin_array()
+    let now_secs = now_ms / 1000i64
+    for i in 0u64..items.len() {
+        let task_arn = floci_core.json_str_or(items[i], "taskArn", "")
+        let found_key = ""
+        for pair in platform.containers.ecs_tasks.entries() {
+            if pair.1.arn == task_arn {
+                found_key = pair.0.clone()
+                break
+            }
+        }
+        if found_key.is_empty() {
+            floci_core.write_json_value(mut w, items[i])
+            continue
+        }
+        let .Some(task) = platform.containers.ecs_tasks.lookup_str(found_key) else { continue }
+        let slot_opt = m.ecs_tasks.get_cloned(found_key)
+        if slot_opt is .Some(slot) {
+            let any_running = false
+            let updated_ctrs: Vec<EcsContainerInstance> = []
+            for c in slot.containers {
+                let nc = c.clone()
+                if (try client.inspect_container(nc.container_id)) is .Ok(info) {
+                    if info.running {
+                        any_running = true
+                        nc.last_status = "RUNNING"
+                    } else {
+                        nc.last_status = "STOPPED"
+                        nc.exit_code = .Some(info.exit_code)
+                    }
+                }
+                if !nc.log_group.is_empty() {
+                    if (try client.container_logs_since(nc.container_id, nc.last_log_unix_secs)) is .Ok((os, es)) {
+                        ingest_container_logs_to_cw(
+                            mut cw,
+                            slot.account_id,
+                            slot.aws_region,
+                            nc.log_group,
+                            nc.log_stream,
+                            os,
+                            es,
+                            now_ms,
+                        )
+                        nc.last_log_unix_secs = now_secs
+                    }
+                }
+                updated_ctrs.push(nc)
+            }
+            slot.containers = updated_ctrs
+            if !any_running && !slot.containers.is_empty() {
+                task.last_status = "STOPPED"
+                if task.stopped_reason.is_empty() {
+                    task.stopped_reason = "Essential container in task exited"
+                }
+                let _ = platform.containers.ecs_tasks.put(found_key.clone(), task.clone())
+            }
+            m.ecs_tasks.insert(found_key, slot.clone())
+            write_ecs_enriched_task(mut w, task, .Some(slot))
+        } else {
+            write_ecs_enriched_task(mut w, task, .None)
+        }
+    }
+    w.end_array()
+    w.key("failures")
+    if failures_val is .Some(fv) {
+        floci_core.write_json_value(mut w, fv)
+    } else {
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id)
+}
+
+/// Stops and removes all containers associated with an ECS `StopTask` call.
+pub fn ContainerBackendManager.stop_ecs_task_by_arn(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    task_arn: str,
+) needs { std.sys.Net } {
+    let target_key = ""
+    for pair in m.ecs_tasks.entries() {
+        if pair.1.task_arn == task_arn {
+            target_key = pair.0.clone()
+            break
+        }
+    }
+    if target_key.is_empty() {
+        return
+    }
+    let .Some(slot) = m.ecs_tasks.remove(target_key) else { return }
+    if m.resolve_client(cfg) is .Some(client) {
+        for c in slot.containers {
+            stop_and_remove_quiet(client, c.container_id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AWS Batch (`RegisterJobDefinition`, `SubmitJob`, `DescribeJobs`, `TerminateJob`)
+// ---------------------------------------------------------------------------
+
+/// Builds a Docker/Podman container spec for an AWS Batch job.
+pub fn build_batch_container_spec(
+    image: str,
+    cmd: Vec<str>,
+    user_env: Map<str, str>,
+    memory_mb: i64,
+    reach: floci_docker.ContainerHostReachability,
+    base_url: str,
+    aws_region: str,
+    instance_id: str,
+    job_id: str,
+) -> floci_docker.DockerContainerSpec {
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.cmd = cmd.clone()
+    if memory_mb > 0i64 {
+        spec.memory_bytes = memory_mb * 1_048_576i64
+    }
+    let aws_env = floci_docker.build_container_aws_env(reach, base_url, aws_region)
+    let env_with_job = user_env.clone()
+    let _ = env_with_job.put("AWS_BATCH_JOB_ID", job_id.clone())
+    spec.env = merge_env_list(aws_env, env_with_job)
+    spec.labels = floci_docker.managed_labels("batch", instance_id, job_id)
+    floci_docker.apply_reachability_to_spec(mut spec, reach)
+    spec
+}
+
+priv fn parse_kv_name_value_array(val_opt: Option<std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(.List { items }) = val_opt else { return out }
+    for i in 0u64..items.len() {
+        let k = floci_core.json_str_or(items[i], "name", "")
+        let v = floci_core.json_str_or(items[i], "value", "")
+        if !k.is_empty() {
+            let _ = out.put(k, v)
+        }
+    }
+    out
+}
+
+priv fn resolve_batch_job_def(m: ContainerBackendManager, ref_s: str) -> Option<BatchJobDefMeta> {
+    if m.batch_job_defs.get_cloned(ref_s) is .Some(jd) {
+        return .Some(jd)
+    }
+    // Strip trailing :revision or match by ARN
+    let best: Option<BatchJobDefMeta> = .None
+    for pair in m.batch_job_defs.entries() {
+        let jd = pair.1.clone()
+        if jd.arn == ref_s || "${jd.name}:${jd.revision}" == ref_s || jd.name == ref_s {
+            if best is .Some(prev) {
+                if jd.revision > prev.revision {
+                    best = .Some(jd)
+                }
+            } else {
+                best = .Some(jd)
+            }
+        }
+    }
+    best
+}
+
+/// Intercepts AWS Batch job execution APIs when `effective_batch_backend()` is active.
+/// Always mirrors `RegisterJobDefinition` metadata so `SubmitJob` knows the container image/command.
+pub fn ContainerBackendManager.try_handle_batch(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    mut cw: floci_cloudwatch.CloudWatchState,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> Option<floci_core.AwsResponse> needs { std.sys.Net } {
+    let segs = floci_core.raw_path_segments(req.path)
+    if segs.len() != 2u64 || segs[0u64] != "v1" || !(req.method is .Post) {
+        return .None
+    }
+    let op = segs[1u64]
+    let req_id = req.caller.request_id.clone()
+    let acct = req.caller.account_id.clone()
+    let aws_region = req.caller.aws_region.clone()
+
+    // Mirror RegisterJobDefinition even before checking daemon, then let universal store it too.
+    if op == "registerjobdefinition" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let name = floci_core.json_str_or(body, "jobDefinitionName", "")
+        if !name.is_empty() {
+            let rev: u64 = 1u64
+            for pair in m.batch_job_defs.entries() {
+                if pair.1.name == name && pair.1.revision >= rev {
+                    rev = pair.1.revision + 1u64
+                }
+            }
+            let image = ""
+            let cmd: Vec<str> = []
+            let env: Map<str, str> = Map.new()
+            let mem: i64 = 0i64
+            if floci_core.json_get(body, "containerProperties") is .Some(cp) {
+                image = floci_core.json_str_or(cp, "image", "")
+                cmd = floci_core.json_str_list(cp, "command")
+                env = parse_kv_name_value_array(floci_core.json_get(cp, "environment"))
+                mem = floci_core.json_i64(cp, "memory") ?? 0i64
+            }
+            let arn = floci_core.build_arn(req.caller.partition, "batch", aws_region, acct, "job-definition/$name:$rev")
+            m.batch_job_defs.insert("$name:$rev", BatchJobDefMeta {
+                name,
+                arn,
+                revision: rev,
+                image,
+                command: cmd,
+                env,
+                memory_mb: mem,
+            })
+        }
+        return .None
+    }
+
+    let client_opt = match m.resolve_for_mode(cfg, cfg.effective_batch_backend()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Some(
+                floci_core.AwsError.new("ServerException", msg, 500u16).to_rest_json_response(req_id),
+            )
+        },
+    }
+    let .Some(client) = client_opt else { return .None }
+
+    if op == "submitjob" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let job_name = floci_core.json_str_or(body, "jobName", "batch-job")
+        let job_queue = floci_core.json_str_or(body, "jobQueue", "default")
+        let job_def_ref = floci_core.json_str_or(body, "jobDefinition", "")
+        let .Some(jd) = resolve_batch_job_def(m, job_def_ref) else {
+            return .Some(
+                floci_core.AwsError.bad_request("ClientException", "Job definition '$job_def_ref' not found")
+                    .to_rest_json_response(req_id),
+            )
+        }
+        if jd.image.is_empty() {
+            return .Some(
+                floci_core.AwsError.bad_request("ClientException", "Job definition '${jd.name}' has no containerProperties.image")
+                    .to_rest_json_response(req_id),
+            )
+        }
+        let cmd = jd.command.clone()
+        let env = jd.env.clone()
+        let mem = jd.memory_mb
+        if floci_core.json_get(body, "containerOverrides") is .Some(ov) {
+            let ov_cmd = floci_core.json_str_list(ov, "command")
+            if !ov_cmd.is_empty() { cmd = ov_cmd }
+            let ov_env = parse_kv_name_value_array(floci_core.json_get(ov, "environment"))
+            for p in ov_env.entries() {
+                let _ = env.put(p.0.clone(), p.1.clone())
+            }
+            if floci_core.json_i64(ov, "memory") is .Some(om) { mem = om }
+        }
+        let image = client.ensure_image(jd.image) catch {
+            e => {
+                return .Some(
+                    floci_core.AwsError.new("ServerException", "failed to pull Batch image ${jd.image}: $e", 500u16)
+                        .to_rest_json_response(req_id),
+                )
+            },
+        }
+        let seq = m.next_seq()
+        let job_id = "floci-batch-$seq"
+        let job_arn = floci_core.build_arn(req.caller.partition, "batch", aws_region, acct, "job/$job_id")
+        let reach = m.host_reachability(cfg, client)
+        let spec = build_batch_container_spec(
+            image,
+            cmd,
+            env,
+            mem,
+            reach,
+            cfg.effective_base_url(),
+            aws_region,
+            m.instance_id,
+            job_id,
+        )
+        let cid = client.create_container(spec) catch {
+            e => {
+                return .Some(
+                    floci_core.AwsError.new("ServerException", "failed to create Batch container: $e", 500u16)
+                        .to_rest_json_response(req_id),
+                )
+            },
+        }
+        if (try client.start_container(cid)) is .Err(e) {
+            stop_and_remove_quiet(client, cid)
+            return .Some(
+                floci_core.AwsError.new("ServerException", "failed to start Batch container: $e", 500u16)
+                    .to_rest_json_response(req_id),
+            )
+        }
+        let log_stream = "${jd.name}/default/$job_id"
+        m.batch_jobs.insert(job_id.clone(), BatchJobRunSlot {
+            job_id: job_id.clone(),
+            job_name: job_name.clone(),
+            job_arn: job_arn.clone(),
+            job_queue,
+            job_definition: jd.arn,
+            account_id: acct,
+            aws_region,
+            container_id: cid,
+            image,
+            status: "RUNNING",
+            status_reason: "",
+            exit_code: .None,
+            created_at_ms: now_ms,
+            started_at_ms: now_ms,
+            stopped_at_ms: 0i64,
+            log_stream_name: log_stream,
+            logs_ingested: false,
+        })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jobArn", job_arn)
+        w.field_str("jobName", job_name)
+        w.field_str("jobId", job_id)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+    }
+
+    if op == "describejobs" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let ids = floci_core.json_str_list(body, "jobs")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("jobs")
+        w.begin_array()
+        for jid in ids {
+            let .Some(slot) = m.batch_jobs.get_cloned(jid) else { continue }
+            if slot.status == "RUNNING" {
+                if (try client.inspect_container(slot.container_id)) is .Ok(info) {
+                    if !info.running {
+                        slot.exit_code = .Some(info.exit_code)
+                        slot.stopped_at_ms = now_ms
+                        if info.exit_code == 0i64 {
+                            slot.status = "SUCCEEDED"
+                            slot.status_reason = "Essential container in task exited"
+                        } else {
+                            slot.status = "FAILED"
+                            slot.status_reason = "Essential container in task exited with status ${info.exit_code}"
+                        }
+                        if !slot.logs_ingested {
+                            if (try client.container_logs(slot.container_id)) is .Ok((os, es)) {
+                                ingest_container_logs_to_cw(
+                                    mut cw,
+                                    slot.account_id,
+                                    slot.aws_region,
+                                    "/aws/batch/job",
+                                    slot.log_stream_name,
+                                    os,
+                                    es,
+                                    now_ms,
+                                )
+                            }
+                            slot.logs_ingested = true
+                        }
+                        m.batch_jobs.insert(jid.clone(), slot.clone())
+                    }
+                }
+            }
+            w.begin_object()
+            w.field_str("jobArn", slot.job_arn)
+            w.field_str("jobName", slot.job_name)
+            w.field_str("jobId", slot.job_id)
+            w.field_str("jobQueue", slot.job_queue)
+            w.field_str("jobDefinition", slot.job_definition)
+            w.field_str("status", slot.status)
+            if !slot.status_reason.is_empty() {
+                w.field_str("statusReason", slot.status_reason)
+            }
+            w.field_i64("createdAt", slot.created_at_ms)
+            w.field_i64("startedAt", slot.started_at_ms)
+            if slot.stopped_at_ms > 0i64 {
+                w.field_i64("stoppedAt", slot.stopped_at_ms)
+            }
+            w.key("container")
+            w.begin_object()
+            w.field_str("image", slot.image)
+            w.field_str("logStreamName", slot.log_stream_name)
+            if slot.exit_code is .Some(ec) {
+                w.field_i64("exitCode", ec)
+            }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+    }
+
+    if op == "terminatejob" || op == "canceljob" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let jid = floci_core.json_str_or(body, "jobId", "")
+        let reason = floci_core.json_str_or(body, "reason", "Terminated by user")
+        if m.batch_jobs.get_cloned(jid) is .Some(slot) {
+            stop_and_remove_quiet(client, slot.container_id)
+            slot.status = "FAILED"
+            slot.status_reason = reason
+            slot.stopped_at_ms = now_ms
+            m.batch_jobs.insert(jid, slot)
+        }
+        return .Some(floci_core.AwsResponse.ok_json("{}").with_request_id(req_id))
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// AWS CodeBuild (`CreateProject`, `StartBuild`, `BatchGetBuilds`, `StopBuild`)
+// ---------------------------------------------------------------------------
+
+/// Extracts ordered shell commands from a CodeBuild YAML buildspec string.
+/// Falls back to treating raw non-YAML input as shell lines.
+pub fn parse_buildspec_commands(buildspec: str) -> Vec<str> {
+    let cmds: Vec<str> = []
+    if buildspec.trim().is_empty() {
+        return cmds
+    }
+    let lines = buildspec.split("\n")
+    let in_commands = false
+    let cmd_indent: u64 = 0u64
+    let found_yaml_key = false
+    for raw in lines {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent: u64 = 0u64
+        while indent < raw.len() && (raw.byte(indent) == ' ' || raw.byte(indent) == '\t') {
+            indent += 1u64
+        }
+        if trimmed == "commands:" {
+            found_yaml_key = true
+            in_commands = true
+            cmd_indent = indent
+            continue
+        }
+        if in_commands {
+            if trimmed.starts_with("- ") {
+                let c = trimmed[2u64..trimmed.len()].trim()
+                if !c.is_empty() {
+                    cmds.push(c)
+                }
+                continue
+            }
+            if indent <= cmd_indent {
+                in_commands = false
+            }
+        }
+    }
+    if !found_yaml_key {
+        for raw in lines {
+            let t = raw.trim()
+            if !t.is_empty() && !t.starts_with("#") {
+                cmds.push(t)
+            }
+        }
+    }
+    cmds
+}
+
+/// Builds a Docker/Podman container spec for an AWS CodeBuild execution.
+pub fn build_codebuild_container_spec(
+    image: str,
+    commands: Vec<str>,
+    work_dir: str,
+    user_env: Map<str, str>,
+    reach: floci_docker.ContainerHostReachability,
+    base_url: str,
+    aws_region: str,
+    instance_id: str,
+    build_id: str,
+) -> floci_docker.DockerContainerSpec {
+    let script = std.bytes.Bytes.new()
+    script.push_str("set -e\n")
+    for c in commands {
+        script.push_str(c)
+        script.push_byte('\n')
+    }
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.entrypoint = ["/bin/sh"]
+    spec.cmd = ["-c", std.bytes.Bytes.into_str_lossy(move script)]
+    spec.working_dir = "/codebuild/output/src"
+    if !work_dir.is_empty() {
+        spec.binds = ["$work_dir:/codebuild/output/src"]
+    }
+    let aws_env = floci_docker.build_container_aws_env(reach, base_url, aws_region)
+    let cb_env = user_env.clone()
+    let _ = cb_env.put("CODEBUILD_BUILD_ID", build_id.clone())
+    let _ = cb_env.put("CODEBUILD_SRC_DIR", "/codebuild/output/src")
+    spec.env = merge_env_list(aws_env, cb_env)
+    spec.labels = floci_docker.managed_labels("codebuild", instance_id, build_id)
+    floci_docker.apply_reachability_to_spec(mut spec, reach)
+    spec
+}
+
+priv fn parse_codebuild_env_vars(val_opt: Option<std.json.Value>) -> Map<str, str> {
+    parse_kv_name_value_array(val_opt)
+}
+
+priv fn split_s3_location(loc: str) -> Option<(str, str)> {
+    let clean = if loc.starts_with("s3://") {
+        loc[5u64..loc.len()].clone()
+    } else {
+        loc.clone()
+    }
+    let slash = clean.find("/") catch { std.NotFound { .. } => return .None }
+    let bucket = clean[0u64..slash].clone()
+    let key = clean[slash + 1u64..clean.len()].clone()
+    if bucket.is_empty() || key.is_empty() { .None } else { .Some((bucket, key)) }
+}
+
+/// Intercepts AWS CodeBuild project/build operations when `effective_codebuild_backend()` is active.
+pub fn ContainerBackendManager.try_handle_codebuild(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    s3: floci_s3.S3State,
+    mut cw: floci_cloudwatch.CloudWatchState,
+    operation: str,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> Option<floci_core.AwsResponse> needs { std.sys.Net, std.sys.Fs } {
+    let req_id = req.caller.request_id.clone()
+    let acct = req.caller.account_id.clone()
+    let aws_region = req.caller.aws_region.clone()
+    let now_secs = now_ms / 1000i64
+
+    // Mirror CreateProject / UpdateProject metadata unconditionally so StartBuild has config.
+    if operation == "CreateProject" || operation == "UpdateProject" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let name = floci_core.json_str_or(body, "name", "")
+        if !name.is_empty() {
+            let prev = m.codebuild_projects.get_cloned(name)
+            let image = if prev is .Some(p) { p.image.clone() } else { "alpine:3.21" }
+            let buildspec = if prev is .Some(p) { p.buildspec.clone() } else { "" }
+            let src_type = if prev is .Some(p) { p.source_type.clone() } else { "NO_SOURCE" }
+            let src_loc = if prev is .Some(p) { p.source_location.clone() } else { "" }
+            let env = if prev is .Some(p) { p.env.clone() } else { Map.new() }
+            if floci_core.json_get(body, "environment") is .Some(ev) {
+                let img = floci_core.json_str_or(ev, "image", "")
+                if !img.is_empty() { image = img }
+                let ev_map = parse_codebuild_env_vars(floci_core.json_get(ev, "environmentVariables"))
+                for pair in ev_map.entries() {
+                    let _ = env.put(pair.0.clone(), pair.1.clone())
+                }
+            }
+            if floci_core.json_get(body, "source") is .Some(sv) {
+                let bs = floci_core.json_str_or(sv, "buildspec", "")
+                if !bs.is_empty() { buildspec = bs }
+                let st = floci_core.json_str_or(sv, "type", "")
+                if !st.is_empty() { src_type = st }
+                let sl = floci_core.json_str_or(sv, "location", "")
+                if !sl.is_empty() { src_loc = sl }
+            }
+            let arn = floci_core.build_arn(req.caller.partition, "codebuild", aws_region, acct, "project/$name")
+            m.codebuild_projects.insert(name.clone(), CodeBuildProjectMeta {
+                name,
+                arn,
+                image,
+                buildspec,
+                source_type: src_type,
+                source_location: src_loc,
+                env,
+            })
+        }
+        return .None
+    }
+
+    let client_opt = match m.resolve_for_mode(cfg, cfg.effective_codebuild_backend()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Some(
+                floci_core.AwsError.new("InternalServiceException", msg, 500u16)
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        },
+    }
+    let .Some(client) = client_opt else { return .None }
+
+    if operation == "StartBuild" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let proj_name = floci_core.json_str_or(body, "projectName", "")
+        let .Some(proj) = m.codebuild_projects.get_cloned(proj_name) else {
+            return .Some(
+                floci_core.AwsError.not_found("ResourceNotFoundException", "Project '$proj_name' not found")
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let bs_override = floci_core.json_str_or(body, "buildspecOverride", "")
+        let eff_bs = if !bs_override.is_empty() { bs_override } else { proj.buildspec.clone() }
+        let cmds = parse_buildspec_commands(eff_bs)
+        if cmds.is_empty() {
+            cmds.push("echo 'blood-floci codebuild: empty buildspec'")
+        }
+        let env = proj.env.clone()
+        let ov_env = parse_codebuild_env_vars(floci_core.json_get(body, "environmentVariablesOverride"))
+        for pair in ov_env.entries() {
+            let _ = env.put(pair.0.clone(), pair.1.clone())
+        }
+        let img_override = floci_core.json_str_or(body, "imageOverride", "")
+        let raw_image = if !img_override.is_empty() { img_override } else { proj.image.clone() }
+        let image = client.ensure_image(raw_image) catch {
+            e => {
+                return .Some(
+                    floci_core.AwsError.new("InternalServiceException", "failed to pull CodeBuild image $raw_image: $e", 500u16)
+                        .to_json_response("application/x-amz-json-1.1", req_id),
+                )
+            },
+        }
+
+        let seq = m.next_seq()
+        let build_id = "$proj_name:floci-build-$seq"
+        let build_arn = floci_core.build_arn(req.caller.partition, "codebuild", aws_region, acct, "build/$build_id")
+        let work_dir = "/tmp/floci-cb-${m.instance_id}-$seq"
+        let _ = try std.sys.Fs.make_dir_all(work_dir)
+        // Optional S3 source staging
+        let src_loc = floci_core.json_str_or(body, "sourceLocationOverride", proj.source_location)
+        if floci_core.eq_ascii_ci(proj.source_type, "S3") && !src_loc.is_empty() {
+            if split_s3_location(src_loc) is .Some((bkt, key)) {
+                if s3.get_object_bytes_internal(acct, bkt, key) is .Some(raw_bytes) {
+                    let _ = try std.sys.Fs.write("$work_dir/source.bin", raw_bytes)
+                }
+            }
+        }
+
+        let reach = m.host_reachability(cfg, client)
+        let spec = build_codebuild_container_spec(
+            image,
+            cmds,
+            work_dir,
+            env,
+            reach,
+            cfg.effective_base_url(),
+            aws_region,
+            m.instance_id,
+            build_id,
+        )
+        let cid = client.create_container(spec) catch {
+            e => {
+                let _ = try std.sys.Fs.remove_tree(work_dir)
+                return .Some(
+                    floci_core.AwsError.new("InternalServiceException", "failed to create CodeBuild container: $e", 500u16)
+                        .to_json_response("application/x-amz-json-1.1", req_id),
+                )
+            },
+        }
+        if (try client.start_container(cid)) is .Err(e) {
+            stop_and_remove_quiet(client, cid)
+            let _ = try std.sys.Fs.remove_tree(work_dir)
+            return .Some(
+                floci_core.AwsError.new("InternalServiceException", "failed to start CodeBuild container: $e", 500u16)
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let log_group = "/aws/codebuild/$proj_name"
+        let log_stream = "floci-build-$seq"
+        let slot = CodeBuildRunSlot {
+            build_id: build_id.clone(),
+            build_arn: build_arn.clone(),
+            project_name: proj_name,
+            account_id: acct,
+            aws_region,
+            container_id: cid,
+            image,
+            work_dir,
+            build_status: "IN_PROGRESS",
+            current_phase: "BUILD",
+            start_time_secs: now_secs,
+            end_time_secs: 0i64,
+            log_group,
+            log_stream,
+            logs_ingested: false,
+        }
+        m.codebuild_builds.insert(build_id, slot.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("build")
+        write_codebuild_build_json(mut w, slot)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    if operation == "BatchGetBuilds" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let ids = floci_core.json_str_list(body, "ids")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("builds")
+        w.begin_array()
+        let not_found: Vec<str> = []
+        for bid in ids {
+            let .Some(slot) = m.codebuild_builds.get_cloned(bid) else {
+                not_found.push(bid.clone())
+                continue
+            }
+            if slot.build_status == "IN_PROGRESS" {
+                if (try client.inspect_container(slot.container_id)) is .Ok(info) {
+                    if !info.running {
+                        slot.end_time_secs = now_secs
+                        slot.current_phase = "COMPLETED"
+                        slot.build_status = if info.exit_code == 0i64 { "SUCCEEDED" } else { "FAILED" }
+                        if !slot.logs_ingested {
+                            if (try client.container_logs(slot.container_id)) is .Ok((os, es)) {
+                                ingest_container_logs_to_cw(
+                                    mut cw,
+                                    slot.account_id,
+                                    slot.aws_region,
+                                    slot.log_group,
+                                    slot.log_stream,
+                                    os,
+                                    es,
+                                    now_ms,
+                                )
+                            }
+                            slot.logs_ingested = true
+                        }
+                        m.codebuild_builds.insert(bid.clone(), slot.clone())
+                    }
+                }
+            }
+            write_codebuild_build_json(mut w, slot)
+        }
+        w.end_array()
+        w.key("buildsNotFound")
+        floci_core.write_str_list(mut w, not_found)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    if operation == "StopBuild" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let bid = floci_core.json_str_or(body, "id", "")
+        let .Some(slot) = m.codebuild_builds.get_cloned(bid) else {
+            return .Some(
+                floci_core.AwsError.not_found("ResourceNotFoundException", "Build '$bid' not found")
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        stop_and_remove_quiet(client, slot.container_id)
+        slot.build_status = "STOPPED"
+        slot.current_phase = "COMPLETED"
+        slot.end_time_secs = now_secs
+        m.codebuild_builds.insert(bid, slot.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("build")
+        write_codebuild_build_json(mut w, slot)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    .None
+}
+
+priv fn write_codebuild_build_json(mut w: std.json.Writer, slot: CodeBuildRunSlot) {
+    w.begin_object()
+    w.field_str("id", slot.build_id)
+    w.field_str("arn", slot.build_arn)
+    w.field_str("projectName", slot.project_name)
+    w.field_str("buildStatus", slot.build_status)
+    w.field_str("currentPhase", slot.current_phase)
+    w.field_i64("startTime", slot.start_time_secs)
+    if slot.end_time_secs > 0i64 {
+        w.field_i64("endTime", slot.end_time_secs)
+    }
+    w.key("logs")
+    w.begin_object()
+    w.field_str("groupName", slot.log_group)
+    w.field_str("streamName", slot.log_stream)
+    w.end_object()
+    w.end_object()
+}
+
+// ---------------------------------------------------------------------------
+// AWS Athena (DuckDB container execution over S3 datasets)
+// ---------------------------------------------------------------------------
+
+/// Parses RFC-4180 CSV text (first line header, remaining lines data rows) into `(columns, rows)`.
+pub fn parse_csv_result_set(csv_text: str) -> (Vec<str>, Vec<Vec<str>>) {
+    let lines = split_log_lines(csv_text)
+    if lines.is_empty() {
+        return ([], [])
+    }
+    let cols = parse_csv_row(lines[0u64])
+    let rows: Vec<Vec<str>> = []
+    for i in 1u64..lines.len() {
+        rows.push(parse_csv_row(lines[i]))
+    }
+    (cols, rows)
+}
+
+priv fn parse_csv_row(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = std.bytes.of_str(line)
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if in_quotes {
+            if b == '"' {
+                if i + 1u64 < raw.len() && raw[i + 1u64] == '"' {
+                    cur.push_byte('"')
+                    i += 2u64
+                    continue
+                }
+                in_quotes = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == '"' && cur.is_empty() {
+            in_quotes = true
+        } else if b == ',' {
+            out.push(std.bytes.Bytes.into_str_lossy(move cur))
+            cur = std.bytes.Bytes.new()
+        } else if b == '\r' {
+            // strip CR
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push(std.bytes.Bytes.into_str_lossy(move cur))
+    out
+}
+
+/// Finds all unique `s3://<bucket>` bucket names referenced inside an Athena SQL string.
+pub fn extract_s3_buckets_in_sql(sql: str) -> Vec<str> {
+    let buckets: Vec<str> = []
+    let pos: u64 = 0u64
+    let needle = "s3://"
+    while pos + needle.len() <= sql.len() {
+        let tail = sql[pos..sql.len()]
+        let rel = tail.find(needle) catch { std.NotFound { .. } => break }
+        let start = pos + rel + needle.len()
+        let end = start
+        while end < sql.len() {
+            let ch = sql.byte(end)
+            if ch == '/' || ch == '\'' || ch == '"' || ch == ' ' || ch == ')' || ch == ';' || ch == '\n' {
+                break
+            }
+            end += 1u64
+        }
+        if end > start {
+            let bkt = sql[start..end].clone()
+            if !buckets.contains(bkt) {
+                buckets.push(bkt)
+            }
+        }
+        pos = end + 1u64
+    }
+    buckets
+}
+
+/// Rewrites `s3://<bucket>/` references in SQL to local mounted `/work/s3/<bucket>/` paths.
+pub fn rewrite_athena_sql_for_staged_s3(sql: str, buckets: Vec<str>) -> str {
+    let out = sql.clone()
+    for bkt in buckets {
+        out = out.replace("s3://$bkt/", "/work/s3/$bkt/")
+    }
+    out
+}
+
+/// Builds a Docker/Podman container spec for running an Athena SQL query in DuckDB.
+pub fn build_athena_duckdb_spec(
+    image: str,
+    sql: str,
+    work_dir: str,
+    instance_id: str,
+    query_id: str,
+) -> floci_docker.DockerContainerSpec {
+    let spec = floci_docker.DockerContainerSpec.basic(image)
+    spec.cmd = ["-csv", "-c", sql.clone()]
+    if !work_dir.is_empty() {
+        spec.binds = ["$work_dir:/work:ro"]
+    }
+    spec.labels = floci_docker.managed_labels("athena", instance_id, query_id)
+    spec
+}
+
+priv fn write_athena_query_exec(mut w: std.json.Writer, slot: AthenaQuerySlot) {
+    w.begin_object()
+    w.field_str("QueryExecutionId", slot.query_execution_id)
+    w.field_str("Query", slot.query)
+    w.field_str("StatementType", "DML")
+    w.field_str("WorkGroup", slot.work_group)
+    w.key("QueryExecutionContext")
+    w.begin_object()
+    w.field_str("Database", slot.database)
+    w.end_object()
+    w.key("ResultConfiguration")
+    w.begin_object()
+    w.field_str("OutputLocation", slot.output_location)
+    w.end_object()
+    w.key("Status")
+    w.begin_object()
+    w.field_str("State", slot.state)
+    if !slot.state_change_reason.is_empty() {
+        w.field_str("StateChangeReason", slot.state_change_reason)
+    }
+    w.field_i64("SubmissionDateTime", slot.submission_secs)
+    if slot.completion_secs > 0i64 {
+        w.field_i64("CompletionDateTime", slot.completion_secs)
+    }
+    w.end_object()
+    w.key("Statistics")
+    w.begin_object()
+    w.field_i64("EngineExecutionTimeInMillis", slot.engine_ms)
+    w.field_i64("DataScannedInBytes", 0i64)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn stage_s3_buckets_to_dir(
+    s3: floci_s3.S3State,
+    account_id: str,
+    buckets: Vec<str>,
+    work_dir: str,
+) needs { std.sys.Fs } {
+    for bkt in buckets {
+        let objs = s3.list_objects_prefix_internal(account_id, bkt, "")
+        for pair in objs {
+            let full_path = "$work_dir/s3/$bkt/${pair.0}"
+            // Create parent directories for nested keys
+            let last_slash: Option<u64> = .None
+            for idx in 0u64..full_path.len() {
+                if full_path.byte(idx) == '/' {
+                    last_slash = .Some(idx)
+                }
+            }
+            if last_slash is .Some(ls) {
+                let _ = try std.sys.Fs.make_dir_all(full_path[0u64..ls].clone())
+            }
+            let _ = try std.sys.Fs.write(full_path, pair.1)
+        }
+    }
+}
+
+/// Intercepts AWS Athena (`StartQueryExecution`, `GetQueryExecution`, `GetQueryResults`, `StopQueryExecution`)
+/// when `effective_athena_backend()` is active, executing SQL inside a real DuckDB container.
+pub fn ContainerBackendManager.try_handle_athena(
+    mut m: ContainerBackendManager,
+    cfg: floci_core.EmulatorConfig,
+    mut s3: floci_s3.S3State,
+    operation: str,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> Option<floci_core.AwsResponse> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let client_opt = match m.resolve_for_mode(cfg, cfg.effective_athena_backend()) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return .Some(
+                floci_core.AwsError.new("InternalServerException", msg, 500u16)
+                    .to_json_response("application/x-amz-json-1.1", req.caller.request_id),
+            )
+        },
+    }
+    let .Some(client) = client_opt else { return .None }
+    let req_id = req.caller.request_id
+    let acct = req.caller.account_id
+    let now_secs = now_ms / 1000i64
+
+    if operation == "StartQueryExecution" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let query = floci_core.json_str_or(body, "QueryString", "")
+        if query.trim().is_empty() {
+            return .Some(
+                floci_core.AwsError.bad_request("InvalidRequestException", "QueryString is required")
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let db = match floci_core.json_get(body, "QueryExecutionContext") {
+            .Some(ctx) => floci_core.json_str_or(ctx, "Database", "default"),
+            .None => "default",
+        }
+        let out_loc_base = match floci_core.json_get(body, "ResultConfiguration") {
+            .Some(rc) => floci_core.json_str_or(rc, "OutputLocation", ""),
+            .None => "",
+        }
+        let work_group = floci_core.json_str_or(body, "WorkGroup", "primary")
+        let seq = m.next_seq()
+        let qid = "floci-athena-$seq"
+        let out_loc = if out_loc_base.is_empty() {
+            ""
+        } else if out_loc_base.ends_with("/") {
+            "${out_loc_base}$qid.csv"
+        } else {
+            "${out_loc_base}/$qid.csv"
+        }
+
+        let start_ns = std.sys.Clock.now()
+        let work_dir = "/tmp/floci-athena-${m.instance_id}-$seq"
+        let _ = try std.sys.Fs.make_dir_all(work_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+
+        let s3_buckets = extract_s3_buckets_in_sql(query)
+        if !s3_buckets.is_empty() {
+            stage_s3_buckets_to_dir(s3, acct, s3_buckets, work_dir)
+        }
+        let rewritten_sql = rewrite_athena_sql_for_staged_s3(query, s3_buckets)
+
+        let raw_image = cfg.athena_duckdb_image.clone()
+        let image = client.ensure_image(raw_image) catch {
+            e => {
+                m.athena_queries.insert(qid.clone(), AthenaQuerySlot {
+                    query_execution_id: qid.clone(),
+                    query,
+                    database: db,
+                    work_group,
+                    output_location: out_loc,
+                    state: "FAILED",
+                    state_change_reason: "failed to pull DuckDB image $raw_image: $e",
+                    submission_secs: now_secs,
+                    completion_secs: now_secs,
+                    engine_ms: 0i64,
+                    columns: [],
+                    rows: [],
+                })
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("QueryExecutionId", qid)
+                w.end_object()
+                return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+            },
+        }
+        let spec = build_athena_duckdb_spec(image, rewritten_sql, work_dir, m.instance_id, qid)
+        let cid = client.create_container(spec) catch {
+            e => {
+                return .Some(
+                    floci_core.AwsError.new("InternalServerException", "failed to create DuckDB container: $e", 500u16)
+                        .to_json_response("application/x-amz-json-1.1", req_id),
+                )
+            },
+        }
+        defer stop_and_remove_quiet(client, cid)
+        if (try client.start_container(cid)) is .Err(e) {
+            return .Some(
+                floci_core.AwsError.new("InternalServerException", "failed to start DuckDB container: $e", 500u16)
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let wait_res = try client.wait_container(cid)
+        let (out_s, err_s) = match try client.container_logs(cid) {
+            .Ok(pair) => pair,
+            .Err(_) => ("", ""),
+        }
+        let dur_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+
+        let exit_ok = match wait_res {
+            .Ok(wr) => wr.status_code == 0i64,
+            .Err(_) => false,
+        }
+        let (state, reason, cols, rows): (str, str, Vec<str>, Vec<Vec<str>>) = if exit_ok {
+            let (c, r) = parse_csv_result_set(out_s)
+            // Write real CSV result to S3 OutputLocation if configured
+            if !out_loc.is_empty() {
+                if split_s3_location(out_loc) is .Some((bkt, key)) {
+                    let _ = s3.put_object_internal(acct, bkt, key, "text/csv", std.bytes.of_str(out_s), now_ms)
+                }
+            }
+            ("SUCCEEDED", "", c, r)
+        } else {
+            let msg = if err_s.trim().is_empty() { "DuckDB query exited with non-zero status" } else { err_s.trim() }
+            ("FAILED", msg, [], [])
+        }
+
+        m.athena_queries.insert(qid.clone(), AthenaQuerySlot {
+            query_execution_id: qid.clone(),
+            query,
+            database: db,
+            work_group,
+            output_location: out_loc,
+            state,
+            state_change_reason: reason,
+            submission_secs: now_secs,
+            completion_secs: now_secs,
+            engine_ms: dur_ms,
+            columns: cols,
+            rows,
+        })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("QueryExecutionId", qid)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    if operation == "GetQueryExecution" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
+        let .Some(slot) = m.athena_queries.get_cloned(qid) else {
+            return .Some(
+                floci_core.AwsError.bad_request("InvalidRequestException", "QueryExecution $qid was not found")
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("QueryExecution")
+        write_athena_query_exec(mut w, slot)
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    if operation == "GetQueryResults" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
+        let .Some(slot) = m.athena_queries.get_cloned(qid) else {
+            return .Some(
+                floci_core.AwsError.bad_request("InvalidRequestException", "QueryExecution $qid was not found")
+                    .to_json_response("application/x-amz-json-1.1", req_id),
+            )
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResultSet")
+        w.begin_object()
+        w.key("ResultSetMetadata")
+        w.begin_object()
+        w.key("ColumnInfo")
+        w.begin_array()
+        for col in slot.columns {
+            w.begin_object()
+            w.field_str("CatalogName", "hive")
+            w.field_str("SchemaName", slot.database)
+            w.field_str("TableName", "")
+            w.field_str("Name", col)
+            w.field_str("Label", col)
+            w.field_str("Type", "varchar")
+            w.field_str("Nullable", "UNKNOWN")
+            w.field_bool("CaseSensitive", true)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.key("Rows")
+        w.begin_array()
+        // AWS Athena includes the header row first in `ResultSet.Rows`
+        if !slot.columns.is_empty() {
+            w.begin_object()
+            w.key("Data")
+            w.begin_array()
+            for col in slot.columns {
+                w.begin_object()
+                w.field_str("VarCharValue", col)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        for row in slot.rows {
+            w.begin_object()
+            w.key("Data")
+            w.begin_array()
+            for cell in row {
+                w.begin_object()
+                w.field_str("VarCharValue", cell)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
+    }
+
+    if operation == "StopQueryExecution" {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
+        if m.athena_queries.get_cloned(qid) is .Some(slot) {
+            if slot.state == "RUNNING" || slot.state == "QUEUED" {
+                slot.state = "CANCELLED"
+                m.athena_queries.insert(qid, slot)
+            }
+        }
+        return .Some(floci_core.AwsResponse.json_amz11(200u16, "{}").with_request_id(req_id))
+    }
+
+    .None
+}

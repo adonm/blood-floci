@@ -6,6 +6,8 @@ pub struct LambdaState {
     pub rng: floci_core.Rng64,
     pub mode: floci_core.LambdaExecutorMode,
     pub docker_socket: str,
+    pub docker_cfg: LambdaDockerConfig,
+    pub warm_pool: LambdaWarmPool,
     pub functions: Map<str, LambdaFunction>,
     pub versions: Map<str, Vec<LambdaFunction>>,
     pub next_version: Map<str, u64>,
@@ -30,6 +32,10 @@ pub fn LambdaState.new(
         rng: floci_core.Rng64.new(seed),
         mode,
         docker_socket: docker_socket.clone(),
+        docker_cfg: LambdaDockerConfig {
+            docker_socket: docker_socket.clone(),
+        },
+        warm_pool: LambdaWarmPool.new(),
         functions: Map.new(),
         versions: Map.new(),
         next_version: Map.new(),
@@ -46,7 +52,42 @@ pub fn LambdaState.new(
     }
 }
 
+/// Configures Docker/Podman warm-pool and host-reachability settings for Lambda containers.
+pub fn LambdaState.configure_docker(mut s: LambdaState, cfg: LambdaDockerConfig) {
+    s.docker_socket = cfg.docker_socket.clone()
+    s.docker_cfg = cfg.clone()
+}
+
+/// Lists currently active warm Lambda containers for gateway diagnostics (`/_floci/containers`).
+pub fn LambdaState.list_warm_containers(s: LambdaState) -> Vec<WarmLambdaSlot> {
+    s.warm_pool.slots.values()
+}
+
+/// Stops and removes any warm containers for a mutated or deleted function.
+pub fn LambdaState.invalidate_warm_function(
+    mut s: LambdaState,
+    account_id: str,
+    aws_region: str,
+    function_name: str,
+) needs { std.sys.Net, std.sys.Fs } {
+    if s.warm_pool.slots.is_empty() {
+        return
+    }
+    let client_opt = resolve_lambda_docker_client(s.docker_cfg)
+    s.warm_pool.invalidate_function(account_id, aws_region, function_name, client_opt)
+}
+
+/// Stops and removes all warm Lambda containers (used on gateway shutdown and `/_floci/state/reset`).
+pub fn LambdaState.shutdown_containers(mut s: LambdaState) needs { std.sys.Net, std.sys.Fs } {
+    if s.warm_pool.slots.is_empty() {
+        return
+    }
+    let client_opt = resolve_lambda_docker_client(s.docker_cfg)
+    s.warm_pool.clear_all(client_opt)
+}
+
 pub fn LambdaState.clear(mut s: LambdaState) {
+    s.warm_pool.slots.clear()
     s.functions.clear()
     s.versions.clear()
     s.next_version.clear()
@@ -266,12 +307,17 @@ pub fn LambdaState.invoke_internal(
 
     let request_id = s.rng.next_uuid()
     let layer_zips = s.collect_layer_zips(target.fn_cfg)
-    let exec_out = execute_function(
+    let eff_cfg = s.docker_cfg.clone()
+    if eff_cfg.docker_socket != s.docker_socket && !s.docker_socket.is_empty() {
+        eff_cfg.docker_socket = s.docker_socket.clone()
+    }
+    let exec_out = execute_function_with_pool(
         target.fn_cfg,
         layer_zips,
         payload,
         s.mode,
-        s.docker_socket,
+        eff_cfg,
+        mut s.warm_pool,
         endpoint_url,
         request_id,
         now_ms,
@@ -925,4 +971,281 @@ pub fn LambdaState.invoke_detached(
         now_ms,
         target.display_arn,
     )
+}
+
+/// Snapshot of everything needed to run a Lambda function invocation outside any gateway mutex.
+@derive(Eq, Show)
+pub struct PreparedLambdaInvoke {
+    pub fn_cfg: LambdaFunction,
+    pub display_arn: str,
+    pub qualifier_label: Option<str>,
+    pub layer_zips: Vec<Vec<u8>>,
+    pub mode: floci_core.LambdaExecutorMode,
+    pub docker_cfg: LambdaDockerConfig,
+    pub warm_fn_key: str,
+    pub warm_slot: Option<WarmLambdaSlot>,
+    pub endpoint_url: str,
+    pub request_id: str,
+    pub now_ms: i64,
+    pub inv_type: str,
+    pub log_type: str,
+    pub req_id: str,
+    pub payload: Vec<u8>,
+    pub account_id: str,
+    pub aws_region: str,
+}
+
+/// Outcome of preparing an HTTP Lambda invocation: either an immediate reply (404/429/DryRun)
+/// or an offloaded execution payload that can safely run without holding the gateway lock.
+@derive(Eq, Show)
+pub enum LambdaInvokePrep {
+    Immediate(LambdaDispatchResult),
+    Run(PreparedLambdaInvoke),
+}
+
+priv fn build_http_invoke_dispatch_result(
+    outcome: LambdaInvokeOutcome,
+    raw_name: str,
+    log_type: str,
+    req_id: str,
+) -> LambdaDispatchResult {
+    if outcome.status_code == 404u16 {
+        return LambdaDispatchResult.simple(
+            floci_core.AwsError.not_found("ResourceNotFoundException", "Function not found: $raw_name")
+                .to_rest_json_response(req_id),
+        )
+    }
+    if outcome.status_code == 429u16 {
+        return LambdaDispatchResult.simple(
+            floci_core.AwsError.new("TooManyRequestsException", "Rate Exceeded.", 429u16)
+                .to_rest_json_response(req_id),
+        )
+    }
+    let resp = if outcome.payload.is_empty() {
+        floci_core.AwsResponse.empty(outcome.status_code)
+    } else {
+        floci_core.AwsResponse.bytes(outcome.status_code, "application/json", outcome.payload.clone())
+    }
+    resp = resp
+        .with_request_id(req_id)
+        .with_header("X-Amz-Executed-Version", outcome.executed_version)
+    if outcome.function_error is .Some(fe) {
+        resp = resp.with_header("X-Amz-Function-Error", fe)
+    }
+    if floci_core.eq_ascii_ci(log_type, "Tail") && !outcome.log_tail.is_empty() {
+        let tail_b64 = std.enc.base64_str(std.bytes.of_str(outcome.log_tail), .Standard)
+        resp = resp.with_header("X-Amz-Log-Result", tail_b64)
+    }
+    LambdaDispatchResult {
+        response: resp,
+        logs: outcome.logs.clone(),
+        async_dest: outcome.async_dest.clone(),
+        s3_code_fetch: .None,
+    }
+}
+
+/// Prepares an HTTP `POST /2015-03-31/functions/{name}/invocations` request under lock so the
+/// actual process/container execution can run lock-free (allowing callbacks into blood-floci).
+pub fn LambdaState.prepare_http_invoke(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaInvokePrep {
+    let req_id = req.caller.request_id.clone()
+    let q = req.query_params()
+    let decoded_name = floci_core.percent_decode_str(raw_name)
+    let fn_ref = if q.get("Qualifier") is .Some(qual) {
+        if !qual.is_empty() && !decoded_name.ends_with(":$qual") {
+            "$decoded_name:$qual"
+        } else {
+            decoded_name
+        }
+    } else {
+        decoded_name
+    }
+    let inv_type_raw = req.header("x-amz-invocation-type") ?? "RequestResponse"
+    let inv_type = if inv_type_raw.is_empty() { "RequestResponse" } else { inv_type_raw }
+    let log_type = req.header("x-amz-log-type") ?? "None"
+
+    let parsed_ref = resolve_function_ref(fn_ref, .None, req.caller.account_id, req.caller.aws_region)
+    let .Some(target) = s.resolve_target(parsed_ref) else {
+        return .Immediate(build_http_invoke_dispatch_result(
+            LambdaInvokeOutcome {
+                status_code: 404u16,
+                payload: [],
+                function_error: .Some("ResourceNotFoundException"),
+                executed_version: r"$LATEST",
+                log_tail: "",
+                logs: .None,
+                async_dest: .None,
+            },
+            raw_name,
+            log_type,
+            req_id,
+        ))
+    }
+    if target.reserved_concurrency is .Some(rc) {
+        if rc == 0i64 {
+            return .Immediate(build_http_invoke_dispatch_result(
+                LambdaInvokeOutcome {
+                    status_code: 429u16,
+                    payload: [],
+                    function_error: .Some("TooManyRequestsException"),
+                    executed_version: target.fn_cfg.version.clone(),
+                    log_tail: "",
+                    logs: .None,
+                    async_dest: .None,
+                },
+                raw_name,
+                log_type,
+                req_id,
+            ))
+        }
+    }
+    if floci_core.eq_ascii_ci(inv_type, "DryRun") {
+        return .Immediate(build_http_invoke_dispatch_result(
+            LambdaInvokeOutcome {
+                status_code: 204u16,
+                payload: [],
+                function_error: .None,
+                executed_version: target.fn_cfg.version.clone(),
+                log_tail: "",
+                logs: .None,
+                async_dest: .None,
+            },
+            raw_name,
+            log_type,
+            req_id,
+        ))
+    }
+
+    let request_id = s.rng.next_uuid()
+    let layer_zips = s.collect_layer_zips(target.fn_cfg)
+    let eff_cfg = s.docker_cfg.clone()
+    if eff_cfg.docker_socket != s.docker_socket && !s.docker_socket.is_empty() {
+        eff_cfg.docker_socket = s.docker_socket.clone()
+    }
+    let wkey = warm_slot_key(target.fn_cfg)
+    let warm_slot = s.warm_pool.slots.remove(wkey)
+    .Run(PreparedLambdaInvoke {
+        fn_cfg: target.fn_cfg,
+        display_arn: target.display_arn,
+        qualifier_label: target.qualifier_label,
+        layer_zips,
+        mode: s.mode,
+        docker_cfg: eff_cfg,
+        warm_fn_key: wkey,
+        warm_slot,
+        endpoint_url: req.caller.base_url.clone(),
+        request_id,
+        now_ms: req.caller.now_epoch_ms,
+        inv_type,
+        log_type,
+        req_id,
+        payload: req.body.clone(),
+        account_id: req.caller.account_id.clone(),
+        aws_region: req.caller.aws_region.clone(),
+    })
+}
+
+/// Runs a prepared Lambda invocation completely outside any gateway mutex.
+pub fn run_prepared_lambda_invoke(
+    prep: PreparedLambdaInvoke,
+) -> (ExecutionOutput, Option<WarmLambdaSlot>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let local_pool = LambdaWarmPool.new(1u64)
+    if prep.warm_slot is .Some(slot) {
+        local_pool.slots.insert(prep.warm_fn_key.clone(), slot.clone())
+    }
+    let exec_out = execute_function_with_pool(
+        prep.fn_cfg,
+        prep.layer_zips,
+        prep.payload,
+        prep.mode,
+        prep.docker_cfg,
+        mut local_pool,
+        prep.endpoint_url,
+        prep.request_id,
+        prep.now_ms,
+        prep.display_arn,
+    )
+    let next_slot = local_pool.slots.remove(prep.warm_fn_key)
+    (exec_out, next_slot)
+}
+
+/// Finalizes a lock-free Lambda invocation back under lock: restores warm container slot,
+/// computes async destinations, and produces the final HTTP `LambdaDispatchResult`.
+pub fn LambdaState.finish_http_invoke(
+    mut s: LambdaState,
+    prep: PreparedLambdaInvoke,
+    exec_out: ExecutionOutput,
+    warm_slot: Option<WarmLambdaSlot>,
+) -> LambdaDispatchResult needs { std.sys.Net, std.sys.Fs } {
+    if warm_slot is .Some(slot) {
+        let client_opt = resolve_lambda_docker_client(s.docker_cfg)
+        s.warm_pool.evict_lru_if_full(client_opt)
+        s.warm_pool.slots.insert(prep.warm_fn_key.clone(), slot.clone())
+    }
+    let is_event = floci_core.eq_ascii_ci(prep.inv_type, "Event")
+    let async_dest: Option<LambdaAsyncDest> = if is_event {
+        let failed = exec_out.function_error is .Some(_)
+        let eic_opt = s.find_event_invoke_config(
+            prep.fn_cfg.account_id,
+            prep.fn_cfg.aws_region,
+            prep.fn_cfg.function_name,
+            prep.qualifier_label,
+        )
+        let dest_arn: Option<str> = if failed {
+            let from_eic: Option<str> = if eic_opt is .Some(eic) { eic.on_failure_dest } else { .None }
+            if from_eic is .Some(d) { .Some(d) } else { prep.fn_cfg.dead_letter_target_arn.clone() }
+        } else {
+            if eic_opt is .Some(eic) { eic.on_success_dest } else { .None }
+        }
+        if dest_arn is .Some(d_arn) {
+            if !d_arn.is_empty() {
+                let env_json = build_async_dest_envelope(
+                    prep.display_arn,
+                    prep.fn_cfg.version,
+                    prep.request_id,
+                    prep.now_ms,
+                    prep.payload,
+                    exec_out.payload,
+                    200u16,
+                    exec_out.function_error,
+                )
+                .Some(LambdaAsyncDest {
+                    target_arn: d_arn,
+                    payload_json: env_json,
+                    is_success: !failed,
+                })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let outcome = if is_event {
+        LambdaInvokeOutcome {
+            status_code: 202u16,
+            payload: [],
+            function_error: .None,
+            executed_version: prep.fn_cfg.version.clone(),
+            log_tail: exec_out.log_tail.clone(),
+            logs: .Some(exec_out.logs.clone()),
+            async_dest,
+        }
+    } else {
+        LambdaInvokeOutcome {
+            status_code: 200u16,
+            payload: exec_out.payload.clone(),
+            function_error: exec_out.function_error.clone(),
+            executed_version: prep.fn_cfg.version.clone(),
+            log_tail: exec_out.log_tail.clone(),
+            logs: .Some(exec_out.logs.clone()),
+            async_dest: .None,
+        }
+    }
+    build_http_invoke_dispatch_result(outcome, prep.fn_cfg.function_name, prep.log_type, prep.req_id)
 }

@@ -6,7 +6,7 @@
 
 <p align="center">
   A pure-<a href="https://github.com/anomalyco/blood">Blood</a> drop-in local AWS cloud emulator modeled on <a href="https://github.com/floci-io/floci">Floci</a>.<br />
-  <strong>25.5 MiB</strong> single native binary · <strong>15 ms</strong> cold start · <strong>40 MiB</strong> peak RAM · <strong>152</strong> AWS services · embedded <strong>MQTT 3.1.1 / 5.0</strong> · live <strong>PostgreSQL v3 TLS 1.3</strong> (embedded <code>bsqlite</code> or Docker/Podman PostGIS) · <strong>S3 Tables / Iceberg REST</strong> · zero JVM · zero C/FFI.
+  Single native binary · <strong>15 ms</strong> cold start · <strong>40 MiB</strong> peak RAM · <strong>152</strong> AWS services · embedded <strong>MQTT 3.1.1 / 5.0</strong> · live <strong>PostgreSQL v3 TLS 1.3</strong> · <strong>S3 Tables / Iceberg REST</strong> · opt-in <strong>Docker / Podman container backends</strong> (Lambda, RDS, ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, Athena) · zero JVM · zero C/FFI.
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@ Or pin in your project's `mise.toml`:
 
 ```toml
 [tools]
-"github:adonm/blood-floci" = "0.2.0"
+"github:adonm/blood-floci" = "0.3.0"
 ```
 
 ### curl (Linux & macOS)
@@ -57,7 +57,7 @@ Optional flags:
 
 ```sh
 # Pin a specific version
-curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.2.0 sh
+curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.3.0 sh
 
 # Also create a `floci-aws` drop-in symlink
 curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh -s -- --alias-floci
@@ -222,11 +222,11 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
 | `pkg/edge` | `[]` | ACM (X.509 issue/import/export), Route 53 & Resolver, CloudFront & KeyValueStore, SES v1 (Query XML) + SES v2 (REST-JSON) |
 | `pkg/platform` | `[]` | IoT Core + Data Plane (things, certs, policies, shadows, retained msgs, topic rules), S3 Vectors, Glue, Resource Groups, SageMaker, MQTT codec |
 | `pkg/universal` | `[]` | Botocore-compiled universal engine covering all **152 AWS services** and **10,186 operations** across all 6 wire protocols |
-| `pkg/docker` | `[Net]` | Pure-Blood Docker & rootless Podman Engine HTTP/1.1 client over `AF_UNIX` & TCP (`inspect`, `exec`, `pull`, `restart`, `logs`, auto socket discovery; restricted to `pkg/lambda` and `pkg/rds`) |
+| `pkg/docker` | `[Net, Clock]` | Pure-Blood Docker & rootless Podman Engine HTTP/1.1 client over `AF_UNIX` & TCP (`inspect`, `exec`, `pull`, `restart`, `logs`, readiness probes, reachability, orphan reconciliation; restricted to `pkg/lambda`, `pkg/rds`, and `pkg/gateway`) |
 | `pkg/storage` | `[Fs, Clock]` | In-memory & crash-safe persistent storage backed by pure-Blood `kv.KvDb` LSM WAL |
-| `pkg/rds` | `[Clock, Fs, Net, Stdio]` | RDS, Aurora, DocumentDB & Neptune control planes, RDS Data API, PG v3 wire/SCRAM-SHA-256 client, embedded `bsqlite` SQL engine, and live Docker/Podman PostgreSQL backend |
-| `pkg/lambda` | `[Fs, Process, Clock, Random, Net]` | ZIP extraction, native process runner (Python, Node.js, shell/custom) & optional Docker/Podman runner, Runtime API, async destinations |
-| `pkg/gateway` | `[Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]` | HTTP/1.1 + native TLS 1.3 server, multi-port PG v3 TCP/TLS 1.3 server & full-duplex relay proxy, live MQTT 3.1.1/5.0 broker, IAM enforcement, cross-service orchestrator, control plane |
+| `pkg/rds` | `[Clock, Fs, Net, Stdio]` | RDS, Aurora, DocumentDB & Neptune control planes, RDS Data API, PG v3 wire/SCRAM-SHA-256 client, embedded `bsqlite` SQL engine, and live Docker/Podman Postgres/MySQL/MariaDB/Mongo/Gremlin backends |
+| `pkg/lambda` | `[Fs, Process, Clock, Random, Net]` | ZIP extraction, native process runner (Python, Node.js, shell/custom) & opt-in Docker/Podman warm RIE pool + pure-Blood Runtime Interface API, async destinations |
+| `pkg/gateway` | `[Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]` | HTTP/1.1 + native TLS 1.3 server with lock-free `WorkerPool` offload, multi-port PG v3 & raw TCP/TLS relay proxy, live MQTT 3.1.1/5.0 broker, opt-in container manager (ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, Athena), IAM enforcement, control plane |
 
 </details>
 
@@ -245,14 +245,19 @@ Precedence: **CLI flags** > **`FLOCI_*` env vars** > **LocalStack env vars** (`E
 | `--storage` | `FLOCI_STORAGE_MODE` | `memory` | `memory` \| `persistent` \| `hybrid` \| `wal` |
 | `--data-dir` | `FLOCI_STORAGE_PERSISTENT_PATH` | `./floci-data` | KvDb WAL directory |
 | `--services` | `FLOCI_SERVICES` | all 152 | Comma-separated service allowlist |
-| `--lambda-executor` | `FLOCI_LAMBDA_EXECUTOR` | `process` | `process` \| `docker` \| `mock` |
+| `--docker-backends` | `FLOCI_DOCKER_BACKENDS` | `native` | Umbrella container mode: `native` \| `docker` \| `auto` (also per-service `--<svc>-backend`) |
 | `--docker-socket` | `FLOCI_DOCKER_SOCKET` / `DOCKER_HOST` | auto-detect | Docker/Podman socket path or `tcp://` URL (auto-detects rootless Podman) |
-| `--rds-backend` | `FLOCI_RDS_BACKEND` | `bsqlite` | `bsqlite` (embedded) \| `docker` (`podman`) \| `auto` |
-| `--rds-postgres-image` | `FLOCI_RDS_POSTGRES_IMAGE` | `postgres:17` | PostgreSQL container image for RDS `docker`/`auto` mode (e.g. `postgis/postgis:17-3.5`) |
+| `--docker-host-alias` | `FLOCI_DOCKER_HOST_ALIAS` | auto | Override container-to-host alias (`host.containers.internal` / `host.docker.internal`) |
+| `--no-docker-reconcile` | `FLOCI_DOCKER_RECONCILE=false` | `true` | Skip orphan container cleanup on startup |
+| `--lambda-executor` | `FLOCI_LAMBDA_EXECUTOR` | `process` | `process` \| `docker` \| `auto` \| `mock` |
+| `--lambda-warm-pool` | `FLOCI_LAMBDA_WARM_POOL` | `true` | Keep warm Lambda RIE containers alive with LRU eviction |
+| `--rds-backend` | `FLOCI_RDS_BACKEND` | `bsqlite` | `bsqlite` (embedded) \| `docker` (`podman`) \| `auto` (Postgres, MySQL, MariaDB, DocDB, Neptune) |
+| `--rds-postgres-image` | `FLOCI_RDS_POSTGRES_IMAGE` | `postgres:17` | PostgreSQL image (also `--rds-mysql-image`, `--rds-mariadb-image`, `--docdb-image`, `--neptune-image`) |
+| `--<svc>-backend` | `FLOCI_<SVC>_BACKEND` | inherits | Per-service override for `elasticache`, `ecr`, `opensearch`, `msk`, `mq`, `ecs`, `batch`, `codebuild`, `athena` |
 | `--tls` | `FLOCI_TLS_ENABLED` | `false` | Enable HTTPS TLS 1.3 with pure-Blood local CA |
 | `--iam-enforcement` | `FLOCI_IAM_ENFORCEMENT` | `false` | Enforce IAM policies (alias: `--iam-enforce`) |
 
-**Control plane:** `GET /_floci/health` · `GET /_floci/info` · `GET /_floci/ca.pem` · `POST /_floci/state/reset` · `GET|DELETE /_aws/ses` · `GET /_floci/ses/messages` · `GET /_floci/iam/audit` (`/_localstack/*` aliases supported).
+**Control plane:** `GET /_floci/health` · `GET /_floci/info` · `GET /_floci/containers` · `GET /_floci/ca.pem` · `POST /_floci/state/reset` · `GET|DELETE /_aws/ses` · `GET /_floci/ses/messages` · `GET /_floci/iam/audit` (`/_localstack/*` aliases supported).
 
 ## Development
 
@@ -262,8 +267,8 @@ Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) (auto-installed vi
 mise run check   # blood check --all-errors
 mise run lint    # blood lint (0 warnings/errors)
 mise run audit   # bandage audit (0 errors)
-mise run test    # 228 pure VM tests + 43 native I/O tests
-mise run build   # build/blood-floci (~25.5 MiB)
+mise run test    # 228 pure VM tests + 56 native I/O tests
+mise run build   # build/blood-floci
 mise run oci     # build OCI image with bpack (no Docker daemon)
 ```
 

@@ -881,3 +881,351 @@ test "e2e mqtt retained messages and persistent sessions survive wal restart" {
         }
     }
 }
+
+
+priv fn test_poll_sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 })
+}
+
+@tag("slow")
+test "e2e live container backends for Batch, CodeBuild, ECS, Lambda, and /_floci/containers with clean teardown" {
+    provide { std.sys.Host } {
+        let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+        let candidates = floci_docker.docker_socket_candidates(floci_docker.DockerSocketEnv {
+            configured: "",
+            docker_host: "",
+            xdg_runtime_dir: xdg.clone(),
+        })
+        assert !candidates.is_empty()
+        let .Some(probe_client) = floci_docker.DockerClient.detect(candidates) else {
+            // No Docker/Podman daemon reachable in this environment; skip live container assertion cleanly.
+            return
+        }
+        // Only run when debian:latest is already cached locally to keep test deterministic and fast offline.
+        let test_img = if probe_client.image_exists("docker.io/library/debian:latest") {
+            "docker.io/library/debian:latest"
+        } else if probe_client.image_exists("docker.io/library/alpine:3.21") {
+            "docker.io/library/alpine:3.21"
+        } else {
+            return
+        }
+
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.docker_socket = probe_client.endpoint.clone()
+        cfg.xdg_runtime_dir = xdg.clone()
+        cfg.docker_backends = .Docker
+        cfg.docker_reconcile = false
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        let inst_id = gw.containers.instance_id.clone()
+
+        // 1. AWS Batch: RegisterJobDefinition -> SubmitJob -> DescribeJobs -> CloudWatch Logs
+        let reg_jd = floci_core.AwsRequest.new(.Post, "/v1/registerjobdefinition")
+            .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/batch/aws4_request, SignedHeaders=host, Signature=00")
+            .with_body(std.bytes.of_str("{\"jobDefinitionName\":\"e2e-batch-def\",\"type\":\"container\",\"containerProperties\":{\"image\":\"$test_img\",\"command\":[\"/bin/sh\",\"-c\",\"echo batch-podman-ok\"],\"memory\":128}}"))
+        let reg_r = gw.handle_aws_request(move reg_jd, now)
+        assert reg_r.status == 200u16
+
+        let sub_req = floci_core.AwsRequest.new(.Post, "/v1/submitjob")
+            .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/batch/aws4_request, SignedHeaders=host, Signature=00")
+            .with_body(std.bytes.of_str("{\"jobName\":\"e2e-job\",\"jobQueue\":\"default\",\"jobDefinition\":\"e2e-batch-def\"}"))
+        let sub_r = gw.handle_aws_request(move sub_req, now)
+        assert sub_r.status == 200u16
+        let job_id = floci_core.json_str(floci_core.parse_json_or_empty(sub_r.body), "jobId") ?? ""
+        assert !job_id.is_empty()
+
+        let batch_done = false
+        for _ in 0u64..80u64 {
+            let d_req = floci_core.AwsRequest.new(.Post, "/v1/describejobs")
+                .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/batch/aws4_request, SignedHeaders=host, Signature=00")
+                .with_body(std.bytes.of_str("{\"jobs\":[\"$job_id\"]}"))
+            let d_r = gw.handle_aws_request(move d_req, now + 1000i64)
+            assert d_r.status == 200u16
+            let d_txt = std.text.from_utf8_lossy(d_r.body)
+            if d_txt.contains("\"SUCCEEDED\"") {
+                batch_done = true
+                break
+            }
+            test_poll_sleep_ms(100i64)
+        }
+        assert batch_done
+        // Verify Batch container logs were ingested into /aws/batch/job
+        let cw_batch = gw.handle_aws_request(
+            json11_req("Logs_20140328.GetLogEvents", "{\"logGroupName\":\"/aws/batch/job\",\"logStreamName\":\"e2e-batch-def/default/$job_id\"}"),
+            now + 2000i64,
+        )
+        assert cw_batch.status == 200u16
+        assert std.text.from_utf8_lossy(cw_batch.body).contains("batch-podman-ok")
+
+        // 2. AWS CodeBuild: CreateProject -> StartBuild -> BatchGetBuilds -> CloudWatch Logs
+        let cb_create = gw.handle_aws_request(
+            json11_req(
+                "CodeBuild_20161006.CreateProject",
+                "{\"name\":\"e2e-cb\",\"environment\":{\"type\":\"LINUX_CONTAINER\",\"image\":\"$test_img\",\"computeType\":\"BUILD_GENERAL1_SMALL\"},\"source\":{\"type\":\"NO_SOURCE\",\"buildspec\":\"version: 0.2\\nphases:\\n  build:\\n    commands:\\n      - echo codebuild-podman-ok\\n\"}}",
+            ),
+            now,
+        )
+        assert cb_create.status == 200u16
+        let cb_start = gw.handle_aws_request(
+            json11_req("CodeBuild_20161006.StartBuild", "{\"projectName\":\"e2e-cb\"}"),
+            now,
+        )
+        assert cb_start.status == 200u16
+        let cb_root = floci_core.parse_json_or_empty(cb_start.body)
+        let build_id = match floci_core.json_get(cb_root, "build") {
+            .Some(b) => floci_core.json_str(b, "id") ?? "",
+            .None => "",
+        }
+        assert !build_id.is_empty()
+
+        let cb_done = false
+        for _ in 0u64..80u64 {
+            let bg = gw.handle_aws_request(
+                json11_req("CodeBuild_20161006.BatchGetBuilds", "{\"ids\":[\"$build_id\"]}"),
+                now + 1000i64,
+            )
+            assert bg.status == 200u16
+            if std.text.from_utf8_lossy(bg.body).contains("\"SUCCEEDED\"") {
+                cb_done = true
+                break
+            }
+            test_poll_sleep_ms(100i64)
+        }
+        assert cb_done
+
+        // 3. AWS ECS: CreateCluster -> RegisterTaskDefinition -> RunTask -> /_floci/containers -> DescribeTasks -> CloudWatch Logs
+        let ecs_cl = gw.handle_aws_request(json11_req("AmazonEC2ContainerServiceV20141113.CreateCluster", "{\"clusterName\":\"e2e-ecs\"}"), now)
+        assert ecs_cl.status == 200u16
+        let ecs_td = gw.handle_aws_request(
+            json11_req(
+                "AmazonEC2ContainerServiceV20141113.RegisterTaskDefinition",
+                "{\"family\":\"e2e-task\",\"containerDefinitions\":[{\"name\":\"app\",\"image\":\"$test_img\",\"command\":[\"/bin/sh\",\"-c\",\"echo ecs-podman-ok\"],\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"/ecs/e2e\",\"awslogs-stream-prefix\":\"app\"}}}]}",
+            ),
+            now,
+        )
+        assert ecs_td.status == 200u16
+        let ecs_run = gw.handle_aws_request(
+            json11_req("AmazonEC2ContainerServiceV20141113.RunTask", "{\"cluster\":\"e2e-ecs\",\"taskDefinition\":\"e2e-task\"}"),
+            now,
+        )
+        assert ecs_run.status == 200u16
+        let run_txt = std.text.from_utf8_lossy(ecs_run.body)
+        assert run_txt.contains("\"runtimeId\"")
+        let task_arn = match floci_core.json_get(floci_core.parse_json_or_empty(ecs_run.body), "tasks") {
+            .Some(.List { items }) if items.len() > 0u64 => floci_core.json_str(items[0u64], "taskArn") ?? "",
+            _ => "",
+        }
+        assert !task_arn.is_empty()
+
+        // Verify /_floci/containers reports all active containers (Batch, CodeBuild, ECS)
+        let diag_r = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/containers"), now)
+        assert diag_r.status == 200u16
+        let diag_txt = std.text.from_utf8_lossy(diag_r.body)
+        assert diag_txt.contains("\"dockerAvailable\":true")
+        assert diag_txt.contains("\"batch\"")
+        assert diag_txt.contains("\"codebuild\"")
+        assert diag_txt.contains("\"ecs\"")
+
+        let ecs_done = false
+        for _ in 0u64..80u64 {
+            let dt = gw.handle_aws_request(
+                json11_req("AmazonEC2ContainerServiceV20141113.DescribeTasks", "{\"cluster\":\"e2e-ecs\",\"tasks\":[\"$task_arn\"]}"),
+                now + 1000i64,
+            )
+            assert dt.status == 200u16
+            let dt_txt = std.text.from_utf8_lossy(dt.body)
+            if dt_txt.contains("\"STOPPED\"") && dt_txt.contains("\"exitCode\":0") {
+                ecs_done = true
+                break
+            }
+            test_poll_sleep_ms(100i64)
+        }
+        assert ecs_done
+
+        // 4. AWS Lambda Container (PackageType=Image): CreateFunction -> Invoke -> real container stdout!
+        let lam_create = floci_core.AwsRequest.new(.Post, "/2015-03-31/functions")
+            .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=00")
+            .with_body(std.bytes.of_str("{\"FunctionName\":\"e2e-img-fn\",\"Role\":\"arn:aws:iam::000000000000:role/r\",\"PackageType\":\"Image\",\"Code\":{\"ImageUri\":\"$test_img\"},\"ImageConfig\":{\"EntryPoint\":[\"/bin/sh\",\"-c\"],\"Command\":[\"printf '{\\\"podmanLambda\\\":true,\\\"ev\\\":%s}' \\\"$$FLOCI_LAMBDA_EVENT\\\"\"]}}"))
+        let lam_cr = gw.handle_aws_request(move lam_create, now)
+        assert lam_cr.status == 201u16
+
+        let lam_inv = floci_core.AwsRequest.new(.Post, "/2015-03-31/functions/e2e-img-fn/invocations")
+            .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=00")
+            .with_body(std.bytes.of_str("{\"n\":42}"))
+        let lam_ir = gw.handle_aws_request(move lam_inv, now)
+        assert lam_ir.status == 200u16
+        let lam_body = std.text.from_utf8_lossy(lam_ir.body)
+        assert lam_body.contains("\"podmanLambda\":true")
+        assert lam_body.contains("42")
+
+        // 5. Close gateway and verify ZERO leaked containers remain for this instance!
+        gw.close()
+        let leftover = match try probe_client.list_containers(true, ["${floci_docker.FLOCI_LABEL_INSTANCE}=$inst_id"]) {
+            .Ok(list) => list,
+            .Err(_) => [],
+        }
+        assert leftover.is_empty()
+    }
+}
+
+@tag("slow")
+test "e2e live WorkerPool HTTP server allows synchronous Lambda callback into S3 without deadlock" {
+    provide { std.sys.Host } {
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.host = "127.0.0.1"
+        cfg.port = 0u16
+        cfg.tls_enabled = false
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        let ca = gw.ca.clone()
+        let gw_lock = std.sync.Shared.new_mutex<FlociGateway>(move gw)
+        defer std.sync.Shared.release_mutex_with<FlociGateway>(move gw_lock, { move inner => inner.close() })
+
+        let handle_box = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None)
+        defer std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_box, { move opt =>
+            if move opt is .Some(h) { h.release() }
+        })
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let t_srv = fork {
+                    let gw_srv = std.sync.Shared.share(gw_lock)
+                    defer std.sync.Shared.release_mutex_with<FlociGateway>(move gw_srv, { move inner => inner.close() })
+                    let sc = build_server_config(cfg)
+                    match try http.BoundServer.bind(move sc) {
+                        .Ok((server, handle)) => {
+                            defer handle.release()
+                            let p = handle.port()
+                            std.sync.Shared.with_mutex<FlociGateway, ()>(gw_srv, { mut g =>
+                                g.cfg.port = p
+                                g.cfg.base_url = "http://127.0.0.1:$p"
+                            })
+                            let h_out = handle.share()
+                            std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(handle_box, { mut slot =>
+                                let prev = std.mem.replace(mut slot, .Some(move h_out))
+                                if move prev is .Some(old) { old.release() }
+                            })
+                            let _ = try serve_bound(move server, gw_srv, false, ca, false)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+                defer {
+                    std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(handle_box, { mut slot =>
+                        let taken = std.mem.replace(mut slot, .None)
+                        if move taken is .Some(h) {
+                            h.shutdown()
+                            h.release()
+                        }
+                    })
+                    let _ = t_srv.join()
+                }
+
+                // Wait for server bind + port publication
+                let port: u16 = 0u16
+                for _ in 0u64..100u64 {
+                    port = std.sync.Shared.with_mutex<Option<http.ServerHandle>, u16>(handle_box, { slot =>
+                        match slot {
+                            .Some(h) => h.port(),
+                            .None => 0u16,
+                        }
+                    })
+                    if port > 0u16 { break }
+                    test_poll_sleep_ms(10i64)
+                }
+                assert port > 0u16
+                // Wait until live server answers /_floci/health
+                assert floci_docker.wait_http_ready("127.0.0.1", port, "/_floci/health", 60u64, 25u64)
+
+                // Create S3 bucket and a Python Lambda that calls PUT http://127.0.0.1:$port/cb-bkt/from-lambda.txt via AWS_ENDPOINT_URL!
+                let bkt_r = floci_docker.http_request_tcp("127.0.0.1", port, "PUT", "/cb-bkt", [], []) catch { _ => { assert false; return } }
+                assert bkt_r.status == 200u16
+
+                let py_code = "import os, urllib.request, json\ndef handler(ev, ctx):\n    ep = os.environ['AWS_ENDPOINT_URL']\n    req = urllib.request.Request(ep + '/cb-bkt/from-lambda.txt', data=b'callback-ok', method='PUT')\n    with urllib.request.urlopen(req, timeout=5) as r:\n        return {'putStatus': r.status, 'ep': ep}\n"
+                let zip_b64 = std.enc.base64_str(make_single_file_zip("app.py", py_code), .Standard)
+                let create_body = "{\"FunctionName\":\"cb-fn\",\"Runtime\":\"python3.12\",\"Role\":\"arn:aws:iam::000000000000:role/r\",\"Handler\":\"app.handler\",\"Code\":{\"ZipFile\":\"$zip_b64\"}}"
+                let create_r = floci_docker.http_request_tcp(
+                    "127.0.0.1",
+                    port,
+                    "POST",
+                    "/2015-03-31/functions",
+                    [("Content-Type", "application/json")],
+                    std.bytes.of_str(create_body),
+                ) catch { _ => { assert false; return } }
+                assert create_r.status == 201u16
+
+                // Invoke cb-fn synchronously over live HTTP -> Lambda calls back into SAME server -> ZERO deadlock!
+                let inv_r = floci_docker.http_request_tcp(
+                    "127.0.0.1",
+                    port,
+                    "POST",
+                    "/2015-03-31/functions/cb-fn/invocations",
+                    [("Content-Type", "application/json")],
+                    std.bytes.of_str("{}"),
+                ) catch { _ => { assert false; return } }
+                assert inv_r.status == 200u16
+                let inv_txt = std.text.from_utf8_lossy(inv_r.body)
+                assert inv_txt.contains("\"putStatus\": 200") || inv_txt.contains("\"putStatus\":200")
+
+                // Verify the object written by the Lambda callback is readable from S3!
+                let get_r = floci_docker.http_request_tcp("127.0.0.1", port, "GET", "/cb-bkt/from-lambda.txt", [], []) catch { _ => { assert false; return } }
+                assert get_r.status == 200u16
+                assert std.text.from_utf8_lossy(get_r.body) == "callback-ok"
+            }
+        }
+    }
+}
+
+@tag("slow")
+test "e2e live Podman RDS PostgreSQL 17 container with Data API and clean teardown" {
+    provide { std.sys.Host } {
+        let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+        let candidates = floci_docker.docker_socket_candidates(floci_docker.DockerSocketEnv {
+            configured: "",
+            docker_host: "",
+            xdg_runtime_dir: xdg.clone(),
+        })
+        assert !candidates.is_empty()
+        let .Some(probe_client) = floci_docker.DockerClient.detect(candidates) else {
+            return
+        }
+        if !probe_client.image_exists("docker.io/library/postgres:17") {
+            return
+        }
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.docker_socket = probe_client.endpoint.clone()
+        cfg.xdg_runtime_dir = xdg.clone()
+        cfg.rds_backend_mode = .Docker
+        cfg.rds_backend_explicit = true
+        cfg.rds_postgres_image = "docker.io/library/postgres:17"
+        cfg.docker_reconcile = false
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        let inst_id = gw.containers.instance_id.clone()
+
+        let create_r = gw.handle_aws_request(
+            form_req("Action=CreateDBInstance&Version=2014-10-31&DBInstanceIdentifier=pg17-live&Engine=postgres&DBInstanceClass=db.t3.micro&MasterUsername=admin&MasterUserPassword=SuperSecret123&DBName=appdb", "rds"),
+            now,
+        )
+        assert create_r.status == 200u16
+        let xml = std.text.from_utf8_lossy(create_r.body)
+        assert xml.contains("pg17-live")
+
+        // Verify /_floci/containers lists the live RDS Postgres container
+        let diag_r = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/containers"), now)
+        assert diag_r.status == 200u16
+        assert std.text.from_utf8_lossy(diag_r.body).contains("\"rds\"")
+
+        // Delete instance and close gateway; confirm zero leaked containers
+        let del_r = gw.handle_aws_request(
+            form_req("Action=DeleteDBInstance&Version=2014-10-31&DBInstanceIdentifier=pg17-live&SkipFinalSnapshot=true", "rds"),
+            now + 1000i64,
+        )
+        assert del_r.status == 200u16
+        gw.close()
+        let leftover = match try probe_client.list_containers(true, ["${floci_docker.FLOCI_LABEL_INSTANCE}=$inst_id"]) {
+            .Ok(list) => list,
+            .Err(_) => [],
+        }
+        assert leftover.is_empty()
+    }
+}

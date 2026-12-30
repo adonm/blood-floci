@@ -2,6 +2,27 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.3.0] - 2026-12-30
+
+### Added
+- **Opt-In Docker / Podman Container Backends Across AWS Services (`--docker-backends native|docker|auto`)**:
+  - Preserves the zero-container pure-Blood default (`native` / `bsqlite`) while adding an umbrella `--docker-backends` flag plus granular per-service `--<svc>-backend` and image overrides for every container-capable AWS service.
+  - **Lambda Container Runtime & Lock-Free `WorkerPool` Callbacks (`pkg/lambda`, `pkg/gateway`)**:
+    - Full runtime-to-image mapping (`python3.*`, `nodejs*`, `provided*`, `java*`, `go*`, `dotnet*`, `ruby*`), `PackageType=Image`, warm RIE container pool (`--lambda-warm-pool`) with LRU eviction & invalidation on update/delete, and a pure-Blood Lambda Runtime Interface API (`AWS_LAMBDA_RUNTIME_API`).
+    - `http.WorkerPool` request offload under `std.tasks.PoolTasks` with lock-free Lambda execution (`prepare_http_invoke` / `run_prepared_lambda_invoke` / `finish_http_invoke`), allowing synchronous process and container Lambdas to call back into S3, SQS, DynamoDB, and other services on the same `blood-floci` server without deadlocking.
+  - **Multi-Engine RDS, Aurora, DocumentDB & Neptune (`pkg/rds`, `pkg/gateway/pg_server.blood`)**:
+    - Extended `--rds-backend docker|auto` beyond PostgreSQL/PostGIS to **MySQL** (`mysql:8.4`), **MariaDB** (`mariadb:11`), **DocumentDB** (`mongo:7`), and **Neptune** (`tinkerpop/gremlin-server:3.7`), backed by generic `.RawTcp` and `.TlsTcp` full-duplex bidirectional relay listeners.
+  - **Stateful Data Services (`pkg/gateway/docker_containers.blood`)**:
+    - **ElastiCache & MemoryDB** (`--elasticache-backend`, Valkey/Redis + Memcached), **ECR** (`--ecr-backend`, `registry:2` + `/v2/...` OCI Distribution reverse proxy & tag sync), **OpenSearch** (`--opensearch-backend`, single-node + `<domain>.<region>.opensearch.localhost` host-header proxy), **MSK** (`--msk-backend`, Redpanda Kafka broker), and **Amazon MQ** (`--mq-backend`, RabbitMQ).
+  - **Compute & Query Runners (`pkg/gateway/docker_compute.blood`)**:
+    - **ECS** (`--ecs-backend`, `RunTask`/`DescribeTasks`/`StopTask` + `awslogs` CloudWatch ingestion), **AWS Batch** (`--batch-backend`, `SubmitJob`/`DescribeJobs`/`TerminateJob` + `/aws/batch/job` logs), **AWS CodeBuild** (`--codebuild-backend`, YAML buildspec runner + S3 source staging + `/aws/codebuild/<project>` logs), and **Athena** (`--athena-backend`, DuckDB SQL execution over staged S3 buckets with CSV output to S3).
+  - **Shared Engine Primitives & Control Plane (`pkg/docker`, `pkg/gateway/control_plane.blood`)**:
+    - Added `pkg/docker/http_client.blood`, `reachability.blood`, and `reconcile.blood` for short-name image qualification & auto-pull, TCP/HTTP readiness probes, container-to-host reachability (`--docker-host-alias`, `ExtraHosts`, multi-SAN local CA export), startup orphan cleanup (`--no-docker-reconcile`), `GET /_floci/containers` diagnostics, and deterministic teardown on shutdown and `POST /_floci/state/reset`.
+
+### Changed
+- Expanded Bandage `floci_docker` boundary to `["floci_lambda", "floci_rds", "floci_gateway"]` with `pkg/docker` capabilities `[.Net, .Clock]`.
+- Expanded workspace test suite to **284/284 tests** (228 pure VM + 56 native I/O, including live Podman E2E tests for Batch, CodeBuild, ECS, Lambda `PackageType=Image`, RDS PostgreSQL 17, orphan-free teardown, and live `WorkerPool` Lambda-to-S3 callback).
+
 ## [v0.2.0] - 2026-12-30
 
 ### Added
