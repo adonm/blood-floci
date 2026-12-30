@@ -1,0 +1,1106 @@
+/// Live Execute-API data plane for REST v1 and HTTP API v2, plus downstream proxy response unwrapping.
+namespace floci_apigateway
+
+/// Executes a live API Gateway request against either a REST v1 API or an HTTP API v2.
+pub fn ApiGatewayState.handle_execute_api(
+    mut s: ApiGatewayState,
+    api_id: str,
+    stage: str,
+    exec_path: str,
+    req: floci_core.AwsRequest,
+) -> ApiGatewayDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let norm_path = normalize_exec_path(exec_path)
+
+    if s.rest_apis.lookup(api_id) is .Some(rest_api) {
+        return execute_v1(s, rest_api, stage, norm_path, req)
+    }
+    if s.v2_apis.lookup(api_id) is .Some(v2_api) {
+        return execute_v2(v2_api, stage, norm_path, req)
+    }
+
+    missing_auth_token_response(req_id)
+}
+
+/// Unwraps a downstream Lambda or AWS service response into a client-facing HTTP `AwsResponse`.
+pub fn ApiGatewayState.complete_downstream(
+    s: ApiGatewayState,
+    api_id: str,
+    integration_type: str,
+    downstream: floci_core.AwsResponse,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let norm_type = floci_core.ascii_upper(integration_type)
+    let is_v2_api = s.v2_apis.contains(api_id)
+
+    if norm_type == "AWS_PROXY" || norm_type == "AWS_PROXY_V2" {
+        return unwrap_lambda_proxy_response(downstream, req_id, is_v2_api || norm_type == "AWS_PROXY_V2")
+    }
+
+    // Non-proxy downstream passthrough (AWS / HTTP / HTTP_PROXY).
+    downstream.clone().with_request_id(req_id)
+}
+
+priv fn unwrap_lambda_proxy_response(
+    downstream: floci_core.AwsResponse,
+    req_id: str,
+    allow_v2_shorthand: bool,
+) -> floci_core.AwsResponse {
+    // Function execution failure reported by Lambda.
+    if downstream.header("X-Amz-Function-Error") is .Some(_) || downstream.status >= 500u16 {
+        let err_body = "{\"message\":\"Internal server error\"}"
+        return floci_core.AwsResponse.json(502u16, err_body)
+            .with_header("x-amzn-errortype", "InternalServerErrorException")
+            .with_request_id(req_id)
+    }
+
+    let raw_str = downstream.body_str()
+    let .Some(parsed) = floci_core.parse_json_str(raw_str) else {
+        if allow_v2_shorthand {
+            return floci_core.AwsResponse.bytes(200u16, "application/json", downstream.body.clone())
+                .with_request_id(req_id)
+        }
+        return floci_core.AwsResponse.json(502u16, "{\"message\":\"Internal server error\"}")
+            .with_request_id(req_id)
+    }
+
+    // HTTP API v2.0 shorthand: if Lambda returns a non-object or an object without `statusCode`,
+    // API Gateway returns HTTP 200 with JSON body.
+    if !parsed.is_object() {
+        if allow_v2_shorthand {
+            let body_out = if parsed.as_str() is .Some(plain) {
+                floci_core.AwsResponse.bytes(200u16, "application/json", std.bytes.of_str(plain))
+            } else {
+                floci_core.AwsResponse.json(200u16, parsed.encode())
+            }
+            return body_out.with_request_id(req_id)
+        }
+        return floci_core.AwsResponse.json(502u16, "{\"message\":\"Internal server error\"}")
+            .with_request_id(req_id)
+    }
+
+    let status_opt = floci_core.json_i64(parsed, "statusCode")
+    if status_opt is .None {
+        if allow_v2_shorthand {
+            return floci_core.AwsResponse.json(200u16, parsed.encode()).with_request_id(req_id)
+        }
+        return floci_core.AwsResponse.json(502u16, "{\"message\":\"Internal server error\"}")
+            .with_request_id(req_id)
+    }
+
+    let status_i64 = status_opt ?? 200i64
+    let status: u16 = if status_i64 >= 100i64 && status_i64 <= 599i64 {
+        status_i64.to_u16()
+    } else {
+        502u16
+    }
+
+    let is_b64 = floci_core.json_bool(parsed, "isBase64Encoded") ?? false
+    let body_bytes: Vec<u8> = if floci_core.json_get(parsed, "body") is .Some(bval) {
+        if bval.is_null() {
+            []
+        } else if bval.as_str() is .Some(bs) {
+            if is_b64 {
+                std.enc.base64_decode_vec(std.bytes.of_str(bs), .Standard) catch { std.Malformed { .. } => std.bytes.of_str(bs) }
+            } else {
+                std.bytes.of_str(bs)
+            }
+        } else {
+            std.bytes.of_str(bval.encode())
+        }
+    } else {
+        []
+    }
+
+    let headers: Vec<floci_core.Header> = []
+    let has_content_type = false
+
+    // Single-value `headers`.
+    if floci_core.json_get(parsed, "headers") is .Some(hdrs_obj) {
+        for entry in floci_core.json_entries(hdrs_obj) {
+            let hval = json_scalar_to_str(entry.1)
+            if floci_core.eq_ascii_ci(entry.0, "content-type") {
+                has_content_type = true
+            }
+            headers.push(floci_core.Header { name: entry.0.clone(), value: hval })
+        }
+    }
+
+    // Multi-value `multiValueHeaders` (v1).
+    if floci_core.json_get(parsed, "multiValueHeaders") is .Some(mvh_obj) {
+        for entry in floci_core.json_entries(mvh_obj) {
+            for item in json_array_items(entry.1) {
+                let hval = json_scalar_to_str(item)
+                if floci_core.eq_ascii_ci(entry.0, "content-type") {
+                    has_content_type = true
+                }
+                headers.push(floci_core.Header { name: entry.0.clone(), value: hval })
+            }
+        }
+    }
+
+    // `cookies` array (HTTP API v2.0).
+    for cookie in floci_core.json_str_list(parsed, "cookies") {
+        headers.push(floci_core.Header { name: "Set-Cookie", value: cookie.clone() })
+    }
+
+    if !has_content_type {
+        headers.push(floci_core.Header { name: "Content-Type", value: "application/json" })
+    }
+
+    floci_core.AwsResponse {
+        status,
+        headers,
+        body: move body_bytes,
+    }.with_request_id(req_id)
+}
+
+priv fn json_scalar_to_str(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.as_i64() is .Some(n) { return "$n" }
+    v.encode()
+}
+
+// ────────────────────────── REST v1 Execution ──────────────────────────
+
+priv struct MatchedV1Route {
+    priv resource: ApiResource,
+    priv method_cfg: MethodConfig,
+    priv path_params: Map<str, str>,
+}
+
+priv fn execute_v1(
+    s: ApiGatewayState,
+    api: RestApi,
+    stage_name: str,
+    exec_path: str,
+    req: floci_core.AwsRequest,
+) -> ApiGatewayDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    if api.disable_execute_api_endpoint {
+        return missing_auth_token_response(req_id)
+    }
+
+    let .Some(stage_cfg) = api.stages.lookup(stage_name) else {
+        return missing_auth_token_response(req_id)
+    }
+
+    // Use deployment snapshot if present (preserves AWS snapshot isolation until redeployed).
+    let resources = api.resources.clone()
+    let models = api.models.clone()
+    let validators = api.request_validators.clone()
+    if api.deployments.lookup(stage_cfg.deployment_id) is .Some(dep) {
+        resources = dep.snapshot.resources.clone()
+        models = dep.snapshot.models.clone()
+        validators = dep.snapshot.request_validators.clone()
+    }
+
+    let http_method = req.method.as_str()
+    let .Some(matched) = resolve_v1_resource_and_method(resources, exec_path, http_method) else {
+        return missing_auth_token_response(req_id)
+    }
+
+    // API key enforcement.
+    if matched.method_cfg.api_key_required {
+        let .Some(presented) = req.header("x-api-key") else {
+            return error_response("ForbiddenException", "Forbidden", 403u16, req_id)
+        }
+        let valid_key = for pair in s.api_keys.entries() {
+            if pair.1.enabled && pair.1.value == presented {
+                break true
+            }
+        } else {
+            false
+        }
+        if !valid_key {
+            return error_response("ForbiddenException", "Forbidden", 403u16, req_id)
+        }
+    }
+
+    // Request validator enforcement.
+    if matched.method_cfg.request_validator_id is .Some(val_id) {
+        if validators.lookup(val_id) is .Some(rv) {
+            if rv.validate_request_parameters {
+                if validate_v1_request_parameters(matched.method_cfg, req, matched.path_params) is .Some(missing) {
+                    return bad_request_response("Missing required request parameters: [$missing]", req_id)
+                }
+            }
+            if rv.validate_request_body {
+                let norm_ct = normalize_content_type(req.header("content-type"))
+                let model_opt: Option<str> = if matched.method_cfg.request_models.lookup(norm_ct) is .Some(m) {
+                    .Some(m)
+                } else {
+                    matched.method_cfg.request_models.lookup(r"$default")
+                }
+                if model_opt is .Some(model_name) {
+                    let body_str = req.body_str()
+                    if !validate_body_against_model(body_str, model_name, models) {
+                        return bad_request_response("Invalid request body", req_id)
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(integ) = matched.method_cfg.method_integration else {
+        return error_response("InternalServerErrorException", "Internal server error", 500u16, req_id)
+    }
+
+    if integ.integration_type == "MOCK" {
+        return execute_v1_mock(api, stage_cfg, matched, integ, req, exec_path)
+    }
+
+    if integ.integration_type == "AWS_PROXY" {
+        let fn_arn = extract_lambda_arn(integ.uri ?? "")
+        let payload = build_v1_lambda_proxy_event(
+            api, stage_cfg, matched.resource, exec_path, matched.path_params, req
+        )
+        return ApiGatewayDispatchResult.pending(.LambdaProxy {
+            function_arn: fn_arn,
+            payload_json: payload,
+        })
+    }
+
+    if integ.integration_type == "AWS" {
+        return execute_v1_aws_integration(api, stage_cfg, matched, integ, req, exec_path)
+    }
+
+    // HTTP / HTTP_PROXY
+    let target_url = if integ.uri is .Some(u) { u.clone() } else { "" }
+    let call_method = if integ.http_method is .Some(hm) {
+        floci_core.AwsMethod.from_str(hm) ?? req.method
+    } else {
+        req.method
+    }
+    let out_headers: Map<str, str> = Map.new()
+    for h in req.headers {
+        let _ = out_headers.put(h.name.clone(), h.value.clone())
+    }
+    ApiGatewayDispatchResult.pending(.AwsService {
+        target_service: "http",
+        action: integ.integration_type.clone(),
+        method: call_method,
+        path: target_url,
+        body: req.body_str(),
+        headers: move out_headers,
+    })
+}
+
+priv fn validate_v1_request_parameters(
+    m: MethodConfig,
+    req: floci_core.AwsRequest,
+    path_params: Map<str, str>,
+) -> Option<str> {
+    let qp = req.query_params()
+    let missing: Vec<str> = []
+    let pairs = m.request_parameters.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in pairs {
+        if !pair.1 { continue }
+        let key = pair.0
+        if key.starts_with("method.request.querystring.") {
+            let pname = key[27u64..key.len()].clone()
+            if !qp.has(pname) { missing.push(pname) }
+        } else if key.starts_with("method.request.header.") {
+            let hname = key[22u64..key.len()].clone()
+            if req.header(hname) is .None { missing.push(hname) }
+        } else if key.starts_with("method.request.path.") {
+            let pname = key[20u64..key.len()].clone()
+            if !path_params.contains(pname) { missing.push(pname) }
+        }
+    }
+    if missing.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(missing, ", "))
+    }
+}
+
+/// Resolves REST v1 resource + method together with exact AWS precedence:
+/// literal > `{param}` > `{proxy+}`, exact HTTP method > `ANY`, yielding to less-specific siblings when a resource lacks the method.
+priv fn resolve_v1_resource_and_method(
+    resources: Map<str, ApiResource>,
+    exec_path: str,
+    http_method: str,
+) -> Option<MatchedV1Route> {
+    let req_segs = split_path_segments(exec_path)
+    let best: Option<MatchedV1Route> = .None
+    let best_score: u64 = 0u64
+
+    for pair in resources.entries() {
+        let res = pair.1
+        let method_opt: Option<(MethodConfig, bool)> = if res.resource_methods.lookup(http_method) is .Some(m) {
+            .Some((move m, true))
+        } else if res.resource_methods.lookup("ANY") is .Some(any_m) {
+            .Some((move any_m, false))
+        } else {
+            .None
+        }
+        let .Some((method_cfg, exact_method)) = method_opt else {
+            continue
+        }
+
+        let .Some((path_score, params)) = match_path_template(res.path, req_segs) else {
+            continue
+        }
+        // Path specificity dominates; exact method breaks ties over ANY.
+        let total_score = path_score * 2u64 + (if exact_method { 1u64 } else { 0u64 })
+        if best is .None || total_score > best_score {
+            best_score = total_score
+            best = .Some(MatchedV1Route {
+                resource: res.clone(),
+                method_cfg,
+                path_params: move params,
+            })
+        }
+    }
+
+    best
+}
+
+/// Matches a resource path template (e.g. `/users/{userId}`, `/things/{proxy+}`) against request segments.
+/// Returns `(precedence_score, extracted_path_params)` on match.
+priv fn match_path_template(template: str, req_segs: Vec<str>) -> Option<(u64, Map<str, str>)> {
+    let tpl_segs = split_path_segments(template)
+    let params: Map<str, str> = Map.new()
+
+    if tpl_segs.is_empty() {
+        if req_segs.is_empty() {
+            return .Some((1_000_000u64, move params))
+        }
+        return .None
+    }
+
+    let score: u64 = 0u64
+    let n = tpl_segs.len()
+    for i in 0..n {
+        let seg = tpl_segs[i]
+        // Greedy proxy parameter: `{name+}` must be the final segment and consumes >= 1 remaining segments.
+        if seg.starts_with("{") && seg.ends_with("+}") && i + 1u64 == n {
+            if i >= req_segs.len() {
+                return .None
+            }
+            let pname = seg[1u64..seg.len() - 2u64].clone()
+            let joined = join_path_tail(req_segs, i)
+            let _ = params.put(pname, joined)
+            // Lower priority than non-greedy matches at same depth.
+            score = score * 4u64 + 1u64
+            return .Some((score, move params))
+        }
+
+        if i >= req_segs.len() {
+            return .None
+        }
+
+        if seg.starts_with("{") && seg.ends_with("}") {
+            let pname = seg[1u64..seg.len() - 1u64].clone()
+            let _ = params.put(pname, req_segs[i].clone())
+            score = score * 4u64 + 2u64
+        } else {
+            if seg != req_segs[i] {
+                return .None
+            }
+            score = score * 4u64 + 3u64
+        }
+    }
+
+    if req_segs.len() != n {
+        return .None
+    }
+    // Non-greedy exact-depth match outranks any shorter greedy proxy prefix.
+    .Some((score + 10_000u64 * n, move params))
+}
+
+priv fn execute_v1_mock(
+    api: RestApi,
+    stage_cfg: StageConfig,
+    matched: MatchedV1Route,
+    integ: IntegrationConfig,
+    req: floci_core.AwsRequest,
+    exec_path: str,
+) -> ApiGatewayDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let norm_ct = normalize_content_type(req.header("content-type"))
+
+    // Determine statusCode from requestTemplates (default 200).
+    let tpl_opt: Option<str> = if integ.request_templates.lookup(norm_ct) is .Some(t) {
+        .Some(t)
+    } else if integ.request_templates.lookup("application/json") is .Some(t) {
+        .Some(t)
+    } else {
+        .None
+    }
+
+    let req_status: u16 = 200u16
+    if tpl_opt is .Some(tpl) {
+        let rendered = render_simple_vtl(tpl, req, stage_cfg.variables, matched.path_params, req_id, stage_cfg.stage_name, exec_path, api.id)
+        if floci_core.parse_json_str(rendered) is .Some(parsed) {
+            if floci_core.json_i64(parsed, "statusCode") is .Some(sc) {
+                if sc >= 100i64 && sc <= 599i64 {
+                    req_status = sc.to_u16()
+                }
+            }
+        }
+    }
+
+    let status_key = "$req_status"
+    let chosen_ir: Option<IntegrationResponse> = if integ.integration_responses.lookup(status_key) is .Some(ir) {
+        .Some(move ir)
+    } else {
+        // Fallback to default selectionPattern == "" or first entry.
+        let found: Option<IntegrationResponse> = .None
+        for pair in integ.integration_responses.entries() {
+            if pair.1.selection_pattern.is_empty() {
+                found = .Some(pair.1.clone())
+                break
+            }
+            if found is .None {
+                found = .Some(pair.1.clone())
+            }
+        }
+        found
+    }
+
+    let resp_status = req_status
+    let resp_body = ""
+    let resp_headers: Vec<floci_core.Header> = []
+    let has_ct = false
+
+    if chosen_ir is .Some(ir) {
+        if parse_u16_opt(ir.status_code) is .Some(parsed_sc) {
+            resp_status = parsed_sc
+        }
+        // Apply responseParameters (`method.response.header.<Name>` -> `'literal'` or mapping).
+        for hp in ir.response_parameters.entries() {
+            let dest = hp.0
+            let src = hp.1
+            if dest.starts_with("method.response.header.") {
+                let hname = dest[23u64..dest.len()].clone()
+                let hval = strip_single_quotes(src)
+                if floci_core.eq_ascii_ci(hname, "content-type") { has_ct = true }
+                resp_headers.push(floci_core.Header { name: hname, value: hval })
+            }
+        }
+        // Pick responseTemplate (exact content-type, then application/json, then first).
+        let rt_opt: Option<str> = if ir.response_templates.lookup(norm_ct) is .Some(t) {
+            .Some(t)
+        } else if ir.response_templates.lookup("application/json") is .Some(t) {
+            .Some(t)
+        } else {
+            let first_t: Option<str> = .None
+            for tp in ir.response_templates.entries() {
+                first_t = .Some(tp.1.clone())
+                break
+            }
+            first_t
+        }
+        if rt_opt is .Some(rt) {
+            resp_body = render_simple_vtl(rt, req, stage_cfg.variables, matched.path_params, req_id, stage_cfg.stage_name, exec_path, api.id)
+        }
+    }
+
+    if !has_ct {
+        resp_headers.push(floci_core.Header { name: "Content-Type", value: "application/json" })
+    }
+
+    let resp = floci_core.AwsResponse {
+        status: resp_status,
+        headers: move resp_headers,
+        body: std.bytes.of_str(resp_body),
+    }.with_request_id(req_id)
+    ApiGatewayDispatchResult.responded(move resp)
+}
+
+priv fn execute_v1_aws_integration(
+    api: RestApi,
+    stage_cfg: StageConfig,
+    matched: MatchedV1Route,
+    integ: IntegrationConfig,
+    req: floci_core.AwsRequest,
+    exec_path: str,
+) -> ApiGatewayDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let uri = integ.uri ?? ""
+    // Parse arn:aws:apigateway:{region}:{service}:(action|path)/{rest}
+    let target_service = ""
+    let action = ""
+    let target_path = "/"
+    if floci_core.Arn.parse(uri) is .Some(parsed) {
+        let colon = parsed.resource.find(":") catch { std.NotFound { .. } => parsed.resource.len() }
+        // In API Gateway URIs, account_id holds `{service}` and resource holds `action/...` or `path/...`
+        target_service = parsed.account_id.clone()
+        let res_part = parsed.resource
+        if res_part.starts_with("action/") {
+            action = res_part[7u64..res_part.len()].clone()
+        } else if res_part.starts_with("path/") {
+            target_path = res_part[4u64..res_part.len()].clone()
+        } else if colon < res_part.len() {
+            action = res_part
+        }
+    }
+
+    let norm_ct = normalize_content_type(req.header("content-type"))
+    let rendered_body = if integ.request_templates.lookup(norm_ct) is .Some(tpl) {
+        render_simple_vtl(tpl, req, stage_cfg.variables, matched.path_params, req_id, stage_cfg.stage_name, exec_path, api.id)
+    } else if integ.request_templates.lookup("application/json") is .Some(tpl) {
+        render_simple_vtl(tpl, req, stage_cfg.variables, matched.path_params, req_id, stage_cfg.stage_name, exec_path, api.id)
+    } else {
+        req.body_str()
+    }
+
+    let out_headers: Map<str, str> = Map.new()
+    for h in req.headers {
+        let _ = out_headers.put(h.name.clone(), h.value.clone())
+    }
+    for rp in integ.request_parameters.entries() {
+        if rp.0.starts_with("integration.request.header.") {
+            let hname = rp.0[27u64..rp.0.len()].clone()
+            let _ = out_headers.put(hname, strip_single_quotes(rp.1))
+        }
+    }
+
+    let call_method: floci_core.AwsMethod = if integ.http_method is .Some(hm) {
+        floci_core.AwsMethod.from_str(hm) ?? .Post
+    } else {
+        .Post
+    }
+
+    ApiGatewayDispatchResult.pending(.AwsService {
+        target_service,
+        action,
+        method: call_method,
+        path: target_path,
+        body: rendered_body,
+        headers: move out_headers,
+    })
+}
+
+priv fn strip_single_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
+        t[1u64..t.len() - 1u64].clone()
+    } else {
+        t
+    }
+}
+
+priv fn render_simple_vtl(
+    tpl: str,
+    req: floci_core.AwsRequest,
+    stage_vars: Map<str, str>,
+    path_params: Map<str, str>,
+    req_id: str,
+    stage_name: str,
+    exec_path: str,
+    api_id: str,
+) -> str {
+    let out = tpl.clone()
+    let body_str = req.body_str()
+    out = out.replace(r"$input.body", body_str)
+    out = out.replace(r"$input.json('$')", if body_str.is_empty() { "{}" } else { body_str })
+    out = out.replace(r"$context.requestId", req_id)
+    out = out.replace(r"$context.stage", stage_name)
+    out = out.replace(r"$context.apiId", api_id)
+    out = out.replace(r"$context.httpMethod", req.method.as_str())
+    out = out.replace(r"$context.resourcePath", exec_path)
+    for sv in stage_vars.entries() {
+        out = out.replace("$$stageVariables.${sv.0}", sv.1)
+    }
+    for pp in path_params.entries() {
+        out = out.replace("$$input.params('${pp.0}')", pp.1)
+    }
+    let qp = req.query_params()
+    for p in qp.items {
+        out = out.replace("$$input.params('${p.key}')", p.value)
+    }
+    out
+}
+
+priv fn build_v1_lambda_proxy_event(
+    api: RestApi,
+    stage_cfg: StageConfig,
+    res: ApiResource,
+    exec_path: str,
+    path_params: Map<str, str>,
+    req: floci_core.AwsRequest,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("resource", res.path)
+    w.field_str("path", exec_path)
+    w.field_str("httpMethod", req.method.as_str())
+
+    // Single-value headers (last value wins) & multiValueHeaders.
+    let single_hdrs: Map<str, str> = Map.new()
+    let multi_hdrs: Map<str, Vec<str>> = Map.new()
+    for h in req.headers {
+        let _ = single_hdrs.put(h.name.clone(), h.value.clone())
+        let arr = multi_hdrs.lookup(h.name) ?? []
+        arr.push(h.value.clone())
+        let _ = multi_hdrs.put(h.name.clone(), move arr)
+    }
+    w.key("headers")
+    floci_core.write_str_map(mut w, single_hdrs)
+
+    w.key("multiValueHeaders")
+    w.begin_object()
+    let mh_pairs = multi_hdrs.entries()
+    mh_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    for pair in mh_pairs {
+        w.key(pair.0)
+        floci_core.write_str_list(mut w, pair.1)
+    }
+    w.end_object()
+
+    // Query string parameters.
+    let qp = req.query_params()
+    if qp.items.is_empty() {
+        w.field_null("queryStringParameters")
+        w.field_null("multiValueQueryStringParameters")
+    } else {
+        let single_q: Map<str, str> = Map.new()
+        let multi_q: Map<str, Vec<str>> = Map.new()
+        for item in qp.items {
+            let _ = single_q.put(item.key.clone(), item.value.clone())
+            let arr = multi_q.lookup(item.key) ?? []
+            arr.push(item.value.clone())
+            let _ = multi_q.put(item.key.clone(), move arr)
+        }
+        w.key("queryStringParameters")
+        floci_core.write_str_map(mut w, single_q)
+
+        w.key("multiValueQueryStringParameters")
+        w.begin_object()
+        let mq_pairs = multi_q.entries()
+        mq_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+        for pair in mq_pairs {
+            w.key(pair.0)
+            floci_core.write_str_list(mut w, pair.1)
+        }
+        w.end_object()
+    }
+
+    if path_params.is_empty() {
+        w.field_null("pathParameters")
+    } else {
+        w.key("pathParameters")
+        floci_core.write_str_map(mut w, path_params)
+    }
+
+    if stage_cfg.variables.is_empty() {
+        w.field_null("stageVariables")
+    } else {
+        w.key("stageVariables")
+        floci_core.write_str_map(mut w, stage_cfg.variables)
+    }
+
+    // requestContext
+    w.key("requestContext")
+    w.begin_object()
+    w.field_str("accountId", api.account_id)
+    w.field_str("apiId", api.id)
+    w.field_str("domainName", "${api.id}.execute-api.${api.aws_region}.amazonaws.com")
+    w.field_str("domainPrefix", api.id)
+    w.field_str("httpMethod", req.method.as_str())
+    w.field_str("path", "/${stage_cfg.stage_name}$exec_path")
+    w.field_str("protocol", "HTTP/1.1")
+    w.field_str("requestId", req.caller.request_id)
+    w.field_str("requestTime", floci_core.format_iso8601(req.caller.now_epoch_ms))
+    w.field_i64("requestTimeEpoch", req.caller.now_epoch_ms)
+    w.field_str("resourceId", res.id)
+    w.field_str("resourcePath", res.path)
+    w.field_str("stage", stage_cfg.stage_name)
+    w.key("identity")
+    w.begin_object()
+    w.field_str("sourceIp", "127.0.0.1")
+    w.field_str("userAgent", req.header("user-agent") ?? "")
+    w.field_null("accessKey")
+    w.field_null("accountId")
+    w.field_null("caller")
+    w.field_null("user")
+    w.field_null("userArn")
+    w.end_object()
+    w.end_object()
+
+    if req.body.is_empty() {
+        w.field_null("body")
+        w.field_bool("isBase64Encoded", false)
+    } else {
+        let binary = is_binary_media_type(api.binary_media_types, req.header("content-type"))
+        if binary {
+            w.field_str("body", std.enc.base64_str(req.body, .Standard))
+            w.field_bool("isBase64Encoded", true)
+        } else {
+            w.field_str("body", req.body_str())
+            w.field_bool("isBase64Encoded", false)
+        }
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn is_binary_media_type(binary_types: Vec<str>, content_type: Option<str>) -> bool {
+    if binary_types.is_empty() {
+        return false
+    }
+    let norm = normalize_content_type(content_type)
+    for bt in binary_types {
+        if bt == "*/*" || floci_core.eq_ascii_ci(bt, norm) {
+            return true
+        }
+    }
+    false
+}
+
+// ────────────────────────── API Gateway v2 HTTP Execution ──────────────────────────
+
+priv struct MatchedV2Route {
+    priv route: RouteV2,
+    priv path_params: Map<str, str>,
+}
+
+priv fn execute_v2(
+    api: HttpApiV2,
+    stage_name: str,
+    exec_path: str,
+    req: floci_core.AwsRequest,
+) -> ApiGatewayDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    if api.disable_execute_api_endpoint {
+        return error_response("NotFoundException", "Not Found", 404u16, req_id)
+    }
+
+    // Resolve stage: exact match, or fallback to `$default` stage (prepending stage segment if needed).
+    let effective_path = exec_path.clone()
+    let stage_opt = api.stages.lookup(stage_name)
+    if stage_opt is .None {
+        if api.stages.lookup(r"$default") is .Some(def_st) {
+            if !stage_name.is_empty() && stage_name != r"$default" {
+                effective_path = if exec_path == "/" { "/$stage_name" } else { "/$stage_name$exec_path" }
+            }
+            stage_opt = .Some(move def_st)
+        }
+    }
+
+    let .Some(stage_cfg) = stage_opt else {
+        return error_response("NotFoundException", "Not Found", 404u16, req_id)
+    }
+
+    let http_method = req.method.as_str()
+    let matched_opt = resolve_v2_route(api.routes, http_method, effective_path)
+
+    // CORS preflight handling when no explicit OPTIONS route is configured.
+    if matched_opt is .None && req.method is .Options {
+        if api.cors_configuration is .Some(cors) {
+            let resp = apply_v2_cors_headers(floci_core.AwsResponse.empty(204u16), cors, req.header("origin"))
+                .with_request_id(req_id)
+            return ApiGatewayDispatchResult.responded(move resp)
+        }
+    }
+
+    let .Some(matched) = matched_opt else {
+        let resp = floci_core.AwsResponse.json(404u16, "{\"message\":\"Not Found\"}").with_request_id(req_id)
+        return ApiGatewayDispatchResult.responded(move resp)
+    }
+
+    let .Some(target) = matched.route.target else {
+        return error_response("InternalServerErrorException", "No integration target configured", 500u16, req_id)
+    }
+
+    let int_id = if target.starts_with("integrations/") {
+        target[13u64..target.len()].clone()
+    } else {
+        target
+    }
+
+    let .Some(integ) = api.integrations.lookup(int_id) else {
+        return error_response("InternalServerErrorException", "Integration not found", 500u16, req_id)
+    }
+
+    // AWS_PROXY Lambda integration (or first-class AWS service subtype).
+    if integ.integration_type == "AWS_PROXY" && integ.integration_subtype is .None {
+        let fn_arn = extract_lambda_arn(integ.integration_uri ?? "")
+        let payload = if integ.payload_format_version == "1.0" {
+            build_v2_payload_1_0(api, stage_cfg, matched.route, effective_path, matched.path_params, req)
+        } else {
+            build_v2_payload_2_0(api, stage_cfg, matched.route, effective_path, matched.path_params, req)
+        }
+        return ApiGatewayDispatchResult.pending(.LambdaProxy {
+            function_arn: fn_arn,
+            payload_json: payload,
+        })
+    }
+
+    // First-class AWS service integration subtype or HTTP_PROXY.
+    let target_service = if integ.integration_subtype is .Some(sub) {
+        let dash = sub.find("-") catch { std.NotFound { .. } => sub.len() }
+        floci_core.ascii_lower(sub[0..dash].clone())
+    } else if integ.integration_type == "HTTP_PROXY" {
+        "http"
+    } else {
+        "aws"
+    }
+    let action = integ.integration_subtype ?? integ.integration_type
+    let call_method = if integ.integration_method is .Some(hm) {
+        floci_core.AwsMethod.from_str(hm) ?? req.method
+    } else {
+        req.method
+    }
+    let out_headers: Map<str, str> = Map.new()
+    for h in req.headers {
+        let _ = out_headers.put(h.name.clone(), h.value.clone())
+    }
+    ApiGatewayDispatchResult.pending(.AwsService {
+        target_service,
+        action,
+        method: call_method,
+        path: integ.integration_uri ?? effective_path,
+        body: req.body_str(),
+        headers: move out_headers,
+    })
+}
+
+priv fn apply_v2_cors_headers(
+    move resp: floci_core.AwsResponse,
+    cors: CorsConfigV2,
+    origin: Option<str>,
+) -> floci_core.AwsResponse {
+    let out = move resp
+    if !cors.allow_origins.is_empty() {
+        let allowed_origin = if cors.allow_origins.contains("*") {
+            "*"
+        } else if origin is .Some(o) {
+            if cors.allow_origins.contains(o) { o } else { cors.allow_origins[0].clone() }
+        } else {
+            cors.allow_origins[0].clone()
+        }
+        out = out.with_header("Access-Control-Allow-Origin", allowed_origin)
+    }
+    if !cors.allow_methods.is_empty() {
+        out = out.with_header("Access-Control-Allow-Methods", std.text.join(cors.allow_methods, ","))
+    }
+    if !cors.allow_headers.is_empty() {
+        out = out.with_header("Access-Control-Allow-Headers", std.text.join(cors.allow_headers, ","))
+    }
+    if !cors.expose_headers.is_empty() {
+        out = out.with_header("Access-Control-Expose-Headers", std.text.join(cors.expose_headers, ","))
+    }
+    if cors.allow_credentials {
+        out = out.with_header("Access-Control-Allow-Credentials", "true")
+    }
+    if cors.max_age is .Some(ma) {
+        out = out.with_header("Access-Control-Max-Age", "$ma")
+    }
+    out
+}
+
+/// Resolves an HTTP API v2 route key (`GET /items/{id}`, `ANY /proxy/{proxy+}`, `$default`) with AWS precedence.
+priv fn resolve_v2_route(
+    routes: Map<str, RouteV2>,
+    http_method: str,
+    exec_path: str,
+) -> Option<MatchedV2Route> {
+    let req_segs = split_path_segments(exec_path)
+    let best: Option<MatchedV2Route> = .None
+    let best_score: u64 = 0u64
+    let default_route: Option<RouteV2> = .None
+
+    for pair in routes.entries() {
+        let route = pair.1
+        if route.route_key == r"$default" {
+            default_route = .Some(route.clone())
+            continue
+        }
+        let sp = route.route_key.find(" ") catch { std.NotFound { .. } => continue }
+        let rk_method = floci_core.ascii_upper(route.route_key[0..sp].trim())
+        let rk_path = route.route_key[sp + 1u64..route.route_key.len()].trim()
+
+        let exact_method = rk_method == http_method
+        if !exact_method && rk_method != "ANY" {
+            continue
+        }
+
+        let .Some((path_score, params)) = match_path_template(rk_path, req_segs) else {
+            continue
+        }
+
+        // Exact HTTP method outranks ANY; within same method tier, path specificity breaks ties.
+        let method_tier: u64 = if exact_method { 1_000_000_000u64 } else { 100_000_000u64 }
+        let total = method_tier + path_score
+        if best is .None || total > best_score {
+            best_score = total
+            best = .Some(MatchedV2Route {
+                route: route.clone(),
+                path_params: move params,
+            })
+        }
+    }
+
+    if best is .Some(m) {
+        return .Some(move m)
+    }
+    if default_route is .Some(dr) {
+        return .Some(MatchedV2Route {
+            route: move dr,
+            path_params: Map.new(),
+        })
+    }
+    .None
+}
+
+/// Builds an AWS API Gateway HTTP API Payload Format Version 2.0 event JSON.
+priv fn build_v2_payload_2_0(
+    api: HttpApiV2,
+    stage_cfg: StageV2,
+    route: RouteV2,
+    exec_path: str,
+    path_params: Map<str, str>,
+    req: floci_core.AwsRequest,
+) -> str {
+    let raw_path = if stage_cfg.stage_name == r"$default" {
+        exec_path.clone()
+    } else if exec_path == "/" {
+        "/${stage_cfg.stage_name}"
+    } else {
+        "/${stage_cfg.stage_name}$exec_path"
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", "2.0")
+    w.field_str("routeKey", route.route_key)
+    w.field_str("rawPath", raw_path)
+    w.field_str("rawQueryString", req.raw_query)
+
+    // Cookies (extracted from `Cookie` headers).
+    let cookies: Vec<str> = []
+    for cv in req.headers_all("cookie") {
+        for part in cv.split(";") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() {
+                cookies.push(trimmed)
+            }
+        }
+    }
+    if !cookies.is_empty() {
+        w.key("cookies")
+        floci_core.write_str_list(mut w, cookies)
+    }
+
+    // Lowercase headers with duplicate values joined by commas (per AWS HTTP API v2.0 spec).
+    let hdr_map: Map<str, str> = Map.new()
+    for h in req.headers {
+        let lk = floci_core.ascii_lower(h.name)
+        if lk == "cookie" { continue }
+        if hdr_map.lookup(lk) is .Some(prev) {
+            let _ = hdr_map.put(lk, "$prev,${h.value}")
+        } else {
+            let _ = hdr_map.put(lk, h.value.clone())
+        }
+    }
+    w.key("headers")
+    floci_core.write_str_map(mut w, hdr_map)
+
+    // Query string parameters (duplicates comma-joined).
+    let qp = req.query_params()
+    if !qp.items.is_empty() {
+        let qmap: Map<str, str> = Map.new()
+        for item in qp.items {
+            if qmap.lookup(item.key) is .Some(prev) {
+                let _ = qmap.put(item.key.clone(), "$prev,${item.value}")
+            } else {
+                let _ = qmap.put(item.key.clone(), item.value.clone())
+            }
+        }
+        w.key("queryStringParameters")
+        floci_core.write_str_map(mut w, qmap)
+    }
+
+    if !path_params.is_empty() {
+        w.key("pathParameters")
+        floci_core.write_str_map(mut w, path_params)
+    }
+
+    if !stage_cfg.stage_variables.is_empty() {
+        w.key("stageVariables")
+        floci_core.write_str_map(mut w, stage_cfg.stage_variables)
+    }
+
+    // requestContext
+    w.key("requestContext")
+    w.begin_object()
+    w.field_str("accountId", api.account_id)
+    w.field_str("apiId", api.api_id)
+    w.field_str("domainName", "${api.api_id}.execute-api.${api.aws_region}.amazonaws.com")
+    w.field_str("domainPrefix", api.api_id)
+    w.key("http")
+    w.begin_object()
+    w.field_str("method", req.method.as_str())
+    w.field_str("path", raw_path)
+    w.field_str("protocol", "HTTP/1.1")
+    w.field_str("sourceIp", "127.0.0.1")
+    w.field_str("userAgent", req.header("user-agent") ?? "")
+    w.end_object()
+    w.field_str("requestId", req.caller.request_id)
+    w.field_str("routeKey", route.route_key)
+    w.field_str("stage", stage_cfg.stage_name)
+    w.field_str("time", floci_core.format_iso8601(req.caller.now_epoch_ms))
+    w.field_i64("timeEpoch", req.caller.now_epoch_ms)
+    w.end_object()
+
+    if !req.body.is_empty() {
+        w.field_str("body", req.body_str())
+    }
+    w.field_bool("isBase64Encoded", false)
+
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an AWS API Gateway Payload Format Version 1.0 event JSON for HTTP API v2.
+priv fn build_v2_payload_1_0(
+    api: HttpApiV2,
+    stage_cfg: StageV2,
+    route: RouteV2,
+    exec_path: str,
+    path_params: Map<str, str>,
+    req: floci_core.AwsRequest,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", "1.0")
+    w.field_str("resource", route.route_key)
+    w.field_str("path", exec_path)
+    w.field_str("httpMethod", req.method.as_str())
+    let single_hdrs: Map<str, str> = Map.new()
+    for h in req.headers {
+        let _ = single_hdrs.put(h.name.clone(), h.value.clone())
+    }
+    w.key("headers")
+    floci_core.write_str_map(mut w, single_hdrs)
+    if path_params.is_empty() {
+        w.field_null("pathParameters")
+    } else {
+        w.key("pathParameters")
+        floci_core.write_str_map(mut w, path_params)
+    }
+    w.key("requestContext")
+    w.begin_object()
+    w.field_str("accountId", api.account_id)
+    w.field_str("apiId", api.api_id)
+    w.field_str("httpMethod", req.method.as_str())
+    w.field_str("path", exec_path)
+    w.field_str("requestId", req.caller.request_id)
+    w.field_str("stage", stage_cfg.stage_name)
+    w.end_object()
+    if req.body.is_empty() {
+        w.field_null("body")
+    } else {
+        w.field_str("body", req.body_str())
+    }
+    w.field_bool("isBase64Encoded", false)
+    w.end_object()
+    w.finish()
+}

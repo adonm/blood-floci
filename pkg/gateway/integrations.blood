@@ -1,0 +1,1634 @@
+/// Cross-service gateway hooks for Cognito Lambda triggers, Firehose S3 delivery,
+/// Step Functions ASL task execution, API Gateway downstream invocations, and
+/// CloudFormation real resource provisioning.
+namespace floci_gateway
+
+priv fn make_internal_caller(
+    account_id: str,
+    aws_region: str,
+    base_url: str,
+    now_ms: i64,
+    request_id: str,
+) -> floci_core.CallerContext {
+    let part = floci_core.partition_for_region(aws_region)
+    floci_core.CallerContext {
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        partition: part.clone(),
+        access_key_id: "test",
+        session_token: .None,
+        arn: "arn:$part:iam::$account_id:root",
+        user_id: account_id.clone(),
+        request_id: request_id.clone(),
+        now_epoch_ms: now_ms,
+        signing_service: "",
+        base_url: base_url.clone(),
+    }
+}
+
+priv fn make_internal_request(
+    method: floci_core.AwsMethod,
+    path: str,
+    move body: Vec<u8>,
+    content_type: str,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsRequest {
+    let headers: Vec<floci_core.Header> = []
+    if !content_type.is_empty() {
+        headers.push(floci_core.Header { name: "Content-Type", value: content_type.clone() })
+    }
+    floci_core.AwsRequest {
+        method,
+        path: path.clone(),
+        raw_query: "",
+        headers,
+        body,
+        host: "localhost:4566",
+        caller: caller.clone(),
+    }
+}
+
+priv fn make_internal_json_req(
+    body_json: str,
+    content_type: str,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsRequest {
+    make_internal_request(.Post, "/", std.bytes.of_str(body_json), content_type, caller)
+}
+
+priv fn make_internal_query_req(
+    params: Vec<(str, str)>,
+    caller: floci_core.CallerContext,
+) -> floci_core.AwsRequest {
+    let body_str = ""
+    let first = true
+    for kv in params {
+        if !first { body_str = "$body_str&" }
+        first = false
+        body_str = "$body_str${floci_core.percent_encode_uri(kv.0, true)}=${floci_core.percent_encode_uri(kv.1, true)}"
+    }
+    make_internal_request(
+        .Post,
+        "/",
+        std.bytes.of_str(body_str),
+        "application/x-www-form-urlencoded",
+        caller,
+    )
+}
+
+/// Invokes Lambda functions emitted by Cognito User Pool triggers.
+priv fn rewrite_custom_email_sender_payload(
+    mut kms: floci_kms.KmsState,
+    account_id: str,
+    aws_region: str,
+    payload_json: str,
+) -> str {
+    let .Some(doc) = floci_core.parse_json_str(payload_json) else {
+        return payload_json.clone()
+    }
+    let trig_src = floci_core.json_str_or(doc, "triggerSource", "")
+    if !trig_src.starts_with("CustomEmailSender_") {
+        return payload_json.clone()
+    }
+    let .Some(req_val) = floci_core.json_get(doc, "request") else {
+        return payload_json.clone()
+    }
+    let kms_key_id = floci_core.json_str_or(req_val, "kmsKeyId", "")
+    let plain_code = floci_core.json_str_or(req_val, "code", "")
+    if kms_key_id.is_empty() || plain_code.is_empty() {
+        return payload_json.clone()
+    }
+    let pool_id = floci_core.json_str_or(doc, "userPoolId", "")
+    let enc_ctx: Map<str, str> = Map.new()
+    if !pool_id.is_empty() {
+        let _ = enc_ctx.put("userpool-id", pool_id)
+    }
+    let enc_req = floci_kms.AwsSdkEncryptRequest {
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        key_id: kms_key_id,
+        plaintext: plain_code,
+        base_context: enc_ctx,
+    }
+    let .Ok(enc_b64) = kms.encrypt_aws_encryption_sdk_v1(enc_req) else {
+        return payload_json.clone()
+    }
+
+    // Rebuild top-level event object, replacing request.code with encrypted envelope and omitting internal kmsKeyId.
+    let .Object { keys, values } = doc else { return payload_json.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+    for i in 0..n {
+        if keys[i] == "request" {
+            w.key("request")
+            match values[i] {
+                .Object { keys: rkeys, values: rvals } => {
+                    w.begin_object()
+                    let rn = if rkeys.len() < rvals.len() { rkeys.len() } else { rvals.len() }
+                    for j in 0..rn {
+                        if rkeys[j] == "kmsKeyId" {
+                            continue
+                        } else if rkeys[j] == "code" {
+                            w.field_str("code", enc_b64)
+                        } else {
+                            floci_core.write_field_json_value(mut w, rkeys[j], rvals[j])
+                        }
+                    }
+                    w.end_object()
+                },
+                other => floci_core.write_json_value(mut w, other),
+            }
+        } else {
+            floci_core.write_field_json_value(mut w, keys[i], values[i])
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn FlociGateway.dispatch_cognito_triggers(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    triggers: Vec<floci_cognito.CognitoLambdaTrigger>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    for tr in triggers {
+        if !tr.function_arn.is_empty() {
+            let final_payload = rewrite_custom_email_sender_payload(
+                mut g.kms,
+                account_id,
+                aws_region,
+                tr.payload_json,
+            )
+            let is_custom_sender = tr.payload_json.contains("\"CustomEmailSender_")
+            if is_custom_sender && g.lambda.invoke_detached(
+                account_id,
+                aws_region,
+                tr.function_arn,
+                std.bytes.of_str(final_payload),
+                g.cfg.effective_base_url(),
+                now_ms,
+            ) {
+                continue
+            }
+            let _ = g.invoke_lambda_and_side_effects(
+                account_id,
+                aws_region,
+                tr.function_arn,
+                final_payload,
+                "RequestResponse",
+                now_ms,
+            )
+        }
+    }
+}
+
+/// Delivers Firehose buffered records directly into `S3State`, firing S3 notifications if configured.
+fn FlociGateway.dispatch_firehose_s3_deliveries(
+    mut g: FlociGateway,
+    deliveries: Vec<floci_streaming.S3PutDelivery>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let touched = false
+    for del in deliveries {
+        let req_id = g.rng.next_uuid()
+        let caller = make_internal_caller(
+            del.account_id,
+            del.aws_region,
+            g.cfg.effective_base_url(),
+            now_ms,
+            req_id,
+        )
+        let key_clean = if del.key.starts_with("/") {
+            del.key[1u64..del.key.len()].clone()
+        } else {
+            del.key.clone()
+        }
+        let ct = if del.content_type.is_empty() { "application/octet-stream" } else { del.content_type }
+        let put_req = make_internal_request(.Put, "/${del.bucket}/$key_clean", del.body.clone(), ct, caller)
+        if !del.content_encoding.is_empty() {
+            put_req.headers.push(floci_core.Header { name: "Content-Encoding", value: del.content_encoding.clone() })
+        }
+        let s3_res = g.s3.handle(put_req, .None)
+        touched = true
+        if !s3_res.events.is_empty() {
+            g.dispatch_s3_events(s3_res.events, now_ms)
+        }
+    }
+    if touched {
+        g.persist_service("s3")
+    }
+}
+
+priv fn execute_sfn_single_task(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    task: floci_stepfunctions.SfnTaskCall,
+    now_ms: i64,
+) -> (bool, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let arn = task.resource_arn
+    let req_id = g.rng.next_uuid()
+    let caller = make_internal_caller(account_id, aws_region, g.cfg.effective_base_url(), now_ms, req_id)
+
+    // 1. Step Functions optimized Lambda integration: arn:aws:states:::lambda:invoke[.waitForTaskToken]
+    if arn.contains(":lambda:invoke") {
+        let root = floci_core.parse_json_or_empty(std.bytes.of_str(task.input_json))
+        let fn_name = floci_core.json_str(root, "FunctionName") ?? ""
+        let payload_str = match floci_core.json_get(root, "Payload") {
+            .Some(v) => if v.as_str() is .Some(s) { s } else { v.encode() },
+            .None => task.input_json.clone(),
+        }
+        if fn_name.is_empty() {
+            return (false, "Lambda.InvalidParameterValueException", "Missing FunctionName in lambda:invoke parameters")
+        }
+        let outcome = g.invoke_lambda_and_side_effects(
+            account_id,
+            aws_region,
+            fn_name,
+            payload_str,
+            "RequestResponse",
+            now_ms,
+        )
+        if outcome.function_error is .Some(fe) {
+            let cause = std.text.from_utf8_lossy(outcome.payload.view_of())
+            return (false, fe, cause)
+        }
+        let raw_out = std.text.from_utf8_lossy(outcome.payload.view_of())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Payload")
+        if floci_core.parse_json_str(raw_out) is .Some(pv) {
+            w.raw(pv.encode()) catch { _ => w.str(raw_out) }
+        } else {
+            w.str(raw_out)
+        }
+        w.field_u64("StatusCode", outcome.status_code.to_u64())
+        w.field_str("ExecutedVersion", outcome.executed_version)
+        w.end_object()
+        return (true, w.finish(), "")
+    }
+
+    // 2. Direct Lambda function ARN invocation
+    if arn.contains(":lambda:") {
+        let outcome = g.invoke_lambda_and_side_effects(
+            account_id,
+            aws_region,
+            arn,
+            task.input_json,
+            "RequestResponse",
+            now_ms,
+        )
+        let raw_out = std.text.from_utf8_lossy(outcome.payload.view_of())
+        if outcome.function_error is .Some(fe) {
+            return (false, fe, raw_out)
+        }
+        let final_out = if raw_out.trim().is_empty() { "null" } else { raw_out }
+        return (true, final_out, "")
+    }
+
+    // 3. SQS sendMessage optimized integration
+    if arn.contains(":sqs:sendMessage") {
+        let sqs_req = make_internal_json_req(task.input_json, "application/x-amz-json-1.0", caller)
+        let resp = g.sqs.handle_json("SendMessage", sqs_req)
+        g.persist_service("sqs")
+        g.pump_sqs_esms(now_ms)
+        let body = resp.body_str()
+        if resp.status >= 400u16 {
+            return (false, "SQS.ServiceException", body)
+        }
+        return (true, if body.trim().is_empty() { "{}" } else { body }, "")
+    }
+
+    // 4. SNS publish optimized integration
+    if arn.contains(":sns:publish") {
+        let root = floci_core.parse_json_or_empty(std.bytes.of_str(task.input_json))
+        let topic_arn = floci_core.json_str(root, "TopicArn") ?? ""
+        let msg = floci_core.json_str(root, "Message") ?? task.input_json.clone()
+        let subject = floci_core.json_str(root, "Subject")
+        let empty: Map<str, str> = Map.new()
+        let dels = g.sns.publish_internal(topic_arn, msg, subject, empty, now_ms)
+        g.persist_service("sns")
+        if !dels.is_empty() {
+            g.dispatch_sns_deliveries(account_id, aws_region, dels, now_ms)
+        }
+        let mid = g.rng.next_uuid()
+        return (true, "{\"MessageId\":\"$mid\"}", "")
+    }
+
+    // 5. DynamoDB optimized integrations
+    if arn.contains(":dynamodb:") {
+        let op = if arn.contains("putItem") {
+            "PutItem"
+        } else if arn.contains("getItem") {
+            "GetItem"
+        } else if arn.contains("deleteItem") {
+            "DeleteItem"
+        } else if arn.contains("updateItem") {
+            "UpdateItem"
+        } else {
+            ""
+        }
+        if !op.is_empty() {
+            let ddb_req = make_internal_json_req(task.input_json, "application/x-amz-json-1.0", caller)
+            let resp = g.dynamodb.handle(op, ddb_req)
+            g.persist_service("dynamodb")
+            let body = resp.body_str()
+            if resp.status >= 400u16 {
+                return (false, "DynamoDB.AmazonDynamoDBException", body)
+            }
+            return (true, if body.trim().is_empty() { "{}" } else { body }, "")
+        }
+    }
+
+    (false, "States.TaskFailed", "Unsupported Step Functions task resource: $arn")
+}
+
+/// Drains pending Step Functions ASL task calls until execution settles or waits on a task token.
+fn FlociGateway.drain_sfn_tasks(
+    mut g: FlociGateway,
+    account_id: str,
+    aws_region: str,
+    initial_tasks: Vec<floci_stepfunctions.SfnTaskCall>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let queue: Vec<floci_stepfunctions.SfnTaskCall> = initial_tasks.clone()
+    let steps: u64 = 0u64
+    while !queue.is_empty() && steps < 64u64 {
+        let batch = queue.clone()
+        queue = []
+        for task in batch {
+            steps += 1u64
+            if steps > 64u64 {
+                break
+            }
+            let (ok, out_or_err, cause) = execute_sfn_single_task(mut g, account_id, aws_region, task, now_ms)
+            // `.waitForTaskToken` tasks stay paused until SendTaskSuccess / SendTaskFailure is called.
+            if task.task_token is .Some(_) {
+                continue
+            }
+            let next_tasks = g.stepfunctions.complete_task_call(
+                task.execution_arn,
+                task.state_name,
+                ok,
+                out_or_err,
+                cause,
+                now_ms,
+            )
+            for nt in next_tasks {
+                queue.push(nt.clone())
+            }
+        }
+    }
+    if steps > 0u64 {
+        g.persist_service("states")
+    }
+}
+
+/// Resolves a pending API Gateway downstream call (Lambda proxy or direct AWS service integration).
+fn FlociGateway.complete_apigw_result(
+    mut g: FlociGateway,
+    api_id: str,
+    res: floci_apigateway.ApiGatewayDispatchResult,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let req_id = req.caller.request_id.clone()
+    let .Some(pending) = res.pending_call else {
+        return res.response.clone()
+    }
+    match pending {
+        .LambdaProxy { function_arn, payload_json } => {
+            let outcome = g.invoke_lambda_and_side_effects(
+                req.caller.account_id,
+                req.caller.aws_region,
+                function_arn,
+                payload_json,
+                "RequestResponse",
+                now_ms,
+            )
+            let downstream = floci_core.AwsResponse.bytes(
+                outcome.status_code,
+                "application/json",
+                outcome.payload,
+            )
+            if outcome.function_error is .Some(fe) {
+                downstream.headers.push(floci_core.Header { name: "X-Amz-Function-Error", value: fe })
+            }
+            g.apigateway.complete_downstream(api_id, "AWS_PROXY", downstream, req_id)
+        },
+        .AwsService { target_service, action, method, path, body, headers } => {
+            let svc = floci_core.ascii_lower(target_service)
+            let caller = make_internal_caller(
+                req.caller.account_id,
+                req.caller.aws_region,
+                g.cfg.effective_base_url(),
+                now_ms,
+                req_id.clone(),
+            )
+            let hdr_vec: Vec<floci_core.Header> = []
+            for pair in headers.entries() {
+                hdr_vec.push(floci_core.Header { name: pair.0.clone(), value: pair.1.clone() })
+            }
+            let norm_path = if path.starts_with("/") { path.clone() } else { "/$path" }
+            let sub_req = floci_core.AwsRequest {
+                method,
+                path: norm_path,
+                raw_query: "",
+                headers: hdr_vec,
+                body: std.bytes.of_str(body),
+                host: req.host.clone(),
+                caller,
+            }
+            let downstream = if svc == "sqs" {
+                let r = if sub_req.content_type_base() == "application/x-www-form-urlencoded" {
+                    g.sqs.handle_query(action, sub_req)
+                } else {
+                    g.sqs.handle_json(action, sub_req)
+                }
+                g.persist_service("sqs")
+                g.pump_sqs_esms(now_ms)
+                r
+            } else if svc == "sns" {
+                let sr = g.sns.handle(sub_req)
+                g.persist_service("sns")
+                if !sr.deliveries.is_empty() {
+                    g.dispatch_sns_deliveries(req.caller.account_id, req.caller.aws_region, sr.deliveries, now_ms)
+                }
+                sr.response
+            } else if svc == "dynamodb" {
+                let r = g.dynamodb.handle(action, sub_req)
+                g.persist_service("dynamodb")
+                r
+            } else if svc == "s3" {
+                let sr = g.s3.handle(sub_req, .None)
+                g.persist_service("s3")
+                sr.response
+            } else if svc == "states" {
+                let sr = g.stepfunctions.handle(action, sub_req)
+                g.persist_service("states")
+                if !sr.pending_tasks.is_empty() {
+                    g.drain_sfn_tasks(req.caller.account_id, req.caller.aws_region, sr.pending_tasks, now_ms)
+                }
+                sr.response
+            } else if svc == "events" {
+                let sr = g.eventbridge.handle(action, sub_req)
+                g.persist_service("events")
+                if !sr.deliveries.is_empty() {
+                    g.dispatch_eb_deliveries(req.caller.account_id, req.caller.aws_region, sr.deliveries, now_ms)
+                }
+                sr.response
+            } else if svc == "kinesis" {
+                let sr = g.streaming.handle_kinesis(action, sub_req)
+                g.persist_service("streaming")
+                sr.response
+            } else if svc == "firehose" {
+                let sr = g.streaming.handle_firehose(action, sub_req)
+                g.persist_service("streaming")
+                if !sr.s3_deliveries.is_empty() {
+                    g.dispatch_firehose_s3_deliveries(sr.s3_deliveries, now_ms)
+                }
+                sr.response
+            } else if svc == "lambda" {
+                let outcome = g.invoke_lambda_and_side_effects(
+                    req.caller.account_id,
+                    req.caller.aws_region,
+                    action,
+                    body,
+                    "RequestResponse",
+                    now_ms,
+                )
+                floci_core.AwsResponse.bytes(outcome.status_code, "application/json", outcome.payload)
+            } else {
+                floci_core.AwsResponse.json(
+                    502u16,
+                    "{\"message\":\"Downstream target '$target_service' is not reachable in local mode\"}",
+                )
+            }
+            g.apigateway.complete_downstream(api_id, "AWS", downstream, req_id)
+        },
+    }
+}
+
+priv fn extract_xml_tag_value(xml: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let start_opt: Option<u64> = try xml.find(open)
+    let .Some(s) = start_opt else { return .None }
+    let after = s + open.len()
+    let tail = xml[after..xml.len()]
+    let end_opt: Option<u64> = try tail.find(close)
+    let .Some(e) = end_opt else { return .None }
+    .Some(tail[0u64..e].clone())
+}
+
+/// Executes real backing-service provisioning actions emitted by CloudFormation stack operations.
+fn FlociGateway.execute_cfn_actions(
+    mut g: FlociGateway,
+    stack_name: str,
+    actions: Vec<floci_cloudformation.ProvisionAction>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    for act in actions {
+        let req_id = g.rng.next_uuid()
+        let caller = make_internal_caller(
+            act.account_id,
+            act.aws_region,
+            g.cfg.effective_base_url(),
+            now_ms,
+            req_id,
+        )
+        let props = floci_core.parse_json_or_empty(std.bytes.of_str(act.properties_json))
+        let is_delete = act.kind is .Delete
+        let rtype = act.resource_type
+
+        if rtype == "AWS::S3::Bucket" {
+            let bucket = floci_core.json_str(props, "BucketName") ?? act.physical_id.clone()
+            let method: floci_core.AwsMethod = if is_delete { .Delete } else { .Put }
+            let sub = make_internal_request(method, "/$bucket", [], "", caller)
+            let _ = g.s3.handle(sub, .None)
+            g.persist_service("s3")
+            if !is_delete && !stack_name.is_empty() {
+                let attrs: Map<str, str> = Map.new()
+                let _ = attrs.put("Arn", "arn:${floci_core.partition_for_region(act.aws_region)}:s3:::$bucket")
+                let _ = attrs.put("DomainName", "$bucket.s3.amazonaws.com")
+                g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, bucket, attrs)
+            }
+        } else if rtype == "AWS::SQS::Queue" {
+            if is_delete {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("QueueUrl", act.physical_id)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.0", caller)
+                let _ = g.sqs.handle_json("DeleteQueue", sub)
+                g.persist_service("sqs")
+            } else {
+                let qname = floci_core.json_str(props, "QueueName") ?? act.physical_id.clone()
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("QueueName", qname)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.0", caller)
+                let resp = g.sqs.handle_json("CreateQueue", sub)
+                g.persist_service("sqs")
+                if resp.status < 300u16 && !stack_name.is_empty() {
+                    let parsed = floci_core.parse_json_or_empty(resp.body)
+                    let qurl = floci_core.json_str(parsed, "QueueUrl") ?? act.physical_id.clone()
+                    let qarn = floci_core.build_arn(
+                        floci_core.partition_for_region(act.aws_region),
+                        "sqs",
+                        act.aws_region,
+                        act.account_id,
+                        qname,
+                    )
+                    let attrs: Map<str, str> = Map.new()
+                    let _ = attrs.put("Arn", qarn)
+                    let _ = attrs.put("QueueName", qname)
+                    let _ = attrs.put("QueueUrl", qurl.clone())
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, qurl, attrs)
+                }
+            }
+        } else if rtype == "AWS::SNS::Topic" {
+            if is_delete {
+                let sub = make_internal_query_req([("Action", "DeleteTopic"), ("TopicArn", act.physical_id.clone())], caller)
+                let _ = g.sns.handle(sub)
+                g.persist_service("sns")
+            } else {
+                let tname = floci_core.json_str(props, "TopicName") ?? act.logical_id.clone()
+                let sub = make_internal_query_req([("Action", "CreateTopic"), ("Name", tname.clone())], caller)
+                let sr = g.sns.handle(sub)
+                g.persist_service("sns")
+                if sr.response.status < 300u16 && !stack_name.is_empty() {
+                    let tarn = extract_xml_tag_value(sr.response.body_str(), "TopicArn") ?? act.physical_id.clone()
+                    let attrs: Map<str, str> = Map.new()
+                    let _ = attrs.put("TopicArn", tarn.clone())
+                    let _ = attrs.put("TopicName", tname)
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, tarn, attrs)
+                }
+            }
+        } else if rtype == "AWS::DynamoDB::Table" {
+            let tname = floci_core.json_str(props, "TableName") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_json_req("{\"TableName\":\"$tname\"}", "application/x-amz-json-1.0", caller)
+                let _ = g.dynamodb.handle("DeleteTable", sub)
+                g.persist_service("dynamodb")
+            } else {
+                let body = if floci_core.json_str(props, "TableName") is .Some(_) {
+                    act.properties_json.clone()
+                } else {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("TableName", tname)
+                    for pair in floci_core.json_entries(props) {
+                        w.key(pair.0)
+                        w.raw(pair.1.encode()) catch { _ => w.null() }
+                    }
+                    w.end_object()
+                    w.finish()
+                }
+                let sub = make_internal_json_req(body, "application/x-amz-json-1.0", caller)
+                let resp = g.dynamodb.handle("CreateTable", sub)
+                g.persist_service("dynamodb")
+                if resp.status < 300u16 && !stack_name.is_empty() {
+                    let tarn = floci_core.build_arn(
+                        floci_core.partition_for_region(act.aws_region),
+                        "dynamodb",
+                        act.aws_region,
+                        act.account_id,
+                        "table/$tname",
+                    )
+                    let attrs: Map<str, str> = Map.new()
+                    let _ = attrs.put("Arn", tarn)
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, tname, attrs)
+                }
+            }
+        } else if rtype == "AWS::SSM::Parameter" {
+            let pname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_json_req("{\"Name\":\"$pname\"}", "application/x-amz-json-1.1", caller)
+                let _ = g.ssm.handle("DeleteParameter", sub)
+            } else {
+                let ptype = floci_core.json_str(props, "Type") ?? "String"
+                let pval = floci_core.json_str(props, "Value") ?? ""
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("Name", pname)
+                w.field_str("Type", ptype)
+                w.field_str("Value", pval)
+                w.field_bool("Overwrite", true)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+                let _ = g.ssm.handle("PutParameter", sub)
+            }
+            g.persist_service("ssm")
+        } else if rtype == "AWS::SecretsManager::Secret" {
+            let sname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            if is_delete {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("SecretId", act.physical_id)
+                w.field_bool("ForceDeleteWithoutRecovery", true)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+                let _ = g.secretsmanager.handle("DeleteSecret", sub)
+            } else {
+                let sval = floci_core.json_str(props, "SecretString") ?? "{}"
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("Name", sname)
+                w.field_str("SecretString", sval)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+                let resp = g.secretsmanager.handle("CreateSecret", sub)
+                if resp.status < 300u16 && !stack_name.is_empty() {
+                    let parsed = floci_core.parse_json_or_empty(resp.body)
+                    if floci_core.json_str(parsed, "ARN") is .Some(sarn) {
+                        let attrs: Map<str, str> = Map.new()
+                        let _ = attrs.put("Arn", sarn.clone())
+                        g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, sarn, attrs)
+                    }
+                }
+            }
+            g.persist_service("secretsmanager")
+        } else if rtype == "AWS::KMS::Key" && !is_delete {
+            let desc = floci_core.json_str(props, "Description") ?? ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("Description", desc)
+            w.end_object()
+            let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+            let resp = g.kms.handle("CreateKey", sub)
+            g.persist_service("kms")
+            if resp.status < 300u16 && !stack_name.is_empty() {
+                let parsed = floci_core.parse_json_or_empty(resp.body)
+                if floci_core.json_get(parsed, "KeyMetadata") is .Some(km) {
+                    let kid = floci_core.json_str(km, "KeyId") ?? act.physical_id.clone()
+                    let karn = floci_core.json_str(km, "Arn") ?? ""
+                    let attrs: Map<str, str> = Map.new()
+                    if !karn.is_empty() { let _ = attrs.put("Arn", karn) }
+                    let _ = attrs.put("KeyId", kid.clone())
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, kid, attrs)
+                }
+            }
+        } else if rtype == "AWS::Logs::LogGroup" {
+            let lg = floci_core.json_str(props, "LogGroupName") ?? act.physical_id.clone()
+            let op = if is_delete { "DeleteLogGroup" } else { "CreateLogGroup" }
+            let sub = make_internal_json_req("{\"logGroupName\":\"$lg\"}", "application/x-amz-json-1.1", caller)
+            let _ = g.cloudwatch.handle_logs(op, sub)
+            g.persist_service("cloudwatch")
+        } else if rtype == "AWS::IAM::Role" {
+            let rname = floci_core.json_str(props, "RoleName") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_query_req([("Action", "DeleteRole"), ("RoleName", rname)], caller)
+                let _ = g.iam.handle_iam(sub)
+            } else {
+                let doc = match floci_core.json_get(props, "AssumeRolePolicyDocument") {
+                    .Some(v) => if v.as_str() is .Some(s) { s } else { v.encode() },
+                    .None => "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}",
+                }
+                let sub = make_internal_query_req(
+                    [("Action", "CreateRole"), ("RoleName", rname.clone()), ("AssumeRolePolicyDocument", doc)],
+                    caller,
+                )
+                let resp = g.iam.handle_iam(sub)
+                if resp.status < 300u16 && !stack_name.is_empty() {
+                    if extract_xml_tag_value(resp.body_str(), "Arn") is .Some(rarn) {
+                        let attrs: Map<str, str> = Map.new()
+                        let _ = attrs.put("Arn", rarn)
+                        g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, rname, attrs)
+                    }
+                }
+            }
+            g.persist_service("iam")
+        } else if rtype == "AWS::IAM::User" {
+            let uname = floci_core.json_str(props, "UserName") ?? act.physical_id.clone()
+            let op = if is_delete { "DeleteUser" } else { "CreateUser" }
+            let sub = make_internal_query_req([("Action", op), ("UserName", uname)], caller)
+            let _ = g.iam.handle_iam(sub)
+            g.persist_service("iam")
+        } else if rtype == "AWS::Events::EventBus" {
+            let bname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            let op = if is_delete { "DeleteEventBus" } else { "CreateEventBus" }
+            let sub = make_internal_json_req("{\"Name\":\"$bname\"}", "application/x-amz-json-1.1", caller)
+            let _ = g.eventbridge.handle(op, sub)
+            g.persist_service("events")
+        } else if rtype == "AWS::Kinesis::Stream" {
+            let sname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            if is_delete {
+                let sub = make_internal_json_req("{\"StreamName\":\"$sname\"}", "application/x-amz-json-1.1", caller)
+                let _ = g.streaming.handle_kinesis("DeleteStream", sub)
+            } else {
+                let shards = floci_core.json_i64(props, "ShardCount") ?? 1i64
+                let sub = make_internal_json_req(
+                    "{\"StreamName\":\"$sname\",\"ShardCount\":$shards}",
+                    "application/x-amz-json-1.1",
+                    caller,
+                )
+                let _ = g.streaming.handle_kinesis("CreateStream", sub)
+            }
+            g.persist_service("streaming")
+        } else if rtype == "AWS::ECR::Repository" {
+            let rname = floci_core.json_str(props, "RepositoryName") ?? act.physical_id.clone()
+            let op = if is_delete { "DeleteRepository" } else { "CreateRepository" }
+            let sub = make_internal_json_req("{\"repositoryName\":\"$rname\"}", "application/x-amz-json-1.1", caller)
+            let _ = g.platform.handle("ecr", op, sub)
+            g.persist_service("platform")
+        } else if rtype == "AWS::CertificateManager::Certificate" {
+            if is_delete {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("CertificateArn", act.physical_id)
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+                let _ = g.edge.handle_acm("DeleteCertificate", sub)
+            } else {
+                let domain = floci_core.json_str(props, "DomainName") ?? "example.com"
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("DomainName", domain)
+                if floci_core.json_str(props, "ValidationMethod") is .Some(vm) {
+                    w.field_str("ValidationMethod", vm)
+                }
+                let sans = floci_core.json_str_list(props, "SubjectAlternativeNames")
+                if !sans.is_empty() {
+                    w.key("SubjectAlternativeNames")
+                    floci_core.write_str_list(mut w, sans)
+                }
+                let tags = floci_core.json_list(props, "Tags")
+                if !tags.is_empty() {
+                    w.key("Tags")
+                    w.begin_array()
+                    for tv in tags {
+                        if floci_core.json_str(tv, "Key") is .Some(tk) {
+                            w.begin_object()
+                            w.field_str("Key", tk)
+                            w.field_str("Value", floci_core.json_str(tv, "Value") ?? "")
+                            w.end_object()
+                        }
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+                let sub = make_internal_json_req(w.finish(), "application/x-amz-json-1.1", caller)
+                let res = g.edge.handle_acm("RequestCertificate", sub)
+                if res.response.status < 300u16 && !stack_name.is_empty() {
+                    let parsed = floci_core.parse_json_or_empty(res.response.body)
+                    if floci_core.json_str(parsed, "CertificateArn") is .Some(carn) {
+                        let attrs: Map<str, str> = Map.new()
+                        let _ = attrs.put("Arn", carn.clone())
+                        g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, carn, attrs)
+                    }
+                }
+            }
+            g.persist_service("edge")
+        } else if rtype == "AWS::EC2::PrefixList" {
+            if is_delete {
+                let sub = make_internal_query_req(
+                    [("Action", "DeleteManagedPrefixList"), ("Version", "2016-11-15"), ("PrefixListId", act.physical_id.clone())],
+                    caller,
+                )
+                let _ = g.ec2.handle_ec2("DeleteManagedPrefixList", sub)
+            } else if act.kind is .Update {
+                let pl_id = act.physical_id.clone()
+                // Read current prefix list entries & tags to compute exact diff
+                let desc_sub = make_internal_query_req(
+                    [("Action", "DescribeManagedPrefixLists"), ("Version", "2016-11-15"), ("PrefixListId.1", pl_id.clone())],
+                    caller,
+                )
+                let desc_res = g.ec2.handle_ec2("DescribeManagedPrefixLists", desc_sub)
+                let cur_ver = extract_xml_tag_value(desc_res.response.body_str(), "version") ?? "1"
+
+                let ent_sub = make_internal_query_req(
+                    [("Action", "GetManagedPrefixListEntries"), ("Version", "2016-11-15"), ("PrefixListId", pl_id.clone())],
+                    caller,
+                )
+                let ent_res = g.ec2.handle_ec2("GetManagedPrefixListEntries", ent_sub)
+                let ent_xml = ent_res.response.body_str()
+                let cur_entries: Map<str, str> = Map.new()
+                let scan_pos: u64 = 0u64
+                while scan_pos < ent_xml.len() {
+                    let tail = ent_xml[scan_pos..ent_xml.len()]
+                    let open_opt: Option<u64> = try tail.find("<item>")
+                    let .Some(oi) = open_opt else { break }
+                    let after_o = scan_pos + oi + 6u64
+                    let tail2 = ent_xml[after_o..ent_xml.len()]
+                    let close_opt: Option<u64> = try tail2.find("</item>")
+                    let .Some(ci) = close_opt else { break }
+                    let chunk = ent_xml[after_o..after_o + ci].clone()
+                    if extract_xml_tag_value(chunk, "cidr") is .Some(c) {
+                        let d = extract_xml_tag_value(chunk, "description") ?? ""
+                        let _ = cur_entries.put(c, d)
+                    }
+                    scan_pos = after_o + ci + 7u64
+                }
+
+                let desired_entries: Vec<(str, str)> = []
+                let desired_map: Map<str, str> = Map.new()
+                for ev in floci_core.json_list(props, "Entries") {
+                    if floci_core.json_str(ev, "Cidr") is .Some(c) {
+                        let d = floci_core.json_str(ev, "Description") ?? ""
+                        desired_entries.push((c.clone(), d.clone()))
+                        let _ = desired_map.put(c, d)
+                    }
+                }
+
+                let mod_params: Vec<(str, str)> = [
+                    ("Action", "ModifyManagedPrefixList"),
+                    ("Version", "2016-11-15"),
+                    ("PrefixListId", pl_id.clone()),
+                ]
+                if floci_core.json_str(props, "PrefixListName") is .Some(nm) {
+                    mod_params.push(("PrefixListName", nm))
+                }
+                if floci_core.json_i64(props, "MaxEntries") is .Some(me) {
+                    mod_params.push(("MaxEntries", "$me"))
+                }
+                let rem_idx: u64 = 1u64
+                for pair in cur_entries.entries() {
+                    let want_desc = desired_map.lookup_str(pair.0)
+                    let changed = match want_desc {
+                        .Some(wd) => wd != pair.1,
+                        .None => true,
+                    }
+                    if changed {
+                        mod_params.push(("RemoveEntry.$rem_idx.Cidr", pair.0.clone()))
+                        rem_idx += 1u64
+                    }
+                }
+                let add_idx: u64 = 1u64
+                for pair in desired_entries {
+                    let have_desc = cur_entries.lookup_str(pair.0)
+                    let need_add = match have_desc {
+                        .Some(hd) => hd != pair.1,
+                        .None => true,
+                    }
+                    if need_add {
+                        mod_params.push(("AddEntry.$add_idx.Cidr", pair.0.clone()))
+                        if !pair.1.is_empty() {
+                            mod_params.push(("AddEntry.$add_idx.Description", pair.1.clone()))
+                        }
+                        add_idx += 1u64
+                    }
+                }
+                if rem_idx > 1u64 || add_idx > 1u64 {
+                    mod_params.push(("CurrentVersion", cur_ver))
+                }
+                let mod_sub = make_internal_query_req(mod_params, caller)
+                let _ = g.ec2.handle_ec2("ModifyManagedPrefixList", mod_sub)
+
+                // Sync tags: delete existing tags not in desired, add desired tags
+                let dxml = desc_res.response.body_str()
+                let del_tag_params: Vec<(str, str)> = [
+                    ("Action", "DeleteTags"),
+                    ("Version", "2016-11-15"),
+                    ("ResourceId.1", pl_id.clone()),
+                ]
+                let dt_idx: u64 = 1u64
+                let ts_pos: u64 = 0u64
+                while ts_pos < dxml.len() {
+                    let tail = dxml[ts_pos..dxml.len()]
+                    let k_opt: Option<u64> = try tail.find("<key>")
+                    let .Some(ki) = k_opt else { break }
+                    let after_k = ts_pos + ki + 5u64
+                    let tail2 = dxml[after_k..dxml.len()]
+                    let ke_opt: Option<u64> = try tail2.find("</key>")
+                    let .Some(kei) = ke_opt else { break }
+                    let kstr = dxml[after_k..after_k + kei].clone()
+                    del_tag_params.push(("Tag.$dt_idx.Key", kstr))
+                    dt_idx += 1u64
+                    ts_pos = after_k + kei + 6u64
+                }
+                if dt_idx > 1u64 {
+                    let _ = g.ec2.handle_ec2("DeleteTags", make_internal_query_req(del_tag_params, caller))
+                }
+                let new_tags = floci_core.json_list(props, "Tags")
+                if !new_tags.is_empty() {
+                    let ct_params: Vec<(str, str)> = [
+                        ("Action", "CreateTags"),
+                        ("Version", "2016-11-15"),
+                        ("ResourceId.1", pl_id.clone()),
+                    ]
+                    let ti: u64 = 1u64
+                    for tv in new_tags {
+                        if floci_core.json_str(tv, "Key") is .Some(tk) {
+                            ct_params.push(("Tag.$ti.Key", tk))
+                            ct_params.push(("Tag.$ti.Value", floci_core.json_str(tv, "Value") ?? ""))
+                            ti += 1u64
+                        }
+                    }
+                    let _ = g.ec2.handle_ec2("CreateTags", make_internal_query_req(ct_params, caller))
+                }
+            } else {
+                let params: Vec<(str, str)> = [
+                    ("Action", "CreateManagedPrefixList"),
+                    ("Version", "2016-11-15"),
+                    ("PrefixListName", floci_core.json_str(props, "PrefixListName") ?? act.logical_id.clone()),
+                    ("AddressFamily", floci_core.json_str(props, "AddressFamily") ?? "IPv4"),
+                    ("MaxEntries", "${floci_core.json_i64(props, "MaxEntries") ?? 10i64}"),
+                ]
+                let ei: u64 = 1u64
+                for ev in floci_core.json_list(props, "Entries") {
+                    if floci_core.json_str(ev, "Cidr") is .Some(c) {
+                        params.push(("Entry.$ei.Cidr", c))
+                        if floci_core.json_str(ev, "Description") is .Some(d) {
+                            params.push(("Entry.$ei.Description", d))
+                        }
+                        ei += 1u64
+                    }
+                }
+                let tags = floci_core.json_list(props, "Tags")
+                if !tags.is_empty() {
+                    params.push(("TagSpecification.1.ResourceType", "prefix-list"))
+                    let ti: u64 = 1u64
+                    for tv in tags {
+                        if floci_core.json_str(tv, "Key") is .Some(tk) {
+                            params.push(("TagSpecification.1.Tag.$ti.Key", tk))
+                            params.push(("TagSpecification.1.Tag.$ti.Value", floci_core.json_str(tv, "Value") ?? ""))
+                            ti += 1u64
+                        }
+                    }
+                }
+                let sub = make_internal_query_req(params, caller)
+                let res = g.ec2.handle_ec2("CreateManagedPrefixList", sub)
+                if res.response.status < 300u16 && !stack_name.is_empty() {
+                    let xml = res.response.body_str()
+                    let pl_id = extract_xml_tag_value(xml, "prefixListId") ?? act.physical_id.clone()
+                    let pl_arn = extract_xml_tag_value(xml, "prefixListArn") ?? ""
+                    let owner = extract_xml_tag_value(xml, "ownerId") ?? act.account_id.clone()
+                    let attrs: Map<str, str> = Map.new()
+                    let _ = attrs.put("PrefixListId", pl_id.clone())
+                    if !pl_arn.is_empty() { let _ = attrs.put("Arn", pl_arn) }
+                    let _ = attrs.put("OwnerId", owner)
+                    g.cloudformation.record_provisioned_attrs(stack_name, act.logical_id, pl_id, attrs)
+                }
+            }
+            g.persist_service("ec2")
+        }
+    }
+}
+
+/// Writes a valid synthetic `model.tar.gz` artifact to S3 after `SageMaker.CreateTrainingJob`.
+fn FlociGateway.maybe_write_sagemaker_artifact(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let job_name = floci_core.json_str(body, "TrainingJobName") ?? ""
+    if job_name.is_empty() {
+        return
+    }
+    let .Some(out_cfg) = floci_core.json_get(body, "OutputDataConfig") else { return }
+    let s3_path = floci_core.json_str(out_cfg, "S3OutputPath") ?? ""
+    if !s3_path.starts_with("s3://") {
+        return
+    }
+    let rest = s3_path[5u64..s3_path.len()].clone()
+    let trimmed = if rest.ends_with("/") { rest[0u64..rest.len() - 1u64].clone() } else { rest }
+    let slash_opt: Option<u64> = try trimmed.find("/")
+    let (bucket, prefix) = match slash_opt {
+        .Some(idx) => (trimmed[0u64..idx].clone(), trimmed[idx + 1u64..trimmed.len()].clone()),
+        .None => (trimmed, ""),
+    }
+    if bucket.is_empty() {
+        return
+    }
+    let key = if prefix.is_empty() {
+        "$job_name/output/model.tar.gz"
+    } else {
+        "$prefix/$job_name/output/model.tar.gz"
+    }
+    let artifact_bytes = std.compress.gzip.compress(std.bytes.of_str("blood-floci-sagemaker-model:$job_name\n"))
+    let caller = make_internal_caller(
+        req.caller.account_id,
+        req.caller.aws_region,
+        g.cfg.effective_base_url(),
+        now_ms,
+        g.rng.next_uuid(),
+    )
+    let put_req = make_internal_request(.Put, "/$bucket/$key", move artifact_bytes, "application/gzip", caller)
+    let _ = g.s3.handle(put_req, .None)
+    g.persist_service("s3")
+}
+
+priv fn collect_matching_tags(
+    tm: Map<str, Map<str, str>>,
+    arn_filter: Vec<str>,
+    type_filters: Vec<str>,
+    mut matched: Vec<(str, Map<str, str>)>,
+) {
+    for pair in tm.entries() {
+        let arn = pair.0
+        let tags = pair.1
+        if tags.is_empty() {
+            continue
+        }
+        if !arn_filter.is_empty() {
+            let hit = false
+            for want in arn_filter {
+                if want == arn { hit = true; break }
+            }
+            if !hit { continue }
+        }
+        if !type_filters.is_empty() {
+            let hit = false
+            for tf in type_filters {
+                let colon_opt: Option<u64> = try tf.find(":")
+                if colon_opt is .Some(ci) {
+                    let svc = tf[0u64..ci]
+                    let rkind = tf[ci + 1u64..tf.len()]
+                    if arn.contains(":$svc:") && arn.contains(":$rkind") {
+                        hit = true
+                        break
+                    }
+                } else if arn.contains(":$tf:") {
+                    hit = true
+                    break
+                }
+            }
+            if !hit { continue }
+        }
+        matched.push((arn.clone(), floci_core.clone_str_map(tags)))
+    }
+}
+
+/// Cross-service `ResourceGroupsTaggingAPI.GetResources` aggregator merging Glue/Platform tags.
+fn FlociGateway.handle_tagging_get_resources(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+) -> Option<floci_core.AwsResponse> {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let arn_filter = floci_core.json_str_list(body, "ResourceARNList")
+    let type_filters = floci_core.json_str_list(body, "ResourceTypeFilters")
+    let matched: Vec<(str, Map<str, str>)> = []
+
+    collect_matching_tags(g.platform.catalog.glue_tags, arn_filter, type_filters, mut matched)
+    collect_matching_tags(g.platform.catalog.cfg_tags, arn_filter, type_filters, mut matched)
+    collect_matching_tags(g.platform.catalog.sm_tags, arn_filter, type_filters, mut matched)
+    collect_matching_tags(g.platform.appconfig.resource_tags, arn_filter, type_filters, mut matched)
+
+    if matched.is_empty() {
+        return .None
+    }
+    matched.sort_by({ a, b => a.0.cmp(b.0) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ResourceTagMappingList")
+    w.begin_array()
+    for item in matched {
+        w.begin_object()
+        w.field_str("ResourceARN", item.0)
+        w.key("Tags")
+        w.begin_array()
+        let entries = item.1.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for kv in entries {
+            w.begin_object()
+            w.field_str("Key", kv.0)
+            w.field_str("Value", kv.1)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()))
+}
+priv fn pipe_pattern_matches_value(pat: std.json.Value, val: std.json.Value) -> bool {
+    match pat {
+        .List { items } => {
+            let sl = items.view_of()
+            for i in 0..sl.len() {
+                if sl[i].encode() == val.encode() {
+                    return true
+                }
+            }
+            false
+        },
+        .Object { .. } => {
+            if !val.is_object() {
+                return false
+            }
+            for pair in floci_core.json_entries(pat) {
+                let .Some(child) = floci_core.json_get(val, pair.0) else { return false }
+                if !pipe_pattern_matches_value(pair.1, child) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => pat.encode() == val.encode(),
+    }
+}
+
+priv fn pipe_message_matches_filters(
+    source_params_json: Option<str>,
+    msg: floci_sqs.SqsPolledMessage,
+) -> bool {
+    let .Some(sp_str) = source_params_json else { return true }
+    let sp = floci_core.parse_json_or_empty(std.bytes.of_str(sp_str))
+    let .Some(fc) = floci_core.json_get(sp, "FilterCriteria") else { return true }
+    let filters = floci_core.json_list(fc, "Filters")
+    if filters.is_empty() {
+        return true
+    }
+    // Build the EventBridge Pipes SQS event envelope for filter matching:
+    // { "body": <parsed JSON if valid else raw string>, "messageId": ..., "attributes": ..., ... }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("body")
+    if floci_core.parse_json_str(msg.body) is .Some(bv) {
+        w.raw(bv.encode()) catch { _ => w.str(msg.body) }
+    } else {
+        w.str(msg.body)
+    }
+    w.field_str("messageId", msg.message_id)
+    w.field_str("eventSource", "aws:sqs")
+    w.field_str("eventSourceARN", msg.queue_arn)
+    w.end_object()
+    let env_val = floci_core.parse_json_or_empty(std.bytes.of_str(w.finish()))
+
+    for f in filters {
+        if floci_core.json_str(f, "Pattern") is .Some(pat_str) {
+            if floci_core.parse_json_str(pat_str) is .Some(pat_val) {
+                if pipe_pattern_matches_value(pat_val, env_val) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn pipe_batch_size(source_params_json: Option<str>) -> u64 {
+    let .Some(sp_str) = source_params_json else { return 10u64 }
+    let sp = floci_core.parse_json_or_empty(std.bytes.of_str(sp_str))
+    if floci_core.json_get(sp, "SqsQueueParameters") is .Some(sqp) {
+        if floci_core.json_i64(sqp, "BatchSize") is .Some(bs) {
+            if bs > 0i64 {
+                return bs.to_u64()
+            }
+        }
+    }
+    10u64
+}
+
+/// Polls all RUNNING EventBridge Pipes with SQS sources and forwards matching messages to targets.
+fn FlociGateway.pump_pipes(
+    mut g: FlociGateway,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let pipes = g.streaming.list_running_pipes()
+    let touched_sqs = false
+    for p in pipes {
+        if !p.source.contains(":sqs:") {
+            continue
+        }
+        let bsize = pipe_batch_size(p.source_parameters_json)
+        let rounds: u64 = 0u64
+        while rounds < 32u64 {
+            rounds += 1u64
+            let msgs = g.sqs.poll_by_arn(p.source, bsize, now_ms)
+            if msgs.is_empty() {
+                break
+            }
+            let matched_bodies: Vec<str> = []
+            for m in msgs {
+                let _ = g.sqs.delete_by_arn(p.source, m.receipt_handle)
+                touched_sqs = true
+                if pipe_message_matches_filters(p.source_parameters_json, m) {
+                    matched_bodies.push(m.body.clone())
+                }
+            }
+            if matched_bodies.is_empty() {
+                continue
+            }
+            let payload = if matched_bodies.len() == 1u64 {
+                matched_bodies[0u64].clone()
+            } else {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for b in matched_bodies {
+                    if floci_core.parse_json_str(b) is .Some(bv) {
+                        w.raw(bv.encode()) catch { _ => w.str(b) }
+                    } else {
+                        w.str(b)
+                    }
+                }
+                w.end_array()
+                w.finish()
+            }
+            if p.target.contains(":sqs:") {
+                let empty: Map<str, str> = Map.new()
+                let _ = g.sqs.enqueue_by_arn(p.target, payload, empty, now_ms)
+                touched_sqs = true
+            } else if p.target.contains(":sns:") {
+                let empty: Map<str, str> = Map.new()
+                let dels = g.sns.publish_internal(p.target, payload, .None, empty, now_ms)
+                g.dispatch_sns_deliveries(p.account_id, p.aws_region, dels, now_ms)
+            } else if p.target.contains(":lambda:") {
+                let _ = g.invoke_lambda_and_side_effects(p.account_id, p.aws_region, p.target, payload, "Event", now_ms)
+            }
+        }
+    }
+    if touched_sqs {
+        g.persist_service("sqs")
+    }
+}
+
+/// Verifies every certificate ARN in an ELBv2 CreateListener/ModifyListener/AddListenerCertificates
+/// request exists in IAM or ACM; returns a 400 `CertificateNotFound` response on mismatch.
+fn FlociGateway.verify_elbv2_certs(
+    g: FlociGateway,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> Option<floci_core.AwsResponse> {
+    if operation != "CreateListener" && operation != "ModifyListener" && operation != "AddListenerCertificates" {
+        return .None
+    }
+    let fp = req.form_params()
+    let qp = req.query_params()
+    if operation == "CreateListener" {
+        let proto = fp.get("Protocol") ?? (qp.get("Protocol") ?? "")
+        if !floci_core.eq_ascii_ci(proto, "HTTPS") && !floci_core.eq_ascii_ci(proto, "TLS") {
+            return .None
+        }
+    } else if operation == "ModifyListener" {
+        let proto = fp.get("Protocol") ?? (qp.get("Protocol") ?? "")
+        if !proto.is_empty() {
+            if !floci_core.eq_ascii_ci(proto, "HTTPS") && !floci_core.eq_ascii_ci(proto, "TLS") {
+                return .None
+            }
+        }
+    }
+    let idx: u64 = 1u64
+    while idx <= 64u64 {
+        let k1 = "Certificates.member.$idx.CertificateArn"
+        let k2 = "Certificates.$idx.CertificateArn"
+        let arn_opt: Option<str> = if fp.get(k1) is .Some(v) {
+            .Some(v)
+        } else if fp.get(k2) is .Some(v) {
+            .Some(v)
+        } else if qp.get(k1) is .Some(v) {
+            .Some(v)
+        } else {
+            qp.get(k2)
+        }
+        let .Some(arn) = arn_opt else { break }
+        idx += 1u64
+        let exists = if arn.contains(":iam:") {
+            g.iam.has_server_certificate(arn)
+        } else if arn.contains(":acm:") {
+            g.edge.has_acm_certificate(arn)
+        } else {
+            false
+        }
+        if !exists {
+            return .Some(
+                floci_core.aws_query_error(
+                    400u16,
+                    "CertificateNotFound",
+                    "The specified certificate does not exist.",
+                    floci_ec2.ELB_V2_XMLNS,
+                    req.caller.request_id,
+                )
+            )
+        }
+    }
+    .None
+}
+
+/// Handles CloudControl API operations backed by real IAM resources (e.g., `AWS::IAM::ServiceLinkedRole`).
+fn FlociGateway.handle_cloudcontrol_slr(
+    mut g: FlociGateway,
+    operation: str,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> Option<floci_core.AwsResponse> needs { std.sys.Fs } {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let type_name = floci_core.json_str(body, "TypeName") ?? ""
+    let caller = make_internal_caller(
+        req.caller.account_id,
+        req.caller.aws_region,
+        g.cfg.effective_base_url(),
+        now_ms,
+        req.caller.request_id.clone(),
+    )
+
+    if operation == "CreateResource" && type_name == "AWS::IAM::ServiceLinkedRole" {
+        let desired_str = floci_core.json_str(body, "DesiredState") ?? "{}"
+        let desired = floci_core.parse_json_or_empty(std.bytes.of_str(desired_str))
+        let svc_name = floci_core.json_str(desired, "AWSServiceName") ?? ""
+        let params: Vec<(str, str)> = [("Action", "CreateServiceLinkedRole"), ("AWSServiceName", svc_name)]
+        if floci_core.json_str(desired, "CustomSuffix") is .Some(cs) {
+            params.push(("CustomSuffix", cs))
+        }
+        let desc_opt = floci_core.json_str(desired, "Description")
+        if desc_opt is .Some(d) {
+            params.push(("Description", d.clone()))
+        }
+        let iam_resp = g.iam.handle_iam(make_internal_query_req(params, caller))
+        g.persist_service("iam")
+        if iam_resp.status >= 400u16 {
+            return .Some(
+                floci_core.AwsError.bad_request("GeneralServiceException", iam_resp.body_str())
+                    .to_json_response("application/x-amz-json-1.0", req.caller.request_id)
+            )
+        }
+        let role_name = extract_xml_tag_value(iam_resp.body_str(), "RoleName") ?? ""
+        let mw = std.json.Writer.new()
+        mw.begin_object()
+        mw.field_str("RoleName", role_name)
+        if desc_opt is .Some(d) {
+            mw.field_str("Description", d)
+        }
+        mw.end_object()
+        let model_json = mw.finish()
+        let token = "cc-slr::$role_name"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ProgressEvent")
+        w.begin_object()
+        w.field_str("TypeName", type_name)
+        w.field_str("Identifier", role_name)
+        w.field_str("RequestToken", token)
+        w.field_str("Operation", "CREATE")
+        w.field_str("OperationStatus", "SUCCESS")
+        w.field_str("ResourceModel", model_json)
+        w.end_object()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz10(200u16, w.finish()))
+    }
+
+    if operation == "GetResourceRequestStatus" {
+        let tok = floci_core.json_str(body, "RequestToken") ?? ""
+        if tok.starts_with("cc-slr::") {
+            let role_name = tok[8u64..tok.len()].clone()
+            let get_resp = g.iam.handle_iam(
+                make_internal_query_req([("Action", "GetRole"), ("RoleName", role_name.clone())], caller),
+            )
+            let desc_opt = extract_xml_tag_value(get_resp.body_str(), "Description")
+            let mw = std.json.Writer.new()
+            mw.begin_object()
+            mw.field_str("RoleName", role_name)
+            if desc_opt is .Some(d) {
+                mw.field_str("Description", d)
+            }
+            mw.end_object()
+            let model_json = mw.finish()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("ProgressEvent")
+            w.begin_object()
+            w.field_str("TypeName", "AWS::IAM::ServiceLinkedRole")
+            w.field_str("Identifier", role_name)
+            w.field_str("RequestToken", tok)
+            w.field_str("Operation", "CREATE")
+            w.field_str("OperationStatus", "SUCCESS")
+            w.field_str("ResourceModel", model_json)
+            w.end_object()
+            w.end_object()
+            return .Some(floci_core.AwsResponse.json_amz10(200u16, w.finish()))
+        }
+    }
+
+    if operation == "GetResource" && type_name == "AWS::IAM::ServiceLinkedRole" {
+        let ident = floci_core.json_str(body, "Identifier") ?? ""
+        let get_resp = g.iam.handle_iam(
+            make_internal_query_req([("Action", "GetRole"), ("RoleName", ident.clone())], caller),
+        )
+        if get_resp.status >= 400u16 {
+            return .Some(
+                floci_core.AwsError.not_found("ResourceNotFoundException", "Role $ident not found.")
+                    .to_json_response("application/x-amz-json-1.0", req.caller.request_id)
+            )
+        }
+        let desc_opt = extract_xml_tag_value(get_resp.body_str(), "Description")
+        let mw = std.json.Writer.new()
+        mw.begin_object()
+        mw.field_str("RoleName", ident)
+        if desc_opt is .Some(d) {
+            mw.field_str("Description", d)
+        }
+        mw.end_object()
+        let props_json = mw.finish()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("TypeName", type_name)
+        w.key("ResourceDescription")
+        w.begin_object()
+        w.field_str("Identifier", ident)
+        w.field_str("Properties", props_json)
+        w.end_object()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz10(200u16, w.finish()))
+    }
+
+    if operation == "DeleteResource" && type_name == "AWS::IAM::ServiceLinkedRole" {
+        let ident = floci_core.json_str(body, "Identifier") ?? ""
+        let _ = g.iam.handle_iam(
+            make_internal_query_req([("Action", "DeleteServiceLinkedRole"), ("RoleName", ident.clone())], caller),
+        )
+        g.persist_service("iam")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ProgressEvent")
+        w.begin_object()
+        w.field_str("TypeName", type_name)
+        w.field_str("Identifier", ident)
+        w.field_str("RequestToken", "cc-slr-del::$ident")
+        w.field_str("Operation", "DELETE")
+        w.field_str("OperationStatus", "SUCCESS")
+        w.end_object()
+        w.end_object()
+        return .Some(floci_core.AwsResponse.json_amz10(200u16, w.finish()))
+    }
+
+    .None
+}
+/// Dispatches matched enabled IoT topic rule SQS actions when a message is published via `iot-data`.
+fn FlociGateway.dispatch_iot_topic_rules(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    if !(req.method is .Post) {
+        return ()
+    }
+    let raw_segs = floci_core.raw_path_segments(req.path)
+    if raw_segs.len() < 2u64 || raw_segs[0] != "topics" {
+        return ()
+    }
+    let topic_parts: Vec<str> = []
+    for i in 1u64..raw_segs.len() {
+        topic_parts.push(floci_core.percent_decode_str(raw_segs[i]))
+    }
+    let topic = ""
+    for i in 0u64..topic_parts.len() {
+        if i > 0u64 { topic = "$topic/" }
+        topic = "$topic${topic_parts[i]}"
+    }
+    let actions = g.platform.matching_iot_rule_sqs_actions(req.caller.account_id, req.caller.aws_region, topic)
+    if actions.is_empty() {
+        return ()
+    }
+    let raw_body_str = req.body_str()
+    let b64_body_str = std.enc.base64_str(req.body, std.enc.Base64.Standard)
+    let touched = false
+    for act in actions {
+        let qurl = act.0
+        let use_b64 = act.1
+        let qsegs = floci_core.raw_path_segments(qurl)
+        let qname = if !qsegs.is_empty() {
+            qsegs[qsegs.len() - 1u64].clone()
+        } else {
+            ""
+        }
+        if !qname.is_empty() {
+            let qarn = floci_core.build_arn(req.caller.partition, "sqs", req.caller.aws_region, req.caller.account_id, qname)
+            let empty: Map<str, str> = Map.new()
+            let msg_body = if use_b64 { b64_body_str.clone() } else { raw_body_str.clone() }
+            if g.sqs.enqueue_by_arn(qarn, msg_body, empty, now_ms) is .Some(_) {
+                touched = true
+            }
+        }
+    }
+    if touched {
+        g.persist_service("sqs")
+    }
+}
+
+/// Syncs EC2 capacity reservation resource group membership after Resource Groups mutations.
+fn FlociGateway.sync_resource_group_ec2(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+) needs { std.sys.Fs } {
+    if !(req.method is .Post) {
+        return ()
+    }
+    let body = floci_core.parse_json_or_empty(req.body)
+    let gref = floci_core.json_str(body, "Group") ?? (floci_core.json_str(body, "GroupName") ?? "")
+    let group_arn = if gref.starts_with("arn:") {
+        gref
+    } else if !gref.is_empty() {
+        floci_core.build_arn(req.caller.partition, "resource-groups", req.caller.aws_region, req.caller.account_id, "group/$gref")
+    } else {
+        ""
+    }
+    if req.path == "/group-resources" || req.path == "/ungroup-resources" {
+        let set_val = if req.path == "/group-resources" { group_arn } else { "" }
+        let touched = false
+        for rarn in floci_core.json_str_list(body, "ResourceArns") {
+            if floci_core.Arn.parse(rarn) is .Some(parsed) {
+                if parsed.service == "ec2" && parsed.resource.starts_with("capacity-reservation/") {
+                    let cr_id = parsed.resource[21u64..parsed.resource.len()].clone()
+                    if g.ec2.set_capacity_reservation_group(parsed.account_id, parsed.aws_region, cr_id, set_val) {
+                        touched = true
+                    }
+                }
+            }
+        }
+        if touched {
+            g.persist_service("ec2")
+        }
+    } else if req.path == "/delete-group" && !group_arn.is_empty() {
+        g.ec2.clear_capacity_reservation_group_arn(group_arn)
+        g.persist_service("ec2")
+    }
+}
+/// Bridges HTTP IoT Data Plane operations (\`DELETE /connections/{clientId}\`, \`POST /topics/{topic}\`,
+/// and Thing Shadows) with the live pure-Blood MQTT 3.1.1 / 5.0 broker thread.
+fn FlociGateway.dispatch_iot_mqtt_side_effects(
+    mut g: FlociGateway,
+    req: floci_core.AwsRequest,
+) needs { std.sys.Clock } {
+    let raw_segs = floci_core.raw_path_segments(req.path)
+    if raw_segs.is_empty() {
+        return
+    }
+    let first = floci_core.percent_decode_str(raw_segs[0u64])
+    let qp = req.query_params()
+
+    if first == "connections" && raw_segs.len() >= 2u64 && (req.method is .Delete) {
+        let client_id = floci_core.percent_decode_str(raw_segs[1u64])
+        let clean_session = qp.get_bool("cleanSession") ?? false
+        let prevent_will = qp.get_bool("preventWillMessage") ?? false
+        mqtt_bridge_delete_connection(g.mqtt_bridge, client_id, clean_session, prevent_will)
+        return
+    }
+
+    if first == "topics" && raw_segs.len() >= 2u64 && (req.method is .Post) {
+        let buf = std.bytes.Bytes.new()
+        for i in 1u64..raw_segs.len() {
+            if i > 1u64 {
+                buf.push_byte('/')
+            }
+            buf.push_str(floci_core.percent_decode_str(raw_segs[i]))
+        }
+        let topic = buf.into_str_lossy()
+        let retain = qp.get_bool("retain") ?? false
+        let qos_i64 = qp.get_i64("qos") ?? 0i64
+        let qos: u8 = if qos_i64 >= 1i64 { 1u8 } else { 0u8 }
+        let payload = req.body.clone()
+        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
+            b.pending_cmds.push(MqttBridgeCmd.Publish {
+                topic: topic.clone(),
+                payload: payload.clone(),
+                retain,
+                qos,
+            })
+        })
+        return
+    }
+
+    if first == "things" && raw_segs.len() >= 3u64 {
+        let shadows_copy = g.platform.iot_s3.iot_shadows.clone()
+        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b =>
+            b.shadows = shadows_copy.clone()
+        })
+    }
+}

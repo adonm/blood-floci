@@ -1,0 +1,1678 @@
+/// Pure-Blood universal stateful AWS service engine across JSON 1.0/1.1, REST-JSON, Query XML, EC2, REST-XML, and CBOR.
+namespace floci_universal
+
+@derive(Eq, Show)
+pub struct ResourceRecord {
+    pub id: str,
+    pub name: str,
+    pub arn: str,
+    pub service: str,
+    pub collection: str,
+    pub account_id: str,
+    pub aws_region: str,
+    pub status: str,
+    pub etag: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub data_json: str,
+    pub tags: Map<str, str>,
+}
+
+pub struct UniversalState {
+    pub catalog: UniversalCatalog,
+    pub rng: floci_core.Rng64,
+    pub resources: Map<str, ResourceRecord>,
+    pub name_index: Map<str, str>,
+    pub arn_index: Map<str, str>,
+    pub tag_store: Map<str, Map<str, str>>,
+}
+
+pub fn UniversalState.new(seed: u64) -> UniversalState {
+    UniversalState {
+        catalog: UniversalCatalog.load(),
+        rng: floci_core.Rng64.new(seed),
+        resources: Map.new(),
+        name_index: Map.new(),
+        arn_index: Map.new(),
+        tag_store: Map.new(),
+    }
+}
+
+pub fn UniversalState.supports_service(s: UniversalState, service: str) -> bool {
+    s.catalog.supports_service(service)
+}
+
+pub fn UniversalState.handle(
+    mut s: UniversalState,
+    service: str,
+    operation: str,
+    protocol: floci_core.WireProtocol,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let req_id = if req.caller.request_id.is_empty() {
+        s.rng.next_uuid()
+    } else {
+        req.caller.request_id.clone()
+    }
+    let svc_key = normalize_service_key(service)
+    if svc_key == "email" && (protocol is .Rest) && req.path.starts_with("/v2/") {
+        svc_key = "sesv2"
+    }
+    let .Some(spec) = s.catalog.get_or_parse(svc_key) else {
+        let err = floci_core.AwsError.bad_request(
+            "UnknownServiceException",
+            "Service '$service' is not supported by floci_universal",
+        )
+        return format_protocol_error(
+            wire_proto_fallback(protocol),
+            "",
+            err,
+            req_id,
+        )
+    }
+
+    let eff_proto = resolve_effective_protocol(protocol, spec.protocol)
+    let uri_params: Map<str, str> = Map.new()
+    let op_opt: Option<OpSpec> = if !operation.is_empty() {
+        spec.find_op(operation)
+    } else {
+        if match_rest_op(spec, req) is .Some(rm) {
+            uri_params = move rm.uri_params
+            .Some(move rm.op)
+        } else {
+            .None
+        }
+    }
+
+    let .Some(op) = op_opt else {
+        let status: u16 = if eff_proto == "rj" || eff_proto == "rx" { 404u16 } else { 400u16 }
+        let msg = if operation.is_empty() {
+            "No matching operation for ${req.method.as_str()} ${req.path} on service '${spec.key}'"
+        } else {
+            "Unknown operation '$operation' on service '${spec.key}'"
+        }
+        let err = floci_core.AwsError.new("UnknownOperationException", msg, status)
+        return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+    }
+
+    let input = extract_unified_input(eff_proto, op, req, uri_params)
+    dispatch_op(mut s, spec, op, eff_proto, req, input, req_id)
+}
+
+priv fn wire_proto_fallback(p: floci_core.WireProtocol) -> str {
+    match p {
+        .AwsJson10 => "j10",
+        .AwsJson11 => "j11",
+        .RpcV2Cbor => "cbor",
+        .AwsCborTarget => "cbor",
+        .RpcV2Json => "rj",
+        .AwsQuery => "q",
+        .Rest => "rj",
+        .ControlPlane => "rj",
+    }
+}
+
+priv fn resolve_effective_protocol(wire: floci_core.WireProtocol, catalog_proto: str) -> str {
+    match wire {
+        .AwsJson10 => "j10",
+        .AwsJson11 => "j11",
+        .RpcV2Cbor => "cbor",
+        .AwsCborTarget => "cbor",
+        .RpcV2Json => "rj",
+        .AwsQuery => if catalog_proto == "ec2" { "ec2" } else { "q" },
+        .Rest => if catalog_proto == "rx" { "rx" } else { "rj" },
+        .ControlPlane => catalog_proto.clone(),
+    }
+}
+
+priv fn format_protocol_error(
+    eff_proto: str,
+    xml_ns: str,
+    err: floci_core.AwsError,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    match eff_proto {
+        "j10" => err.to_json_response("application/x-amz-json-1.0", request_id),
+        "j11" => err.to_json_response("application/x-amz-json-1.1", request_id),
+        "rj" => err.to_rest_json_response(request_id),
+        "cbor" => err.to_cbor_response(request_id),
+        "ec2" => render_ec2_xml_error(err.http_status, err.code, err.message, request_id),
+        "rx" => {
+            let ns = if xml_ns.is_empty() { "http://aws.amazon.com/doc/2006-03-01/" } else { xml_ns }
+            floci_core.aws_query_error(err.http_status, err.code, err.message, ns, request_id)
+        },
+        _ => err.to_query_xml_response(xml_ns, request_id),
+    }
+}
+
+priv fn render_protocol_success(
+    eff_proto: str,
+    spec: ServiceSpec,
+    op: OpSpec,
+    output: std.json.Value,
+    headers: Vec<(str, str)>,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    match eff_proto {
+        "j10" => {
+            let body = output.encode()
+            let resp = floci_core.AwsResponse.json_amz10(op.status, body).with_request_id(request_id)
+            apply_headers(move resp, headers)
+        },
+        "j11" => {
+            let body = output.encode()
+            let resp = floci_core.AwsResponse.json_amz11(op.status, body).with_request_id(request_id)
+            apply_headers(move resp, headers)
+        },
+        "rj" => {
+            if op.status == 204u16 {
+                let resp = floci_core.AwsResponse.empty(204u16).with_request_id(request_id)
+                return apply_headers(move resp, headers)
+            }
+            let body = output.encode()
+            let resp = floci_core.AwsResponse.json(op.status, body).with_request_id(request_id)
+            apply_headers(move resp, headers)
+        },
+        "cbor" => {
+            let resp = render_cbor_response(op.status, op.layout, output, request_id)
+            apply_headers(move resp, headers)
+        },
+        "ec2" => render_ec2_xml_response(op, spec, output, request_id),
+        "rx" => render_rest_xml_response(op, spec, output, headers, request_id),
+        _ => render_query_xml_response(op, spec, output, request_id),
+    }
+}
+
+priv fn apply_headers(move resp: floci_core.AwsResponse, headers: Vec<(str, str)>) -> floci_core.AwsResponse {
+    let out = move resp
+    for h in headers {
+        out = out.with_header(h.0, h.1)
+    }
+    out
+}
+
+// ============================================================================
+// Resource storage key & index helpers
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ResourceScope {
+    pub account_id: str,
+    pub aws_region: str,
+    pub service: str,
+    pub collection: str,
+}
+
+pub fn ResourceScope.from_record(rec: ResourceRecord) -> ResourceScope {
+    ResourceScope {
+        account_id: rec.account_id.clone(),
+        aws_region: rec.aws_region.clone(),
+        service: rec.service.clone(),
+        collection: rec.collection.clone(),
+    }
+}
+
+pub fn ResourceScope.from_caller(caller: floci_core.CallerContext, service: str, collection: str) -> ResourceScope {
+    ResourceScope {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        service: service.clone(),
+        collection: collection.clone(),
+    }
+}
+
+pub fn ResourceScope.pk(sc: ResourceScope, id: str) -> str {
+    "${sc.account_id}|${sc.aws_region}|${sc.service}|${sc.collection}|$id"
+}
+
+pub fn ResourceScope.name_key(sc: ResourceScope, name: str) -> str {
+    let nl = floci_core.ascii_lower(name)
+    "${sc.account_id}|${sc.aws_region}|${sc.service}|${sc.collection}|$nl"
+}
+
+pub fn ResourceScope.prefix(sc: ResourceScope) -> str {
+    "${sc.account_id}|${sc.aws_region}|${sc.service}|${sc.collection}|"
+}
+
+priv fn is_global_arn_service(svc: str) -> bool {
+    svc == "cloudfront" || svc == "route53" || svc == "organizations" || svc == "iam"
+}
+
+priv fn build_resource_arn(
+    caller: floci_core.CallerContext,
+    spec: ServiceSpec,
+    collection: str,
+    id: str,
+) -> str {
+    let reg = if is_global_arn_service(spec.key) { "" } else { caller.aws_region.clone() }
+    let part = if caller.partition.is_empty() { "aws" } else { caller.partition }
+    floci_core.build_arn(part, spec.arn_prefix, reg, caller.account_id, "$collection/$id")
+}
+
+priv fn generate_resource_id(mut s: UniversalState, svc: str, collection: str) -> str {
+    if svc == "ec2" {
+        let pfx = match collection {
+            "vpc" => "vpc-",
+            "subnet" => "subnet-",
+            "securitygroup" => "sg-",
+            "instance" => "i-",
+            "volume" => "vol-",
+            "internetgateway" => "igw-",
+            "routetable" => "rtb-",
+            "networkinterface" => "eni-",
+            "keypair" => "key-",
+            "snapshot" => "snap-",
+            "image" => "ami-",
+            "natgateway" => "nat-",
+            "networkacl" => "acl-",
+            "transitgateway" => "tgw-",
+            _ => "ec2-",
+        }
+        let hex = s.rng.next_hex(17u64)
+        return "$pfx$hex"
+    }
+    if svc == "route53" && collection == "hostedzone" {
+        let sfx = s.rng.next_upper_alnum(13u64)
+        return "Z$sfx"
+    }
+    if svc == "cloudfront" && collection == "distribution" {
+        let sfx = s.rng.next_upper_alnum(13u64)
+        return "E$sfx"
+    }
+    if svc == "organizations" {
+        if collection == "account" {
+            let n = 100_000_000_000u64 + (s.rng.next_u64() % 899_999_999_999u64)
+            return std.text.show(n)
+        }
+        if collection == "organizationalunit" {
+            let h = s.rng.next_hex(8u64)
+            return "ou-root-$h"
+        }
+        if collection == "policy" {
+            let h = s.rng.next_hex(8u64)
+            return "p-$h"
+        }
+    }
+    s.rng.next_uuid()
+}
+
+priv fn put_record(mut s: UniversalState, move rec: ResourceRecord) {
+    let sc = ResourceScope.from_record(rec)
+    let pk = sc.pk(rec.id)
+    let nk = sc.name_key(rec.name)
+    let arn = rec.arn.clone()
+    let id = rec.id.clone()
+    let tags_copy = rec.tags.clone()
+    let _ = s.name_index.put(nk, id.clone())
+    if !arn.is_empty() {
+        let _ = s.arn_index.put(arn.clone(), pk.clone())
+        if !tags_copy.is_empty() {
+            let _ = s.tag_store.put(arn, tags_copy.clone())
+        }
+    }
+    if !tags_copy.is_empty() {
+        let _ = s.tag_store.put(id, tags_copy)
+    }
+    let _ = s.resources.put(pk, move rec)
+}
+
+priv fn delete_record(mut s: UniversalState, rec: ResourceRecord) {
+    let sc = ResourceScope.from_record(rec)
+    let pk = sc.pk(rec.id)
+    let nk = sc.name_key(rec.name)
+    let _ = s.resources.remove(pk)
+    let _ = s.name_index.remove(nk)
+    if !rec.arn.is_empty() {
+        let _ = s.arn_index.remove(rec.arn)
+        let _ = s.tag_store.remove(rec.arn)
+    }
+    let _ = s.tag_store.remove(rec.id)
+}
+
+// ============================================================================
+// Input inspection & lookup helpers
+// ============================================================================
+
+priv fn input_get_ci(input: Map<str, std.json.Value>, name: str) -> Option<std.json.Value> {
+    if input.get_cloned_str(name) is .Some(v) {
+        return .Some(move v)
+    }
+    let entries = input.entries()
+    for pair in entries {
+        if floci_core.eq_ascii_ci(pair.0, name) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn input_str_ci(input: Map<str, std.json.Value>, name: str) -> Option<str> {
+    let .Some(v) = input_get_ci(input, name) else { return .None }
+    if v.as_str() is .Some(s) {
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn input_str_list_ci(input: Map<str, std.json.Value>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = input_get_ci(input, name) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s)
+                }
+            }
+        },
+        .Str { value } => {
+            if !value.is_empty() {
+                out.push(value.clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn map_to_json_object(m: Map<str, std.json.Value>) -> std.json.Value {
+    let entries = m.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in entries {
+        keys.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    json_object_of(keys, values)
+}
+
+priv fn strip_id_prefix(raw: str) -> str {
+    // Handles Route53 `/hostedzone/Z123` -> `Z123`, or ARN `arn:...:res/id` -> `id`
+    let s = raw.trim()
+    let last_slash: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        if idx + 1u64 < s.len() {
+            return s[idx + 1u64..s.len()].clone()
+        }
+    }
+    s
+}
+
+/// Collects candidate lookup strings from `op.input_keys` and common identifier names.
+priv fn collect_lookup_candidates(op: OpSpec, input: Map<str, std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ik in op.input_keys {
+        if input_str_ci(input, ik.member) is .Some(v) {
+            out.push(v)
+        } else if ik.wire_name != ik.member {
+            if input_str_ci(input, ik.wire_name) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    if out.is_empty() {
+        let fallbacks: Vec<str> = ["ResourceArn", "ResourceARN", "ResourceName", "ResourceId", "Arn", "Id", "Name"]
+        for fb in fallbacks {
+            if input_str_ci(input, fb) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// Resolves an existing `ResourceRecord` by ARN, primary ID, stripped ID, or name index.
+priv fn resolve_record(
+    s: UniversalState,
+    caller: floci_core.CallerContext,
+    svc: str,
+    collection: str,
+    candidates: [str],
+) -> Option<ResourceRecord> {
+    for raw in candidates {
+        let cand = raw.trim()
+        if cand.is_empty() {
+            continue
+        }
+        // 1. Direct ARN lookup
+        if s.arn_index.get_cloned_str(cand) is .Some(pk) {
+            if s.resources.get_cloned_str(pk) is .Some(rec) {
+                return .Some(move rec)
+            }
+        }
+        let sc = ResourceScope.from_caller(caller, svc, collection)
+        // 2. Direct PK lookup
+        if s.resources.get_cloned_str(sc.pk(cand)) is .Some(rec) {
+            return .Some(move rec)
+        }
+        // 3. Name index lookup
+        if s.name_index.get_cloned_str(sc.name_key(cand)) is .Some(id) {
+            if s.resources.get_cloned_str(sc.pk(id)) is .Some(rec) {
+                return .Some(move rec)
+            }
+        }
+        // 4. Stripped prefix (e.g. `/hostedzone/Z123` or ARN tail)
+        let stripped = strip_id_prefix(cand)
+        if stripped != cand {
+            if s.resources.get_cloned_str(sc.pk(stripped)) is .Some(rec) {
+                return .Some(move rec)
+            }
+            if s.name_index.get_cloned_str(sc.name_key(stripped)) is .Some(id) {
+                if s.resources.get_cloned_str(sc.pk(id)) is .Some(rec) {
+                    return .Some(move rec)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves an existing record across ANY collection of the service (useful for Tag/Untag/ListTags by ARN/ID).
+priv fn resolve_record_any_collection(
+    s: UniversalState,
+    caller: floci_core.CallerContext,
+    svc: str,
+    target: str,
+) -> Option<ResourceRecord> {
+    if s.arn_index.get_cloned_str(target) is .Some(pk) {
+        if s.resources.get_cloned_str(pk) is .Some(rec) {
+            return .Some(move rec)
+        }
+    }
+    let stripped = strip_id_prefix(target)
+    let pfx = "${caller.account_id}|${caller.aws_region}|$svc|"
+    let entries = s.resources.entries()
+    for pair in entries {
+        if !pair.0.starts_with(pfx) {
+            continue
+        }
+        let rec = pair.1
+        if rec.id == target || rec.id == stripped || rec.arn == target || rec.name == target {
+            return .Some(rec.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts tags from any AWS tag input shape (map `{k:v}`, list `[{Key,Value}]`, list `[{key,value}]`,
+/// or EC2 `TagSpecification` list).
+priv fn extract_input_tags(input: Map<str, std.json.Value>) -> Map<str, str> {
+    let tags: Map<str, str> = Map.new()
+    let tag_keys: Vec<str> = ["Tags", "tags", "Tag", "TagList", "AddTags"]
+    for tk in tag_keys {
+        if input_get_ci(input, tk) is .Some(tv) {
+            collect_tags_from_value(tv, mut tags)
+        }
+    }
+    // EC2 TagSpecification.1.Tag.1.Key / Value
+    let spec_keys: Vec<str> = ["TagSpecifications", "TagSpecification"]
+    for sk in spec_keys {
+        if input_get_ci(input, sk) is .Some(sv) {
+            match sv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if floci_core.json_get(items[i], "Tags") is .Some(tv) {
+                            collect_tags_from_value(tv, mut tags)
+                        }
+                        if floci_core.json_get(items[i], "Tag") is .Some(tv) {
+                            collect_tags_from_value(tv, mut tags)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    tags
+}
+
+priv fn collect_tags_from_value(v: std.json.Value, mut out: Map<str, str>) {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                if values[i].as_str() is .Some(s) {
+                    let _ = out.put(keys[i].clone(), s)
+                }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let k_opt = floci_core.json_str(item, "Key") ?? floci_core.json_str(item, "key") ?? ""
+                if !k_opt.is_empty() {
+                    let val = floci_core.json_str(item, "Value") ?? floci_core.json_str(item, "value") ?? ""
+                    let _ = out.put(k_opt, val)
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_remove_tag_keys_only(input: Map<str, std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let key_names: Vec<str> = ["TagKeys", "tagKeys", "TagKeyList", "RemoveTagKeys"]
+    for kn in key_names {
+        let items = input_str_list_ci(input, kn)
+        for it in items {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+priv fn extract_untag_keys(input: Map<str, std.json.Value>) -> Vec<str> {
+    let out = extract_remove_tag_keys_only(input)
+    // EC2 DeleteTags passes `Tag.1.Key=k`
+    let tag_names: Vec<str> = ["Tags", "Tag"]
+    for tn in tag_names {
+        if input_get_ci(input, tn) is .Some(tv) {
+            match tv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let k = floci_core.json_str(items[i], "Key") ?? floci_core.json_str(items[i], "key") ?? ""
+                        if !k.is_empty() {
+                            out.push(k)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+priv fn deep_merge_json(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    match base {
+        .Object { keys: bkeys, values: bvals } => {
+            match patch {
+                .Object { keys: pkeys, values: pvals } => {
+                    let merged: Map<str, std.json.Value> = Map.new()
+                    let bn = if bkeys.len() < bvals.len() { bkeys.len() } else { bvals.len() }
+                    for i in 0..bn {
+                        let _ = merged.put(bkeys[i].clone(), bvals[i].clone())
+                    }
+                    let pn = if pkeys.len() < pvals.len() { pkeys.len() } else { pvals.len() }
+                    for i in 0..pn {
+                        let pk = pkeys[i]
+                        let pv = pvals[i]
+                        if merged.get_cloned_str(pk) is .Some(existing) {
+                            let _ = merged.put(pk.clone(), deep_merge_json(existing, pv))
+                        } else {
+                            let _ = merged.put(pk.clone(), pv.clone())
+                        }
+                    }
+                    map_to_json_object(merged)
+                },
+                _ => patch.clone(),
+            }
+        },
+        _ => patch.clone(),
+    }
+}
+
+// ============================================================================
+// Output builder (shared across all 6 protocols)
+// ============================================================================
+
+priv fn is_xml_proto(eff_proto: str) -> bool {
+    eff_proto == "q" || eff_proto == "ec2" || eff_proto == "rx"
+}
+
+priv fn timestamp_json_val(epoch_ms: i64, eff_proto: str) -> std.json.Value {
+    if is_xml_proto(eff_proto) {
+        std.json.Value.Str { value: floci_core.format_iso8601(epoch_ms) }
+    } else {
+        std.json.Value.from_i64(epoch_ms / 1000i64)
+    }
+}
+
+priv fn tags_to_json_map(tags: Map<str, str>) -> std.json.Value {
+    let entries = tags.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in entries {
+        keys.push(pair.0.clone())
+        values.push(std.json.Value.Str { value: pair.1.clone() })
+    }
+    json_object_of(keys, values)
+}
+
+priv fn tags_to_json_list(tags: Map<str, str>, lower_kv: bool) -> std.json.Value {
+    let entries = tags.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let items: Vec<std.json.Value> = []
+    let k_field = if lower_kv { "key" } else { "Key" }
+    let v_field = if lower_kv { "value" } else { "Value" }
+    for pair in entries {
+        let keys: Vec<str> = [k_field.clone(), v_field.clone()]
+        let values: Vec<std.json.Value> = [
+            std.json.Value.Str { value: pair.0.clone() },
+            std.json.Value.Str { value: pair.1.clone() },
+        ]
+        items.push(json_object_of(keys, values))
+    }
+    json_list_of(items)
+}
+
+priv fn render_record_object(
+    rec: ResourceRecord,
+    fields: [FieldSpec],
+    eff_proto: str,
+) -> std.json.Value {
+    let out_map: Map<str, std.json.Value> = Map.new()
+    if floci_core.parse_json_str(rec.data_json) is .Some(parsed) {
+        match parsed {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..n {
+                    let k = keys[i]
+                    // Skip raw tag inputs that will be rendered cleanly via schema fields
+                    if k != "Tags" && k != "tags" && k != "Tag" && k != "TagSpecifications" {
+                        let _ = out_map.put(k.clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    for fs in fields {
+        match fs.kind {
+            .Id => {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: rec.id.clone() })
+            },
+            .Name => {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: rec.name.clone() })
+            },
+            .Arn => {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: rec.arn.clone() })
+            },
+            .Status => {
+                let st = if !rec.status.is_empty() && rec.status != "ACTIVE" {
+                    rec.status.clone()
+                } else if !fs.default_val.is_empty() {
+                    fs.default_val.clone()
+                } else {
+                    "ACTIVE"
+                }
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: st })
+            },
+            .CreatedAt => {
+                let _ = out_map.put(fs.name.clone(), timestamp_json_val(rec.created_ms, eff_proto))
+            },
+            .UpdatedAt => {
+                let _ = out_map.put(fs.name.clone(), timestamp_json_val(rec.updated_ms, eff_proto))
+            },
+            .OwnerId => {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: rec.account_id.clone() })
+            },
+            .Etag => {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: rec.etag.clone() })
+            },
+            .TagsMap => {
+                let _ = out_map.put(fs.name.clone(), tags_to_json_map(rec.tags))
+            },
+            .TagsList => {
+                let _ = out_map.put(fs.name.clone(), tags_to_json_list(rec.tags, fs.lower_kv))
+            },
+            .Num => {
+                if !out_map.contains_str(fs.name) {
+                    let _ = out_map.put(fs.name.clone(), std.json.Value.from_u64(0u64))
+                }
+            },
+            .Bool => {
+                if !out_map.contains_str(fs.name) {
+                    let _ = out_map.put(fs.name.clone(), std.json.Value.Bool { value: false })
+                }
+            },
+            .Str => {
+                if !out_map.contains_str(fs.name) {
+                    if fs.name == "DomainName" && rec.service == "cloudfront" {
+                        let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: "${rec.id}.cloudfront.net" })
+                    }
+                }
+            },
+            .Obj => {
+                if !out_map.contains_str(fs.name) {
+                    if fs.name == "DistributionConfig" && rec.service == "cloudfront" {
+                        let _ = out_map.put(fs.name.clone(), std.json.object().finish())
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    map_to_json_object(out_map)
+}
+
+priv fn populate_extra_fields(
+    mut out_map: Map<str, std.json.Value>,
+    extras: [FieldSpec],
+    rec_opt: Option<ResourceRecord>,
+    not_found_ids: [str],
+    has_more: bool,
+    page_count: u64,
+    now_ms: i64,
+    eff_proto: str,
+) {
+    for fs in extras {
+        if out_map.contains_str(fs.name) {
+            continue
+        }
+        let nl = floci_core.ascii_lower(fs.name)
+        if fs.kind is .Etag {
+            let et = if rec_opt is .Some(r) { r.etag.clone() } else { "etag-0001" }
+            let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: et })
+        } else if nl == "istruncated" {
+            let _ = out_map.put(fs.name.clone(), std.json.Value.Bool { value: has_more })
+        } else if nl == "quantity" {
+            let _ = out_map.put(fs.name.clone(), std.json.Value.from_u64(page_count))
+        } else if nl == "maxitems" {
+            if fs.kind is .Num {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.from_u64(100u64))
+            } else {
+                let _ = out_map.put(fs.name.clone(), std.json.Value.Str { value: "100" })
+            }
+        } else if nl == "changeinfo" {
+            let ci_keys: Vec<str> = ["Id", "Status", "SubmittedAt"]
+            let ci_vals: Vec<std.json.Value> = [
+                std.json.Value.Str { value: "/change/C000000000001" },
+                std.json.Value.Str { value: "INSYNC" },
+                timestamp_json_val(now_ms, eff_proto),
+            ]
+            let _ = out_map.put(fs.name.clone(), json_object_of(ci_keys, ci_vals))
+        } else if nl == "delegationset" {
+            let ns_items: Vec<std.json.Value> = [
+                std.json.Value.Str { value: "ns-1.awsdns-01.com" },
+                std.json.Value.Str { value: "ns-2.awsdns-02.net" },
+            ]
+            let ds_keys: Vec<str> = ["NameServers"]
+            let ds_vals: Vec<std.json.Value> = [json_list_of(ns_items)]
+            let _ = out_map.put(fs.name.clone(), json_object_of(ds_keys, ds_vals))
+        } else if (fs.kind is .ListStr) && (nl.contains("notfound") || nl.contains("missing") || nl.contains("failed")) {
+            let items: Vec<std.json.Value> = []
+            for nf in not_found_ids {
+                items.push(std.json.Value.Str { value: nf.clone() })
+            }
+            let _ = out_map.put(fs.name.clone(), json_list_of(items))
+        }
+    }
+}
+
+priv fn build_response_headers(
+    op: OpSpec,
+    rec_opt: Option<ResourceRecord>,
+    req: floci_core.AwsRequest,
+) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let .Some(rec) = rec_opt else { return headers }
+    for pair in op.layout.headers {
+        let fl = floci_core.ascii_lower(pair.0)
+        if fl == "etag" {
+            headers.push((pair.1.clone(), rec.etag.clone()))
+        } else if fl == "location" {
+            let base = if req.caller.base_url.is_empty() { "http://localhost:4566" } else { req.caller.base_url }
+            headers.push((pair.1.clone(), "$base${req.path}/${rec.id}"))
+        }
+    }
+    headers
+}
+
+priv fn render_single_record_output(
+    op: OpSpec,
+    rec: ResourceRecord,
+    eff_proto: str,
+    now_ms: i64,
+) -> std.json.Value {
+    let layout = op.layout
+    match layout.kind {
+        .Empty => std.json.object().finish(),
+        .Wrapper => {
+            let out_map: Map<str, std.json.Value> = Map.new()
+            let obj = render_record_object(rec, layout.fields, eff_proto)
+            let wname = if layout.wrapper_json.is_empty() { "Resource" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), move obj)
+            populate_extra_fields(mut out_map, layout.extras, .Some(rec.clone()), [], false, 1u64, now_ms, eff_proto)
+            map_to_json_object(out_map)
+        },
+        .Flat => {
+            render_record_object(rec, layout.fields, eff_proto)
+        },
+        .ListObj => {
+            let out_map: Map<str, std.json.Value> = Map.new()
+            let items: Vec<std.json.Value> = [render_record_object(rec, layout.fields, eff_proto)]
+            let wname = if layout.wrapper_json.is_empty() { "Items" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), json_list_of(items))
+            populate_extra_fields(mut out_map, layout.extras, .Some(rec.clone()), [], false, 1u64, now_ms, eff_proto)
+            map_to_json_object(out_map)
+        },
+        .ListStr => {
+            let out_map: Map<str, std.json.Value> = Map.new()
+            let item_val = pick_str_item(rec, layout.str_item_kind)
+            let items: Vec<std.json.Value> = [std.json.Value.Str { value: item_val }]
+            let wname = if layout.wrapper_json.is_empty() { "Items" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), json_list_of(items))
+            map_to_json_object(out_map)
+        },
+        _ => render_record_object(rec, layout.fields, eff_proto),
+    }
+}
+
+priv fn pick_str_item(rec: ResourceRecord, kind: str) -> str {
+    if kind == "a" {
+        rec.arn.clone()
+    } else if kind == "i" {
+        rec.id.clone()
+    } else {
+        rec.name.clone()
+    }
+}
+
+// ============================================================================
+// Core verb dispatcher
+// ============================================================================
+
+priv fn has_field_kind(fields: [FieldSpec], target: FieldKind) -> bool {
+    for f in fields {
+        if f.kind == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn default_status_from_layout(layout: OutputLayout) -> str {
+    for f in layout.fields {
+        if f.kind is .Status {
+            return if f.default_val.is_empty() { "ACTIVE" } else { f.default_val.clone() }
+        }
+    }
+    "ACTIVE"
+}
+
+priv fn dispatch_op(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    match op.verb {
+        .Create => handle_create(mut s, spec, op, eff_proto, req, input, req_id),
+        .Put => handle_put(mut s, spec, op, eff_proto, req, input, req_id),
+        .Get => handle_get(s, spec, op, eff_proto, req, input, req_id),
+        .List => handle_list(s, spec, op, eff_proto, req, input, req_id),
+        .Update => handle_update(mut s, spec, op, eff_proto, req, input, req_id),
+        .Delete => handle_delete(mut s, spec, op, eff_proto, req, input, req_id),
+        .Tag => handle_tag(mut s, spec, op, eff_proto, req, input, req_id),
+        .Untag => handle_untag(mut s, spec, op, eff_proto, req, input, req_id),
+        .ListTags => handle_list_tags(s, spec, op, eff_proto, req, input, req_id),
+        .Start => handle_start(mut s, spec, op, eff_proto, req, input, req_id),
+        .Stop => handle_stop(mut s, spec, op, eff_proto, req, input, req_id),
+        .Action => handle_action(mut s, spec, op, eff_proto, req, input, req_id),
+    }
+}
+
+priv fn handle_create(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let has_id = has_field_kind(op.layout.fields, .Id)
+    let has_name = has_field_kind(op.layout.fields, .Name)
+
+    let supplied_name = ""
+    let supplied_id = ""
+    for ik in op.input_keys {
+        let ml = floci_core.ascii_lower(ik.member)
+        if input_str_ci(input, ik.member) is .Some(v) {
+            if ml.ends_with("id") || ml.ends_with("identifier") {
+                if supplied_id.is_empty() {
+                    supplied_id = v
+                }
+            } else {
+                if supplied_name.is_empty() {
+                    supplied_name = v
+                }
+            }
+        }
+    }
+    if supplied_name.is_empty() {
+        supplied_name = input_str_ci(input, "Name") ?? input_str_ci(input, "name") ?? ""
+    }
+    if supplied_id.is_empty() {
+        supplied_id = input_str_ci(input, "Id") ?? input_str_ci(input, "id") ?? ""
+    }
+
+    let id = if !supplied_id.is_empty() {
+        supplied_id.clone()
+    } else if has_id && has_name {
+        generate_resource_id(mut s, spec.key, op.resource)
+    } else if !supplied_name.is_empty() {
+        supplied_name.clone()
+    } else {
+        generate_resource_id(mut s, spec.key, op.resource)
+    }
+    let name = if !supplied_name.is_empty() { supplied_name.clone() } else { id.clone() }
+
+    let now_ms = req.caller.now_epoch_ms
+    let arn = build_resource_arn(req.caller, spec, op.resource, id)
+    let status = default_status_from_layout(op.layout)
+    let etag = s.rng.next_hex(16u64)
+    let tags = extract_input_tags(input)
+    let data_json = map_to_json_object(input).encode()
+
+    let rec = ResourceRecord {
+        id: id.clone(),
+        name: name.clone(),
+        arn: arn.clone(),
+        service: spec.key.clone(),
+        collection: op.resource.clone(),
+        account_id: req.caller.account_id.clone(),
+        aws_region: req.caller.aws_region.clone(),
+        status,
+        etag,
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        data_json,
+        tags,
+    }
+    let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+    let headers = build_response_headers(op, .Some(rec.clone()), req)
+    put_record(mut s, move rec)
+    render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+}
+
+priv fn handle_put(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    let new_tags = extract_input_tags(input)
+    let patch_val = map_to_json_object(input)
+
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(existing) {
+        let base_val = floci_core.parse_json_str(existing.data_json) ?? std.json.object().finish()
+        existing.data_json = deep_merge_json(base_val, patch_val).encode()
+        existing.updated_ms = now_ms
+        existing.etag = s.rng.next_hex(16u64)
+        let nt_entries = new_tags.entries()
+        for pair in nt_entries {
+            let _ = existing.tags.put(pair.0.clone(), pair.1.clone())
+        }
+        let out_val = render_single_record_output(op, existing, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(existing.clone()), req)
+        put_record(mut s, move existing)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+
+    let id = if !cands.is_empty() { cands[0u64].clone() } else { "_default" }
+    let arn = build_resource_arn(req.caller, spec, op.resource, id)
+    let rec = ResourceRecord {
+        id: id.clone(),
+        name: id.clone(),
+        arn,
+        service: spec.key.clone(),
+        collection: op.resource.clone(),
+        account_id: req.caller.account_id.clone(),
+        aws_region: req.caller.aws_region.clone(),
+        status: default_status_from_layout(op.layout),
+        etag: s.rng.next_hex(16u64),
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        data_json: patch_val.encode(),
+        tags: new_tags,
+    }
+    let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+    let headers = build_response_headers(op, .Some(rec.clone()), req)
+    put_record(mut s, move rec)
+    render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+}
+
+priv fn handle_get(
+    s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(rec) {
+        let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(rec), req)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+
+    // If caller explicitly supplied a lookup key, return authentic AWS NotFound error
+    if !cands.is_empty() {
+        let err = floci_core.AwsError.new(
+            op.not_found_code,
+            "Resource '${cands[0u64]}' not found in ${spec.key}/${op.resource}",
+            op.not_found_status,
+        )
+        return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+    }
+
+    // Parameterless singleton Get (e.g. GetAccountSettings): check "_default" or synthesize stub
+    let def_pk = ResourceScope.from_caller(req.caller, spec.key, op.resource).pk("_default")
+    let rec = if s.resources.get_cloned_str(def_pk) is .Some(found) {
+        found
+    } else {
+        ResourceRecord {
+            id: "_default",
+            name: "_default",
+            arn: build_resource_arn(req.caller, spec, op.resource, "_default"),
+            service: spec.key.clone(),
+            collection: op.resource.clone(),
+            account_id: req.caller.account_id.clone(),
+            aws_region: req.caller.aws_region.clone(),
+            status: default_status_from_layout(op.layout),
+            etag: "default-etag",
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            data_json: "{}",
+            tags: Map.new(),
+        }
+    }
+    let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+    let headers = build_response_headers(op, .Some(rec), req)
+    render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+}
+
+priv fn parse_pagination(input: Map<str, std.json.Value>) -> (u64, u64) {
+    let tok_keys: Vec<str> = ["NextToken", "nextToken", "Marker", "marker", "NextMarker", "nextMarker", "PaginationToken", "ContinuationToken"]
+    let offset: u64 = 0u64
+    for tk in tok_keys {
+        if input_str_ci(input, tk) is .Some(ts) {
+            let parsed_opt: Option<u64> = try std.num.parse_u64(ts.trim())
+            if parsed_opt is .Some(v) {
+                offset = v
+                break
+            }
+        }
+    }
+    let lim_keys: Vec<str> = ["MaxResults", "maxResults", "MaxItems", "maxItems", "MaxRecords", "Limit", "limit"]
+    let limit: u64 = 100u64
+    for lk in lim_keys {
+        if input_get_ci(input, lk) is .Some(lv) {
+            if lv.as_u64() is .Some(v) {
+                if v > 0u64 {
+                    limit = v
+                    break
+                }
+            } else if lv.as_str() is .Some(ls) {
+                let parsed_opt: Option<u64> = try std.num.parse_u64(ls.trim())
+                if parsed_opt is .Some(v) {
+                    if v > 0u64 {
+                        limit = v
+                        break
+                    }
+                }
+            }
+        }
+    }
+    (offset, limit)
+}
+
+priv fn record_matches_id(rec: ResourceRecord, query: str) -> bool {
+    let stripped = strip_id_prefix(query)
+    rec.id == query
+        || rec.id == stripped
+        || rec.arn == query
+        || floci_core.eq_ascii_ci(rec.name, query)
+        || floci_core.eq_ascii_ci(rec.name, stripped)
+}
+
+priv fn handle_list(
+    s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let pfx = ResourceScope.from_caller(req.caller, spec.key, op.resource).prefix()
+    let all: Vec<ResourceRecord> = []
+    let entries = s.resources.entries()
+    for pair in entries {
+        if pair.0.starts_with(pfx) {
+            all.push(pair.1.clone())
+        }
+    }
+    all.sort_by({ a, b =>
+        let c = a.created_ms.cmp(b.created_ms)
+        if c is .Equal { a.id.cmp(b.id) } else { c }
+    })
+
+    // Check explicit ID-list filter (e.g. VpcIds / VpcId, names in BatchGetProjects)
+    let filter_ids: Vec<str> = []
+    let single_key_lookup: Option<str> = .None
+    for ik in op.input_keys {
+        let ml = floci_core.ascii_lower(ik.member)
+        // Skip relational parent filters (handled separately below)
+        if ml == "parentid" || ml == "scope" || ml == "delegationsetid" {
+            continue
+        }
+        let ids_a = input_str_list_ci(input, ik.member)
+        let ids_b = if ik.wire_name != ik.member { input_str_list_ci(input, ik.wire_name) } else { [] }
+        if !ids_a.is_empty() {
+            if ids_a.len() == 1u64 && !ml.ends_with("s") {
+                single_key_lookup = .Some(ids_a[0u64].clone())
+            }
+            for x in ids_a {
+                filter_ids.push(x.clone())
+            }
+        } else if !ids_b.is_empty() {
+            if ids_b.len() == 1u64 && !ml.ends_with("s") {
+                single_key_lookup = .Some(ids_b[0u64].clone())
+            }
+            for x in ids_b {
+                filter_ids.push(x.clone())
+            }
+        }
+    }
+
+    let filtered: Vec<ResourceRecord> = []
+    let not_found_ids: Vec<str> = []
+
+    if !filter_ids.is_empty() {
+        for fid in filter_ids {
+            let found_one = for rec in all {
+                if record_matches_id(rec, fid) {
+                    filtered.push(rec.clone())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_one {
+                not_found_ids.push(fid.clone())
+            }
+        }
+        // Single-key Describe* (e.g. DescribeDBInstances(DBInstanceIdentifier="missing")) returns NotFound error
+        if filtered.is_empty() && single_key_lookup is .Some(sk) && op.name.starts_with("Describe") {
+            let err = floci_core.AwsError.new(
+                op.not_found_code,
+                "Resource '$sk' not found in ${spec.key}/${op.resource}",
+                op.not_found_status,
+            )
+            return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+        }
+    } else {
+        // Apply optional attribute filters (ParentId, NamePrefix)
+        let parent_filter = input_str_ci(input, "ParentId")
+        let prefix_filter = input_str_ci(input, "NamePrefix")
+        for rec in all {
+            let keep = true
+            if parent_filter is .Some(pf) {
+                if floci_core.parse_json_str(rec.data_json) is .Some(dv) {
+                    if floci_core.json_str(dv, "ParentId") is .Some(rp) {
+                        if rp != pf {
+                            keep = false
+                        }
+                    }
+                }
+            }
+            if keep {
+                if prefix_filter is .Some(np) {
+                    if !rec.name.starts_with(np) {
+                        keep = false
+                    }
+                }
+            }
+            if keep {
+                filtered.push(rec.clone())
+            }
+        }
+    }
+
+    let (offset, limit) = parse_pagination(input)
+    let total = filtered.len()
+    let start = if offset < total { offset } else { total }
+    let end = if start + limit < total { start + limit } else { total }
+    let has_more = end < total
+    let next_tok: Option<str> = if has_more { .Some(std.text.show(end)) } else { .None }
+
+    let page: Vec<ResourceRecord> = []
+    for i in start..end {
+        page.push(filtered[i].clone())
+    }
+
+    let now_ms = req.caller.now_epoch_ms
+    let layout = op.layout
+    let out_map: Map<str, std.json.Value> = Map.new()
+
+    match layout.kind {
+        .ListStr => {
+            let items: Vec<std.json.Value> = []
+            for rec in page {
+                items.push(std.json.Value.Str { value: pick_str_item(rec, layout.str_item_kind) })
+            }
+            let wname = if layout.wrapper_json.is_empty() { "Items" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), json_list_of(items))
+        },
+        .WrapperList => {
+            let items: Vec<std.json.Value> = []
+            for rec in page {
+                items.push(render_record_object(rec, layout.fields, eff_proto))
+            }
+            let inner_map: Map<str, std.json.Value> = Map.new()
+            let inner_name = if layout.inner_list.is_empty() { "Items" } else { layout.inner_list }
+            let _ = inner_map.put(inner_name.clone(), json_list_of(items))
+            if next_tok is .Some(nt) {
+                let _ = inner_map.put("NextMarker", std.json.Value.Str { value: nt })
+            }
+            populate_extra_fields(mut inner_map, layout.extras, .None, not_found_ids, has_more, page.len(), now_ms, eff_proto)
+            let wname = if layout.wrapper_json.is_empty() { "List" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), map_to_json_object(inner_map))
+            return render_protocol_success(eff_proto, spec, op, map_to_json_object(out_map), [], req_id)
+        },
+        _ => {
+            let items: Vec<std.json.Value> = []
+            for rec in page {
+                items.push(render_record_object(rec, layout.fields, eff_proto))
+            }
+            let wname = if layout.wrapper_json.is_empty() { "Items" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), json_list_of(items))
+        },
+    }
+
+    if next_tok is .Some(nt) {
+        if !layout.page_token_json.is_empty() {
+            let _ = out_map.put(layout.page_token_json.clone(), std.json.Value.Str { value: nt })
+        }
+    }
+    populate_extra_fields(mut out_map, layout.extras, .None, not_found_ids, has_more, page.len(), now_ms, eff_proto)
+    render_protocol_success(eff_proto, spec, op, map_to_json_object(out_map), [], req_id)
+}
+
+priv fn handle_update(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    let patch_val = map_to_json_object(input)
+
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(existing) {
+        let base_val = floci_core.parse_json_str(existing.data_json) ?? std.json.object().finish()
+        existing.data_json = deep_merge_json(base_val, patch_val).encode()
+        existing.updated_ms = now_ms
+        existing.etag = s.rng.next_hex(16u64)
+        if input_str_ci(input, "State") is .Some(st) {
+            existing.status = st
+        } else if input_str_ci(input, "Status") is .Some(st) {
+            existing.status = st
+        }
+        let new_tags = extract_input_tags(input)
+        let nt_entries = new_tags.entries()
+        for pair in nt_entries {
+            let _ = existing.tags.put(pair.0.clone(), pair.1.clone())
+        }
+        let out_val = render_single_record_output(op, existing, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(existing.clone()), req)
+        put_record(mut s, move existing)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+
+    if !cands.is_empty() {
+        let err = floci_core.AwsError.new(
+            op.not_found_code,
+            "Resource '${cands[0u64]}' not found in ${spec.key}/${op.resource}",
+            op.not_found_status,
+        )
+        return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+    }
+    handle_put(mut s, spec, op, eff_proto, req, input, req_id)
+}
+
+priv fn handle_delete(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(existing) {
+        let deleted = existing.clone()
+        deleted.status = "DELETING"
+        deleted.updated_ms = now_ms
+        delete_record(mut s, existing)
+        let out_val = render_single_record_output(op, deleted, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(deleted), req)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+
+    if !cands.is_empty() {
+        let err = floci_core.AwsError.new(
+            op.not_found_code,
+            "Resource '${cands[0u64]}' not found in ${spec.key}/${op.resource}",
+            op.not_found_status,
+        )
+        return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+    }
+    render_protocol_success(eff_proto, spec, op, std.json.object().finish(), [], req_id)
+}
+
+priv fn collect_tag_targets(op: OpSpec, input: Map<str, std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    // Route53 uses ResourceType + ResourceId
+    if input_str_ci(input, "ResourceId") is .Some(rid) {
+        out.push(rid)
+    }
+    // EC2 uses Resources / ResourceId list
+    let list_names: Vec<str> = ["Resources", "ResourceId", "ResourceIds"]
+    for ln in list_names {
+        let items = input_str_list_ci(input, ln)
+        for it in items {
+            if !out.contains(it) {
+                out.push(it.clone())
+            }
+        }
+    }
+    if out.is_empty() {
+        let cands = collect_lookup_candidates(op, input)
+        for c in cands {
+            if !out.contains(c) {
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn handle_tag(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let targets = collect_tag_targets(op, input)
+    let add_tags = extract_input_tags(input)
+    let remove_keys = extract_remove_tag_keys_only(input)
+
+    for target in targets {
+        let cur = s.tag_store.get_cloned_str(target) ?? Map.new()
+        let add_entries = add_tags.entries()
+        for pair in add_entries {
+            let _ = cur.put(pair.0.clone(), pair.1.clone())
+        }
+        for rk in remove_keys {
+            let _ = cur.remove(rk)
+        }
+        let _ = s.tag_store.put(target.clone(), cur.clone())
+
+        if resolve_record_any_collection(s, req.caller, spec.key, target) is .Some(rec) {
+            let rec_tags = rec.tags.clone()
+            for pair in add_entries {
+                let _ = rec_tags.put(pair.0.clone(), pair.1.clone())
+            }
+            for rk in remove_keys {
+                let _ = rec_tags.remove(rk)
+            }
+            rec.tags = rec_tags.clone()
+            if !rec.arn.is_empty() {
+                let _ = s.tag_store.put(rec.arn.clone(), rec_tags.clone())
+            }
+            let _ = s.tag_store.put(rec.id.clone(), rec_tags)
+            put_record(mut s, move rec)
+        }
+    }
+    render_protocol_success(eff_proto, spec, op, std.json.object().finish(), [], req_id)
+}
+
+priv fn handle_untag(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let targets = collect_tag_targets(op, input)
+    let remove_keys = extract_untag_keys(input)
+
+    for target in targets {
+        if s.tag_store.get_cloned_str(target) is .Some(cur) {
+            for rk in remove_keys {
+                let _ = cur.remove(rk)
+            }
+            let _ = s.tag_store.put(target.clone(), move cur)
+        }
+        if resolve_record_any_collection(s, req.caller, spec.key, target) is .Some(rec) {
+            for rk in remove_keys {
+                let _ = rec.tags.remove(rk)
+            }
+            let synced = rec.tags.clone()
+            if !rec.arn.is_empty() {
+                let _ = s.tag_store.put(rec.arn.clone(), synced.clone())
+            }
+            let _ = s.tag_store.put(rec.id.clone(), synced)
+            put_record(mut s, move rec)
+        }
+    }
+    render_protocol_success(eff_proto, spec, op, std.json.object().finish(), [], req_id)
+}
+
+priv fn handle_list_tags(
+    s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let targets = collect_tag_targets(op, input)
+    let tags: Map<str, str> = Map.new()
+
+    if !targets.is_empty() {
+        let target = targets[0u64]
+        if s.tag_store.get_cloned_str(target) is .Some(found) {
+            tags = move found
+        } else if resolve_record_any_collection(s, req.caller, spec.key, target) is .Some(rec) {
+            tags = rec.tags.clone()
+        }
+    } else if eff_proto == "ec2" {
+        // EC2 DescribeTags with no filter: return all tags across EC2 resources
+        let items: Vec<std.json.Value> = []
+        let pfx = "${req.caller.account_id}|${req.caller.aws_region}|${spec.key}|"
+        let r_entries = s.resources.entries()
+        r_entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for rpair in r_entries {
+            if !rpair.0.starts_with(pfx) {
+                continue
+            }
+            let rec = rpair.1
+            let t_entries = rec.tags.entries()
+            t_entries.sort_by({ a, b => a.0.cmp(b.0) })
+            for tpair in t_entries {
+                let keys: Vec<str> = ["resourceId", "resourceType", "key", "value"]
+                let values: Vec<std.json.Value> = [
+                    std.json.Value.Str { value: rec.id.clone() },
+                    std.json.Value.Str { value: rec.collection.clone() },
+                    std.json.Value.Str { value: tpair.0.clone() },
+                    std.json.Value.Str { value: tpair.1.clone() },
+                ]
+                items.push(json_object_of(keys, values))
+            }
+        }
+        let out_map: Map<str, std.json.Value> = Map.new()
+        let wname = if op.layout.wrapper_json.is_empty() { "Tags" } else { op.layout.wrapper_json }
+        let _ = out_map.put(wname.clone(), json_list_of(items))
+        return render_protocol_success(eff_proto, spec, op, map_to_json_object(out_map), [], req_id)
+    }
+
+    let layout = op.layout
+    let out_map: Map<str, std.json.Value> = Map.new()
+    match layout.kind {
+        .TagsMap => {
+            let wname = if layout.wrapper_json.is_empty() { "tags" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), tags_to_json_map(tags))
+        },
+        .WrapperTags => {
+            let inner: Map<str, std.json.Value> = Map.new()
+            if input_str_ci(input, "ResourceType") is .Some(rt) {
+                let _ = inner.put("ResourceType", std.json.Value.Str { value: rt })
+            }
+            if input_str_ci(input, "ResourceId") is .Some(ri) {
+                let _ = inner.put("ResourceId", std.json.Value.Str { value: ri })
+            }
+            let ln = if layout.inner_list.is_empty() { "Tags" } else { layout.inner_list }
+            let _ = inner.put(ln.clone(), tags_to_json_list(tags, layout.lower_kv))
+            let wname = if layout.wrapper_json.is_empty() { "ResourceTagSet" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), map_to_json_object(inner))
+        },
+        _ => {
+            let wname = if layout.wrapper_json.is_empty() { "Tags" } else { layout.wrapper_json }
+            let _ = out_map.put(wname.clone(), tags_to_json_list(tags, layout.lower_kv))
+        },
+    }
+    render_protocol_success(eff_proto, spec, op, map_to_json_object(out_map), [], req_id)
+}
+
+priv fn handle_start(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let now_ms = req.caller.now_epoch_ms
+    let cands = collect_lookup_candidates(op, input)
+    let id = if !cands.is_empty() {
+        cands[0u64].clone()
+    } else {
+        generate_resource_id(mut s, spec.key, op.resource)
+    }
+    let arn = build_resource_arn(req.caller, spec, op.resource, id)
+    let rec = ResourceRecord {
+        id: id.clone(),
+        name: id.clone(),
+        arn,
+        service: spec.key.clone(),
+        collection: op.resource.clone(),
+        account_id: req.caller.account_id.clone(),
+        aws_region: req.caller.aws_region.clone(),
+        status: "RUNNING",
+        etag: s.rng.next_hex(16u64),
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        data_json: map_to_json_object(input).encode(),
+        tags: extract_input_tags(input),
+    }
+    let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+    let headers = build_response_headers(op, .Some(rec.clone()), req)
+    put_record(mut s, move rec)
+    render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+}
+
+priv fn handle_stop(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(existing) {
+        existing.status = if op.name.starts_with("Terminate") { "TERMINATED" } else { "STOPPED" }
+        existing.updated_ms = now_ms
+        let out_val = render_single_record_output(op, existing, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(existing.clone()), req)
+        put_record(mut s, move existing)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+    if !cands.is_empty() {
+        let err = floci_core.AwsError.new(
+            op.not_found_code,
+            "Resource '${cands[0u64]}' not found in ${spec.key}/${op.resource}",
+            op.not_found_status,
+        )
+        return format_protocol_error(eff_proto, spec.xml_ns, err, req_id)
+    }
+    render_protocol_success(eff_proto, spec, op, std.json.object().finish(), [], req_id)
+}
+
+priv fn handle_action(
+    mut s: UniversalState,
+    spec: ServiceSpec,
+    op: OpSpec,
+    eff_proto: str,
+    req: floci_core.AwsRequest,
+    input: Map<str, std.json.Value>,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let cands = collect_lookup_candidates(op, input)
+    let now_ms = req.caller.now_epoch_ms
+    if resolve_record(s, req.caller, spec.key, op.resource, cands) is .Some(rec) {
+        let out_val = render_single_record_output(op, rec, eff_proto, now_ms)
+        let headers = build_response_headers(op, .Some(rec), req)
+        return render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+    }
+    let id = if !cands.is_empty() { cands[0u64].clone() } else { generate_resource_id(mut s, spec.key, op.resource) }
+    let stub = ResourceRecord {
+        id: id.clone(),
+        name: id.clone(),
+        arn: build_resource_arn(req.caller, spec, op.resource, id),
+        service: spec.key.clone(),
+        collection: op.resource.clone(),
+        account_id: req.caller.account_id.clone(),
+        aws_region: req.caller.aws_region.clone(),
+        status: default_status_from_layout(op.layout),
+        etag: s.rng.next_hex(16u64),
+        created_ms: now_ms,
+        updated_ms: now_ms,
+        data_json: map_to_json_object(input).encode(),
+        tags: Map.new(),
+    }
+    let out_val = render_single_record_output(op, stub, eff_proto, now_ms)
+    let headers = build_response_headers(op, .Some(stub), req)
+    render_protocol_success(eff_proto, spec, op, out_val, headers, req_id)
+}

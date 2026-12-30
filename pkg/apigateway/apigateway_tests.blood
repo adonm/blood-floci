@@ -1,0 +1,854 @@
+/// Pure-VM unit and compatibility tests for floci_apigateway (REST v1, HTTP/WebSocket v2, Execute-API, OpenAPI).
+namespace floci_apigateway
+
+priv fn mk_req(method: floci_core.AwsMethod, path: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(method, path)
+}
+
+priv fn mk_json_req(method: floci_core.AwsMethod, path: str, body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(method, path)
+        .with_header("Content-Type", "application/json")
+        .with_body_str(body)
+}
+
+priv fn parse_resp_json(res: ApiGatewayDispatchResult) -> std.json.Value {
+    floci_core.parse_json_or_empty(res.response.body)
+}
+
+test "v1 full lifecycle and routing precedence" {
+    assert(package_ready())
+    let s = ApiGatewayState.new(42u64)
+
+    // CreateRestApi
+    let created = s.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"orders-api","description":"v1 test"}"#))
+    assert(created.handled)
+    assert(created.response.status == 201u16)
+    let api_json = parse_resp_json(created)
+    let api_id = floci_core.json_str_or(api_json, "id", "")
+    let root_id = floci_core.json_str_or(api_json, "rootResourceId", "")
+    assert(!api_id.is_empty())
+    assert(!root_id.is_empty())
+    assert(floci_core.json_str_or(api_json, "name", "") == "orders-api")
+
+    // Verify GetRestApi + Patch + GetRestApis
+    let got = s.handle_v1(mk_req(.Get, "/restapis/$api_id"))
+    assert(got.response.status == 200u16)
+    let patched = s.handle_v1(mk_json_req(
+        .Patch,
+        "/restapis/$api_id",
+        r#"{"patchOperations":[{"op":"replace","path":"/description","value":"updated desc"}]}"#,
+    ))
+    assert(patched.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(patched), "description", "") == "updated desc")
+
+    let listed = s.handle_v1(mk_req(.Get, "/restapis"))
+    assert(listed.response.status == 200u16)
+    assert(floci_core.json_list(parse_resp_json(listed), "item").len() == 1u64)
+
+    // Create resource tree: /users, /users/{userId}, /users/me, /things, /things/real, /things/{proxy+}
+    let r_users = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$root_id", r#"{"pathPart":"users"}"#))
+    assert(r_users.response.status == 201u16)
+    let users_id = floci_core.json_str_or(parse_resp_json(r_users), "id", "")
+    assert(floci_core.json_str_or(parse_resp_json(r_users), "path", "") == "/users")
+
+    let r_uid = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$users_id", r#"{"pathPart":"{userId}"}"#))
+    let uid_id = floci_core.json_str_or(parse_resp_json(r_uid), "id", "")
+    assert(floci_core.json_str_or(parse_resp_json(r_uid), "path", "") == "/users/{userId}")
+
+    let r_me = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$users_id", r#"{"pathPart":"me"}"#))
+    let me_id = floci_core.json_str_or(parse_resp_json(r_me), "id", "")
+
+    let r_things = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$root_id", r#"{"pathPart":"things"}"#))
+    let things_id = floci_core.json_str_or(parse_resp_json(r_things), "id", "")
+    let r_real = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$things_id", r#"{"pathPart":"real"}"#))
+    let real_id = floci_core.json_str_or(parse_resp_json(r_real), "id", "")
+    let r_proxy = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$things_id", r#"{"pathPart":"{proxy+}"}"#))
+    let proxy_id = floci_core.json_str_or(parse_resp_json(r_proxy), "id", "")
+
+    // Wire MOCK integrations
+    wire_mock(mut s, api_id, uid_id, "GET", r#"{"servedBy":"users-by-id","id":"$input.params('userId')"}"#)
+    wire_mock(mut s, api_id, me_id, "PATCH", r#"{"servedBy":"users-me"}"#)
+    wire_mock(mut s, api_id, real_id, "GET", r#"{"servedBy":"things-real"}"#)
+    wire_mock(mut s, api_id, proxy_id, "ANY", r#"{"servedBy":"things-proxy","p":"$input.params('proxy')"}"#)
+
+    // Deploy to stage prod
+    let dep = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"prod","description":"v1"}"#))
+    assert(dep.response.status == 201u16)
+
+    // GET /users/me -> served by /users/{userId} with userId="me"
+    let e1 = s.handle_v1(mk_req(.Get, "/restapis/$api_id/prod/_user_request_/users/me"))
+    assert(e1.response.status == 200u16)
+    let e1_json = parse_resp_json(e1)
+    assert(floci_core.json_str_or(e1_json, "servedBy", "") == "users-by-id")
+    assert(floci_core.json_str_or(e1_json, "id", "") == "me")
+
+    // PATCH /users/me -> served by literal /users/me
+    let e2 = s.handle_v1(mk_req(.Patch, "/restapis/$api_id/prod/_user_request_/users/me"))
+    assert(e2.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(e2), "servedBy", "") == "users-me")
+
+    // GET /things/real -> literal /things/real
+    let e3 = s.handle_v1(mk_req(.Get, "/restapis/$api_id/prod/_user_request_/things/real"))
+    assert(e3.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(e3), "servedBy", "") == "things-real")
+
+    // POST /things/real -> yields to /things/{proxy+} ANY
+    let e4 = s.handle_v1(mk_req(.Post, "/restapis/$api_id/prod/_user_request_/things/real"))
+    assert(e4.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(e4), "servedBy", "") == "things-proxy")
+    assert(floci_core.json_str_or(parse_resp_json(e4), "p", "") == "real")
+
+    // POST /users/me -> no candidate declares POST -> 403 MissingAuthenticationTokenException
+    let e5 = s.handle_v1(mk_req(.Post, "/restapis/$api_id/prod/_user_request_/users/me"))
+    assert(e5.response.status == 403u16)
+    assert(e5.response.header("x-amzn-errortype") == .Some("MissingAuthenticationTokenException"))
+    assert(floci_core.json_str_or(parse_resp_json(e5), "message", "") == "Missing Authentication Token")
+
+    // Export stage OpenAPI 3.0
+    let exp = s.handle_v1(mk_req(.Get, "/restapis/$api_id/stages/prod/exports/oas30").with_query("extensions=integrations"))
+    assert(exp.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(exp), "openapi", "") == "3.0.1")
+}
+
+priv fn wire_mock(mut s: ApiGatewayState, api_id: str, res_id: str, method: str, template: str) {
+    let m = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$res_id/methods/$method", r#"{"authorizationType":"NONE"}"#))
+    assert(m.response.status == 201u16)
+    let mr = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$res_id/methods/$method/responses/200", "{}"))
+    assert(mr.response.status == 201u16)
+    let integ = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$res_id/methods/$method/integration",
+        r#"{"type":"MOCK","requestTemplates":{"application/json":"{\"statusCode\":200}"}}"#,
+    ))
+    assert(integ.response.status == 201u16)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("selectionPattern", "")
+    w.key("responseTemplates")
+    w.begin_object()
+    w.field_str("application/json", template)
+    w.end_object()
+    w.end_object()
+    let ir = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$res_id/methods/$method/integration/responses/200",
+        w.finish(),
+    ))
+    assert(ir.response.status == 201u16)
+}
+
+test "v1 lambda proxy and complete downstream" {
+    let s = ApiGatewayState.new(100u64)
+    let created = s.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"proxy-api"}"#))
+    let api_json = parse_resp_json(created)
+    let api_id = floci_core.json_str_or(api_json, "id", "")
+    let root_id = floci_core.json_str_or(api_json, "rootResourceId", "")
+
+    let r_items = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$root_id", r#"{"pathPart":"items"}"#))
+    let items_id = floci_core.json_str_or(parse_resp_json(r_items), "id", "")
+    let r_id = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/resources/$items_id", r#"{"pathPart":"{id}"}"#))
+    let item_id = floci_core.json_str_or(parse_resp_json(r_id), "id", "")
+
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$item_id/methods/POST", r#"{"authorizationType":"NONE"}"#))
+    let uri = "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:echo-fn/invocations"
+    let _ = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$item_id/methods/POST/integration",
+        "{\"type\":\"AWS_PROXY\",\"httpMethod\":\"POST\",\"uri\":\"$uri\"}",
+    ))
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"dev","variables":{"env":"testing"}}"#))
+
+    let invoke_req = floci_core.AwsRequest.new(.Post, "/restapis/$api_id/dev/_user_request_/items/42")
+        .with_query("tag=a&tag=b")
+        .with_header("Content-Type", "application/json")
+        .with_header("X-Custom", "hello")
+        .with_body_str(r#"{"qty":3}"#)
+    let disp = s.handle_v1(invoke_req)
+    assert(disp.handled)
+    let .Some(call) = disp.pending_call else {
+        assert(false)
+        return
+    }
+    match call {
+        .LambdaProxy { function_arn, payload_json } => {
+            assert(function_arn == "arn:aws:lambda:us-east-1:000000000000:function:echo-fn")
+            let ev = floci_core.parse_json_str(payload_json) ?? std.json.object().finish()
+            assert(floci_core.json_str_or(ev, "resource", "") == "/items/{id}")
+            assert(floci_core.json_str_or(ev, "path", "") == "/items/42")
+            assert(floci_core.json_str_or(ev, "httpMethod", "") == "POST")
+            assert(floci_core.json_str_or(ev, "body", "") == r#"{"qty":3}"#)
+            if floci_core.json_get(ev, "pathParameters") is .Some(pp) {
+                assert(floci_core.json_str_or(pp, "id", "") == "42")
+            } else {
+                assert(false)
+            }
+            if floci_core.json_get(ev, "stageVariables") is .Some(sv) {
+                assert(floci_core.json_str_or(sv, "env", "") == "testing")
+            } else {
+                assert(false)
+            }
+        },
+        _ => assert(false),
+    }
+
+    // Complete downstream with normal Lambda proxy response
+    let lambda_out = floci_core.AwsResponse.ok_json(
+        r#"{"statusCode":201,"headers":{"X-From-Lambda":"yes","Content-Type":"application/json"},"body":"{\"created\":true}","isBase64Encoded":false}"#
+    )
+    let final_resp = s.complete_downstream(api_id, "AWS_PROXY", lambda_out, "req-123")
+    assert(final_resp.status == 201u16)
+    assert(final_resp.header("X-From-Lambda") == .Some("yes"))
+    assert(final_resp.header("x-amzn-requestid") == .Some("req-123"))
+    assert(final_resp.body_str() == r#"{"created":true}"#)
+
+    // Complete downstream with base64-encoded body ("hello")
+    let b64_resp = floci_core.AwsResponse.ok_json(
+        r#"{"statusCode":200,"headers":{"Content-Type":"text/plain"},"body":"aGVsbG8=","isBase64Encoded":true}"#
+    )
+    let decoded = s.complete_downstream(api_id, "AWS_PROXY", b64_resp, "req-124")
+    assert(decoded.status == 200u16)
+    assert(decoded.body_str() == "hello")
+
+    // Complete downstream with Lambda function error -> 502
+    let err_resp = floci_core.AwsResponse.ok_json(r#"{"errorMessage":"boom"}"#)
+        .with_header("X-Amz-Function-Error", "Unhandled")
+    let bad_gw = s.complete_downstream(api_id, "AWS_PROXY", err_resp, "req-125")
+    assert(bad_gw.status == 502u16)
+}
+
+test "v1 request models recursive refs and snapshot isolation" {
+    let s = ApiGatewayState.new(200u64)
+
+    // 1. OpenAPI 3.0 import with recursive sibling models (Status + Request -> child: Request)
+    let oas_doc = r##"{
+        "openapi": "3.0.1",
+        "info": {"title": "model-refs", "version": "1"},
+        "x-amazon-apigateway-request-validators": {
+            "body": {"validateRequestBody": true, "validateRequestParameters": false}
+        },
+        "components": {
+            "schemas": {
+                "Status": {"type": "string", "enum": ["READY"]},
+                "Request": {
+                    "type": "object",
+                    "required": ["status"],
+                    "properties": {
+                        "status": {"$ref": "#/components/schemas/Status"},
+                        "child": {"$ref": "#/components/schemas/Request"}
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/status": {
+                "post": {
+                    "responses": {"200": {"description": "accepted"}},
+                    "x-amazon-apigateway-request-validator": "body",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {"schema": {"$ref": "#/components/schemas/Request"}}
+                        }
+                    },
+                    "x-amazon-apigateway-integration": {
+                        "type": "mock",
+                        "requestTemplates": {"application/json": "{\"statusCode\":200}"},
+                        "responses": {
+                            "default": {
+                                "statusCode": "200",
+                                "responseTemplates": {"application/json": "{\"accepted\":true}"}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }"##
+
+    let imp = s.handle_v1(
+        mk_json_req(.Post, "/restapis", oas_doc)
+            .with_query("mode=import&failonwarnings=true&endpointConfigurationTypes=REGIONAL")
+    )
+    assert(imp.response.status == 201u16)
+    let api_id = floci_core.json_str_or(parse_resp_json(imp), "id", "")
+
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"probe"}"#))
+
+    // Valid simple and nested recursive payloads pass
+    let ok1 = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", r#"{"status":"READY"}"#))
+    assert(ok1.response.status == 200u16)
+    assert(floci_core.json_bool(parse_resp_json(ok1), "accepted") == .Some(true))
+
+    let ok2 = s.handle_execute_api(
+        api_id, "probe", "/status",
+        mk_json_req(.Post, "/status", r#"{"status":"READY","child":{"status":"READY"}}"#),
+    )
+    assert(ok2.response.status == 200u16)
+
+    // Invalid payloads fail with 400 Invalid request body
+    let bad1 = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", "{}"))
+    assert(bad1.response.status == 400u16)
+    assert(floci_core.json_str_or(parse_resp_json(bad1), "message", "") == "Invalid request body")
+
+    let bad2 = s.handle_execute_api(
+        api_id, "probe", "/status",
+        mk_json_req(.Post, "/status", r#"{"status":"READY","child":{"status":"INVALID"}}"#),
+    )
+    assert(bad2.response.status == 400u16)
+
+    // Update Status model enum -> ["DONE"] + rewrite Request $ref to full API Gateway URL form
+    let url_schema = "{\"type\":\"object\",\"required\":[\"status\"],\"properties\":{\"status\":{\"$$ref\":\"https://apigateway.amazonaws.com/restapis/$api_id/models/Status\"},\"child\":{\"$$ref\":\"https://apigateway.amazonaws.com/restapis/$api_id/models/Request\"}}}"
+    let w_patch1 = std.json.Writer.new()
+    w_patch1.begin_object()
+    w_patch1.key("patchOperations")
+    w_patch1.begin_array()
+    w_patch1.begin_object()
+    w_patch1.field_str("op", "replace")
+    w_patch1.field_str("path", "/schema")
+    w_patch1.field_str("value", r#"{"type":"string","enum":["DONE"]}"#)
+    w_patch1.end_object()
+    w_patch1.end_array()
+    w_patch1.end_object()
+    let upd_s = s.handle_v1(mk_json_req(.Patch, "/restapis/$api_id/models/Status", w_patch1.finish()))
+    assert(upd_s.response.status == 200u16)
+
+    let w_patch2 = std.json.Writer.new()
+    w_patch2.begin_object()
+    w_patch2.key("patchOperations")
+    w_patch2.begin_array()
+    w_patch2.begin_object()
+    w_patch2.field_str("op", "replace")
+    w_patch2.field_str("path", "/schema")
+    w_patch2.field_str("value", url_schema)
+    w_patch2.end_object()
+    w_patch2.end_array()
+    w_patch2.end_object()
+    let upd_r = s.handle_v1(mk_json_req(.Patch, "/restapis/$api_id/models/Request", w_patch2.finish()))
+    assert(upd_r.response.status == 200u16)
+
+    // Before redeployment: snapshot still validates against READY!
+    let pre_ok = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", r#"{"status":"READY"}"#))
+    assert(pre_ok.response.status == 200u16)
+    let pre_bad = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", r#"{"status":"DONE"}"#))
+    assert(pre_bad.response.status == 400u16)
+
+    // After redeployment: DONE passes (including URL $ref resolution) and READY fails!
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"probe"}"#))
+    let post_ok = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", r#"{"status":"DONE"}"#))
+    assert(post_ok.response.status == 200u16)
+    let post_bad = s.handle_execute_api(api_id, "probe", "/status", mk_json_req(.Post, "/status", r#"{"status":"READY"}"#))
+    assert(post_bad.response.status == 400u16)
+}
+
+test "v1 request model content type selection" {
+    let s = ApiGatewayState.new(250u64)
+    let api_r = s.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"ct-models"}"#))
+    let api_id = floci_core.json_str_or(parse_resp_json(api_r), "id", "")
+    let root_id = floci_core.json_str_or(parse_resp_json(api_r), "rootResourceId", "")
+
+    let val_r = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/requestvalidators", r#"{"name":"body","validateRequestBody":true,"validateRequestParameters":false}"#))
+    let val_id = floci_core.json_str_or(parse_resp_json(val_r), "id", "")
+
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/models", r#"{"name":"Named","contentType":"application/json","schema":"{\"type\":\"object\",\"required\":[\"name\"]}"}"#))
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/models", r#"{"name":"Fallback","contentType":"application/json","schema":"{\"type\":\"object\",\"required\":[\"fallback\"]}"}"#))
+
+    let _ = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$root_id/methods/POST",
+        "{\"authorizationType\":\"NONE\",\"requestValidatorId\":\"$val_id\",\"requestModels\":{\"application/json\":\"Named\",\"$$default\":\"Fallback\"}}",
+    ))
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$root_id/methods/POST/responses/200", "{}"))
+    let _ = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$root_id/methods/POST/integration",
+        r#"{"type":"MOCK","requestTemplates":{"application/json":"{\"statusCode\":200}","text/plain":"{\"statusCode\":200}"}}"#,
+    ))
+    let _ = s.handle_v1(mk_json_req(
+        .Put,
+        "/restapis/$api_id/resources/$root_id/methods/POST/integration/responses/200",
+        r#"{"selectionPattern":"","responseTemplates":{"application/json":"{\"ok\":true}"}}"#,
+    ))
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"test"}"#))
+
+    // application/json; charset=utf-8 -> selects Named (requires "name")
+    let r_named_ok = s.handle_execute_api(
+        api_id, "test", "/",
+        floci_core.AwsRequest.new(.Post, "/").with_header("Content-Type", "application/json; charset=utf-8").with_body_str(r#"{"name":"ok"}"#),
+    )
+    assert(r_named_ok.response.status == 200u16)
+    let r_named_bad = s.handle_execute_api(
+        api_id, "test", "/",
+        floci_core.AwsRequest.new(.Post, "/").with_header("Content-Type", "application/json; charset=utf-8").with_body_str(r#"{"fallback":"ok"}"#),
+    )
+    assert(r_named_bad.response.status == 400u16)
+
+    // text/plain -> falls back to $default -> Fallback (requires "fallback")
+    let r_fb_ok = s.handle_execute_api(
+        api_id, "test", "/",
+        floci_core.AwsRequest.new(.Post, "/").with_header("Content-Type", "text/plain").with_body_str(r#"{"fallback":"ok"}"#),
+    )
+    assert(r_fb_ok.response.status == 200u16)
+    let r_fb_bad = s.handle_execute_api(
+        api_id, "test", "/",
+        floci_core.AwsRequest.new(.Post, "/").with_header("Content-Type", "text/plain").with_body_str(r#"{"name":"ok"}"#),
+    )
+    assert(r_fb_bad.response.status == 400u16)
+
+    // Absent Content-Type -> defaults to application/json -> Named
+    let r_absent = s.handle_execute_api(
+        api_id, "test", "/",
+        floci_core.AwsRequest.new(.Post, "/").with_body_str(r#"{"name":"ok"}"#),
+    )
+    assert(r_absent.response.status == 200u16)
+}
+
+test "v1 openapi import warnings and integration types" {
+    let s = ApiGatewayState.new(300u64)
+
+    // Unknown integration types & non-array security
+    let bad_doc = r#"{
+        "openapi": "3.0.2",
+        "info": {"title": "warn-api", "version": "1.0"},
+        "paths": {
+            "/bad1": {
+                "get": {
+                    "security": "not-an-array",
+                    "responses": {"200": {"description": "ok"}},
+                    "x-amazon-apigateway-integration": {"type": "http-proxy"}
+                }
+            },
+            "/good": {
+                "x-amazon-apigateway-any-method": {
+                    "responses": {"200": {"description": "ok"}},
+                    "x-amazon-apigateway-integration": {"type": "Aws_Proxy", "httpMethod": "POST", "uri": "arn:aws:lambda:us-east-1:000000000000:function:f", "timeoutInMillis": 12000}
+                }
+            }
+        }
+    }"#
+
+    // failOnWarnings=true creates nothing and returns 400 BadRequestException
+    let strict = s.handle_v1(mk_json_req(.Post, "/restapis", bad_doc).with_query("mode=import&failonwarnings=true"))
+    assert(strict.response.status == 400u16)
+    assert(strict.response.header("x-amzn-errortype") == .Some("BadRequestException"))
+    let err_msg = floci_core.json_str_or(parse_resp_json(strict), "message", "")
+    assert(err_msg.contains("security"))
+    assert(err_msg.contains("Unknown integration type 'http-proxy' for 'GET /bad1'. Ignoring."))
+    assert(floci_core.json_list(parse_resp_json(s.handle_v1(mk_req(.Get, "/restapis"))), "item").is_empty())
+
+    // failOnWarnings=false succeeds with warnings array and omits invalid integration
+    let lenient = s.handle_v1(mk_json_req(.Post, "/restapis", bad_doc).with_query("mode=import&failonwarnings=false"))
+    assert(lenient.response.status == 201u16)
+    let lj = parse_resp_json(lenient)
+    let api_id = floci_core.json_str_or(lj, "id", "")
+    let warnings = floci_core.json_str_list(lj, "warnings")
+    assert(warnings.len() == 2u64)
+
+    // Verify /good has canonical AWS_PROXY on ANY method, while /bad1 GET has no integration
+    let res_list = floci_core.json_list(parse_resp_json(s.handle_v1(mk_req(.Get, "/restapis/$api_id/resources"))), "item")
+    let bad1_id = ""
+    let good_id = ""
+    for r in res_list {
+        let p = floci_core.json_str_or(r, "path", "")
+        if p == "/bad1" { bad1_id = floci_core.json_str_or(r, "id", "") }
+        if p == "/good" { good_id = floci_core.json_str_or(r, "id", "") }
+    }
+    let bad_integ = s.handle_v1(mk_req(.Get, "/restapis/$api_id/resources/$bad1_id/methods/GET/integration"))
+    assert(bad_integ.response.status == 404u16)
+    let good_integ = s.handle_v1(mk_req(.Get, "/restapis/$api_id/resources/$good_id/methods/ANY/integration"))
+    assert(good_integ.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(good_integ), "type", "") == "AWS_PROXY")
+    assert(floci_core.json_i64(parse_resp_json(good_integ), "timeoutInMillis") == .Some(12000i64))
+
+    // Clean PutRestApi overwrite clears warnings
+    let clean_doc = r#"{"openapi":"3.0.1","info":{"title":"clean-api","version":"1"},"paths":{"/ok":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#
+    let cleaned = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id", clean_doc).with_query("mode=overwrite&failonwarnings=true"))
+    assert(cleaned.response.status == 200u16)
+    assert(floci_core.json_str_list(parse_resp_json(cleaned), "warnings").is_empty())
+}
+
+test "v1 supporting resources and tags" {
+    let s = ApiGatewayState.new(400u64)
+
+    // API Key + UsagePlan + UsagePlanKey
+    let k_res = s.handle_v1(mk_json_req(.Post, "/apikeys", r#"{"name":"my-key","enabled":true,"value":"secret-key-value-12345"}"#))
+    assert(k_res.response.status == 201u16)
+    let key_id = floci_core.json_str_or(parse_resp_json(k_res), "id", "")
+
+    let up_res = s.handle_v1(mk_json_req(.Post, "/usageplans", r#"{"name":"gold","throttle":{"burstLimit":100,"rateLimit":50.0},"quota":{"limit":1000,"period":"MONTH"}}"#))
+    assert(up_res.response.status == 201u16)
+    let plan_id = floci_core.json_str_or(parse_resp_json(up_res), "id", "")
+
+    let upk_res = s.handle_v1(mk_json_req(.Post, "/usageplans/$plan_id/keys", "{\"keyId\":\"$key_id\",\"keyType\":\"API_KEY\"}"))
+    assert(upk_res.response.status == 201u16)
+    assert(floci_core.json_str_or(parse_resp_json(upk_res), "id", "") == key_id)
+
+    // DomainName + BasePathMapping
+    let dom = s.handle_v1(mk_json_req(.Post, "/domainnames", r#"{"domainName":"api.example.com"}"#))
+    assert(dom.response.status == 201u16)
+    let bpm = s.handle_v1(mk_json_req(.Post, "/domainnames/api.example.com/basepathmappings", r#"{"basePath":"v1","restApiId":"abc123","stage":"prod"}"#))
+    assert(bpm.response.status == 201u16)
+    assert(floci_core.json_str_or(parse_resp_json(bpm), "basePath", "") == "v1")
+
+    // VpcLink
+    let vl = s.handle_v1(mk_json_req(.Post, "/vpclinks", r#"{"name":"nlb-link","targetArns":["arn:aws:elasticloadbalancing:us-east-1:000000000000:loadbalancer/net/test/123"]}"#))
+    assert(vl.response.status == 202u16)
+    let vl_id = floci_core.json_str_or(parse_resp_json(vl), "id", "")
+    assert(s.handle_v1(mk_req(.Get, "/vpclinks/$vl_id")).response.status == 200u16)
+
+    // Account
+    let acc_patch = s.handle_v1(mk_json_req(.Patch, "/account", r#"{"patchOperations":[{"op":"replace","path":"/cloudwatchRoleArn","value":"arn:aws:iam::000000000000:role/cw"}]}"#))
+    assert(acc_patch.response.status == 200u16)
+    assert(floci_core.json_str_or(parse_resp_json(acc_patch), "cloudwatchRoleArn", "") == "arn:aws:iam::000000000000:role/cw")
+
+    // Authorizer & Tags on RestApi
+    let api_r = s.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"tagged-api","tags":{"env":"dev"}}"#))
+    let api_id = floci_core.json_str_or(parse_resp_json(api_r), "id", "")
+    let auth_r = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/authorizers", r#"{"name":"tok","type":"TOKEN","identitySource":"method.request.header.Authorization"}"#))
+    assert(auth_r.response.status == 201u16)
+
+    let encoded_arn = floci_core.percent_encode_uri("arn:aws:apigateway:us-east-1::/restapis/$api_id", true)
+    let tag_put = s.handle_v1(mk_json_req(.Put, "/tags/$encoded_arn", r#"{"tags":{"team":"core"}}"#))
+    assert(tag_put.response.status == 204u16)
+    let tag_get = s.handle_v1(mk_req(.Get, "/tags/$encoded_arn"))
+    assert(tag_get.response.status == 200u16)
+    let tmap = floci_core.json_str_map(parse_resp_json(tag_get), "tags")
+    assert(tmap.lookup("env") == .Some("dev"))
+    assert(tmap.lookup("team") == .Some("core"))
+
+    let tag_del = s.handle_v1(mk_req(.Delete, "/tags/$encoded_arn").with_query("tagKeys=env"))
+    assert(tag_del.response.status == 204u16)
+    let tmap2 = floci_core.json_str_map(parse_resp_json(s.handle_v1(mk_req(.Get, "/tags/$encoded_arn"))), "tags")
+    assert(tmap2.lookup("env") is .None)
+    assert(tmap2.lookup("team") == .Some("core"))
+}
+
+test "v2 http api lifecycle routing and v2 payload" {
+    let s = ApiGatewayState.new(500u64)
+
+    // Create HTTP API with CORS
+    let create_body = r#"{
+        "name": "http-v2-api",
+        "protocolType": "HTTP",
+        "corsConfiguration": {
+            "allowOrigins": ["https://app.example.com"],
+            "allowMethods": ["GET", "POST"],
+            "allowHeaders": ["Authorization"]
+        },
+        "tags": {"initial": "tag"}
+    }"#
+    let c_res = s.handle_v2(mk_json_req(.Post, "/v2/apis", create_body))
+    assert(c_res.handled)
+    assert(c_res.response.status == 201u16)
+    let cj = parse_resp_json(c_res)
+    let api_id = floci_core.json_str_or(cj, "apiId", "")
+    assert(floci_core.json_str_or(cj, "protocolType", "") == "HTTP")
+    assert(floci_core.json_str_or(cj, "routeSelectionExpression", "") == r"${request.method} ${request.path}")
+    assert(floci_core.json_str_or(cj, "apiEndpoint", "").starts_with("https://"))
+
+    // Models rejected on HTTP APIs with exact AWS message
+    let mod_err = s.handle_v2(mk_json_req(.Post, "/v2/apis/$api_id/models", r#"{"name":"M","schema":"{}"}"#))
+    assert(mod_err.response.status == 400u16)
+    assert(floci_core.json_str_or(parse_resp_json(mod_err), "message", "") == "Currently, Models are not permitted for APIs with a protocol type of HTTP")
+
+    // Create Lambda integration
+    let int_res = s.handle_v2(mk_json_req(
+        .Post,
+        "/v2/apis/$api_id/integrations",
+        r#"{"integrationType":"AWS_PROXY","integrationUri":"arn:aws:lambda:us-east-1:000000000000:function:v2-fn","payloadFormatVersion":"2.0"}"#,
+    ))
+    assert(int_res.response.status == 201u16)
+    let int_id = floci_core.json_str_or(parse_resp_json(int_res), "integrationId", "")
+
+    // Create routes: GET /items/{id}, ANY /proxy/{proxy+}, $default
+    let r1 = s.handle_v2(mk_json_req(.Post, "/v2/apis/$api_id/routes", "{\"routeKey\":\"GET /items/{id}\",\"target\":\"integrations/$int_id\"}"))
+    assert(r1.response.status == 201u16)
+    let r2 = s.handle_v2(mk_json_req(.Post, "/v2/apis/$api_id/routes", "{\"routeKey\":\"ANY /proxy/{proxy+}\",\"target\":\"integrations/$int_id\"}"))
+    assert(r2.response.status == 201u16)
+    let r3 = s.handle_v2(mk_json_req(.Post, "/v2/apis/$api_id/routes", "{\"routeKey\":\"$$default\",\"target\":\"integrations/$int_id\"}"))
+    assert(r3.response.status == 201u16)
+
+    // Create $default stage with stageVariables
+    let st_res = s.handle_v2(mk_json_req(
+        .Post,
+        "/v2/apis/$api_id/stages",
+        r#"{"stageName":"$default","autoDeploy":true,"stageVariables":{"tier":"beta"}}"#,
+    ))
+    assert(st_res.response.status == 201u16)
+
+    // Execute GET /items/99 -> matches GET /items/{id} with HTTP API v2.0 payload!
+    let exec_req = floci_core.AwsRequest.new(.Get, "/items/99")
+        .with_query("k=1&k=2")
+        .with_header("Cookie", "sid=abc; theme=dark")
+        .with_header("X-Trace", "t1")
+    let d1 = s.handle_execute_api(api_id, r"$default", "/items/99", exec_req)
+    assert(d1.handled)
+    let .Some(c1) = d1.pending_call else {
+        assert(false)
+        return
+    }
+    match c1 {
+        .LambdaProxy { function_arn, payload_json } => {
+            assert(function_arn == "arn:aws:lambda:us-east-1:000000000000:function:v2-fn")
+            let ev = floci_core.parse_json_str(payload_json) ?? std.json.object().finish()
+            assert(floci_core.json_str_or(ev, "version", "") == "2.0")
+            assert(floci_core.json_str_or(ev, "routeKey", "") == "GET /items/{id}")
+            assert(floci_core.json_str_or(ev, "rawPath", "") == "/items/99")
+            assert(floci_core.json_str_or(ev, "rawQueryString", "") == "k=1&k=2")
+            assert(floci_core.json_str_list(ev, "cookies").len() == 2u64)
+            if floci_core.json_get(ev, "pathParameters") is .Some(pp) {
+                assert(floci_core.json_str_or(pp, "id", "") == "99")
+            } else {
+                assert(false)
+            }
+            if floci_core.json_get(ev, "queryStringParameters") is .Some(qp) {
+                assert(floci_core.json_str_or(qp, "k", "") == "1,2")
+            } else {
+                assert(false)
+            }
+            if floci_core.json_get(ev, "requestContext") is .Some(rc) {
+                if floci_core.json_get(rc, "http") is .Some(h) {
+                    assert(floci_core.json_str_or(h, "method", "") == "GET")
+                    assert(floci_core.json_str_or(h, "path", "") == "/items/99")
+                } else { assert(false) }
+            } else { assert(false) }
+        },
+        _ => assert(false),
+    }
+
+    // Execute POST /proxy/a/b/c -> matches ANY /proxy/{proxy+}
+    let d2 = s.handle_execute_api(api_id, r"$default", "/proxy/a/b/c", mk_req(.Post, "/proxy/a/b/c"))
+    let .Some(c2) = d2.pending_call else { assert(false); return }
+    match c2 {
+        .LambdaProxy { function_arn: _, payload_json } => {
+            let ev = floci_core.parse_json_str(payload_json) ?? std.json.object().finish()
+            assert(floci_core.json_str_or(ev, "routeKey", "") == "ANY /proxy/{proxy+}")
+            if floci_core.json_get(ev, "pathParameters") is .Some(pp) {
+                assert(floci_core.json_str_or(pp, "proxy", "") == "a/b/c")
+            } else { assert(false) }
+        },
+        _ => assert(false),
+    }
+
+    // Execute DELETE /unmatched -> falls back to $default
+    let d3 = s.handle_execute_api(api_id, r"$default", "/unmatched", mk_req(.Delete, "/unmatched"))
+    let .Some(c3) = d3.pending_call else { assert(false); return }
+    match c3 {
+        .LambdaProxy { function_arn: _, payload_json } => {
+            let ev = floci_core.parse_json_str(payload_json) ?? std.json.object().finish()
+            assert(floci_core.json_str_or(ev, "routeKey", "") == r"$default")
+        },
+        _ => assert(false),
+    }
+
+    // HTTP API v2.0 complete_downstream shorthand (plain object without statusCode -> 200 JSON)
+    let sh = s.complete_downstream(api_id, "AWS_PROXY", floci_core.AwsResponse.ok_json(r#"{"hello":"world"}"#), "r-v2")
+    assert(sh.status == 200u16)
+    assert(sh.body_str() == r#"{"hello":"world"}"#)
+
+    // v2 Tagging via /v2/tags/{arn}
+    let arn = "arn:aws:apigateway:us-east-1::/apis/$api_id"
+    let enc_arn = floci_core.percent_encode_uri(arn, true)
+    assert(s.handle_v2(mk_json_req(.Post, "/v2/tags/$enc_arn", r#"{"tags":{"env":"prod"}}"#)).response.status == 201u16)
+    let got_tags = floci_core.json_str_map(parse_resp_json(s.handle_v2(mk_req(.Get, "/v2/tags/$enc_arn"))), "tags")
+    assert(got_tags.lookup("initial") == .Some("tag"))
+    assert(got_tags.lookup("env") == .Some("prod"))
+
+    // Quick-create + JSON 1.1 AmazonApiGatewayV2 target + WebSocket Models
+    let qc = s.handle_v2(
+        floci_core.AwsRequest.new(.Post, "/")
+            .with_header("X-Amz-Target", "AmazonApiGatewayV2.CreateApi")
+            .with_body_str(r#"{"Name":"quick","ProtocolType":"HTTP","Target":"arn:aws:lambda:us-east-1:000000000000:function:qc"}"#),
+    )
+    assert(qc.response.status == 201u16)
+    let qc_id = floci_core.json_str_or(parse_resp_json(qc), "ApiId", "")
+    let qc_exec = s.handle_execute_api(qc_id, r"$default", "/anything", mk_req(.Get, "/anything"))
+    assert(qc_exec.pending_call is .Some(_))
+
+    // WebSocket API allows Models
+    let ws = s.handle_v2(mk_json_req(.Post, "/v2/apis", r#"{"name":"ws-api","protocolType":"WEBSOCKET"}"#))
+    let ws_id = floci_core.json_str_or(parse_resp_json(ws), "apiId", "")
+    let ws_m = s.handle_v2(mk_json_req(.Post, "/v2/apis/$ws_id/models", r#"{"name":"Pet","contentType":"application/json","schema":"{\"type\":\"object\"}"}"#))
+    assert(ws_m.response.status == 201u16)
+}
+
+test "export import json round trip and clear" {
+    let s1 = ApiGatewayState.new(777u64)
+
+    // Populate v1 + v2 state
+    let r1 = s1.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"persist-v1"}"#))
+    let v1_id = floci_core.json_str_or(parse_resp_json(r1), "id", "")
+    let root_id = floci_core.json_str_or(parse_resp_json(r1), "rootResourceId", "")
+    wire_mock(mut s1, v1_id, root_id, "GET", r#"{"persisted":true}"#)
+    let _ = s1.handle_v1(mk_json_req(.Post, "/restapis/$v1_id/deployments", r#"{"stageName":"live"}"#))
+
+    let r2 = s1.handle_v2(mk_json_req(
+        .Post,
+        "/v2/apis",
+        r#"{"name":"persist-v2","protocolType":"HTTP","target":"arn:aws:lambda:us-east-1:000000000000:function:fn"}"#,
+    ))
+    let v2_id = floci_core.json_str_or(parse_resp_json(r2), "apiId", "")
+
+    let snapshot = s1.export_json()
+
+    let s2 = ApiGatewayState.new(1u64)
+    s2.import_json(snapshot)
+
+    // Verify both v1 and v2 APIs execute identically on restored state
+    let exec_v1 = s2.handle_execute_api(v1_id, "live", "/", mk_req(.Get, "/"))
+    assert(exec_v1.response.status == 200u16)
+    assert(floci_core.json_bool(parse_resp_json(exec_v1), "persisted") == .Some(true))
+
+    let exec_v2 = s2.handle_execute_api(v2_id, r"$default", "/ping", mk_req(.Get, "/ping"))
+    assert(exec_v2.pending_call is .Some(_))
+
+    // Verify clear wipes everything
+    s2.clear()
+    assert(s2.handle_v1(mk_req(.Get, "/restapis/$v1_id")).response.status == 404u16)
+    assert(s2.handle_v2(mk_req(.Get, "/v2/apis/$v2_id")).response.status == 404u16)
+}
+test "v1 swagger 2.0 import, merge mode, non-ascii integration rejection, and aws service integration" {
+    let s = ApiGatewayState.new(600u64)
+
+    // Swagger 2.0 with definitions + body parameter + consumes + AWS service integration
+    let swagger_doc = r##"{
+        "swagger": "2.0",
+        "info": {"title": "swagger-api", "version": "2.0"},
+        "consumes": ["application/json"],
+        "definitions": {
+            "Status": {"type": "string", "enum": ["OK"]},
+            "Body": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {"status": {"$ref": "#/definitions/Status"}}
+            }
+        },
+        "x-amazon-apigateway-request-validators": {
+            "full": {"validateRequestBody": true, "validateRequestParameters": true}
+        },
+        "paths": {
+            "/send": {
+                "post": {
+                    "x-amazon-apigateway-request-validator": "full",
+                    "parameters": [
+                        {"name": "queue", "in": "query", "required": true, "type": "string"},
+                        {"name": "body", "in": "body", "required": true, "schema": {"$ref": "#/definitions/Body"}}
+                    ],
+                    "responses": {"200": {"description": "sent"}},
+                    "x-amazon-apigateway-integration": {
+                        "type": "aws",
+                        "httpMethod": "POST",
+                        "uri": "arn:aws:apigateway:us-east-1:sqs:action/SendMessage",
+                        "requestParameters": {"integration.request.header.X-Source": "'apigw'"}
+                    }
+                }
+            }
+        }
+    }"##
+
+    let imp = s.handle_v1(mk_json_req(.Post, "/restapis", swagger_doc).with_query("mode=import&failonwarnings=true"))
+    assert imp.response.status == 201u16
+    let api_id = floci_core.json_str_or(parse_resp_json(imp), "id", "")
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"v1"}"#))
+
+    // Missing required query param fails with 400
+    let missing_q = s.handle_execute_api(api_id, "v1", "/send", mk_json_req(.Post, "/send", r#"{"status":"OK"}"#))
+    assert missing_q.response.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(missing_q), "message", "").contains("queue")
+
+    // Valid query param + valid body dispatches DownstreamCall.AwsService(sqs, SendMessage)
+    let ok_call = s.handle_execute_api(
+        api_id, "v1", "/send",
+        mk_json_req(.Post, "/send", r#"{"status":"OK"}"#).with_query("queue=my-q"),
+    )
+    assert ok_call.handled
+    let .Some(call) = ok_call.pending_call else { assert false; return }
+    match call {
+        .AwsService { target_service, action, method, path: _, body, headers } => {
+            assert target_service == "sqs"
+            assert action == "SendMessage"
+            assert method == .Post
+            assert body == r#"{"status":"OK"}"#
+            assert headers.lookup("X-Source") == .Some("apigw")
+        },
+        _ => assert false,
+    }
+
+    // Export swagger 2.0
+    let swg_exp = s.handle_v1(mk_req(.Get, "/restapis/$api_id/stages/v1/exports/swagger"))
+    assert swg_exp.response.status == 200u16
+    assert floci_core.json_str_or(parse_resp_json(swg_exp), "swagger", "") == "2.0"
+
+    // PutRestApi merge adds /extra without dropping /send, and rejects non-ASCII integration type ("hıttp")
+    let bad_unicode = r#"{"openapi":"3.0.2","info":{"title":"u","version":"1"},"paths":{"/u":{"get":{"responses":{"200":{"description":"ok"}},"x-amazon-apigateway-integration":{"type":"hıttp"}}}}}"#
+    let rej = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id", bad_unicode).with_query("mode=merge&failonwarnings=true"))
+    assert rej.response.status == 400u16
+    assert floci_core.json_str_or(parse_resp_json(rej), "message", "").contains("Unknown integration type 'hıttp'")
+
+    let extra_doc = r#"{"openapi":"3.0.2","info":{"title":"swagger-api","version":"2.1"},"paths":{"/extra":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#
+    let merged = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id", extra_doc).with_query("mode=merge&failonwarnings=true"))
+    assert merged.response.status == 200u16
+    let res_items = floci_core.json_list(parse_resp_json(s.handle_v1(mk_req(.Get, "/restapis/$api_id/resources"))), "item")
+    assert res_items.len() == 3u64
+}
+
+test "v1 api key enforcement and v2 full supporting CRUD plus CORS preflight" {
+    let s = ApiGatewayState.new(700u64)
+
+    // v1 API key enforcement
+    let api_r = s.handle_v1(mk_json_req(.Post, "/restapis", r#"{"name":"secured"}"#))
+    let api_id = floci_core.json_str_or(parse_resp_json(api_r), "id", "")
+    let root_id = floci_core.json_str_or(parse_resp_json(api_r), "rootResourceId", "")
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$root_id/methods/GET", r#"{"authorizationType":"NONE","apiKeyRequired":true}"#))
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$root_id/methods/GET/responses/200", "{}"))
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$root_id/methods/GET/integration", r#"{"type":"MOCK","requestTemplates":{"application/json":"{\"statusCode\":200}"}}"#))
+    let _ = s.handle_v1(mk_json_req(.Put, "/restapis/$api_id/resources/$root_id/methods/GET/integration/responses/200", r#"{"selectionPattern":"","responseTemplates":{"application/json":"{\"secret\":1}"}}"#))
+    let _ = s.handle_v1(mk_json_req(.Post, "/restapis/$api_id/deployments", r#"{"stageName":"prod"}"#))
+    let _ = s.handle_v1(mk_json_req(.Post, "/apikeys", r#"{"name":"k1","value":"valid-token-99","enabled":true}"#))
+
+    assert s.handle_execute_api(api_id, "prod", "/", mk_req(.Get, "/")).response.status == 403u16
+    assert s.handle_execute_api(api_id, "prod", "/", mk_req(.Get, "/").with_header("x-api-key", "wrong")).response.status == 403u16
+    assert s.handle_execute_api(api_id, "prod", "/", mk_req(.Get, "/").with_header("x-api-key", "valid-token-99")).response.status == 200u16
+
+    // v2 CORS preflight, Authorizers, Deployments, RouteResponses, IntegrationResponses, DomainNames, ApiMappings, VpcLinks
+    let v2_api = s.handle_v2(mk_json_req(
+        .Post,
+        "/v2/apis",
+        r#"{"name":"full-v2","protocolType":"HTTP","corsConfiguration":{"allowOrigins":["*"],"allowMethods":["GET","POST"],"allowHeaders":["Authorization"],"maxAge":600}}"#,
+    ))
+    let v2_id = floci_core.json_str_or(parse_resp_json(v2_api), "apiId", "")
+    let _ = s.handle_v2(mk_json_req(.Post, "/v2/apis/$v2_id/stages", r#"{"stageName":"$default","autoDeploy":true}"#))
+
+    let preflight = s.handle_execute_api(v2_id, r"$default", "/hello", mk_req(.Options, "/hello").with_header("Origin", "https://web.local"))
+    assert preflight.response.status == 204u16
+    assert preflight.response.header("Access-Control-Allow-Origin") == .Some("*")
+    assert preflight.response.header("Access-Control-Max-Age") == .Some("600")
+
+    let auth = s.handle_v2(mk_json_req(
+        .Post,
+        "/v2/apis/$v2_id/authorizers",
+        r#"{"name":"jwt-auth","authorizerType":"JWT","identitySource":["$request.header.Authorization"],"jwtConfiguration":{"audience":["aud1"],"issuer":"https://issuer.example.com"}}"#,
+    ))
+    assert auth.response.status == 201u16
+    let auth_id = floci_core.json_str_or(parse_resp_json(auth), "authorizerId", "")
+    assert s.handle_v2(mk_req(.Get, "/v2/apis/$v2_id/authorizers/$auth_id")).response.status == 200u16
+
+    let dep = s.handle_v2(mk_json_req(.Post, "/v2/apis/$v2_id/deployments", r#"{"description":"d1"}"#))
+    assert dep.response.status == 201u16
+    let dep_id = floci_core.json_str_or(parse_resp_json(dep), "deploymentId", "")
+    assert s.handle_v2(mk_json_req(.Patch, "/v2/apis/$v2_id/deployments/$dep_id", r#"{"description":"d2"}"#)).response.status == 200u16
+
+    let dom = s.handle_v2(mk_json_req(.Post, "/v2/domainnames", r#"{"domainName":"v2.example.com","domainNameConfigurations":[{"certificateArn":"arn:aws:acm:us-east-1:000000000000:certificate/1"}]}"#))
+    assert dom.response.status == 201u16
+    let map_r = s.handle_v2(mk_json_req(.Post, "/v2/domainnames/v2.example.com/apimappings", "{\"apiId\":\"$v2_id\",\"stage\":\"$$default\",\"apiMappingKey\":\"v2\"}"))
+    assert map_r.response.status == 201u16
+    let map_id = floci_core.json_str_or(parse_resp_json(map_r), "apiMappingId", "")
+    assert s.handle_v2(mk_req(.Get, "/v2/domainnames/v2.example.com/apimappings/$map_id")).response.status == 200u16
+
+    let vl = s.handle_v2(mk_json_req(.Post, "/v2/vpclinks", r#"{"name":"v2-link","subnetIds":["subnet-1"],"securityGroupIds":["sg-1"]}"#))
+    assert vl.response.status == 201u16
+    let vl_id = floci_core.json_str_or(parse_resp_json(vl), "vpcLinkId", "")
+    assert s.handle_v2(mk_json_req(.Patch, "/v2/vpclinks/$vl_id", r#"{"name":"v2-link-renamed"}"#)).response.status == 200u16
+
+    // Unhandled paths return handled=false cleanly
+    assert !s.handle_v1(mk_req(.Get, "/unrelated")).handled
+    assert !s.handle_v2(mk_req(.Get, "/unrelated")).handled
+}

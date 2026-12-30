@@ -27,6 +27,7 @@ priv fn handle_create_multipart_upload(
         content_encoding: hdrs.content_encoding,
         cache_control: hdrs.cache_control,
         content_disposition: hdrs.content_disposition,
+        checksum_type: req.header("x-amz-checksum-type"),
         metadata: hdrs.metadata,
         tags: hdrs.tags,
         initiated_ms: req.caller.now_epoch_ms,
@@ -272,17 +273,42 @@ priv fn handle_complete_multipart_upload(
         return dispatch_resp(move err_resp)
     }
 
-    // Concatenate part bytes AND raw 16-byte part MD5 digests for real S3 multipart ETag.
+    // Concatenate part bytes, raw 16-byte MD5, raw 32-byte SHA-256, and raw 4-byte BE CRC32 digests for S3 composite checksums.
     let combined = std.bytes.Bytes.with_capacity(total_size)
     let raw_md5s = std.bytes.Bytes.with_capacity(part_indices.len() * 16u64)
+    let raw_sha256s = std.bytes.Bytes.with_capacity(part_indices.len() * 32u64)
+    let raw_crc32s = std.bytes.Bytes.with_capacity(part_indices.len() * 4u64)
+    let part_infos: Vec<ObjectPartInfo> = []
     for pidx in part_indices {
-        combined.push_bytes(upload.parts[pidx].data)
-        let part_hex = normalize_etag(upload.parts[pidx].etag)
+        let p = upload.parts[pidx]
+        combined.push_bytes(p.data)
+        let part_hex = normalize_etag(p.etag)
         let digest_bytes = std.enc.hex_decode_vec(part_hex) catch { std.Malformed { .. } => [] }
         raw_md5s.push_bytes(digest_bytes)
+        let part_sha = std.crypto.sha256(p.data)
+        raw_sha256s.push_bytes(part_sha)
+        let part_crc = floci_core.crc32_u32(p.data)
+        raw_crc32s.push_u32_be(part_crc)
+        part_infos.push(ObjectPartInfo {
+            part_number: p.part_number,
+            size: p.data.len(),
+            checksum_sha256: std.enc.base64_str(part_sha, .Standard),
+            checksum_crc32: floci_core.crc32_base64(p.data),
+        })
     }
     let composite_hex = floci_core.md5_hex(raw_md5s.view_of())
     let composite_etag = "\"${composite_hex}-${part_indices.len()}\""
+    let composite_sha256 = "${floci_core.sha256_base64(raw_sha256s.view_of())}-${part_indices.len()}"
+    let composite_crc32 = "${floci_core.crc32_base64(raw_crc32s.view_of())}-${part_indices.len()}"
+    let req_ct: Option<str> = match req.header("x-amz-checksum-type") {
+        .Some(ct) => .Some(ct),
+        .None => upload.checksum_type.clone(),
+    }
+    let want_full = match req_ct {
+        .Some(ct) => floci_core.eq_ascii_ci(ct.trim(), "FULL_OBJECT"),
+        .None => false,
+    }
+    let eff_checksum_type = if want_full { "FULL_OBJECT" } else { "COMPOSITE" }
     let final_bytes = std.bytes.Bytes.into_vec(move combined)
 
     let stored = store_object_version(
@@ -299,6 +325,19 @@ priv fn handle_complete_multipart_upload(
         .Some(composite_etag),
         req.caller.now_epoch_ms,
     )
+    let eff_sha256 = if want_full { stored.sha256_b64.clone() } else { composite_sha256.clone() }
+    let eff_crc32 = if want_full { stored.crc32_b64.clone() } else { composite_crc32.clone() }
+    // Patch the newly stored latest version's composite checksums, checksum_type, and part metadata
+    if b.objects.remove(key.clone()) is .Some(vers) {
+        if !vers.is_empty() {
+            let last_i = vers.len() - 1u64
+            vers[last_i].checksum_sha256 = eff_sha256.clone()
+            vers[last_i].checksum_crc32 = eff_crc32.clone()
+            vers[last_i].checksum_type = eff_checksum_type.clone()
+            vers[last_i].parts = move part_infos
+        }
+        let _ = b.objects.put(key.clone(), move vers)
+    }
     let events = build_notification_events(
         b,
         "s3:ObjectCreated:CompleteMultipartUpload",
@@ -317,12 +356,19 @@ priv fn handle_complete_multipart_upload(
     w.elem("Bucket", bucket_name)
     w.elem("Key", key)
     w.elem("ETag", stored.etag)
+    w.elem("ChecksumSHA256", eff_sha256)
+    w.elem("ChecksumCRC32", eff_crc32)
+    w.elem("ChecksumType", eff_checksum_type)
     if stored.version_id is .Some(vid) {
         w.elem("VersionId", vid)
     }
     w.close("CompleteMultipartUploadResult")
 
-    let resp = s3_xml_ok(w.finish(), req_id).with_header("ETag", stored.etag)
+    let resp = s3_xml_ok(w.finish(), req_id)
+        .with_header("ETag", stored.etag)
+        .with_header("x-amz-checksum-sha256", eff_sha256)
+        .with_header("x-amz-checksum-crc32", eff_crc32)
+        .with_header("x-amz-checksum-type", eff_checksum_type)
     if stored.version_id is .Some(vid) {
         resp = resp.with_header("x-amz-version-id", vid)
     }

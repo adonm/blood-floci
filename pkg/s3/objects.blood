@@ -53,6 +53,8 @@ priv fn store_object_version(
         etag: etag.clone(),
         checksum_sha256: sha256_b64.clone(),
         checksum_crc32: crc32_b64.clone(),
+        checksum_type: "FULL_OBJECT",
+        parts: [],
         last_modified_ms: now_ms,
         metadata,
         tags,
@@ -252,6 +254,7 @@ priv fn handle_put_object(mut s: S3State, bucket_name: str, key: str, req: floci
         .with_header("ETag", stored.etag)
         .with_header("x-amz-checksum-sha256", stored.sha256_b64)
         .with_header("x-amz-checksum-crc32", stored.crc32_b64)
+        .with_header("x-amz-checksum-type", "FULL_OBJECT")
     if stored.version_id is .Some(vid) {
         resp = resp.with_header("x-amz-version-id", vid)
     }
@@ -328,8 +331,8 @@ priv fn handle_copy_object(
             src_ce = sv.content_encoding.clone()
             src_cc = sv.cache_control.clone()
             src_cd = sv.content_disposition.clone()
-            src_meta = clone_str_map(sv.metadata)
-            src_tags = clone_str_map(sv.tags)
+            src_meta = floci_core.clone_str_map(sv.metadata)
+            src_tags = floci_core.clone_str_map(sv.tags)
             src_etag = sv.etag.clone()
             if sv.version_id != "null" {
                 src_actual_vid = .Some(sv.version_id.clone())
@@ -405,6 +408,9 @@ priv fn handle_copy_object(
     w.open_ns("CopyObjectResult", S3_XMLNS)
     w.elem("LastModified", floci_core.format_iso8601_millis(req.caller.now_epoch_ms))
     w.elem("ETag", stored.etag)
+    w.elem("ChecksumCRC32", stored.crc32_b64)
+    w.elem("ChecksumSHA256", stored.sha256_b64)
+    w.elem("ChecksumType", "FULL_OBJECT")
     w.close("CopyObjectResult")
 
     let resp = s3_xml_ok(w.finish(), req_id)
@@ -544,6 +550,7 @@ priv fn handle_get_or_head_object(
         .with_header("x-amz-id-2", HOST_ID)
         .with_header("x-amz-checksum-sha256", obj.checksum_sha256)
         .with_header("x-amz-checksum-crc32", obj.checksum_crc32)
+        .with_header("x-amz-checksum-type", if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() })
 
     if content_range is .Some(cr) {
         resp = resp.with_header("Content-Range", cr)
@@ -569,6 +576,122 @@ priv fn handle_get_or_head_object(
         resp = resp.with_header("x-amz-meta-${pair.0}", pair.1)
     }
 
+    dispatch_resp(move resp)
+}
+
+/// Strips a composite checksum's trailing `-<part_count>` suffix for `GetObjectAttributes`.
+priv fn strip_composite_suffix(val: str) -> str {
+    let dash_idx: Option<u64> = .None
+    for i in 0..val.len() {
+        if val.byte(i) == '-' {
+            dash_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = dash_idx else { return val.clone() }
+    if idx + 1u64 >= val.len() {
+        return val.clone()
+    }
+    for i in (idx + 1u64)..val.len() {
+        let b = val.byte(i)
+        if b < '0' || b > '9' {
+            return val.clone()
+        }
+    }
+    val[0..idx].clone()
+}
+
+/// `GET /{bucket}/{key}?attributes` -> `GetObjectAttributes`
+priv fn handle_get_object_attributes(
+    s: S3State,
+    bucket_name: str,
+    key: str,
+    req: floci_core.AwsRequest,
+) -> S3DispatchResult {
+    let req_id = req.caller.request_id
+    let resource = "/$bucket_name/$key"
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
+        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
+    }
+    let qp = req.query_params()
+    let req_ver = qp.get("versionId")
+    let .Some(versions) = b.objects.get_view_str(key) else {
+        return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", resource, req_id))
+    }
+    let idx_opt = match req_ver {
+        .Some(vid) => find_version_idx_by_id(versions, vid),
+        .None => find_latest_version_idx(versions),
+    }
+    let .Some(idx) = idx_opt else {
+        return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", resource, req_id))
+    }
+    let obj = versions[idx]
+    if obj.is_delete_marker {
+        return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", resource, req_id))
+    }
+    let wanted = floci_core.ascii_lower(req.header("x-amz-object-attributes") ?? "etag,checksum,objectparts,storageclass,objectsize")
+    let w = floci_core.XmlWriter.with_decl()
+    w.open_ns("GetObjectAttributesResponse", S3_XMLNS)
+    if wanted.contains("etag") {
+        w.elem("ETag", normalize_etag(obj.etag))
+    }
+    if wanted.contains("checksum") {
+        w.open("Checksum")
+        if !obj.checksum_sha256.is_empty() { w.elem("ChecksumSHA256", strip_composite_suffix(obj.checksum_sha256)) }
+        if !obj.checksum_crc32.is_empty() { w.elem("ChecksumCRC32", strip_composite_suffix(obj.checksum_crc32)) }
+        w.elem("ChecksumType", if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() })
+        w.close("Checksum")
+    }
+    if wanted.contains("objectparts") && !obj.parts.is_empty() {
+        let max_parts: u64 = match req.header("x-amz-max-parts") {
+            .Some(mp) => {
+                let v = std.num.parse_u64(mp.trim()) catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
+                if v == 0u64 { 1000u64 } else { v }
+            },
+            .None => 1000u64,
+        }
+        let marker: u64 = match req.header("x-amz-part-number-marker") {
+            .Some(pm) => std.num.parse_u64(pm.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 },
+            .None => 0u64,
+        }
+        let eligible: Vec<u64> = []
+        for i in 0..obj.parts.len() {
+            if obj.parts[i].part_number > marker {
+                eligible.push(i)
+            }
+        }
+        let truncated = eligible.len() > max_parts
+        let take_n = if truncated { max_parts } else { eligible.len() }
+        w.open("ObjectParts")
+        w.elem("IsTruncated", if truncated { "true" } else { "false" })
+        w.elem_u64("MaxParts", max_parts)
+        if truncated && take_n > 0u64 {
+            w.elem_u64("NextPartNumberMarker", obj.parts[eligible[take_n - 1u64]].part_number)
+        }
+        w.elem_u64("PartNumberMarker", marker)
+        for j in 0..take_n {
+            let p = obj.parts[eligible[j]]
+            w.open("Part")
+            if !p.checksum_crc32.is_empty() { w.elem("ChecksumCRC32", p.checksum_crc32) }
+            if !p.checksum_sha256.is_empty() { w.elem("ChecksumSHA256", p.checksum_sha256) }
+            w.elem_u64("PartNumber", p.part_number)
+            w.elem_u64("Size", p.size)
+            w.close("Part")
+        }
+        w.elem_u64("PartsCount", obj.parts.len())
+        w.close("ObjectParts")
+    }
+    if wanted.contains("storageclass") {
+        w.elem("StorageClass", "STANDARD")
+    }
+    if wanted.contains("objectsize") {
+        w.elem_u64("ObjectSize", obj.data.len())
+    }
+    w.close("GetObjectAttributesResponse")
+    let resp = s3_xml_ok(w.finish(), req_id)
+        .with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms))
+    if obj.version_id != "null" {
+        resp = resp.with_header("x-amz-version-id", obj.version_id)
+    }
     dispatch_resp(move resp)
 }
 
@@ -653,6 +776,8 @@ priv fn delete_object_in_bucket(
             etag: "",
             checksum_sha256: "",
             checksum_crc32: "",
+            checksum_type: "FULL_OBJECT",
+            parts: [],
             last_modified_ms: now_ms,
             metadata: Map.new(),
             tags: Map.new(),

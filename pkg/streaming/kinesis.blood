@@ -1,0 +1,1840 @@
+/// Pure-Blood AWS Kinesis Data Streams (`Kinesis_20131202.*`, JSON 1.1) emulator.
+namespace floci_streaming
+
+priv const KINESIS_SEQ_PREFIX: str = "49590338271490256608559692538361571095"
+
+@derive(Eq, Show)
+pub struct KinesisRecord {
+    pub sequence_number: str,
+    pub partition_key: str,
+    pub data: Vec<u8>,
+    pub approximate_arrival_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct KinesisShard {
+    pub shard_id: str,
+    pub parent_shard_id: Option<str>,
+    pub adjacent_parent_shard_id: Option<str>,
+    pub starting_hash_key: str,
+    pub ending_hash_key: str,
+    pub starting_sequence_number: str,
+    pub ending_sequence_number: Option<str>,
+    pub closed: bool,
+    pub records: Vec<KinesisRecord>,
+}
+
+@derive(Eq, Show)
+pub struct KinesisConsumer {
+    pub consumer_name: str,
+    pub consumer_arn: str,
+    pub consumer_status: str,
+    pub creation_timestamp_ms: i64,
+    pub tags: Map<str, str>,
+    pub resource_policy: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct KinesisStream {
+    pub account_id: str,
+    pub aws_region: str,
+    pub stream_name: str,
+    pub stream_arn: str,
+    pub stream_status: str,
+    pub stream_mode: str,
+    pub retention_period_hours: u64,
+    pub creation_timestamp_ms: i64,
+    pub encryption_type: str,
+    pub key_id: Option<str>,
+    pub enhanced_monitoring_metrics: Vec<str>,
+    pub shards: Vec<KinesisShard>,
+    pub consumers: Map<str, KinesisConsumer>,
+    pub tags: Map<str, str>,
+    pub resource_policy: Option<str>,
+    pub next_shard_num: u64,
+}
+
+priv fn format_shard_id(num: u64) -> str {
+    "shardId-${pad_zero_u64(num, 12u64)}"
+}
+
+priv fn canonical_shard_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    let num_part = match try trimmed.find("-") {
+        .Ok(idx) => trimmed[idx + 1u64..trimmed.len()].clone(),
+        .Err(_) => trimmed.clone(),
+    }
+    if num_part.is_empty() {
+        return raw.clone()
+    }
+    let parsed = std.num.parse_u64(num_part) catch {
+        std.Malformed { .. } => return raw.clone(),
+        std.Overflow { .. } => return raw.clone(),
+    }
+    format_shard_id(parsed)
+}
+
+priv fn format_kinesis_seq(seq_num: u64) -> str {
+    "$KINESIS_SEQ_PREFIX${pad_zero_u64(seq_num, 18u64)}"
+}
+
+priv fn compare_seq_str(a: str, b: str) -> Ordering {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.len() != tb.len() {
+        return ta.len().cmp(tb.len())
+    }
+    ta.cmp(tb)
+}
+
+priv fn parse_kinesis_stream_arn(arn_str: str) -> Option<(str, str, str)> {
+    let .Some(arn) = floci_core.Arn.parse(arn_str) else { return .None }
+    if arn.service != "kinesis" {
+        return .None
+    }
+    if !arn.resource.starts_with("stream/") {
+        return .None
+    }
+    let rest = arn.resource[7u64..arn.resource.len()].clone()
+    if rest.is_empty() || rest.contains("/") {
+        return .None
+    }
+    .Some((arn.account_id, arn.aws_region, rest))
+}
+
+priv fn parse_kinesis_consumer_arn(arn_str: str) -> Option<(str, str, str, str)> {
+    let .Some(arn) = floci_core.Arn.parse(arn_str) else { return .None }
+    if arn.service != "kinesis" {
+        return .None
+    }
+    let parts = arn.resource.split("/")
+    if parts.len() != 4u64 || parts[0] != "stream" || parts[2] != "consumer" {
+        return .None
+    }
+    let stream_name = parts[1].clone()
+    let tail = parts[3].clone()
+    let colon = tail.find(":") catch { std.NotFound { .. } => return .None }
+    let consumer_name = tail[0..colon].clone()
+    let ts_part = tail[colon + 1u64..tail.len()].clone()
+    if stream_name.is_empty() || consumer_name.is_empty() || !floci_core.is_ascii_digits(ts_part) {
+        return .None
+    }
+    .Some((arn.account_id, arn.aws_region, stream_name, consumer_name))
+}
+
+priv fn resolve_stream_ref(
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<(str, str, str), (str, str, u16)> {
+    if floci_core.json_str(body, "StreamARN") is .Some(arn_str) {
+        if !arn_str.is_empty() {
+            let .Some((acct, reg, name)) = parse_kinesis_stream_arn(arn_str) else {
+                return .Err(("InvalidArgumentException", "Invalid StreamARN: $arn_str", 400u16))
+            }
+            let eff_acct = if acct.is_empty() { caller.account_id.clone() } else { acct }
+            let eff_reg = if reg.is_empty() { caller.aws_region.clone() } else { reg }
+            return .Ok((eff_acct, eff_reg, name))
+        }
+    }
+    if floci_core.json_str(body, "StreamName") is .Some(name) {
+        if !name.is_empty() {
+            return .Ok((caller.account_id.clone(), caller.aws_region.clone(), name))
+        }
+    }
+    .Err(("InvalidArgumentException", "Either StreamName or StreamARN must be provided.", 400u16))
+}
+
+priv fn open_shard_count(stream: KinesisStream) -> u64 {
+    let count: u64 = 0u64
+    for sh in stream.shards {
+        if !sh.closed {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn is_valid_shard_metric(m: str) -> bool {
+    m == "IncomingBytes"
+        || m == "IncomingRecords"
+        || m == "OutgoingBytes"
+        || m == "OutgoingRecords"
+        || m == "WriteProvisionedThroughputExceeded"
+        || m == "ReadProvisionedThroughputExceeded"
+        || m == "IteratorAgeMilliseconds"
+        || m == "ALL"
+}
+
+priv fn all_shard_metrics() -> Vec<str> {
+    [
+        "IncomingBytes",
+        "IncomingRecords",
+        "IteratorAgeMilliseconds",
+        "OutgoingBytes",
+        "OutgoingRecords",
+        "ReadProvisionedThroughputExceeded",
+        "WriteProvisionedThroughputExceeded",
+    ]
+}
+
+priv fn write_shard_json(mut w: std.json.Writer, sh: KinesisShard) {
+    w.begin_object()
+    w.field_str("ShardId", sh.shard_id)
+    if sh.parent_shard_id is .Some(p) {
+        w.field_str("ParentShardId", p)
+    }
+    if sh.adjacent_parent_shard_id is .Some(ap) {
+        w.field_str("AdjacentParentShardId", ap)
+    }
+    w.key("HashKeyRange")
+    w.begin_object()
+    w.field_str("StartingHashKey", sh.starting_hash_key)
+    w.field_str("EndingHashKey", sh.ending_hash_key)
+    w.end_object()
+    w.key("SequenceNumberRange")
+    w.begin_object()
+    w.field_str("StartingSequenceNumber", sh.starting_sequence_number)
+    if sh.ending_sequence_number is .Some(end_seq) {
+        w.field_str("EndingSequenceNumber", end_seq)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_enhanced_monitoring_json(mut w: std.json.Writer, metrics: Vec<str>) {
+    let sorted: Vec<str> = []
+    for m in metrics {
+        sorted.push(m.clone())
+    }
+    sorted.sort()
+    w.key("EnhancedMonitoring")
+    w.begin_array()
+    w.begin_object()
+    w.key("ShardLevelMetrics")
+    floci_core.write_str_list(mut w, sorted)
+    w.end_object()
+    w.end_array()
+}
+
+priv fn write_consumer_json(mut w: std.json.Writer, c: KinesisConsumer, stream_arn_opt: Option<str>) {
+    w.begin_object()
+    w.field_str("ConsumerName", c.consumer_name)
+    w.field_str("ConsumerARN", c.consumer_arn)
+    w.field_str("ConsumerStatus", c.consumer_status)
+    w.field_f64("ConsumerCreationTimestamp", epoch_secs_f64(c.creation_timestamp_ms))
+    if stream_arn_opt is .Some(sarn) {
+        w.field_str("StreamARN", sarn)
+    }
+    w.end_object()
+}
+
+priv fn find_open_shard_for_hash(stream: KinesisStream, hash_key: U128) -> Option<u64> {
+    for i in 0..stream.shards.len() {
+        let sh = stream.shards[i]
+        if sh.closed {
+            continue
+        }
+        let .Some(lo) = U128.parse_dec(sh.starting_hash_key) else { continue }
+        let .Some(hi) = U128.parse_dec(sh.ending_hash_key) else { continue }
+        if hash_key.ge(lo) && hash_key.le(hi) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct DecodedIterator {
+    account_id: str,
+    aws_region: str,
+    stream_name: str,
+    shard_id: str,
+    next_index: u64,
+}
+
+priv fn encode_shard_iterator(cur: DecodedIterator) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("a", cur.account_id)
+    w.field_str("r", cur.aws_region)
+    w.field_str("s", cur.stream_name)
+    w.field_str("h", cur.shard_id)
+    w.field_u64("i", cur.next_index)
+    w.end_object()
+    let raw = w.finish()
+    b64_encode(std.bytes.of_str(raw))
+}
+
+priv fn decode_shard_iterator(token: str) -> Option<DecodedIterator> {
+    let .Some(raw_bytes) = b64_decode(token) else { return .None }
+    let .Some(v) = floci_core.parse_json(raw_bytes) else { return .None }
+    let .Some(a) = floci_core.json_str(v, "a") else { return .None }
+    let .Some(r) = floci_core.json_str(v, "r") else { return .None }
+    let .Some(s) = floci_core.json_str(v, "s") else { return .None }
+    let .Some(h) = floci_core.json_str(v, "h") else { return .None }
+    let .Some(i) = floci_core.json_u64(v, "i") else { return .None }
+    .Some(DecodedIterator { account_id: a, aws_region: r, stream_name: s, shard_id: h, next_index: i })
+}
+
+priv fn StreamingState.kinesis_append_record(
+    mut s: StreamingState,
+    mut stream: KinesisStream,
+    data: Vec<u8>,
+    partition_key: str,
+    explicit_hash_key_opt: Option<str>,
+    now_ms: i64,
+) -> Result<(str, str), (str, str, u16)> {
+    if partition_key.is_empty() || partition_key.len() > 256u64 {
+        return .Err(("InvalidArgumentException", "PartitionKey must be between 1 and 256 characters.", 400u16))
+    }
+    let hash_key = match explicit_hash_key_opt {
+        .Some(ehk) => {
+            let .Some(parsed) = U128.parse_dec(ehk) else {
+                return .Err(("InvalidArgumentException", "Invalid ExplicitHashKey: $ehk", 400u16))
+            }
+            parsed
+        },
+        .None => U128.from_md5(partition_key),
+    }
+    let .Some(shard_idx) = find_open_shard_for_hash(stream, hash_key) else {
+        return .Err(("InternalFailure", "No open shard covers hash key.", 500u16))
+    }
+    let seq = format_kinesis_seq(alloc_seq(mut s))
+    let shard_id = stream.shards[shard_idx].shard_id.clone()
+    let rec = KinesisRecord {
+        sequence_number: seq.clone(),
+        partition_key: partition_key.clone(),
+        data: data.clone(),
+        approximate_arrival_ms: now_ms,
+    }
+    stream.shards[shard_idx].records.push(move rec)
+    .Ok((shard_id, seq))
+}
+
+priv fn lookup_kinesis_stream(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<(str, str, str, str, KinesisStream), StreamingDispatchResult> {
+    let req_id = caller.request_id
+    let (acct, reg, name) = match resolve_stream_ref(body, caller) {
+        .Ok(r) => r,
+        .Err((c, m, st)) => return .Err(json11_err(c, m, st, req_id)),
+    }
+    let key = scope_key(acct, reg, name)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return .Err(json11_err("ResourceNotFoundException", "Stream $name under account $acct not found.", 400u16, req_id))
+    }
+    .Ok((acct, reg, name, key, move stream))
+}
+
+priv fn write_stream_base_fields(mut w: std.json.Writer, stream: KinesisStream) {
+    w.field_str("StreamName", stream.stream_name)
+    w.field_str("StreamARN", stream.stream_arn)
+    w.field_str("StreamStatus", stream.stream_status)
+    w.key("StreamModeDetails")
+    w.begin_object()
+    w.field_str("StreamMode", stream.stream_mode)
+    w.end_object()
+    w.field_u64("RetentionPeriodHours", stream.retention_period_hours)
+    w.field_f64("StreamCreationTimestamp", epoch_secs_f64(stream.creation_timestamp_ms))
+    write_enhanced_monitoring_json(mut w, stream.enhanced_monitoring_metrics)
+    w.field_str("EncryptionType", stream.encryption_type)
+    if stream.key_id is .Some(kid) {
+        w.field_str("KeyId", kid)
+    }
+}
+
+priv fn lookup_kinesis_consumer_ref(
+    s: StreamingState,
+    body: std.json.Value,
+    req_id: str,
+) -> Result<(str, str, KinesisStream, KinesisConsumer), StreamingDispatchResult> {
+    let (acct, reg, sname, cname) = match resolve_consumer_target(body) {
+        .Ok(r) => r,
+        .Err((c, m, st)) => return .Err(json11_err(c, m, st, req_id)),
+    }
+    let key = scope_key(acct, reg, sname)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return .Err(json11_err("ResourceNotFoundException", "Stream $sname not found.", 400u16, req_id))
+    }
+    let .Some(consumer) = stream.consumers.lookup_str(cname) else {
+        return .Err(json11_err("ResourceNotFoundException", "Consumer $cname not found.", 400u16, req_id))
+    }
+    .Ok((key, cname, move stream, move consumer))
+}
+
+/// Dispatches an AWS Kinesis Data Streams JSON 1.1 operation (`Kinesis_20131202.*`).
+pub fn StreamingState.handle_kinesis(
+    mut s: StreamingState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> StreamingDispatchResult {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let caller = req.caller
+    let req_id = caller.request_id
+
+    if operation == "CreateStream" {
+        return s.kinesis_create_stream(body, caller)
+    } else if operation == "DescribeStream" {
+        return s.kinesis_describe_stream(body, caller)
+    } else if operation == "DescribeStreamSummary" {
+        return s.kinesis_describe_stream_summary(body, caller)
+    } else if operation == "ListStreams" {
+        return s.kinesis_list_streams(body, caller)
+    } else if operation == "DeleteStream" {
+        return s.kinesis_delete_stream(body, caller)
+    } else if operation == "UpdateShardCount" {
+        return s.kinesis_update_shard_count(body, caller)
+    } else if operation == "UpdateStreamMode" {
+        return s.kinesis_update_stream_mode(body, caller)
+    } else if operation == "ListShards" {
+        return s.kinesis_list_shards(body, caller)
+    } else if operation == "IncreaseStreamRetentionPeriod" {
+        return s.kinesis_change_retention(body, caller, true)
+    } else if operation == "DecreaseStreamRetentionPeriod" {
+        return s.kinesis_change_retention(body, caller, false)
+    } else if operation == "EnableEnhancedMonitoring" {
+        return s.kinesis_change_monitoring(body, caller, true)
+    } else if operation == "DisableEnhancedMonitoring" {
+        return s.kinesis_change_monitoring(body, caller, false)
+    } else if operation == "StartStreamEncryption" {
+        return s.kinesis_start_encryption(body, caller)
+    } else if operation == "StopStreamEncryption" {
+        return s.kinesis_stop_encryption(body, caller)
+    } else if operation == "PutRecord" {
+        return s.kinesis_put_record(body, caller)
+    } else if operation == "PutRecords" {
+        return s.kinesis_put_records(body, caller)
+    } else if operation == "GetShardIterator" {
+        return s.kinesis_get_shard_iterator(body, caller)
+    } else if operation == "GetRecords" {
+        return s.kinesis_get_records(body, caller)
+    } else if operation == "SplitShard" {
+        return s.kinesis_split_shard(body, caller)
+    } else if operation == "MergeShards" {
+        return s.kinesis_merge_shards(body, caller)
+    } else if operation == "RegisterStreamConsumer" {
+        return s.kinesis_register_consumer(body, caller)
+    } else if operation == "DescribeStreamConsumer" {
+        return s.kinesis_describe_consumer(body, caller)
+    } else if operation == "ListStreamConsumers" {
+        return s.kinesis_list_consumers(body, caller)
+    } else if operation == "DeregisterStreamConsumer" {
+        return s.kinesis_deregister_consumer(body, caller)
+    } else if operation == "AddTagsToStream" {
+        return s.kinesis_add_tags(body, caller)
+    } else if operation == "RemoveTagsFromStream" {
+        return s.kinesis_remove_tags(body, caller)
+    } else if operation == "ListTagsForStream" {
+        return s.kinesis_list_tags_for_stream(body, caller)
+    } else if operation == "TagResource" {
+        return s.kinesis_tag_resource(body, caller)
+    } else if operation == "UntagResource" {
+        return s.kinesis_untag_resource(body, caller)
+    } else if operation == "ListTagsForResource" {
+        return s.kinesis_list_tags_for_resource(body, caller)
+    } else if operation == "PutResourcePolicy" {
+        return s.kinesis_put_resource_policy(body, caller)
+    } else if operation == "GetResourcePolicy" {
+        return s.kinesis_get_resource_policy(body, caller)
+    } else if operation == "DeleteResourcePolicy" {
+        return s.kinesis_delete_resource_policy(body, caller)
+    }
+    json11_err("UnknownOperationException", "Unsupported Kinesis operation: $operation", 400u16, req_id)
+}
+
+priv fn StreamingState.kinesis_create_stream(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let stream_name = floci_core.json_str_or(body, "StreamName", "")
+    if !is_valid_aws_name(stream_name, 128u64) {
+        return json11_err("InvalidArgumentException", "Invalid StreamName: $stream_name", 400u16, req_id)
+    }
+    let key = scope_key(caller.account_id, caller.aws_region, stream_name)
+    if s.kinesis_streams.contains_str(key) {
+        return json11_err(
+            "ResourceInUseException",
+            "Stream $stream_name under account ${caller.account_id} already exists.",
+            400u16,
+            req_id,
+        )
+    }
+    let stream_mode = "PROVISIONED"
+    if floci_core.json_get(body, "StreamModeDetails") is .Some(md) {
+        let m = floci_core.json_str_or(md, "StreamMode", "PROVISIONED")
+        if m != "PROVISIONED" && m != "ON_DEMAND" {
+            return json11_err("InvalidArgumentException", "Invalid StreamMode: $m", 400u16, req_id)
+        }
+        stream_mode = m
+    }
+    let default_shards: u64 = if stream_mode == "ON_DEMAND" { 4u64 } else { 1u64 }
+    let shard_count = floci_core.json_u64(body, "ShardCount") ?? default_shards
+    if shard_count == 0u64 || shard_count > 500u64 {
+        return json11_err("InvalidArgumentException", "ShardCount must be between 1 and 500.", 400u16, req_id)
+    }
+
+    let shards: Vec<KinesisShard> = []
+    for i in 0..shard_count {
+        let (lo, hi) = shard_hash_range(i, shard_count)
+        let start_seq = format_kinesis_seq(alloc_seq(mut s))
+        shards.push(KinesisShard {
+            shard_id: format_shard_id(i),
+            parent_shard_id: .None,
+            adjacent_parent_shard_id: .None,
+            starting_hash_key: lo.to_dec(),
+            ending_hash_key: hi.to_dec(),
+            starting_sequence_number: start_seq,
+            ending_sequence_number: .None,
+            closed: false,
+            records: [],
+        })
+    }
+
+    let tags = floci_core.json_str_map(body, "Tags")
+    let arn = floci_core.build_arn(
+        caller.partition,
+        "kinesis",
+        caller.aws_region,
+        caller.account_id,
+        "stream/$stream_name",
+    )
+    let stream = KinesisStream {
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        stream_name: stream_name.clone(),
+        stream_arn: arn,
+        stream_status: "ACTIVE",
+        stream_mode,
+        retention_period_hours: 24u64,
+        creation_timestamp_ms: caller.now_epoch_ms,
+        encryption_type: "NONE",
+        key_id: .None,
+        enhanced_monitoring_metrics: [],
+        shards,
+        consumers: Map.new(),
+        tags,
+        resource_policy: .None,
+        next_shard_num: shard_count,
+    }
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_describe_stream(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let excl_start = floci_core.json_str(body, "ExclusiveStartShardId")
+    let raw_limit = floci_core.json_u64(body, "Limit") ?? 100u64
+    let limit = if raw_limit == 0u64 || raw_limit > 100u64 { 100u64 } else { raw_limit }
+
+    let filtered: Vec<KinesisShard> = []
+    let past_start = excl_start is .None
+    let start_canon = match excl_start {
+        .Some(es) => canonical_shard_id(es),
+        .None => "",
+    }
+    for sh in stream.shards {
+        if past_start {
+            filtered.push(sh.clone())
+        } else if sh.shard_id == start_canon {
+            past_start = true
+        }
+    }
+    let has_more = filtered.len() > limit
+    let page_len = if has_more { limit } else { filtered.len() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("StreamDescription")
+    w.begin_object()
+    write_stream_base_fields(mut w, stream)
+    w.key("Shards")
+    w.begin_array()
+    for i in 0..page_len {
+        write_shard_json(mut w, filtered[i])
+    }
+    w.end_array()
+    w.field_bool("HasMoreShards", has_more)
+    w.end_object()
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_describe_stream_summary(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("StreamDescriptionSummary")
+    w.begin_object()
+    write_stream_base_fields(mut w, stream)
+    w.field_u64("OpenShardCount", open_shard_count(stream))
+    w.field_u64("ConsumerCount", stream.consumers.len())
+    w.end_object()
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_list_streams(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let raw_limit = floci_core.json_u64(body, "Limit") ?? 100u64
+    let limit = if raw_limit == 0u64 || raw_limit > 100u64 { 100u64 } else { raw_limit }
+    let after_opt: Option<str> = if floci_core.json_str(body, "NextToken") is .Some(tok) {
+        match decode_next_token_str(tok) {
+            .Ok(v) => v,
+            .Err(_) => return json11_err("InvalidArgumentException", "Invalid NextToken.", 400u16, req_id),
+        }
+    } else {
+        floci_core.json_str(body, "ExclusiveStartStreamName")
+    }
+
+    let pfx = scope_prefix(caller.account_id, caller.aws_region)
+    let matched: Vec<KinesisStream> = []
+    for pair in s.kinesis_streams.entries() {
+        if pair.0.starts_with(pfx) {
+            matched.push(pair.1.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.stream_name.cmp(b.stream_name) })
+
+    let remaining: Vec<KinesisStream> = []
+    for st in matched {
+        let keep = match after_opt {
+            .Some(after) => st.stream_name.cmp(after) is .Greater,
+            .None => true,
+        }
+        if keep {
+            remaining.push(st.clone())
+        }
+    }
+    let has_more = remaining.len() > limit
+    let page_len = if has_more { limit } else { remaining.len() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("StreamNames")
+    w.begin_array()
+    for i in 0..page_len {
+        w.str(remaining[i].stream_name)
+    }
+    w.end_array()
+    w.key("StreamSummaries")
+    w.begin_array()
+    for i in 0..page_len {
+        let st = remaining[i]
+        w.begin_object()
+        w.field_str("StreamName", st.stream_name)
+        w.field_str("StreamARN", st.stream_arn)
+        w.field_str("StreamStatus", st.stream_status)
+        w.key("StreamModeDetails")
+        w.begin_object()
+        w.field_str("StreamMode", st.stream_mode)
+        w.end_object()
+        w.field_f64("StreamCreationTimestamp", epoch_secs_f64(st.creation_timestamp_ms))
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("HasMoreStreams", has_more)
+    if has_more && page_len > 0u64 {
+        let last_name = remaining[page_len - 1u64].stream_name
+        w.field_str("NextToken", b64_encode(std.bytes.of_str(last_name)))
+    }
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_delete_stream(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let enforce = floci_core.json_bool(body, "EnforceConsumerDeletion") ?? false
+    if !enforce && !stream.consumers.is_empty() {
+        return json11_err(
+            "ResourceInUseException",
+            "Stream $name has registered consumers; set EnforceConsumerDeletion=true to delete.",
+            400u16,
+            req_id,
+        )
+    }
+    let _ = s.kinesis_streams.remove(key)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_update_shard_count(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let scaling = floci_core.json_str_or(body, "ScalingType", "")
+    if scaling != "UNIFORM_SCALING" {
+        return json11_err("InvalidArgumentException", "ScalingType must be UNIFORM_SCALING.", 400u16, req_id)
+    }
+    let target = floci_core.json_u64(body, "TargetShardCount") ?? 0u64
+    if target == 0u64 || target > 500u64 {
+        return json11_err("InvalidArgumentException", "TargetShardCount must be between 1 and 500.", 400u16, req_id)
+    }
+    let current_open = open_shard_count(stream)
+    let close_seq = format_kinesis_seq(alloc_seq(mut s))
+    let first_open_parent: Option<str> = .None
+    for i in 0..stream.shards.len() {
+        if !stream.shards[i].closed {
+            if first_open_parent is .None {
+                first_open_parent = .Some(stream.shards[i].shard_id.clone())
+            }
+            stream.shards[i].closed = true
+            stream.shards[i].ending_sequence_number = .Some(close_seq.clone())
+        }
+    }
+    for i in 0..target {
+        let (lo, hi) = shard_hash_range(i, target)
+        let shard_num = stream.next_shard_num
+        stream.next_shard_num += 1u64
+        let start_seq = format_kinesis_seq(alloc_seq(mut s))
+        stream.shards.push(KinesisShard {
+            shard_id: format_shard_id(shard_num),
+            parent_shard_id: first_open_parent.clone(),
+            adjacent_parent_shard_id: .None,
+            starting_hash_key: lo.to_dec(),
+            ending_hash_key: hi.to_dec(),
+            starting_sequence_number: start_seq,
+            ending_sequence_number: .None,
+            closed: false,
+            records: [],
+        })
+    }
+    let sname = stream.stream_name.clone()
+    let sarn = stream.stream_arn.clone()
+    let _ = s.kinesis_streams.put(key, move stream)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("StreamName", sname)
+    w.field_str("StreamARN", sarn)
+    w.field_u64("CurrentShardCount", current_open)
+    w.field_u64("TargetShardCount", target)
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_update_stream_mode(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let .Some(md) = floci_core.json_get(body, "StreamModeDetails") else {
+        return json11_err("InvalidArgumentException", "StreamModeDetails is required.", 400u16, req_id)
+    }
+    let mode = floci_core.json_str_or(md, "StreamMode", "")
+    if mode != "PROVISIONED" && mode != "ON_DEMAND" {
+        return json11_err("InvalidArgumentException", "Invalid StreamMode: $mode", 400u16, req_id)
+    }
+    stream.stream_mode = mode
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_list_shards(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let token_opt = floci_core.json_str(body, "NextToken")
+    let (acct, reg, name, resume_after) = match token_opt {
+        .Some(tok) => {
+            let .Some(raw) = b64_decode(tok) else {
+                return json11_err("InvalidArgumentException", "Invalid NextToken.", 400u16, req_id)
+            }
+            let .Some(tv) = floci_core.parse_json(raw) else {
+                return json11_err("InvalidArgumentException", "Invalid NextToken.", 400u16, req_id)
+            }
+            let a = floci_core.json_str_or(tv, "a", caller.account_id)
+            let r = floci_core.json_str_or(tv, "r", caller.aws_region)
+            let sn = floci_core.json_str_or(tv, "s", "")
+            let last = floci_core.json_str(tv, "l")
+            if sn.is_empty() {
+                return json11_err("InvalidArgumentException", "Invalid NextToken.", 400u16, req_id)
+            }
+            (a, r, sn, last)
+        },
+        .None => {
+            let (a, r, sn) = match resolve_stream_ref(body, caller) {
+                .Ok(res) => res,
+                .Err((c, m, st)) => return json11_err(c, m, st, req_id),
+            }
+            (a, r, sn, floci_core.json_str(body, "ExclusiveStartShardId"))
+        },
+    }
+
+    let key = scope_key(acct, reg, name)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return json11_err("ResourceNotFoundException", "Stream $name under account $acct not found.", 400u16, req_id)
+    }
+
+    let candidates: Vec<KinesisShard> = []
+    let past_start = resume_after is .None
+    let start_canon = match resume_after {
+        .Some(es) => canonical_shard_id(es),
+        .None => "",
+    }
+    for sh in stream.shards {
+        if past_start {
+            candidates.push(sh.clone())
+        } else if sh.shard_id == start_canon {
+            past_start = true
+        }
+    }
+
+    let filtered: Vec<KinesisShard> = []
+    if floci_core.json_get(body, "ShardFilter") is .Some(flt) {
+        let ftype = floci_core.json_str_or(flt, "Type", "")
+        if ftype == "AT_LATEST" {
+            for sh in candidates {
+                if !sh.closed {
+                    filtered.push(sh.clone())
+                }
+            }
+        } else if ftype == "AFTER_SHARD_ID" {
+            let after_id = canonical_shard_id(floci_core.json_str_or(flt, "ShardId", ""))
+            let seen = false
+            for sh in candidates {
+                if seen {
+                    filtered.push(sh.clone())
+                } else if sh.shard_id == after_id {
+                    seen = true
+                }
+            }
+        } else {
+            for sh in candidates {
+                filtered.push(sh.clone())
+            }
+        }
+    } else {
+        for sh in candidates {
+            filtered.push(sh.clone())
+        }
+    }
+
+    let raw_max = floci_core.json_u64(body, "MaxResults") ?? 1000u64
+    let max_res = if raw_max == 0u64 || raw_max > 1000u64 { 1000u64 } else { raw_max }
+    let has_more = filtered.len() > max_res
+    let page_len = if has_more { max_res } else { filtered.len() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Shards")
+    w.begin_array()
+    for i in 0..page_len {
+        write_shard_json(mut w, filtered[i])
+    }
+    w.end_array()
+    if has_more && page_len > 0u64 {
+        let tw = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_str("a", acct)
+        tw.field_str("r", reg)
+        tw.field_str("s", name)
+        tw.field_str("l", filtered[page_len - 1u64].shard_id)
+        tw.end_object()
+        w.field_str("NextToken", b64_encode(std.bytes.of_str(tw.finish())))
+    }
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_change_retention(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    increase: bool,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let hours = floci_core.json_u64(body, "RetentionPeriodHours") ?? 0u64
+    if hours < 24u64 || hours > 8760u64 {
+        return json11_err(
+            "InvalidArgumentException",
+            "RetentionPeriodHours must be between 24 and 8760.",
+            400u16,
+            req_id,
+        )
+    }
+    if increase && hours <= stream.retention_period_hours {
+        return json11_err(
+            "InvalidArgumentException",
+            "Requested retention period ($hours) must be greater than current (${stream.retention_period_hours}).",
+            400u16,
+            req_id,
+        )
+    }
+    if !increase && hours >= stream.retention_period_hours {
+        return json11_err(
+            "InvalidArgumentException",
+            "Requested retention period ($hours) must be less than current (${stream.retention_period_hours}).",
+            400u16,
+            req_id,
+        )
+    }
+    stream.retention_period_hours = hours
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_change_monitoring(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+    enable: bool,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let req_metrics = floci_core.json_str_list(body, "ShardLevelMetrics")
+    if req_metrics.is_empty() {
+        return json11_err("InvalidArgumentException", "ShardLevelMetrics must not be empty.", 400u16, req_id)
+    }
+    let has_all = false
+    for m in req_metrics {
+        if !is_valid_shard_metric(m) {
+            return json11_err("InvalidArgumentException", "Invalid ShardLevelMetric: $m", 400u16, req_id)
+        }
+        if m == "ALL" {
+            has_all = true
+        }
+    }
+    let target_metrics = if has_all { all_shard_metrics() } else { req_metrics }
+
+    let current: Vec<str> = []
+    for m in stream.enhanced_monitoring_metrics {
+        current.push(m.clone())
+    }
+    current.sort()
+
+    let updated: Vec<str> = []
+    if enable {
+        for m in current {
+            if !updated.contains(m) {
+                updated.push(m.clone())
+            }
+        }
+        for m in target_metrics {
+            if !updated.contains(m) {
+                updated.push(m.clone())
+            }
+        }
+    } else {
+        for m in current {
+            if !target_metrics.contains(m) {
+                updated.push(m.clone())
+            }
+        }
+    }
+    updated.sort()
+
+    let sname = stream.stream_name.clone()
+    let sarn = stream.stream_arn.clone()
+    stream.enhanced_monitoring_metrics = updated.clone()
+    let _ = s.kinesis_streams.put(key, move stream)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("StreamName", sname)
+    w.field_str("StreamARN", sarn)
+    w.key("CurrentShardLevelMetrics")
+    floci_core.write_str_list(mut w, current)
+    w.key("DesiredShardLevelMetrics")
+    floci_core.write_str_list(mut w, updated)
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_start_encryption(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let enc_type = floci_core.json_str_or(body, "EncryptionType", "")
+    let key_id = floci_core.json_str_or(body, "KeyId", "")
+    if enc_type != "KMS" {
+        return json11_err("InvalidArgumentException", "EncryptionType must be KMS.", 400u16, req_id)
+    }
+    if key_id.is_empty() {
+        return json11_err("InvalidArgumentException", "KeyId is required.", 400u16, req_id)
+    }
+    stream.encryption_type = "KMS"
+    stream.key_id = .Some(key_id)
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_stop_encryption(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    stream.encryption_type = "NONE"
+    stream.key_id = .None
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_put_record(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let data_b64 = floci_core.json_str_or(body, "Data", "")
+    let .Some(data) = b64_decode(data_b64) else {
+        return json11_err("InvalidArgumentException", "Data must be valid base64.", 400u16, req_id)
+    }
+    let pk = floci_core.json_str_or(body, "PartitionKey", "")
+    let ehk = floci_core.json_str(body, "ExplicitHashKey")
+    let (shard_id, seq) = match s.kinesis_append_record(mut stream, data, pk, ehk, caller.now_epoch_ms) {
+        .Ok(r) => r,
+        .Err((c, m, st)) => return json11_err(c, m, st, req_id),
+    }
+    let enc_type = stream.encryption_type.clone()
+    let _ = s.kinesis_streams.put(key, move stream)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ShardId", shard_id)
+    w.field_str("SequenceNumber", seq)
+    if enc_type != "NONE" {
+        w.field_str("EncryptionType", enc_type)
+    }
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_put_records(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let entries = floci_core.json_list(body, "Records")
+    if entries.is_empty() || entries.len() > 500u64 {
+        return json11_err("InvalidArgumentException", "Records must contain between 1 and 500 items.", 400u16, req_id)
+    }
+    let enc_type = stream.encryption_type.clone()
+
+    let failed: u64 = 0u64
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Records")
+    w.begin_array()
+    for item in entries {
+        let data_b64 = floci_core.json_str_or(item, "Data", "")
+        let pk = floci_core.json_str_or(item, "PartitionKey", "")
+        let ehk = floci_core.json_str(item, "ExplicitHashKey")
+        if b64_decode(data_b64) is .Some(data) {
+            match s.kinesis_append_record(mut stream, data, pk, ehk, caller.now_epoch_ms) {
+                .Ok((shard_id, seq)) => {
+                    w.begin_object()
+                    w.field_str("SequenceNumber", seq)
+                    w.field_str("ShardId", shard_id)
+                    w.end_object()
+                },
+                .Err((c, m, _)) => {
+                    failed += 1u64
+                    w.begin_object()
+                    w.field_str("ErrorCode", c)
+                    w.field_str("ErrorMessage", m)
+                    w.end_object()
+                },
+            }
+        } else {
+            failed += 1u64
+            w.begin_object()
+            w.field_str("ErrorCode", "InvalidArgumentException")
+            w.field_str("ErrorMessage", "Data must be valid base64.")
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.field_u64("FailedRecordCount", failed)
+    if enc_type != "NONE" {
+        w.field_str("EncryptionType", enc_type)
+    }
+    w.end_object()
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_get_shard_iterator(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let raw_shard_id = floci_core.json_str_or(body, "ShardId", "")
+    let shard_id = canonical_shard_id(raw_shard_id)
+    let found_idx: Option<u64> = .None
+    for i in 0..stream.shards.len() {
+        if stream.shards[i].shard_id == shard_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(si) = found_idx else {
+        return json11_err(
+            "ResourceNotFoundException",
+            "Shard $raw_shard_id in stream $name under account $acct does not exist.",
+            400u16,
+            req_id,
+        )
+    }
+    let sh = stream.shards[si]
+    let iter_type = floci_core.json_str_or(body, "ShardIteratorType", "")
+    let start_index: u64 = 0u64
+
+    if iter_type == "TRIM_HORIZON" {
+        start_index = 0u64
+    } else if iter_type == "LATEST" {
+        start_index = sh.records.len()
+    } else if iter_type == "AT_SEQUENCE_NUMBER" {
+        let seq = floci_core.json_str_or(body, "StartingSequenceNumber", "")
+        if !floci_core.is_ascii_digits(seq) {
+            return json11_err("InvalidArgumentException", "StartingSequenceNumber is required for AT_SEQUENCE_NUMBER.", 400u16, req_id)
+        }
+        start_index = sh.records.len()
+        for i in 0..sh.records.len() {
+            if !(compare_seq_str(sh.records[i].sequence_number, seq) is .Less) {
+                start_index = i
+                break
+            }
+        }
+    } else if iter_type == "AFTER_SEQUENCE_NUMBER" {
+        let seq = floci_core.json_str_or(body, "StartingSequenceNumber", "")
+        if !floci_core.is_ascii_digits(seq) {
+            return json11_err("InvalidArgumentException", "StartingSequenceNumber is required for AFTER_SEQUENCE_NUMBER.", 400u16, req_id)
+        }
+        start_index = sh.records.len()
+        for i in 0..sh.records.len() {
+            if compare_seq_str(sh.records[i].sequence_number, seq) is .Greater {
+                start_index = i
+                break
+            }
+        }
+    } else if iter_type == "AT_TIMESTAMP" {
+        let .Some(ts_val) = floci_core.json_get(body, "Timestamp") else {
+            return json11_err("InvalidArgumentException", "Timestamp is required for AT_TIMESTAMP.", 400u16, req_id)
+        }
+        let .Some(ts_ms) = parse_timestamp_ms(ts_val) else {
+            return json11_err("InvalidArgumentException", "Invalid Timestamp.", 400u16, req_id)
+        }
+        start_index = sh.records.len()
+        for i in 0..sh.records.len() {
+            if sh.records[i].approximate_arrival_ms >= ts_ms {
+                start_index = i
+                break
+            }
+        }
+    } else {
+        return json11_err("InvalidArgumentException", "Invalid ShardIteratorType: $iter_type", 400u16, req_id)
+    }
+
+    let token = encode_shard_iterator(DecodedIterator {
+        account_id: acct,
+        aws_region: reg,
+        stream_name: name,
+        shard_id,
+        next_index: start_index,
+    })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ShardIterator", token)
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_get_records(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let iter_str = floci_core.json_str_or(body, "ShardIterator", "")
+    let .Some(cur) = decode_shard_iterator(iter_str) else {
+        return json11_err("InvalidArgumentException", "Invalid ShardIterator.", 400u16, req_id)
+    }
+    let limit = floci_core.json_u64(body, "Limit") ?? 10_000u64
+    if limit == 0u64 || limit > 10_000u64 {
+        return json11_err("InvalidArgumentException", "Limit must be between 1 and 10000.", 400u16, req_id)
+    }
+    let key = scope_key(cur.account_id, cur.aws_region, cur.stream_name)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return json11_err("ResourceNotFoundException", "Stream ${cur.stream_name} not found.", 400u16, req_id)
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..stream.shards.len() {
+        if stream.shards[i].shard_id == cur.shard_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(si) = found_idx else {
+        return json11_err("ResourceNotFoundException", "Shard ${cur.shard_id} not found.", 400u16, req_id)
+    }
+    let sh = stream.shards[si].clone()
+    let total = sh.records.len()
+    let start = if cur.next_index > total { total } else { cur.next_index }
+    let end = if start + limit > total { total } else { start + limit }
+
+    let millis_behind: i64 = 0i64
+    if end < total && end > start {
+        let latest_ts = sh.records[total - 1u64].approximate_arrival_ms
+        let last_read_ts = sh.records[end - 1u64].approximate_arrival_ms
+        if latest_ts > last_read_ts {
+            millis_behind = latest_ts - last_read_ts
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Records")
+    w.begin_array()
+    for i in start..end {
+        let rec = sh.records[i]
+        w.begin_object()
+        w.field_str("SequenceNumber", rec.sequence_number)
+        w.field_f64("ApproximateArrivalTimestamp", epoch_secs_f64(rec.approximate_arrival_ms))
+        w.field_str("Data", b64_encode(rec.data))
+        w.field_str("PartitionKey", rec.partition_key)
+        if stream.encryption_type != "NONE" {
+            w.field_str("EncryptionType", stream.encryption_type)
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    if sh.closed && end >= total {
+        // Closed shard exhausted: omit NextShardIterator and report ChildShards.
+        let children: Vec<KinesisShard> = []
+        for cand in stream.shards {
+            let is_child = (cand.parent_shard_id == .Some(sh.shard_id.clone()))
+                || (cand.adjacent_parent_shard_id == .Some(sh.shard_id.clone()))
+            if is_child {
+                children.push(cand.clone())
+            }
+        }
+        if !children.is_empty() {
+            w.key("ChildShards")
+            w.begin_array()
+            for ch in children {
+                w.begin_object()
+                w.field_str("ShardId", ch.shard_id)
+                w.key("ParentShards")
+                w.begin_array()
+                if ch.parent_shard_id is .Some(p) { w.str(p) }
+                if ch.adjacent_parent_shard_id is .Some(ap) { w.str(ap) }
+                w.end_array()
+                w.key("HashKeyRange")
+                w.begin_object()
+                w.field_str("StartingHashKey", ch.starting_hash_key)
+                w.field_str("EndingHashKey", ch.ending_hash_key)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        }
+    } else {
+        let next_tok = encode_shard_iterator(DecodedIterator {
+            account_id: cur.account_id.clone(),
+            aws_region: cur.aws_region.clone(),
+            stream_name: cur.stream_name.clone(),
+            shard_id: cur.shard_id.clone(),
+            next_index: end,
+        })
+        w.field_str("NextShardIterator", next_tok)
+    }
+
+    w.field_i64("MillisBehindLatest", millis_behind)
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_split_shard(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let target_id = canonical_shard_id(floci_core.json_str_or(body, "ShardToSplit", ""))
+    let new_start_str = floci_core.json_str_or(body, "NewStartingHashKey", "")
+    let .Some(split_pt) = U128.parse_dec(new_start_str) else {
+        return json11_err("InvalidArgumentException", "Invalid NewStartingHashKey: $new_start_str", 400u16, req_id)
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..stream.shards.len() {
+        if stream.shards[i].shard_id == target_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = found_idx else {
+        return json11_err("ResourceNotFoundException", "Could not find shard $target_id in stream $name.", 400u16, req_id)
+    }
+    if stream.shards[pi].closed {
+        return json11_err("InvalidArgumentException", "Shard $target_id is already closed.", 400u16, req_id)
+    }
+    let .Some(p_lo) = U128.parse_dec(stream.shards[pi].starting_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard hash key.", 500u16, req_id)
+    }
+    let .Some(p_hi) = U128.parse_dec(stream.shards[pi].ending_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard hash key.", 500u16, req_id)
+    }
+    if !split_pt.gt(p_lo) || split_pt.gt(p_hi) {
+        return json11_err("InvalidArgumentException", "NewStartingHashKey must lie inside parent shard hash range.", 400u16, req_id)
+    }
+    let .Some(left_hi) = split_pt.sub_one() else {
+        return json11_err("InvalidArgumentException", "Invalid split point.", 400u16, req_id)
+    }
+
+    let parent_id = stream.shards[pi].shard_id.clone()
+    let close_seq = format_kinesis_seq(alloc_seq(mut s))
+    stream.shards[pi].closed = true
+    stream.shards[pi].ending_sequence_number = .Some(close_seq)
+
+    let left_num = stream.next_shard_num
+    let right_num = stream.next_shard_num + 1u64
+    stream.next_shard_num += 2u64
+
+    let left_seq = format_kinesis_seq(alloc_seq(mut s))
+    let right_seq = format_kinesis_seq(alloc_seq(mut s))
+
+    stream.shards.push(KinesisShard {
+        shard_id: format_shard_id(left_num),
+        parent_shard_id: .Some(parent_id.clone()),
+        adjacent_parent_shard_id: .None,
+        starting_hash_key: p_lo.to_dec(),
+        ending_hash_key: left_hi.to_dec(),
+        starting_sequence_number: left_seq,
+        ending_sequence_number: .None,
+        closed: false,
+        records: [],
+    })
+    stream.shards.push(KinesisShard {
+        shard_id: format_shard_id(right_num),
+        parent_shard_id: .Some(parent_id),
+        adjacent_parent_shard_id: .None,
+        starting_hash_key: split_pt.to_dec(),
+        ending_hash_key: p_hi.to_dec(),
+        starting_sequence_number: right_seq,
+        ending_sequence_number: .None,
+        closed: false,
+        records: [],
+    })
+
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_merge_shards(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let id1 = canonical_shard_id(floci_core.json_str_or(body, "ShardToMerge", ""))
+    let id2 = canonical_shard_id(floci_core.json_str_or(body, "AdjacentShardToMerge", ""))
+    if id1 == id2 {
+        return json11_err("InvalidArgumentException", "Cannot merge a shard with itself.", 400u16, req_id)
+    }
+    let idx1_opt: Option<u64> = .None
+    let idx2_opt: Option<u64> = .None
+    for i in 0..stream.shards.len() {
+        if stream.shards[i].shard_id == id1 { idx1_opt = .Some(i) }
+        if stream.shards[i].shard_id == id2 { idx2_opt = .Some(i) }
+    }
+    let .Some(i1) = idx1_opt else {
+        return json11_err("ResourceNotFoundException", "Could not find shard $id1 in stream $name.", 400u16, req_id)
+    }
+    let .Some(i2) = idx2_opt else {
+        return json11_err("ResourceNotFoundException", "Could not find shard $id2 in stream $name.", 400u16, req_id)
+    }
+    if stream.shards[i1].closed || stream.shards[i2].closed {
+        return json11_err("InvalidArgumentException", "One or both shards are already closed.", 400u16, req_id)
+    }
+    let .Some(lo1) = U128.parse_dec(stream.shards[i1].starting_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard range.", 500u16, req_id)
+    }
+    let .Some(hi1) = U128.parse_dec(stream.shards[i1].ending_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard range.", 500u16, req_id)
+    }
+    let .Some(lo2) = U128.parse_dec(stream.shards[i2].starting_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard range.", 500u16, req_id)
+    }
+    let .Some(hi2) = U128.parse_dec(stream.shards[i2].ending_hash_key) else {
+        return json11_err("InternalFailure", "Corrupt shard range.", 500u16, req_id)
+    }
+
+    let adj_1_2 = hi1.add_one() == .Some(lo2)
+    let adj_2_1 = hi2.add_one() == .Some(lo1)
+    if !adj_1_2 && !adj_2_1 {
+        return json11_err("InvalidArgumentException", "Shards must have adjacent hash key ranges.", 400u16, req_id)
+    }
+    let merged_lo = if lo1.lt(lo2) { lo1 } else { lo2 }
+    let merged_hi = if hi1.gt(hi2) { hi1 } else { hi2 }
+
+    let close_seq = format_kinesis_seq(alloc_seq(mut s))
+    stream.shards[i1].closed = true
+    stream.shards[i1].ending_sequence_number = .Some(close_seq.clone())
+    stream.shards[i2].closed = true
+    stream.shards[i2].ending_sequence_number = .Some(close_seq)
+
+    let child_num = stream.next_shard_num
+    stream.next_shard_num += 1u64
+    let child_seq = format_kinesis_seq(alloc_seq(mut s))
+    stream.shards.push(KinesisShard {
+        shard_id: format_shard_id(child_num),
+        parent_shard_id: .Some(id1),
+        adjacent_parent_shard_id: .Some(id2),
+        starting_hash_key: merged_lo.to_dec(),
+        ending_hash_key: merged_hi.to_dec(),
+        starting_sequence_number: child_seq,
+        ending_sequence_number: .None,
+        closed: false,
+        records: [],
+    })
+
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_register_consumer(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let stream_arn = floci_core.json_str_or(body, "StreamARN", "")
+    let consumer_name = floci_core.json_str_or(body, "ConsumerName", "")
+    if !is_valid_aws_name(consumer_name, 128u64) {
+        return json11_err("InvalidArgumentException", "Invalid ConsumerName.", 400u16, req_id)
+    }
+    let .Some((acct, reg, stream_name)) = parse_kinesis_stream_arn(stream_arn) else {
+        return json11_err("InvalidArgumentException", "Invalid StreamARN: $stream_arn", 400u16, req_id)
+    }
+    let key = scope_key(acct, reg, stream_name)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return json11_err("ResourceNotFoundException", "Stream $stream_name under account $acct not found.", 400u16, req_id)
+    }
+    if stream.consumers.contains_str(consumer_name) {
+        return json11_err("ResourceInUseException", "Consumer $consumer_name already registered.", 400u16, req_id)
+    }
+    let creation_secs = caller.now_epoch_ms / 1000i64
+    let consumer_arn = "${stream.stream_arn}/consumer/$consumer_name:$creation_secs"
+    let tags = floci_core.json_str_map(body, "Tags")
+    let consumer = KinesisConsumer {
+        consumer_name: consumer_name.clone(),
+        consumer_arn,
+        consumer_status: "ACTIVE",
+        creation_timestamp_ms: caller.now_epoch_ms,
+        tags,
+        resource_policy: .None,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Consumer")
+    write_consumer_json(mut w, consumer, .None)
+    w.end_object()
+
+    let _ = stream.consumers.put(consumer_name, move consumer)
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn resolve_consumer_target(
+    body: std.json.Value,
+) -> Result<(str, str, str, str), (str, str, u16)> {
+    if floci_core.json_str(body, "ConsumerARN") is .Some(carn) {
+        if !carn.is_empty() {
+            let .Some(parsed) = parse_kinesis_consumer_arn(carn) else {
+                return .Err(("InvalidArgumentException", "Invalid ConsumerARN: $carn", 400u16))
+            }
+            return .Ok(parsed)
+        }
+    }
+    let sarn = floci_core.json_str_or(body, "StreamARN", "")
+    let cname = floci_core.json_str_or(body, "ConsumerName", "")
+    if sarn.is_empty() || cname.is_empty() {
+        return .Err(("InvalidArgumentException", "ConsumerARN or StreamARN + ConsumerName must be provided.", 400u16))
+    }
+    let .Some((acct, reg, sname)) = parse_kinesis_stream_arn(sarn) else {
+        return .Err(("InvalidArgumentException", "Invalid StreamARN: $sarn", 400u16))
+    }
+    .Ok((acct, reg, sname, cname))
+}
+
+priv fn StreamingState.kinesis_describe_consumer(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (_, _, stream, consumer) = match lookup_kinesis_consumer_ref(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ConsumerDescription")
+    write_consumer_json(mut w, consumer, .Some(stream.stream_arn))
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_list_consumers(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let sarn = floci_core.json_str_or(body, "StreamARN", "")
+    let .Some((acct, reg, sname)) = parse_kinesis_stream_arn(sarn) else {
+        return json11_err("InvalidArgumentException", "Invalid StreamARN: $sarn", 400u16, req_id)
+    }
+    let key = scope_key(acct, reg, sname)
+    let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+        return json11_err("ResourceNotFoundException", "Stream $sname not found.", 400u16, req_id)
+    }
+    let list: Vec<KinesisConsumer> = []
+    for pair in stream.consumers.entries() {
+        list.push(pair.1.clone())
+    }
+    list.sort_by({ a, b => a.consumer_name.cmp(b.consumer_name) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Consumers")
+    w.begin_array()
+    for c in list {
+        write_consumer_json(mut w, c, .None)
+    }
+    w.end_array()
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_deregister_consumer(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (key, cname, stream, _) = match lookup_kinesis_consumer_ref(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let _ = stream.consumers.remove(cname)
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_add_tags(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let tags = floci_core.json_str_map(body, "Tags")
+    for pair in tags.entries() {
+        let _ = stream.tags.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_remove_tags(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let tag_keys = floci_core.json_str_list(body, "TagKeys")
+    for tk in tag_keys {
+        let _ = stream.tags.remove(tk)
+    }
+    let _ = s.kinesis_streams.put(key, move stream)
+    json11_ok("{}", req_id)
+}
+
+priv fn StreamingState.kinesis_list_tags_for_stream(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let (acct, reg, name, key, stream) = match lookup_kinesis_stream(s, body, caller) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let excl = floci_core.json_str(body, "ExclusiveStartTagKey")
+    let raw_limit = floci_core.json_u64(body, "Limit") ?? 50u64
+    let w = std.json.Writer.new()
+    write_paginated_kv_tags(mut w, stream.tags, excl, raw_limit)
+    json11_ok(w.finish(), req_id)
+}
+
+priv enum KinesisResourceTarget {
+    StreamRes { key: str, stream: KinesisStream },
+    ConsumerRes { key: str, cname: str, stream: KinesisStream, consumer: KinesisConsumer },
+}
+
+priv fn lookup_kinesis_resource(
+    s: StreamingState,
+    rarn: str,
+    req_id: str,
+) -> Result<KinesisResourceTarget, StreamingDispatchResult> {
+    if parse_kinesis_consumer_arn(rarn) is .Some((acct, reg, sname, cname)) {
+        let key = scope_key(acct, reg, sname)
+        let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+            return .Err(json11_err("ResourceNotFoundException", "Resource $rarn not found.", 400u16, req_id))
+        }
+        let .Some(consumer) = stream.consumers.lookup_str(cname) else {
+            return .Err(json11_err("ResourceNotFoundException", "Resource $rarn not found.", 400u16, req_id))
+        }
+        return .Ok(.ConsumerRes { key, cname, stream: move stream, consumer: move consumer })
+    }
+    if parse_kinesis_stream_arn(rarn) is .Some((acct, reg, sname)) {
+        let key = scope_key(acct, reg, sname)
+        let .Some(stream) = s.kinesis_streams.lookup_str(key) else {
+            return .Err(json11_err("ResourceNotFoundException", "Resource $rarn not found.", 400u16, req_id))
+        }
+        return .Ok(.StreamRes { key, stream: move stream })
+    }
+    .Err(json11_err("InvalidArgumentException", "Invalid ResourceARN: $rarn", 400u16, req_id))
+}
+
+priv fn StreamingState.kinesis_tag_resource(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    let tags = floci_core.json_str_map(body, "Tags")
+    match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => er,
+        .Ok(.ConsumerRes { key, cname, stream, consumer }) => {
+            for pair in tags.entries() {
+                let _ = consumer.tags.put(pair.0.clone(), pair.1.clone())
+            }
+            let _ = stream.consumers.put(cname, move consumer)
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+        .Ok(.StreamRes { key, stream }) => {
+            for pair in tags.entries() {
+                let _ = stream.tags.put(pair.0.clone(), pair.1.clone())
+            }
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+    }
+}
+
+priv fn StreamingState.kinesis_untag_resource(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    let tag_keys = floci_core.json_str_list(body, "TagKeys")
+    match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => er,
+        .Ok(.ConsumerRes { key, cname, stream, consumer }) => {
+            for tk in tag_keys {
+                let _ = consumer.tags.remove(tk)
+            }
+            let _ = stream.consumers.put(cname, move consumer)
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+        .Ok(.StreamRes { key, stream }) => {
+            for tk in tag_keys {
+                let _ = stream.tags.remove(tk)
+            }
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+    }
+}
+
+priv fn StreamingState.kinesis_list_tags_for_resource(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    let tags = match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => return er,
+        .Ok(.ConsumerRes { consumer, .. }) => consumer.tags,
+        .Ok(.StreamRes { stream, .. }) => stream.tags,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Tags")
+    write_kv_tag_list(mut w, tags)
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_put_resource_policy(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    let policy = floci_core.json_str_or(body, "Policy", "")
+    if policy.is_empty() {
+        return json11_err("InvalidArgumentException", "Policy is required.", 400u16, req_id)
+    }
+    match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => er,
+        .Ok(.ConsumerRes { key, cname, stream, consumer }) => {
+            consumer.resource_policy = .Some(policy)
+            let _ = stream.consumers.put(cname, move consumer)
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+        .Ok(.StreamRes { key, stream }) => {
+            stream.resource_policy = .Some(policy)
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+    }
+}
+
+priv fn StreamingState.kinesis_get_resource_policy(
+    s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    let policy_opt = match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => return er,
+        .Ok(.ConsumerRes { consumer, .. }) => consumer.resource_policy,
+        .Ok(.StreamRes { stream, .. }) => stream.resource_policy,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Policy", policy_opt ?? "{}")
+    w.end_object()
+    json11_ok(w.finish(), req_id)
+}
+
+priv fn StreamingState.kinesis_delete_resource_policy(
+    mut s: StreamingState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> StreamingDispatchResult {
+    let req_id = caller.request_id
+    let rarn = floci_core.json_str_or(body, "ResourceARN", "")
+    match lookup_kinesis_resource(s, rarn, req_id) {
+        .Err(er) => er,
+        .Ok(.ConsumerRes { key, cname, stream, consumer }) => {
+            if consumer.resource_policy is .None {
+                return json11_err("ResourceNotFoundException", "No resource policy found for $rarn.", 400u16, req_id)
+            }
+            consumer.resource_policy = .None
+            let _ = stream.consumers.put(cname, move consumer)
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+        .Ok(.StreamRes { key, stream }) => {
+            if stream.resource_policy is .None {
+                return json11_err("ResourceNotFoundException", "No resource policy found for $rarn.", 400u16, req_id)
+            }
+            stream.resource_policy = .None
+            let _ = s.kinesis_streams.put(key, move stream)
+            json11_ok("{}", req_id)
+        },
+    }
+}

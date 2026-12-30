@@ -1,0 +1,395 @@
+/// JSON Schema request body validator with `$ref` sibling model and recursion support.
+namespace floci_apigateway
+
+/// Validates a request body JSON payload against a REST API model schema (resolving sibling `$ref` models).
+priv fn validate_body_against_model(
+    body_text: str,
+    model_name: str,
+    models: Map<str, ModelConfig>,
+) -> bool {
+    let .Some(model) = models.lookup(model_name) else {
+        // Unknown model reference cannot validate; treat as pass-through if missing.
+        return true
+    }
+    let .Some(root_schema) = floci_core.parse_json_str(model.schema) else {
+        return true
+    }
+    let .Some(instance) = floci_core.parse_json_str(body_text) else {
+        return false
+    }
+    validate_node(instance, root_schema, root_schema, models, 0u64)
+}
+
+/// Resolves a `$ref` string to `(target_schema, new_doc_root)`.
+priv fn resolve_schema_ref(
+    ref_str: str,
+    doc_root: std.json.Value,
+    models: Map<str, ModelConfig>,
+) -> Option<(std.json.Value, std.json.Value)> {
+    // 1. OpenAPI 3.0 component schema ref: #/components/schemas/<Name>
+    let oas_prefix = "#/components/schemas/"
+    if ref_str.starts_with(oas_prefix) {
+        let target_name = ref_str[oas_prefix.len()..ref_str.len()].clone()
+        if resolve_model_by_name(target_name, models) is .Some(found) {
+            return .Some(move found)
+        }
+        if resolve_local_pointer(doc_root, ref_str) is .Some(local) {
+            return .Some((move local, doc_root.clone()))
+        }
+        return .None
+    }
+
+    // 2. Swagger 2.0 / Draft-04 definitions ref: #/definitions/<Name>
+    let swg_prefix = "#/definitions/"
+    if ref_str.starts_with(swg_prefix) {
+        let target_name = ref_str[swg_prefix.len()..ref_str.len()].clone()
+        if resolve_model_by_name(target_name, models) is .Some(found) {
+            return .Some(move found)
+        }
+        if resolve_local_pointer(doc_root, ref_str) is .Some(local) {
+            return .Some((move local, doc_root.clone()))
+        }
+        return .None
+    }
+
+    // 3. API Gateway model URL ref: https://apigateway.amazonaws.com/restapis/<apiId>/models/<Name>
+    let models_marker = "/models/"
+    if find_opt(ref_str, models_marker) is .Some(pos) {
+        let after = ref_str[pos + models_marker.len()..ref_str.len()].clone()
+        let slash = after.find("/") catch { std.NotFound { .. } => after.len() }
+        let hash = after.find("#") catch { std.NotFound { .. } => after.len() }
+        let end = if slash < hash { slash } else { hash }
+        let target_name = floci_core.percent_decode_str(after[0..end].clone())
+        if resolve_model_by_name(target_name, models) is .Some(found) {
+            return .Some(move found)
+        }
+        return .None
+    }
+
+    // 4. Generic local JSON pointer: #/...
+    if ref_str.starts_with("#") {
+        if resolve_local_pointer(doc_root, ref_str) is .Some(local) {
+            return .Some((move local, doc_root.clone()))
+        }
+    }
+
+    .None
+}
+
+priv fn resolve_model_by_name(
+    name: str,
+    models: Map<str, ModelConfig>,
+) -> Option<(std.json.Value, std.json.Value)> {
+    let .Some(m) = models.lookup(name) else { return .None }
+    let .Some(parsed) = floci_core.parse_json_str(m.schema) else { return .None }
+    let root_copy = parsed.clone()
+    .Some((move parsed, move root_copy))
+}
+
+priv fn resolve_local_pointer(doc_root: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer == "#" || pointer == "#/" {
+        return .Some(doc_root.clone())
+    }
+    if !pointer.starts_with("#/") {
+        return .None
+    }
+    let rest = pointer[2u64..pointer.len()].clone()
+    let parts = rest.split("/")
+    let cur = doc_root.clone()
+    for part in parts {
+        let key = decode_json_pointer_token(part)
+        let .Some(next) = floci_core.json_get(cur, key) else { return .None }
+        cur = move next
+    }
+    .Some(move cur)
+}
+
+priv fn validate_node(
+    instance: std.json.Value,
+    schema: std.json.Value,
+    doc_root: std.json.Value,
+    models: Map<str, ModelConfig>,
+    depth: u64,
+) -> bool {
+    if depth > 64u64 {
+        return false
+    }
+
+    if schema.is_bool() {
+        return schema.as_bool() ?? false
+    }
+    if !schema.is_object() {
+        return true
+    }
+
+    // Resolve $ref first (JSON Schema Draft-04 / OpenAPI semantics).
+    if floci_core.json_str(schema, r"$ref") is .Some(ref_str) {
+        let .Some((target_schema, target_root)) = resolve_schema_ref(ref_str, doc_root, models) else {
+            return false
+        }
+        return validate_node(instance, target_schema, target_root, models, depth + 1u64)
+    }
+
+    // `type` check (string or array of strings).
+    if floci_core.json_get(schema, "type") is .Some(type_val) {
+        if !matches_schema_type(instance, type_val) {
+            return false
+        }
+    }
+
+    // `enum` check.
+    if floci_core.json_get(schema, "enum") is .Some(enum_val) {
+        match enum_val {
+            .List { items } => {
+                let matched = for i in 0..items.len() {
+                    if json_values_equal(instance, items[i]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // `const` check.
+    if floci_core.json_get(schema, "const") is .Some(const_val) {
+        if !json_values_equal(instance, const_val) {
+            return false
+        }
+    }
+
+    // String constraints.
+    if instance.as_str() is .Some(s) {
+        let char_len = count_utf8_chars(s)
+        if floci_core.json_u64(schema, "minLength") is .Some(min_l) {
+            if char_len < min_l {
+                return false
+            }
+        }
+        if floci_core.json_u64(schema, "maxLength") is .Some(max_l) {
+            if char_len > max_l {
+                return false
+            }
+        }
+    }
+
+    // Numeric constraints.
+    if instance.is_number() {
+        if instance.as_f64() is .Some(num) {
+            if floci_core.json_f64(schema, "minimum") is .Some(min_v) {
+                let excl = floci_core.json_bool(schema, "exclusiveMinimum") ?? false
+                if (excl && num <= min_v) || (!excl && num < min_v) {
+                    return false
+                }
+            }
+            if floci_core.json_f64(schema, "maximum") is .Some(max_v) {
+                let excl = floci_core.json_bool(schema, "exclusiveMaximum") ?? false
+                if (excl && num >= max_v) || (!excl && num > max_v) {
+                    return false
+                }
+            }
+        }
+    }
+
+    // Object constraints.
+    if instance.is_object() {
+        let req_fields = floci_core.json_str_list(schema, "required")
+        for req_name in req_fields {
+            if floci_core.json_get(instance, req_name) is .None {
+                return false
+            }
+        }
+
+        let props_opt = floci_core.json_get(schema, "properties")
+        let add_props_opt = floci_core.json_get(schema, "additionalProperties")
+
+        for entry in floci_core.json_entries(instance) {
+            let prop_name = entry.0
+            let prop_val = entry.1
+            let handled_prop = false
+            if props_opt is .Some(props_obj) {
+                if floci_core.json_get(props_obj, prop_name) is .Some(prop_schema) {
+                    handled_prop = true
+                    if !validate_node(prop_val, prop_schema, doc_root, models, depth + 1u64) {
+                        return false
+                    }
+                }
+            }
+            if !handled_prop {
+                if add_props_opt is .Some(add_schema) {
+                    if add_schema.as_bool() is .Some(allowed) {
+                        if !allowed {
+                            return false
+                        }
+                    } else if add_schema.is_object() {
+                        if !validate_node(prop_val, add_schema, doc_root, models, depth + 1u64) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        let prop_count = floci_core.json_entries(instance).len()
+        if floci_core.json_u64(schema, "minProperties") is .Some(min_p) {
+            if prop_count < min_p {
+                return false
+            }
+        }
+        if floci_core.json_u64(schema, "maxProperties") is .Some(max_p) {
+            if prop_count > max_p {
+                return false
+            }
+        }
+    }
+
+    // Array constraints.
+    if instance.is_array() {
+        match instance {
+            .List { items } => {
+                if floci_core.json_u64(schema, "minItems") is .Some(min_i) {
+                    if items.len() < min_i {
+                        return false
+                    }
+                }
+                if floci_core.json_u64(schema, "maxItems") is .Some(max_i) {
+                    if items.len() > max_i {
+                        return false
+                    }
+                }
+                if floci_core.json_get(schema, "items") is .Some(item_schema) {
+                    if item_schema.is_object() || item_schema.is_bool() {
+                        for i in 0..items.len() {
+                            if !validate_node(items[i], item_schema, doc_root, models, depth + 1u64) {
+                                return false
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Combinators: allOf, anyOf, oneOf, not.
+    if floci_core.json_get(schema, "allOf") is .Some(all_of) {
+        for sub in json_array_items(all_of) {
+            if !validate_node(instance, sub, doc_root, models, depth + 1u64) {
+                return false
+            }
+        }
+    }
+    if floci_core.json_get(schema, "anyOf") is .Some(any_of) {
+        let any_ok = for sub in json_array_items(any_of) {
+            if validate_node(instance, sub, doc_root, models, depth + 1u64) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_ok {
+            return false
+        }
+    }
+    if floci_core.json_get(schema, "oneOf") is .Some(one_of) {
+        let count: u64 = 0u64
+        for sub in json_array_items(one_of) {
+            if validate_node(instance, sub, doc_root, models, depth + 1u64) {
+                count += 1u64
+            }
+        }
+        if count != 1u64 {
+            return false
+        }
+    }
+    if floci_core.json_get(schema, "not") is .Some(not_schema) {
+        if validate_node(instance, not_schema, doc_root, models, depth + 1u64) {
+            return false
+        }
+    }
+
+    true
+}
+
+priv fn json_array_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn matches_schema_type(instance: std.json.Value, type_val: std.json.Value) -> bool {
+    if type_val.as_str() is .Some(t) {
+        return matches_single_type(instance, t)
+    }
+    match type_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(t) {
+                    if matches_single_type(instance, t) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+priv fn matches_single_type(instance: std.json.Value, expected: str) -> bool {
+    if expected == "object" { instance.is_object() }
+    else if expected == "array" { instance.is_array() }
+    else if expected == "string" { instance.is_str() }
+    else if expected == "boolean" { instance.is_bool() }
+    else if expected == "null" { instance.is_null() }
+    else if expected == "number" { instance.is_number() }
+    else if expected == "integer" {
+        if !instance.is_number() {
+            return false
+        }
+        if instance.as_i64() is .Some(_) {
+            return true
+        }
+        if instance.as_f64() is .Some(f) {
+            let truncated = f.to_i64().to_f64()
+            return truncated == f
+        }
+        false
+    } else {
+        true
+    }
+}
+
+priv fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b {
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        if a.as_f64() is .Some(fa) {
+            if b.as_f64() is .Some(fb) {
+                return fa == fb
+            }
+        }
+    }
+    false
+}
+
+priv fn count_utf8_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}

@@ -224,6 +224,17 @@ pub fn LambdaState.handle_with_s3_code(
     req: floci_core.AwsRequest,
     s3_zip: Option<Vec<u8>>,
 ) -> LambdaDispatchResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    s.handle_with_s3_and_role_check(req, s3_zip, .None)
+}
+
+/// Dispatches an incoming AWS Lambda REST-JSON request with optional S3 ZIP bytes and optional
+/// IAM execution-role assumability check (for Lambda Web Functions `2025-03-07`).
+pub fn LambdaState.handle_with_s3_and_role_check(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    s3_zip: Option<Vec<u8>>,
+    role_assumable: Option<bool>,
+) -> LambdaDispatchResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let req_id = req.caller.request_id.clone()
     let segs = split_path_segments(req.path)
     if segs.len() < 2u64 {
@@ -232,6 +243,11 @@ pub fn LambdaState.handle_with_s3_code(
 
     let api_ver = segs[0u64]
     let resource = segs[1u64]
+
+    // /2025-03-07/web-functions, /web-account-settings, /tags, /resource-policy
+    if api_ver == "2025-03-07" {
+        return route_web_2025(mut s, req, segs, role_assumable)
+    }
 
     // /2015-03-31/functions...
     if api_ver == "2015-03-31" && resource == "functions" {
@@ -256,6 +272,13 @@ pub fn LambdaState.handle_with_s3_code(
         && segs[3u64] == "concurrency"
     {
         return s.route_concurrency(req, segs[2u64])
+    }
+    if api_ver == "2019-09-30"
+        && resource == "functions"
+        && segs.len() == 4u64
+        && segs[3u64] == "provisioned-concurrency"
+    {
+        return s.route_provisioned_concurrency(req, segs[2u64])
     }
     // /2018-10-31/layers...
     if api_ver == "2018-10-31" && resource == "layers" {
@@ -461,6 +484,18 @@ priv fn LambdaState.handle_create_function(
         code_size,
         package_type: pkg_type,
         image_uri,
+        image_entry_point: match floci_core.json_get(body, "ImageConfig") {
+            .Some(ic) => floci_core.json_str_list(ic, "EntryPoint"),
+            .None => [],
+        },
+        image_command: match floci_core.json_get(body, "ImageConfig") {
+            .Some(ic) => floci_core.json_str_list(ic, "Command"),
+            .None => [],
+        },
+        image_working_directory: match floci_core.json_get(body, "ImageConfig") {
+            .Some(ic) => floci_core.json_str(ic, "WorkingDirectory"),
+            .None => .None,
+        },
         version: LATEST_VERSION.clone(),
         revision_id: s.rng.next_uuid(),
         last_modified_ms: now_ms,
@@ -608,6 +643,22 @@ priv fn LambdaState.handle_update_function_config(
 ) -> LambdaDispatchResult {
     let req_id = req.caller.request_id.clone()
     let (body, key, updated) = match parse_json_and_latest(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    if floci_core.json_str(body, "RevisionId") is .Some(exp_rev) {
+        if !exp_rev.is_empty() && exp_rev != updated.revision_id {
+            return err_resp("PreconditionFailedException", "The Revision Id provided does not match the latest Revision Id.", 412u16, req_id)
+        }
+    }
+    if floci_core.json_get(body, "ImageConfig") is .Some(ic) {
+        if floci_core.json_get(ic, "EntryPoint") is .Some(_) {
+            updated.image_entry_point = floci_core.json_str_list(ic, "EntryPoint")
+        }
+        if floci_core.json_get(ic, "Command") is .Some(_) {
+            updated.image_command = floci_core.json_str_list(ic, "Command")
+        }
+        if floci_core.json_str(ic, "WorkingDirectory") is .Some(wd) {
+            updated.image_working_directory = if wd.is_empty() { .None } else { .Some(wd) }
+        }
+    }
     if floci_core.json_str(body, "Runtime") is .Some(v) { updated.runtime = v }
     if floci_core.json_str(body, "Role") is .Some(v) { updated.role = v }
     if floci_core.json_str(body, "Handler") is .Some(v) { updated.handler = v }
@@ -690,7 +741,8 @@ priv fn LambdaState.handle_delete_function(
             if !found {
                 return err_resp("ResourceNotFoundException", "Version not found: $qual", 404u16, req_id)
             }
-            let _ = s.versions.put(key, move kept)
+            let _ = s.versions.put(key.clone(), move kept)
+            let _ = s.provisioned_concurrency.remove("$key:$qual")
             return no_content_resp(req_id)
         }
     }
@@ -702,6 +754,7 @@ priv fn LambdaState.handle_delete_function(
     remove_keys_with_prefix(mut s.policies, prefix)
     remove_keys_with_prefix(mut s.url_configs, prefix)
     remove_keys_with_prefix(mut s.event_invoke_configs, prefix)
+    remove_keys_with_prefix(mut s.provisioned_concurrency, prefix)
     no_content_resp(req_id)
 }
 
@@ -1880,4 +1933,87 @@ priv fn LambdaState.handle_list_layers(
     }
     w.end_object()
     ok_json_resp(200u16, w.finish(), req_id)
+}
+priv fn LambdaState.route_provisioned_concurrency(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let (key, fn_cfg) = match lookup_latest_for_req(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    let fn_name = fn_cfg.function_name.clone()
+    let qp = req.query_params()
+    let qual_opt: Option<str> = qp.get("Qualifier")
+    if req.method is .Get && qual_opt is .None {
+        // ListProvisionedConcurrencyConfigs
+        let prefix = "$key:"
+        let matching: Vec<(str, i64)> = []
+        for pair in s.provisioned_concurrency.entries() {
+            if pair.0.starts_with(prefix) {
+                matching.push((pair.0.clone(), pair.1))
+            }
+        }
+        matching.sort_by({ a, b => a.0.cmp(b.0) })
+        let (start, end, next_marker) = paginate_range(matching.len(), qp.get_u64("MaxItems"), qp.get("Marker"))
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ProvisionedConcurrencyConfigs")
+        w.begin_array()
+        for i in start..end {
+            let pair = matching[i]
+            let qual = pair.0[prefix.len()..pair.0.len()].clone()
+            let qual_arn = "${fn_cfg.function_arn}:$qual"
+            w.begin_object()
+            w.field_str("FunctionArn", qual_arn)
+            w.field_i64("RequestedProvisionedConcurrentExecutions", pair.1)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", pair.1)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", pair.1)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(fn_cfg.last_modified_ms))
+            w.end_object()
+        }
+        w.end_array()
+        if next_marker is .Some(nm) {
+            w.field_str("NextMarker", nm)
+        }
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+    let qual = qual_opt ?? "1"
+    let pc_key = "$key:$qual"
+    match req.method {
+        .Put => {
+            let body = floci_core.parse_json_or_empty(req.body)
+            let count = floci_core.json_i64(body, "ProvisionedConcurrentExecutions") ?? 1i64
+            let _ = s.provisioned_concurrency.put(pc_key, count)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("RequestedProvisionedConcurrentExecutions", count)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", count)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", count)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(req.caller.now_epoch_ms))
+            w.end_object()
+            ok_json_resp(202u16, w.finish(), req_id)
+        },
+        .Get => {
+            let .Some(count) = s.provisioned_concurrency.lookup_str(pc_key) else {
+                return err_resp("ProvisionedConcurrencyConfigNotFoundException", "No Provisioned Concurrency Config found for $fn_name:$qual", 404u16, req_id)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("RequestedProvisionedConcurrentExecutions", count)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", count)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", count)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(fn_cfg.last_modified_ms))
+            w.end_object()
+            ok_json_resp(200u16, w.finish(), req_id)
+        },
+        .Delete => {
+            let _ = s.provisioned_concurrency.remove(pc_key)
+            ok_json_resp(204u16, "", req_id)
+        },
+        _ => err_resp("MethodNotAllowed", "Unsupported method on /provisioned-concurrency", 405u16, req_id),
+    }
 }

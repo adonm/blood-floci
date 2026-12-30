@@ -1,0 +1,543 @@
+/// Pure-Blood AWS Route53 Resolver (`Route53Resolver.*`, JSON 1.1) emulator.
+namespace floci_edge
+
+priv const R53R_CT: str = "application/x-amz-json-1.1"
+
+priv fn r53r_ok(body: str, request_id: str) -> EdgeDispatchResult {
+    edge_handled(floci_core.AwsResponse.json_amz11(200u16, body).with_request_id(request_id))
+}
+
+priv fn r53r_err(code: str, msg: str, request_id: str) -> EdgeDispatchResult {
+    edge_handled(floci_core.AwsError.bad_request(code, msg).to_json_response(R53R_CT, request_id))
+}
+
+priv fn write_resolver_endpoint(mut w: std.json.Writer, ep: R53ResolverEndpoint) {
+    w.begin_object()
+    w.field_str("Id", ep.id)
+    w.field_str("CreatorRequestId", ep.creator_request_id)
+    w.field_str("Arn", ep.arn)
+    w.field_str("Name", ep.name)
+    w.key("SecurityGroupIds")
+    floci_core.write_str_list(mut w, ep.security_group_ids)
+    w.field_str("Direction", ep.direction)
+    w.field_u64("IpAddressCount", ep.ip_addresses.len())
+    w.field_str("HostVPCId", ep.host_vpc_id)
+    w.field_str("Status", ep.status)
+    w.field_str("StatusMessage", "This Resolver Endpoint is operational.")
+    w.field_str("CreationTime", ep.creation_time)
+    w.field_str("ModificationTime", ep.modification_time)
+    w.end_object()
+}
+
+priv fn write_resolver_rule(mut w: std.json.Writer, rule: R53ResolverRule) {
+    w.begin_object()
+    w.field_str("Id", rule.id)
+    w.field_str("CreatorRequestId", rule.creator_request_id)
+    w.field_str("Arn", rule.arn)
+    w.field_str("DomainName", rule.domain_name)
+    w.field_str("Status", rule.status)
+    w.field_str("StatusMessage", "This Resolver Rule is active.")
+    w.field_str("RuleType", rule.rule_type)
+    if !rule.name.is_empty() {
+        w.field_str("Name", rule.name)
+    }
+    w.key("TargetIps")
+    w.begin_array()
+    for t in rule.target_ips {
+        w.begin_object()
+        w.field_str("Ip", t.ip)
+        w.field_i64("Port", t.port)
+        w.end_object()
+    }
+    w.end_array()
+    if !rule.resolver_endpoint_id.is_empty() {
+        w.field_str("ResolverEndpointId", rule.resolver_endpoint_id)
+    }
+    w.field_str("OwnerId", rule.owner_id)
+    w.field_str("ShareStatus", "NOT_SHARED")
+    w.field_str("CreationTime", rule.creation_time)
+    w.field_str("ModificationTime", rule.modification_time)
+    w.end_object()
+}
+
+priv fn write_resolver_assoc(mut w: std.json.Writer, assoc: R53ResolverRuleAssociation) {
+    w.begin_object()
+    w.field_str("Id", assoc.id)
+    w.field_str("ResolverRuleId", assoc.resolver_rule_id)
+    if !assoc.name.is_empty() {
+        w.field_str("Name", assoc.name)
+    }
+    w.field_str("VPCId", assoc.vpc_id)
+    w.field_str("Status", assoc.status)
+    w.field_str("StatusMessage", "Association complete.")
+    w.end_object()
+}
+
+priv fn r53r_apply_initial_tags(mut s: EdgeState, arn: str, body: std.json.Value) {
+    let tags_list = floci_core.json_list(body, "Tags")
+    if tags_list.is_empty() { return }
+    let m = s.r53r_tags.lookup(arn) ?? Map.new()
+    for t in tags_list {
+        if floci_core.json_str(t, "Key") is .Some(k) {
+            let v = floci_core.json_str_or(t, "Value", "")
+            let _ = m.put(k, v)
+        }
+    }
+    let _ = s.r53r_tags.put(arn.clone(), move m)
+}
+
+/// Dispatches an AWS Route53 Resolver JSON 1.1 operation.
+pub fn EdgeState.handle_route53resolver(
+    mut s: EdgeState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> EdgeDispatchResult {
+    let req_id = req.caller.request_id
+    let body = floci_core.parse_json_or_empty(req.body)
+    let aws_region = req.caller.aws_region.clone()
+    let account_id = req.caller.account_id.clone()
+    let partition = req.caller.partition.clone()
+    let now_iso = floci_core.format_iso8601(req.caller.now_epoch_ms)
+
+    if operation == "CreateResolverEndpoint" {
+        let creator_req_id = floci_core.json_str_or(body, "CreatorRequestId", "")
+        let name = floci_core.json_str_or(body, "Name", "")
+        let direction = floci_core.json_str_or(body, "Direction", "INBOUND")
+        let sg_ids = floci_core.json_str_list(body, "SecurityGroupIds")
+        let ip_items = floci_core.json_list(body, "IpAddresses")
+        if creator_req_id.is_empty() || ip_items.is_empty() {
+            return r53r_err("InvalidParameterException", "CreatorRequestId and IpAddresses are required.", req_id)
+        }
+        let ep_id = if direction == "OUTBOUND" {
+            "rslvr-out-${s.rng.next_hex(17u64)}"
+        } else {
+            "rslvr-in-${s.rng.next_hex(17u64)}"
+        }
+        let arn = floci_core.build_arn(partition, "route53resolver", aws_region, account_id, "resolver-endpoint/$ep_id")
+        let ips: Vec<R53ResolverIpAddress> = []
+        let idx: u64 = 10u64
+        for item in ip_items {
+            let subnet = floci_core.json_str_or(item, "SubnetId", "")
+            let ip = floci_core.json_str_or(item, "Ip", "10.0.0.$idx")
+            idx += 1u64
+            ips.push(R53ResolverIpAddress {
+                ip_id: "rni-${s.rng.next_hex(17u64)}",
+                subnet_id: subnet,
+                ip,
+                status: "ATTACHED",
+            })
+        }
+        let ep = R53ResolverEndpoint {
+            id: ep_id.clone(),
+            arn: arn.clone(),
+            creator_request_id: creator_req_id,
+            name,
+            direction,
+            host_vpc_id: "vpc-${s.rng.next_hex(8u64)}",
+            security_group_ids: sg_ids,
+            ip_addresses: ips,
+            status: "OPERATIONAL",
+            creation_time: now_iso.clone(),
+            modification_time: now_iso,
+            aws_region,
+            account_id,
+        }
+        let _ = s.r53r_endpoints.put(ep_id, ep.clone())
+        r53r_apply_initial_tags(mut s, arn, body)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "GetResolverEndpoint" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.lookup(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "ListResolverEndpoints" {
+        let eps: Vec<R53ResolverEndpoint> = []
+        for pair in s.r53r_endpoints.entries() {
+            if pair.1.aws_region == aws_region {
+                eps.push(pair.1.clone())
+            }
+        }
+        eps.sort_by({ a, b => a.id.cmp(b.id) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoints")
+        w.begin_array()
+        for ep in eps {
+            write_resolver_endpoint(mut w, ep)
+        }
+        w.end_array()
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "ListResolverEndpointIpAddresses" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.lookup(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("IpAddresses")
+        w.begin_array()
+        for ip in ep.ip_addresses {
+            w.begin_object()
+            w.field_str("IpId", ip.ip_id)
+            w.field_str("SubnetId", ip.subnet_id)
+            w.field_str("Ip", ip.ip)
+            w.field_str("Status", ip.status)
+            w.field_str("CreationTime", ep.creation_time)
+            w.field_str("ModificationTime", ep.modification_time)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "UpdateResolverEndpoint" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.lookup(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        if floci_core.json_str(body, "Name") is .Some(n) { ep.name = n }
+        ep.modification_time = now_iso
+        let _ = s.r53r_endpoints.put(ep_id, ep.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "AssociateResolverEndpointIpAddress" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.lookup(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        if floci_core.json_get(body, "IpAddress") is .Some(item) {
+            let subnet = floci_core.json_str_or(item, "SubnetId", "")
+            let ip = floci_core.json_str_or(item, "Ip", "10.0.1.${ep.ip_addresses.len() + 10u64}")
+            ep.ip_addresses.push(R53ResolverIpAddress {
+                ip_id: "rni-${s.rng.next_hex(17u64)}",
+                subnet_id: subnet,
+                ip,
+                status: "ATTACHED",
+            })
+        }
+        ep.modification_time = now_iso
+        let _ = s.r53r_endpoints.put(ep_id, ep.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "DisassociateResolverEndpointIpAddress" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.lookup(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        if floci_core.json_get(body, "IpAddress") is .Some(item) {
+            let rem_id = floci_core.json_str_or(item, "IpId", "")
+            let rem_ip = floci_core.json_str_or(item, "Ip", "")
+            let kept: Vec<R53ResolverIpAddress> = []
+            for a in ep.ip_addresses {
+                let match_id = !rem_id.is_empty() && a.ip_id == rem_id
+                let match_ip = !rem_ip.is_empty() && a.ip == rem_ip
+                if !match_id && !match_ip {
+                    kept.push(a.clone())
+                }
+            }
+            ep.ip_addresses = kept
+        }
+        ep.modification_time = now_iso
+        let _ = s.r53r_endpoints.put(ep_id, ep.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "DeleteResolverEndpoint" {
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let .Some(ep) = s.r53r_endpoints.remove(ep_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver endpoint $ep_id not found.", req_id)
+        }
+        let _ = s.r53r_tags.remove(ep.arn)
+        ep.status = "DELETING"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverEndpoint")
+        write_resolver_endpoint(mut w, ep)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "CreateResolverRule" {
+        let creator_req_id = floci_core.json_str_or(body, "CreatorRequestId", "")
+        let domain = floci_core.json_str_or(body, "DomainName", "")
+        let rule_type = floci_core.json_str_or(body, "RuleType", "FORWARD")
+        if creator_req_id.is_empty() || domain.is_empty() {
+            return r53r_err("InvalidParameterException", "CreatorRequestId and DomainName are required.", req_id)
+        }
+        let name = floci_core.json_str_or(body, "Name", "")
+        let ep_id = floci_core.json_str_or(body, "ResolverEndpointId", "")
+        let target_ips: Vec<R53ResolverTargetIp> = []
+        for item in floci_core.json_list(body, "TargetIps") {
+            let ip = floci_core.json_str_or(item, "Ip", "")
+            let port = floci_core.json_i64(item, "Port") ?? 53i64
+            if !ip.is_empty() {
+                target_ips.push(R53ResolverTargetIp { ip, port })
+            }
+        }
+        let rule_id = "rslvr-rr-${s.rng.next_hex(17u64)}"
+        let arn = floci_core.build_arn(partition, "route53resolver", aws_region, account_id, "resolver-rule/$rule_id")
+        let rule = R53ResolverRule {
+            id: rule_id.clone(),
+            arn: arn.clone(),
+            creator_request_id: creator_req_id,
+            name,
+            domain_name: r53_normalize_record_name(domain),
+            rule_type,
+            resolver_endpoint_id: ep_id,
+            target_ips,
+            status: "COMPLETE",
+            owner_id: account_id,
+            creation_time: now_iso.clone(),
+            modification_time: now_iso,
+            aws_region,
+        }
+        let _ = s.r53r_rules.put(rule_id, rule.clone())
+        r53r_apply_initial_tags(mut s, arn, body)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRule")
+        write_resolver_rule(mut w, rule)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "GetResolverRule" {
+        let rule_id = floci_core.json_str_or(body, "ResolverRuleId", "")
+        let .Some(rule) = s.r53r_rules.lookup(rule_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule $rule_id not found.", req_id)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRule")
+        write_resolver_rule(mut w, rule)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "ListResolverRules" {
+        let rules: Vec<R53ResolverRule> = []
+        for pair in s.r53r_rules.entries() {
+            if pair.1.aws_region == aws_region {
+                rules.push(pair.1.clone())
+            }
+        }
+        rules.sort_by({ a, b => a.id.cmp(b.id) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRules")
+        w.begin_array()
+        for r in rules {
+            write_resolver_rule(mut w, r)
+        }
+        w.end_array()
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "UpdateResolverRule" {
+        let rule_id = floci_core.json_str_or(body, "ResolverRuleId", "")
+        let .Some(rule) = s.r53r_rules.lookup(rule_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule $rule_id not found.", req_id)
+        }
+        if floci_core.json_get(body, "Config") is .Some(cfg) {
+            if floci_core.json_str(cfg, "Name") is .Some(n) { rule.name = n }
+            if floci_core.json_str(cfg, "ResolverEndpointId") is .Some(e) { rule.resolver_endpoint_id = e }
+            if floci_core.json_get(cfg, "TargetIps") is .Some(_) {
+                let tips: Vec<R53ResolverTargetIp> = []
+                for item in floci_core.json_list(cfg, "TargetIps") {
+                    let ip = floci_core.json_str_or(item, "Ip", "")
+                    let port = floci_core.json_i64(item, "Port") ?? 53i64
+                    if !ip.is_empty() { tips.push(R53ResolverTargetIp { ip, port }) }
+                }
+                rule.target_ips = tips
+            }
+        }
+        rule.modification_time = now_iso
+        let _ = s.r53r_rules.put(rule_id, rule.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRule")
+        write_resolver_rule(mut w, rule)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "DeleteResolverRule" {
+        let rule_id = floci_core.json_str_or(body, "ResolverRuleId", "")
+        let .Some(rule) = s.r53r_rules.remove(rule_id) else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule $rule_id not found.", req_id)
+        }
+        let _ = s.r53r_tags.remove(rule.arn)
+        rule.status = "DELETING"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRule")
+        write_resolver_rule(mut w, rule)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "AssociateResolverRule" {
+        let rule_id = floci_core.json_str_or(body, "ResolverRuleId", "")
+        let vpc_id = floci_core.json_str_or(body, "VPCId", "")
+        let name = floci_core.json_str_or(body, "Name", "")
+        if !s.r53r_rules.contains(rule_id) {
+            return r53r_err("ResourceNotFoundException", "Resolver rule $rule_id not found.", req_id)
+        }
+        if vpc_id.is_empty() {
+            return r53r_err("InvalidParameterException", "VPCId is required.", req_id)
+        }
+        let assoc_id = "rslvr-rrassoc-${s.rng.next_hex(17u64)}"
+        let assoc = R53ResolverRuleAssociation {
+            id: assoc_id.clone(),
+            resolver_rule_id: rule_id,
+            name,
+            vpc_id,
+            status: "COMPLETE",
+            aws_region,
+        }
+        let _ = s.r53r_associations.put(assoc_id, assoc.clone())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRuleAssociation")
+        write_resolver_assoc(mut w, assoc)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "DisassociateResolverRule" {
+        let rule_id = floci_core.json_str_or(body, "ResolverRuleId", "")
+        let vpc_id = floci_core.json_str_or(body, "VPCId", "")
+        let found_id: Option<str> = .None
+        for pair in s.r53r_associations.entries() {
+            if pair.1.resolver_rule_id == rule_id && pair.1.vpc_id == vpc_id {
+                found_id = .Some(pair.0.clone())
+                break
+            }
+        }
+        let .Some(aid) = found_id else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule association not found.", req_id)
+        }
+        let .Some(assoc) = s.r53r_associations.remove(aid) else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule association not found.", req_id)
+        }
+        assoc.status = "DELETING"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRuleAssociation")
+        write_resolver_assoc(mut w, assoc)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "GetResolverRuleAssociation" {
+        let aid = floci_core.json_str_or(body, "ResolverRuleAssociationId", "")
+        let .Some(assoc) = s.r53r_associations.lookup(aid) else {
+            return r53r_err("ResourceNotFoundException", "Resolver rule association $aid not found.", req_id)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRuleAssociation")
+        write_resolver_assoc(mut w, assoc)
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "ListResolverRuleAssociations" {
+        let items: Vec<R53ResolverRuleAssociation> = []
+        for pair in s.r53r_associations.entries() {
+            if pair.1.aws_region == aws_region {
+                items.push(pair.1.clone())
+            }
+        }
+        items.sort_by({ a, b => a.id.cmp(b.id) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ResolverRuleAssociations")
+        w.begin_array()
+        for a in items {
+            write_resolver_assoc(mut w, a)
+        }
+        w.end_array()
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    if operation == "TagResource" {
+        let arn = floci_core.json_str_or(body, "ResourceArn", "")
+        if arn.is_empty() {
+            return r53r_err("InvalidParameterException", "ResourceArn is required.", req_id)
+        }
+        r53r_apply_initial_tags(mut s, arn, body)
+        return r53r_ok("{}", req_id)
+    }
+
+    if operation == "UntagResource" {
+        let arn = floci_core.json_str_or(body, "ResourceArn", "")
+        let keys = floci_core.json_str_list(body, "TagKeys")
+        let m = s.r53r_tags.lookup(arn) ?? Map.new()
+        for k in keys {
+            let _ = m.remove(k)
+        }
+        let _ = s.r53r_tags.put(arn, move m)
+        return r53r_ok("{}", req_id)
+    }
+
+    if operation == "ListTagsForResource" {
+        let arn = floci_core.json_str_or(body, "ResourceArn", "")
+        let m = s.r53r_tags.lookup(arn) ?? Map.new()
+        let entries = m.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Tags")
+        w.begin_array()
+        for pair in entries {
+            w.begin_object()
+            w.field_str("Key", pair.0)
+            w.field_str("Value", pair.1)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return r53r_ok(w.finish(), req_id)
+    }
+
+    edge_unhandled(req_id)
+}

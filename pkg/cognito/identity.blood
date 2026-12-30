@@ -1,0 +1,749 @@
+/// AWS Cognito Identity (`AWSCognitoIdentityService.*`, JSON 1.1) federated identity pool operations.
+namespace floci_cognito
+
+// ---------------------------------------------------------------------------
+// JSON writers & helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_identity_pool(mut w: std.json.Writer, pool: IdentityPool) {
+    w.begin_object()
+    w.field_str("IdentityPoolId", pool.identity_pool_id)
+    w.field_str("IdentityPoolName", pool.identity_pool_name)
+    w.field_bool("AllowUnauthenticatedIdentities", pool.allow_unauthenticated_identities)
+    w.field_bool("AllowClassicFlow", pool.allow_classic_flow)
+    w.key("SupportedLoginProviders")
+    floci_core.write_str_map(mut w, pool.supported_login_providers)
+    if pool.developer_provider_name is .Some(dpn) {
+        w.field_str("DeveloperProviderName", dpn)
+    }
+    w.key("OpenIdConnectProviderARNs")
+    floci_core.write_str_list(mut w, pool.open_id_connect_provider_arns)
+    w.key("SamlProviderARNs")
+    floci_core.write_str_list(mut w, pool.saml_provider_arns)
+    w.key("IdentityPoolTags")
+    floci_core.write_str_map(mut w, pool.identity_pool_tags)
+    w.key("CognitoIdentityProviders")
+    w.begin_array()
+    for p in pool.cognito_identity_providers {
+        w.begin_object()
+        w.field_str("ProviderName", p.provider_name)
+        w.field_str("ClientId", p.client_id)
+        w.field_bool("ServerSideTokenCheck", p.server_side_token_check)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_pooled_identity(mut w: std.json.Writer, ident: PooledIdentity) {
+    w.begin_object()
+    w.field_str("IdentityId", ident.identity_id)
+    if !ident.logins.is_empty() {
+        w.key("Logins")
+        floci_core.write_str_list(mut w, ident.logins)
+    }
+    w.field_i64("CreationDate", ident.creation_date)
+    w.field_i64("LastModifiedDate", ident.last_modified_date)
+    w.end_object()
+}
+
+priv fn parse_cognito_idp_links(body: std.json.Value) -> Vec<CognitoIdpLink> {
+    let out: Vec<CognitoIdpLink> = []
+    for item in floci_core.json_list(body, "CognitoIdentityProviders") {
+        let pname = floci_core.json_str_or(item, "ProviderName", "")
+        let cid = floci_core.json_str_or(item, "ClientId", "")
+        if !pname.is_empty() && !cid.is_empty() {
+            out.push(CognitoIdpLink {
+                provider_name: pname,
+                client_id: cid,
+                server_side_token_check: floci_core.json_bool(item, "ServerSideTokenCheck") ?? false,
+            })
+        }
+    }
+    out
+}
+
+priv fn require_identity_pool(s: CognitoState, pool_id: str) -> Result<IdentityPool, floci_core.AwsError> {
+    if pool_id.is_empty() {
+        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "IdentityPoolId is required."))
+    }
+    let .Some(pool) = s.identity_pools.lookup_str(pool_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "IdentityPool '$pool_id' not found.",
+        ))
+    }
+    .Ok(pool)
+}
+
+priv fn find_identity_pool_by_arn(s: CognitoState, resource_arn: str) -> Result<IdentityPool, floci_core.AwsError> {
+    for pool in s.identity_pools.values() {
+        if pool.arn == resource_arn {
+            return .Ok(pool.clone())
+        }
+    }
+    .Err(floci_core.AwsError.bad_request(
+        "ResourceNotFoundException",
+        "IdentityPool '$resource_arn' not found.",
+    ))
+}
+
+priv fn extract_user_pool_id_from_provider(provider: str) -> Option<str> {
+    let slash_idx: Option<u64> = .None
+    for i in 0u64..provider.len() {
+        if provider.byte(i) == '/' {
+            slash_idx = .Some(i)
+        }
+    }
+    let .Some(pos) = slash_idx else { return .None }
+    let tail = "${provider[(pos + 1u64)..provider.len()]}"
+    if tail.contains("_") { .Some(tail) } else { .None }
+}
+
+priv fn validate_and_key_login(
+    s: CognitoState,
+    provider: str,
+    token: str,
+    now_secs: i64,
+) -> Result<str, floci_core.AwsError> {
+    if extract_user_pool_id_from_provider(provider) is .Some(up_id) {
+        if s.pools.lookup_str(up_id) is .Some(up) {
+            let .Some(claims) = verify_jwt_with_seed(token, up.signing_key_seed, up.signing_kid) else {
+                return .Err(floci_core.AwsError.bad_request(
+                    "NotAuthorizedException",
+                    "Invalid login token. Couldn't verify signed token.",
+                ))
+            }
+            let exp = floci_core.json_i64(claims, "exp") ?? 0i64
+            if exp > 0i64 && now_secs >= exp {
+                return .Err(floci_core.AwsError.bad_request(
+                    "NotAuthorizedException",
+                    "Invalid login token. Token expired.",
+                ))
+            }
+            let sub = floci_core.json_str_or(claims, "sub", "")
+            if !sub.is_empty() {
+                return .Ok("$provider:$sub")
+            }
+        }
+    }
+    // For generic OIDC / social / external JWTs, key by `sub` if decodable, else hash of token.
+    if decode_jwt_payload(token) is .Some(claims) {
+        let sub = floci_core.json_str_or(claims, "sub", "")
+        if !sub.is_empty() {
+            return .Ok("$provider:$sub")
+        }
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    let vec: Vec<u8> = []
+    for i in 0u64..16u64 {
+        vec.push(digest[i])
+    }
+    let h = std.enc.hex_str(vec)
+    .Ok("$provider:$h")
+}
+
+priv fn mint_pooled_identity(
+    mut s: CognitoState,
+    pool: IdentityPool,
+    logins: Vec<str>,
+    now_secs: i64,
+) -> PooledIdentity {
+    let identity_id = "${pool.aws_region}:${s.rng.next_uuid()}"
+    let ident = PooledIdentity {
+        identity_id: identity_id.clone(),
+        identity_pool_id: pool.identity_pool_id.clone(),
+        aws_region: pool.aws_region.clone(),
+        creation_date: now_secs,
+        last_modified_date: now_secs,
+        logins: logins.clone(),
+    }
+    s.identities.insert(identity_id, ident.clone())
+    ident
+}
+
+// ---------------------------------------------------------------------------
+// Identity Pool CRUD & Roles
+// ---------------------------------------------------------------------------
+
+priv fn op_create_identity_pool(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<str, floci_core.AwsError> {
+    let name = floci_core.json_str_or(body, "IdentityPoolName", "")
+    if name.is_empty() {
+        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "IdentityPoolName is required."))
+    }
+    let pool_id = "${caller.aws_region}:${s.rng.next_uuid()}"
+    let arn = floci_core.build_arn(
+        caller.partition,
+        "cognito-identity",
+        caller.aws_region,
+        caller.account_id,
+        "identitypool/$pool_id",
+    )
+    let pool = IdentityPool {
+        identity_pool_id: pool_id.clone(),
+        identity_pool_name: name,
+        arn,
+        account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(),
+        allow_unauthenticated_identities: floci_core.json_bool(body, "AllowUnauthenticatedIdentities") ?? false,
+        allow_classic_flow: floci_core.json_bool(body, "AllowClassicFlow") ?? false,
+        supported_login_providers: floci_core.json_str_map(body, "SupportedLoginProviders"),
+        developer_provider_name: floci_core.json_str(body, "DeveloperProviderName"),
+        open_id_connect_provider_arns: floci_core.json_str_list(body, "OpenIdConnectProviderARNs"),
+        saml_provider_arns: floci_core.json_str_list(body, "SamlProviderARNs"),
+        cognito_identity_providers: parse_cognito_idp_links(body),
+        identity_pool_tags: floci_core.json_str_map(body, "IdentityPoolTags"),
+        roles: Map.new(),
+        role_mappings_json: .None,
+        developer_identities: Map.new(),
+    }
+    s.identity_pools.insert(pool_id, pool.clone())
+    let w = std.json.Writer.new()
+    write_identity_pool(mut w, pool)
+    .Ok(w.finish())
+}
+
+priv fn op_describe_identity_pool(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    let w = std.json.Writer.new()
+    write_identity_pool(mut w, pool)
+    .Ok(w.finish())
+}
+
+priv fn op_list_identity_pools(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let limit = parse_pagination_limit(body, "MaxResults", 60u64, 60u64)
+    let offset = parse_pagination_offset(body, "NextToken")
+    let entries = s.identity_pools.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("IdentityPools")
+    w.begin_array()
+    let end = if offset + limit < entries.len() { offset + limit } else { entries.len() }
+    let i = offset
+    while i < end {
+        let p = entries[i].1
+        w.begin_object()
+        w.field_str("IdentityPoolId", p.identity_pool_id)
+        w.field_str("IdentityPoolName", p.identity_pool_name)
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+    if end < entries.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_update_identity_pool(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    if floci_core.json_str(body, "IdentityPoolName") is .Some(n) && !n.is_empty() {
+        pool.identity_pool_name = n
+    }
+    if floci_core.json_bool(body, "AllowUnauthenticatedIdentities") is .Some(v) {
+        pool.allow_unauthenticated_identities = v
+    }
+    if floci_core.json_bool(body, "AllowClassicFlow") is .Some(v) {
+        pool.allow_classic_flow = v
+    }
+    if floci_core.json_get(body, "SupportedLoginProviders") is .Some(_) {
+        pool.supported_login_providers = floci_core.json_str_map(body, "SupportedLoginProviders")
+    }
+    if floci_core.json_str(body, "DeveloperProviderName") is .Some(dpn) {
+        pool.developer_provider_name = .Some(dpn)
+    }
+    if floci_core.json_get(body, "OpenIdConnectProviderARNs") is .Some(_) {
+        pool.open_id_connect_provider_arns = floci_core.json_str_list(body, "OpenIdConnectProviderARNs")
+    }
+    if floci_core.json_get(body, "SamlProviderARNs") is .Some(_) {
+        pool.saml_provider_arns = floci_core.json_str_list(body, "SamlProviderARNs")
+    }
+    if floci_core.json_get(body, "CognitoIdentityProviders") is .Some(_) {
+        pool.cognito_identity_providers = parse_cognito_idp_links(body)
+    }
+    if floci_core.json_get(body, "IdentityPoolTags") is .Some(_) {
+        pool.identity_pool_tags = floci_core.json_str_map(body, "IdentityPoolTags")
+    }
+    s.identity_pools.insert(pool_id, pool.clone())
+    let w = std.json.Writer.new()
+    write_identity_pool(mut w, pool)
+    .Ok(w.finish())
+}
+
+priv fn op_delete_identity_pool(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let _ = require_identity_pool(s, pool_id)?
+    let _ = s.identity_pools.remove(pool_id)
+    let to_del: Vec<str> = []
+    for pair in s.identities.entries() {
+        if pair.1.identity_pool_id == pool_id {
+            to_del.push(pair.0.clone())
+        }
+    }
+    for id in to_del {
+        let _ = s.identities.remove(id)
+    }
+    .Ok("{}")
+}
+
+priv fn op_set_identity_pool_roles(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    pool.roles = floci_core.json_str_map(body, "Roles")
+    if floci_core.json_get(body, "RoleMappings") is .Some(rm) {
+        pool.role_mappings_json = .Some(rm.encode())
+    }
+    s.identity_pools.insert(pool_id, pool)
+    .Ok("{}")
+}
+
+priv fn op_get_identity_pool_roles(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityPoolId", pool.identity_pool_id)
+    w.key("Roles")
+    floci_core.write_str_map(mut w, pool.roles)
+    w.key("RoleMappings")
+    if pool.role_mappings_json is .Some(rm_json) {
+        w.raw(rm_json) catch {
+            std.json.Bad { .. } => {
+                w.begin_object()
+                w.end_object()
+            }
+        }
+    } else {
+        w.begin_object()
+        w.end_object()
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Identities, Credentials, OpenID Tokens & Tags
+// ---------------------------------------------------------------------------
+
+priv fn op_get_id(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    let logins = floci_core.json_str_map(body, "Logins")
+    let now_secs = caller.now_epoch_secs()
+
+    if logins.is_empty() {
+        if !pool.allow_unauthenticated_identities {
+            return .Err(floci_core.AwsError.bad_request(
+                "NotAuthorizedException",
+                "Unauthenticated access is not supported for this identity pool.",
+            ))
+        }
+        let ident = mint_pooled_identity(mut s, pool, [], now_secs)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("IdentityId", ident.identity_id)
+        w.end_object()
+        return .Ok(w.finish())
+    }
+
+    if pool.developer_provider_name is .Some(dpn) && logins.contains_str(dpn) {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "Please provide a valid public provider",
+        ))
+    }
+
+    let login_keys: Vec<(str, str)> = []
+    for pair in logins.entries() {
+        let key = validate_and_key_login(s, pair.0, pair.1, now_secs)?
+        login_keys.push((pair.0.clone(), key))
+    }
+
+    let resolved_id: Option<str> = .None
+    for pair in login_keys {
+        if pool.developer_identities.lookup_str(pair.1) is .Some(owner) {
+            if resolved_id is .Some(prev) && prev != owner {
+                return .Err(floci_core.AwsError.bad_request(
+                    "ResourceConflictException",
+                    "Cannot merge these identities.",
+                ))
+            }
+            resolved_id = .Some(owner)
+        }
+    }
+
+    let identity_id = if resolved_id is .Some(existing) {
+        existing
+    } else {
+        let minted = mint_pooled_identity(mut s, pool, [], now_secs)
+        minted.identity_id
+    }
+
+    // Link all presented logins to this identity
+    if s.identities.lookup_str(identity_id) is .Some(ident) {
+        for pair in login_keys {
+            pool.developer_identities.insert(pair.1.clone(), identity_id.clone())
+            if !ident.logins.contains(pair.0) {
+                ident.logins.push(pair.0.clone())
+            }
+        }
+        ident.last_modified_date = now_secs
+        s.identities.insert(identity_id.clone(), ident)
+    }
+    s.identity_pools.insert(pool_id, pool)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityId", identity_id)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_get_credentials_for_identity(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<str, floci_core.AwsError> {
+    let identity_id = floci_core.json_str_or(body, "IdentityId", "")
+    let .Some(ident) = s.identities.lookup_str(identity_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Identity '$identity_id' not found.",
+        ))
+    }
+    let pool = require_identity_pool(s, ident.identity_pool_id)?
+    let logins = floci_core.json_str_map(body, "Logins")
+    let now_secs = caller.now_epoch_secs()
+
+    if logins.is_empty() && !pool.allow_unauthenticated_identities {
+        return .Err(floci_core.AwsError.bad_request(
+            "NotAuthorizedException",
+            "Unauthenticated access is not supported for this identity pool.",
+        ))
+    }
+    for pair in logins.entries() {
+        let _ = validate_and_key_login(s, pair.0, pair.1, now_secs)?
+    }
+
+    let access_key_id = s.rng.aws_id("ASIA", 16u64)
+    let secret_key = s.rng.next_alnum(40u64)
+    let session_token = "FwoGZXIvYXdz${s.rng.next_alnum(64u64)}"
+    let expiration = now_secs + 3600i64
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityId", identity_id)
+    w.key("Credentials")
+    w.begin_object()
+    w.field_str("AccessKeyId", access_key_id)
+    w.field_str("SecretKey", secret_key)
+    w.field_str("SessionToken", session_token)
+    w.field_i64("Expiration", expiration)
+    w.end_object()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_get_open_id_token(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<str, floci_core.AwsError> {
+    let identity_id = floci_core.json_str_or(body, "IdentityId", "")
+    let .Some(ident) = s.identities.lookup_str(identity_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Identity '$identity_id' not found.",
+        ))
+    }
+    let pool = require_identity_pool(s, ident.identity_pool_id)?
+    let logins = floci_core.json_str_map(body, "Logins")
+    let now_secs = caller.now_epoch_secs()
+
+    let amr: Vec<str> = []
+    if logins.is_empty() {
+        if !pool.allow_unauthenticated_identities {
+            return .Err(floci_core.AwsError.bad_request(
+                "NotAuthorizedException",
+                "Unauthenticated access is not supported for this identity pool.",
+            ))
+        }
+        amr.push("unauthenticated")
+    } else {
+        amr.push("authenticated")
+        let entries = logins.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for pair in entries {
+            let _ = validate_and_key_login(s, pair.0, pair.1, now_secs)?
+            amr.push(pair.0.clone())
+        }
+    }
+
+    let jti = s.rng.next_uuid()
+    let tok = mint_identity_openid_token(
+        s.identity_signing_key,
+        s.identity_signing_kid,
+        pool.identity_pool_id,
+        identity_id,
+        amr,
+        Map.new(),
+        now_secs,
+        900i64,
+        jti,
+    )
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityId", identity_id)
+    w.field_str("Token", tok)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_get_open_id_token_for_developer_identity(
+    mut s: CognitoState,
+    body: std.json.Value,
+    caller: floci_core.CallerContext,
+) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let pool = require_identity_pool(s, pool_id)?
+    let .Some(dev_provider) = pool.developer_provider_name else {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "Developer provider name is not configured on this identity pool.",
+        ))
+    }
+    let logins = floci_core.json_str_map(body, "Logins")
+    let .Some(dev_user_id) = logins.lookup_str(dev_provider) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "Logins must include configured DeveloperProviderName '$dev_provider'.",
+        ))
+    }
+    let duration = floci_core.json_i64(body, "TokenDuration") ?? 900i64
+    if duration < 15i64 || duration > 86_400i64 {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "TokenDuration must be between 15 and 86400 seconds.",
+        ))
+    }
+    let now_secs = caller.now_epoch_secs()
+    let dev_key = "$dev_provider:$dev_user_id"
+    let requested_id = floci_core.json_str(body, "IdentityId")
+
+    let identity_id = if pool.developer_identities.lookup_str(dev_key) is .Some(existing) {
+        if requested_id is .Some(req_id) && !req_id.is_empty() && req_id != existing {
+            return .Err(floci_core.AwsError.bad_request(
+                "ResourceConflictException",
+                "Developer user is already linked to a different identity.",
+            ))
+        }
+        existing
+    } else if requested_id is .Some(req_id) && !req_id.is_empty() {
+        let .Some(ident) = s.identities.lookup_str(req_id) else {
+            return .Err(floci_core.AwsError.bad_request(
+                "ResourceNotFoundException",
+                "Identity '$req_id' not found.",
+            ))
+        }
+        if !ident.logins.contains(dev_provider) {
+            ident.logins.push(dev_provider.clone())
+        }
+        ident.last_modified_date = now_secs
+        s.identities.insert(req_id.clone(), ident)
+        req_id
+    } else {
+        let minted = mint_pooled_identity(mut s, pool, [dev_provider.clone()], now_secs)
+        minted.identity_id
+    }
+
+    pool.developer_identities.insert(dev_key, identity_id.clone())
+    s.identity_pools.insert(pool_id, pool.clone())
+
+    let principal_tags = floci_core.json_str_map(body, "PrincipalTags")
+    let amr: Vec<str> = [
+        "authenticated",
+        dev_provider.clone(),
+        "$dev_provider:${pool.identity_pool_id}:$dev_user_id",
+    ]
+    let jti = s.rng.next_uuid()
+    let tok = mint_identity_openid_token(
+        s.identity_signing_key,
+        s.identity_signing_kid,
+        pool.identity_pool_id,
+        identity_id,
+        amr,
+        principal_tags,
+        now_secs,
+        duration,
+        jti,
+    )
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityId", identity_id)
+    w.field_str("Token", tok)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_list_identities(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let pool_id = floci_core.json_str_or(body, "IdentityPoolId", "")
+    let _ = require_identity_pool(s, pool_id)?
+    let limit = parse_pagination_limit(body, "MaxResults", 60u64, 60u64)
+    let offset = parse_pagination_offset(body, "NextToken")
+    let matched: Vec<PooledIdentity> = []
+    for ident in s.identities.values() {
+        if ident.identity_pool_id == pool_id {
+            matched.push(ident.clone())
+        }
+    }
+    matched.sort_by({ a, b => a.identity_id.cmp(b.identity_id) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("IdentityPoolId", pool_id)
+    w.key("Identities")
+    w.begin_array()
+    let end = if offset + limit < matched.len() { offset + limit } else { matched.len() }
+    let i = offset
+    while i < end {
+        write_pooled_identity(mut w, matched[i])
+        i += 1u64
+    }
+    w.end_array()
+    if end < matched.len() {
+        w.field_str("NextToken", "$end")
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_delete_identities(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let ids = floci_core.json_str_list(body, "IdentityIdsToDelete")
+    if ids.is_empty() || ids.len() > 60u64 {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidParameterException",
+            "IdentityIdsToDelete must contain between 1 and 60 identity IDs.",
+        ))
+    }
+    for id in ids {
+        if s.identities.remove(id) is .Some(removed) {
+            if s.identity_pools.lookup_str(removed.identity_pool_id) is .Some(pool) {
+                let to_unlink: Vec<str> = []
+                for pair in pool.developer_identities.entries() {
+                    if pair.1 == id {
+                        to_unlink.push(pair.0.clone())
+                    }
+                }
+                for lk in to_unlink {
+                    let _ = pool.developer_identities.remove(lk)
+                }
+                s.identity_pools.insert(pool.identity_pool_id.clone(), pool)
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("UnprocessedIdentityIds")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn op_describe_identity(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let identity_id = floci_core.json_str_or(body, "IdentityId", "")
+    let .Some(ident) = s.identities.lookup_str(identity_id) else {
+        return .Err(floci_core.AwsError.bad_request(
+            "ResourceNotFoundException",
+            "Identity '$identity_id' not found.",
+        ))
+    }
+    let w = std.json.Writer.new()
+    write_pooled_identity(mut w, ident)
+    .Ok(w.finish())
+}
+
+priv fn op_identity_tag_resource(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let pool = find_identity_pool_by_arn(s, arn)?
+    for pair in floci_core.json_str_map(body, "Tags").entries() {
+        pool.identity_pool_tags.insert(pair.0.clone(), pair.1.clone())
+    }
+    s.identity_pools.insert(pool.identity_pool_id.clone(), pool)
+    .Ok("{}")
+}
+
+priv fn op_identity_untag_resource(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let pool = find_identity_pool_by_arn(s, arn)?
+    for k in floci_core.json_str_list(body, "TagKeys") {
+        let _ = pool.identity_pool_tags.remove(k)
+    }
+    s.identity_pools.insert(pool.identity_pool_id.clone(), pool)
+    .Ok("{}")
+}
+
+priv fn op_identity_list_tags(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
+    let arn = floci_core.json_str_or(body, "ResourceArn", "")
+    let pool = find_identity_pool_by_arn(s, arn)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Tags")
+    floci_core.write_str_map(mut w, pool.identity_pool_tags)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Public Cognito Identity Dispatcher
+// ---------------------------------------------------------------------------
+
+/// Dispatches a Cognito Identity (`AWSCognitoIdentityService.*`, JSON 1.1) operation.
+pub fn CognitoState.handle_identity(
+    mut s: CognitoState,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse {
+    let body = floci_core.parse_json_or_empty(req.body)
+    let caller = req.caller
+
+    let res: Result<str, floci_core.AwsError> = match operation {
+        "CreateIdentityPool" => op_create_identity_pool(mut s, body, caller),
+        "DescribeIdentityPool" => op_describe_identity_pool(s, body),
+        "ListIdentityPools" => op_list_identity_pools(s, body),
+        "UpdateIdentityPool" => op_update_identity_pool(mut s, body),
+        "DeleteIdentityPool" => op_delete_identity_pool(mut s, body),
+        "SetIdentityPoolRoles" => op_set_identity_pool_roles(mut s, body),
+        "GetIdentityPoolRoles" => op_get_identity_pool_roles(s, body),
+        "GetId" => op_get_id(mut s, body, caller),
+        "GetCredentialsForIdentity" => op_get_credentials_for_identity(mut s, body, caller),
+        "GetOpenIdToken" => op_get_open_id_token(mut s, body, caller),
+        "GetOpenIdTokenForDeveloperIdentity" => op_get_open_id_token_for_developer_identity(mut s, body, caller),
+        "ListIdentities" => op_list_identities(s, body),
+        "DeleteIdentities" => op_delete_identities(mut s, body),
+        "DescribeIdentity" => op_describe_identity(s, body),
+        "TagResource" => op_identity_tag_resource(mut s, body),
+        "UntagResource" => op_identity_untag_resource(mut s, body),
+        "ListTagsForResource" => op_identity_list_tags(s, body),
+        _ => .Err(floci_core.AwsError.bad_request(
+            "UnknownOperationException",
+            "Operation $operation is not supported by floci_cognito identity",
+        )),
+    }
+
+    match res {
+        .Ok(json_body) => ok_json_response(json_body, caller.request_id),
+        .Err(err) => err.to_json_response(COGNITO_CONTENT_TYPE, caller.request_id),
+    }
+}

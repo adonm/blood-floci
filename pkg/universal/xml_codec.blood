@@ -1,0 +1,528 @@
+/// XML request parser, AWS Query / EC2 / REST-XML serializers, and Smithy RPC v2 CBOR codec.
+namespace floci_universal
+
+/// Converts an `floci_core.XmlNode` into a `std.json.Value` for unified REST-XML input handling.
+pub fn xml_node_to_json(node: floci_core.XmlNode) -> std.json.Value {
+    if node.children.is_empty() {
+        return std.json.Value.Str { value: node.text.trim() }
+    }
+    // Check if all children share a single repeated tag name (e.g. <Tags><Tag>...</Tag><Tag>...</Tag></Tags>)
+    let first_tag = node.children[0u64].tag
+    let all_same = for i in 1u64..node.children.len() {
+        if node.children[i].tag != first_tag {
+            break false
+        }
+    } else {
+        true
+    }
+    let first_l = floci_core.ascii_lower(first_tag)
+    let parent_l = floci_core.ascii_lower(node.tag)
+    let looks_like_list = (all_same && node.children.len() > 1u64)
+        || (all_same && (first_l == "member" || first_l == "item" || first_l == "tag" || first_l == "key" || parent_l.ends_with("s") || parent_l.ends_with("list") || parent_l.ends_with("set")))
+    if looks_like_list && all_same {
+        // Distinguish wrapper list (<AddTags><Tag>...</Tag></AddTags>) from single child struct (<Config><Comment>x</Comment></Config>)
+        if node.children.len() > 1u64
+            || first_l == "member"
+            || first_l == "item"
+            || first_l == "tag"
+            || first_l == "key"
+            || parent_l.ends_with("tags")
+            || parent_l.ends_with("keys")
+            || parent_l.ends_with("items")
+            || parent_l.ends_with("list")
+            || parent_l.ends_with("set")
+        {
+            let items: Vec<std.json.Value> = []
+            for c in node.children {
+                items.push(xml_node_to_json(c))
+            }
+            return json_list_of(items)
+        }
+    }
+    // Group children by tag name; repeated tags become lists
+    let grouped: Map<str, Vec<std.json.Value>> = Map.new()
+    let order: Vec<str> = []
+    for c in node.children {
+        if !grouped.contains_str(c.tag) {
+            order.push(c.tag.clone())
+        }
+        let val = xml_node_to_json(c)
+        if grouped.get_cloned_str(c.tag) is .Some(arr) {
+            arr.push(move val)
+            let _ = grouped.put(c.tag.clone(), move arr)
+        } else {
+            let arr: Vec<std.json.Value> = []
+            arr.push(move val)
+            let _ = grouped.put(c.tag.clone(), move arr)
+        }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for tag in order {
+        if grouped.get_cloned_str(tag) is .Some(arr) {
+            keys.push(tag.clone())
+            if arr.len() == 1u64 {
+                values.push(arr[0u64].clone())
+            } else {
+                values.push(json_list_of(arr))
+            }
+        }
+    }
+    json_object_of(keys, values)
+}
+
+/// Parses an XML HTTP request body into top-level input fields.
+pub fn parse_xml_body_input(body: [u8]) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    let .Some(root) = floci_core.parse_xml(body) else {
+        return out
+    }
+    let val = xml_node_to_json(root)
+    // Also retain the root tag itself for payload-style REST-XML (e.g. CloudFront DistributionConfig)
+    let _ = out.put(root.tag.clone(), val.clone())
+    match val {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let _ = out.put(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Lowercases the first ASCII character of a field name (EC2 XML convention: `CidrBlock` -> `cidrBlock`).
+pub fn ec2_xml_tag(name: str) -> str {
+    if name.is_empty() {
+        return ""
+    }
+    let b0 = name.byte(0u64)
+    if b0 >= 'A' && b0 <= 'Z' {
+        let out = std.bytes.Bytes.with_capacity(name.len())
+        out.push_byte(b0 + 32u8)
+        for i in 1u64..name.len() {
+            out.push_byte(name.byte(i))
+        }
+        let s_opt: Option<str> = try out.to_str()
+        return s_opt ?? name.clone()
+    }
+    name.clone()
+}
+
+/// Finds a matching `FieldSpec` by JSON name (exact or case-insensitive) inside `fields`.
+priv fn find_field_spec(fields: [FieldSpec], key: str) -> Option<FieldSpec> {
+    for f in fields {
+        if f.name == key {
+            return .Some(f.clone())
+        }
+    }
+    for f in fields {
+        if floci_core.eq_ascii_ci(f.name, key) {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Serializes an arbitrary `std.json.Value` to XML elements inside `w`.
+priv fn write_json_as_xml(
+    mut w: floci_core.XmlWriter,
+    tag: str,
+    val: std.json.Value,
+    elem_tag: str,
+    flattened: bool,
+    is_ec2: bool,
+    child_fields: [FieldSpec],
+) {
+    match val {
+        .Null => (),
+        .Bool { value } => w.elem_bool(tag, value),
+        .Number { value } => w.elem(tag, value.text),
+        .Str { value } => w.elem(tag, value),
+        .List { items } => {
+            let et = if !elem_tag.is_empty() {
+                elem_tag.clone()
+            } else if is_ec2 {
+                "item"
+            } else {
+                "member"
+            }
+            if flattened {
+                for i in 0..items.len() {
+                    write_json_as_xml(mut w, et, items[i], "member", false, is_ec2, child_fields)
+                }
+            } else {
+                w.open(tag)
+                for i in 0..items.len() {
+                    write_json_as_xml(mut w, et, items[i], "member", false, is_ec2, child_fields)
+                }
+                w.close(tag)
+            }
+        },
+        .Object { keys, values } => {
+            w.open(tag)
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys[i]
+                let v = values[i]
+                if find_field_spec(child_fields, k) is .Some(fs) {
+                    let xtag = if !fs.xml_name.is_empty() {
+                        fs.xml_name.clone()
+                    } else if is_ec2 {
+                        ec2_xml_tag(k)
+                    } else {
+                        k.clone()
+                    }
+                    let next_et = if fs.kind is .ListObj || fs.kind is .ListStr || fs.kind is .TagsList {
+                        fs.elem_tag.clone()
+                    } else if is_ec2 {
+                        "item"
+                    } else {
+                        "member"
+                    }
+                    write_json_as_xml(mut w, xtag, v, next_et, fs.flattened, is_ec2, [])
+                } else {
+                    let xtag = if is_ec2 { ec2_xml_tag(k) } else { k.clone() }
+                    let def_et = if is_ec2 { "item" } else { "member" }
+                    write_json_as_xml(mut w, xtag, v, def_et, false, is_ec2, [])
+                }
+            }
+            w.close(tag)
+        },
+    }
+}
+
+/// Renders an AWS Query XML success response from the structured JSON output object and `OutputLayout`.
+pub fn render_query_xml_response(
+    op: OpSpec,
+    spec: ServiceSpec,
+    output: std.json.Value,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    if op.layout.kind is .Empty || op.layout.result_wrapper == "-" {
+        return floci_core.aws_query_empty_response(op.name, spec.xml_ns, request_id)
+    }
+    let body_w = floci_core.XmlWriter.new()
+    write_top_level_xml_members(mut body_w, op.layout, output, false)
+    let inner = body_w.finish()
+    let resp_tag = "${op.name}Response"
+    let res_tag = if op.layout.result_wrapper.is_empty() {
+        "${op.name}Result"
+    } else {
+        op.layout.result_wrapper.clone()
+    }
+    let w = floci_core.XmlWriter.with_decl()
+    if spec.xml_ns.is_empty() {
+        w.open(resp_tag)
+    } else {
+        w.open_ns(resp_tag, spec.xml_ns)
+    }
+    w.open(res_tag)
+    w.raw(inner)
+    w.close(res_tag)
+    w.open("ResponseMetadata")
+    w.elem("RequestId", request_id)
+    w.close("ResponseMetadata")
+    w.close(resp_tag)
+    floci_core.AwsResponse.ok_xml(w.finish()).with_request_id(request_id)
+}
+
+/// Renders an EC2 Query XML success response (`<OpResponse xmlns="..."><requestId>...</requestId>...</OpResponse>`).
+pub fn render_ec2_xml_response(
+    op: OpSpec,
+    spec: ServiceSpec,
+    output: std.json.Value,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    let w = floci_core.XmlWriter.with_decl()
+    let resp_tag = "${op.name}Response"
+    let ns = if spec.xml_ns.is_empty() { "http://ec2.amazonaws.com/doc/2016-11-15/" } else { spec.xml_ns }
+    w.open_ns(resp_tag, ns)
+    w.elem("requestId", request_id)
+    if op.layout.kind is .Empty {
+        w.elem("return", "true")
+    } else {
+        write_top_level_xml_members(mut w, op.layout, output, true)
+    }
+    w.close(resp_tag)
+    floci_core.AwsResponse.ok_xml(w.finish()).with_request_id(request_id)
+}
+
+/// Renders an EC2 Query XML error response (`<Response><Errors><Error>...</Error></Errors><RequestID>...</RequestID></Response>`).
+pub fn render_ec2_xml_error(
+    status: u16,
+    code: str,
+    message: str,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    let w = floci_core.XmlWriter.with_decl()
+    w.open("Response")
+    w.open("Errors")
+    w.open("Error")
+    w.elem("Code", code)
+    w.elem("Message", message)
+    w.close("Error")
+    w.close("Errors")
+    w.elem("RequestID", request_id)
+    w.close("Response")
+    floci_core.AwsResponse.xml(status, w.finish()).with_request_id(request_id)
+}
+
+/// Renders a REST-XML success response (Route53, CloudFront, S3).
+pub fn render_rest_xml_response(
+    op: OpSpec,
+    spec: ServiceSpec,
+    output: std.json.Value,
+    headers: Vec<(str, str)>,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    if op.status == 204u16 || (op.layout.kind is .Empty && op.layout.root_tag.is_empty()) {
+        let resp = floci_core.AwsResponse.empty(op.status).with_request_id(request_id)
+        for h in headers {
+            resp = resp.with_header(h.0, h.1)
+        }
+        return resp
+    }
+    let root_tag = if !op.layout.root_tag.is_empty() {
+        op.layout.root_tag.clone()
+    } else {
+        "${op.name}Response"
+    }
+    let w = floci_core.XmlWriter.with_decl()
+    if spec.xml_ns.is_empty() {
+        w.open(root_tag)
+    } else {
+        w.open_ns(root_tag, spec.xml_ns)
+    }
+    // If output is a WrapperList whose wrapper_json equals root_tag (e.g. CloudFront DistributionList),
+    // unwrap that outer key so we don't nest <DistributionList><DistributionList>.
+    let effective = if op.layout.kind is .WrapperList {
+        if floci_core.json_get(output, op.layout.wrapper_json) is .Some(inner) {
+            inner
+        } else {
+            output.clone()
+        }
+    } else {
+        output.clone()
+    }
+    write_top_level_xml_members(mut w, op.layout, effective, false)
+    w.close(root_tag)
+    let resp = floci_core.AwsResponse.bytes(op.status, "application/xml", w.finish_bytes())
+        .with_request_id(request_id)
+    for h in headers {
+        resp = resp.with_header(h.0, h.1)
+    }
+    resp
+}
+
+priv fn write_top_level_xml_members(
+    mut w: floci_core.XmlWriter,
+    layout: OutputLayout,
+    output: std.json.Value,
+    is_ec2: bool,
+) {
+    let wrap_xtag = layout.wrapper_xml
+    let def_elem = if !layout.elem_tag.is_empty() {
+        layout.elem_tag
+    } else if is_ec2 {
+        "item"
+    } else {
+        "member"
+    }
+    let inner_elem = if !layout.elem_tag.is_empty() { layout.elem_tag } else { "member" }
+    let pt_xtag = layout.page_token_xml
+    match output {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys[i]
+                let v = values[i]
+                if !layout.wrapper_json.is_empty() && k == layout.wrapper_json {
+                    let xtag = if !wrap_xtag.is_empty() {
+                        wrap_xtag
+                    } else if is_ec2 {
+                        ec2_xml_tag(k)
+                    } else {
+                        k
+                    }
+                    write_json_as_xml(mut w, xtag, v, def_elem, layout.flattened, is_ec2, layout.fields)
+                } else if !layout.inner_list.is_empty() && k == layout.inner_list {
+                    write_json_as_xml(mut w, k, v, inner_elem, layout.flattened, is_ec2, layout.fields)
+                } else if !layout.page_token_json.is_empty() && k == layout.page_token_json {
+                    let xtag = if !pt_xtag.is_empty() {
+                        pt_xtag
+                    } else if is_ec2 {
+                        ec2_xml_tag(k)
+                    } else {
+                        k
+                    }
+                    write_json_as_xml(mut w, xtag, v, "member", false, is_ec2, [])
+                } else if find_field_spec(layout.fields, k) is .Some(fs) {
+                    let xtag = if !fs.xml_name.is_empty() {
+                        fs.xml_name.clone()
+                    } else if is_ec2 {
+                        ec2_xml_tag(k)
+                    } else {
+                        k.clone()
+                    }
+                    write_json_as_xml(mut w, xtag, v, fs.elem_tag, fs.flattened, is_ec2, [])
+                } else if find_field_spec(layout.extras, k) is .Some(fs) {
+                    let xtag = if !fs.xml_name.is_empty() {
+                        fs.xml_name.clone()
+                    } else if is_ec2 {
+                        ec2_xml_tag(k)
+                    } else {
+                        k.clone()
+                    }
+                    write_json_as_xml(mut w, xtag, v, fs.elem_tag, fs.flattened, is_ec2, [])
+                } else {
+                    let xtag = if is_ec2 { ec2_xml_tag(k) } else { k.clone() }
+                    let def_et = if is_ec2 { "item" } else { "member" }
+                    write_json_as_xml(mut w, xtag, v, def_et, false, is_ec2, [])
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Converts a `cbor.Value` into a `std.json.Value` for unified CBOR request processing.
+pub fn cbor_to_json(v: cbor.Value) -> std.json.Value {
+    match v {
+        .Unsigned { v: n } => std.json.Value.from_u64(n),
+        .Negative { v: n } => {
+            if cbor.Value.as_i64(cbor.Value.Negative { v: n }) is .Some(signed) {
+                std.json.Value.from_i64(signed)
+            } else {
+                std.json.Value.from_i64(-1i64)
+            }
+        },
+        .Float { v: f } => std.json.Value.from_f64(f),
+        .Bool { v: b } => std.json.Value.Bool { value: b },
+        .Null => std.json.Value.Null,
+        .Undefined => std.json.Value.Null,
+        .Simple { v: n } => std.json.Value.from_u64(n.to_u64()),
+        .Text { v: s } => std.json.Value.Str { value: s.clone() },
+        .Bytes { v: bs } => {
+            let b64 = std.enc.base64_str(bs, .Standard)
+            std.json.Value.Str { value: b64 }
+        },
+        .Tag { tag: _, value } => cbor_to_json(value.get()),
+        .Array { items } => {
+            let out: Vec<std.json.Value> = []
+            for item in items {
+                out.push(cbor_to_json(item))
+            }
+            json_list_of(out)
+        },
+        .Map { entries } => {
+            let keys: Vec<str> = []
+            let values: Vec<std.json.Value> = []
+            for e in entries {
+                let k = match e.key {
+                    .Text { v: s } => s.clone(),
+                    .Unsigned { v: n } => std.text.show(n),
+                    _ => "",
+                }
+                if !k.is_empty() {
+                    keys.push(k)
+                    values.push(cbor_to_json(e.value))
+                }
+            }
+            json_object_of(keys, values)
+        },
+    }
+}
+
+/// Decodes a CBOR request body into top-level JSON input entries.
+pub fn parse_cbor_body_input(body: [u8]) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if body.len() == 0u64 {
+        return out
+    }
+    let decoded_opt: Option<cbor.Value> = try cbor.decode(body)
+    let .Some(decoded) = decoded_opt else {
+        return out
+    }
+    let jv = cbor_to_json(decoded)
+    match jv {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let _ = out.put(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Converts a `std.json.Value` into a `cbor.Value`, tagging timestamp fields with CBOR Tag 1 (`TAG_EPOCH_TIME`).
+pub fn json_to_cbor(v: std.json.Value, fields: [FieldSpec]) -> cbor.Value {
+    match v {
+        .Null => cbor.Value.Null,
+        .Bool { value } => cbor.Value.Bool { v: value },
+        .Str { value } => cbor.Value.Text { v: value.clone() },
+        .Number { value } => {
+            if v.as_u64() is .Some(u) {
+                cbor.Value.Unsigned { v: u }
+            } else if v.as_i64() is .Some(i) {
+                cbor.Value.from_i64(i)
+            } else if v.as_f64() is .Some(f) {
+                cbor.Value.Float { v: f }
+            } else {
+                cbor.Value.Text { v: value.text.clone() }
+            }
+        },
+        .List { items } => {
+            let out: Vec<cbor.Value> = []
+            for i in 0..items.len() {
+                out.push(json_to_cbor(items[i], fields))
+            }
+            cbor.Value.Array { items: move out }
+        },
+        .Object { keys, values } => {
+            let entries: Vec<cbor.MapEntry> = []
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys[i]
+                let child = values[i]
+                let is_ts = if find_field_spec(fields, k) is .Some(fs) {
+                    (fs.kind is .CreatedAt) || (fs.kind is .UpdatedAt)
+                } else {
+                    false
+                }
+                let cv = if is_ts {
+                    if child.as_f64() is .Some(f) {
+                        cbor.Value.tagged(cbor.TAG_EPOCH_TIME, cbor.Value.Float { v: f })
+                    } else if child.as_i64() is .Some(iv) {
+                        cbor.Value.tagged(cbor.TAG_EPOCH_TIME, cbor.Value.from_i64(iv))
+                    } else {
+                        json_to_cbor(child, [])
+                    }
+                } else {
+                    json_to_cbor(child, fields)
+                }
+                entries.push(cbor.MapEntry {
+                    key: cbor.Value.Text { v: k.clone() },
+                    value: move cv,
+                })
+            }
+            cbor.Value.Map { entries: move entries }
+        },
+    }
+}
+
+/// Renders a Smithy RPC v2 CBOR success response (`application/cbor` + `smithy-protocol: rpc-v2-cbor`).
+pub fn render_cbor_response(
+    status: u16,
+    layout: OutputLayout,
+    output: std.json.Value,
+    request_id: str,
+) -> floci_core.AwsResponse {
+    let cv = json_to_cbor(output, layout.fields)
+    let encoded_opt: Option<Vec<u8>> = try cbor.encode(cv)
+    let encoded = encoded_opt ?? []
+    floci_core.AwsResponse.cbor(status, move encoded).with_request_id(request_id)
+}

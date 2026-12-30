@@ -220,8 +220,12 @@ pub fn CloudWatchState.handle_metrics_cbor(
     let aws_region = req.caller.aws_region
     let now_ms = req.caller.now_epoch_ms
 
+    let decoded_body = match decode_request_body_bytes(req) {
+        .Ok(b) => b,
+        .Err(err) => return err.to_cbor_response(req_id),
+    }
     let empty_map_bytes: Vec<u8> = [0xA0u8]
-    let raw: [u8] = if req.body.is_empty() { empty_map_bytes } else { req.body }
+    let raw: [u8] = if decoded_body.is_empty() { empty_map_bytes } else { decoded_body }
     let doc = cbor.Doc.parse(raw) catch {
         cbor.Error { .. } => {
             return floci_core.AwsError.bad_request("SerializationException", "Invalid CBOR payload.")
@@ -243,6 +247,12 @@ pub fn CloudWatchState.handle_metrics_cbor(
     if operation == "GetDashboard" { return s.c_get_dashboard(doc, root, raw, acct, req_id) }
     if operation == "ListDashboards" { return s.c_list_dashboards(doc, root, raw, acct, req_id) }
     if operation == "DeleteDashboards" { return s.c_delete_dashboards(doc, root, raw, acct, req_id) }
+    if operation == "PutMetricStream" { return s.c_put_metric_stream(doc, root, raw, acct, aws_region, now_ms, req_id) }
+    if operation == "GetMetricStream" { return s.c_get_metric_stream(doc, root, raw, acct, aws_region, req_id) }
+    if operation == "ListMetricStreams" { return s.c_list_metric_streams(doc, root, raw, acct, aws_region, req_id) }
+    if operation == "DeleteMetricStream" { return s.c_delete_metric_stream(doc, root, raw, acct, aws_region, req_id) }
+    if operation == "StartMetricStreams" { return s.c_start_metric_streams(doc, root, raw, acct, aws_region, now_ms, req_id) }
+    if operation == "StopMetricStreams" { return s.c_stop_metric_streams(doc, root, raw, acct, aws_region, now_ms, req_id) }
     if operation == "TagResource" { return s.c_tag_resource(doc, root, raw, req_id) }
     if operation == "UntagResource" { return s.c_untag_resource(doc, root, raw, req_id) }
     if operation == "ListTagsForResource" { return s.c_list_tags(doc, root, raw, req_id) }
@@ -546,13 +556,15 @@ priv fn CloudWatchState.c_describe_alarms(
     let has_next = end_idx < alarms.len()
 
     let enc = cbor.Encoder.new()
-    enc.map(if has_next { 3u64 } else { 2u64 })
+    enc.map(if has_next { 4u64 } else { 3u64 })
     enc.text("MetricAlarms")
     enc.array(end_idx - start_idx)
     for i in start_idx..end_idx {
         enc_alarm(mut enc, alarms[i])
     }
     enc.text("CompositeAlarms")
+    enc.array(0u64)
+    enc.text("LogAlarms")
     enc.array(0u64)
     if has_next {
         enc.text("NextToken")
@@ -773,4 +785,264 @@ priv fn CloudWatchState.c_list_tags(
             cbor_ok(move enc, req_id)
         },
     }
+}
+
+priv fn cbor_field_stream_filters(doc: cbor.Doc, map_id: cbor.NodeId, data: [u8], key: str) -> Vec<MetricStreamFilter> {
+    let out: Vec<MetricStreamFilter> = []
+    let .Some(arr) = doc.get_text(map_id, data, key) else { return out }
+    let it = doc.array_iter(arr)
+    while it.next(doc) is .Some(elem) {
+        out.push(MetricStreamFilter {
+            metric_namespace: cbor_field_str(doc, elem, data, "Namespace") ?? "",
+            metric_names: cbor_field_str_list(doc, elem, data, "MetricNames"),
+        })
+    }
+    out
+}
+
+priv fn cbor_field_stream_stats_configs(doc: cbor.Doc, map_id: cbor.NodeId, data: [u8], key: str) -> Vec<MetricStreamStatsConfig> {
+    let out: Vec<MetricStreamStatsConfig> = []
+    let .Some(arr) = doc.get_text(map_id, data, key) else { return out }
+    let it = doc.array_iter(arr)
+    while it.next(doc) is .Some(elem) {
+        let ims: Vec<MetricStreamStatInclude> = []
+        if doc.get_text(elem, data, "IncludeMetrics") is .Some(im_arr) {
+            let im_it = doc.array_iter(im_arr)
+            while im_it.next(doc) is .Some(m) {
+                ims.push(MetricStreamStatInclude {
+                    metric_namespace: cbor_field_str(doc, m, data, "Namespace") ?? "",
+                    metric_name: cbor_field_str(doc, m, data, "MetricName") ?? "",
+                })
+            }
+        }
+        out.push(MetricStreamStatsConfig {
+            include_metrics: ims,
+            additional_statistics: cbor_field_str_list(doc, elem, data, "AdditionalStatistics"),
+        })
+    }
+    out
+}
+
+priv fn enc_stream_filters(mut enc: cbor.Encoder, filters: Vec<MetricStreamFilter>) {
+    enc.array(filters.len())
+    for f in filters {
+        let has_names = !f.metric_names.is_empty()
+        enc.map(if has_names { 2u64 } else { 1u64 })
+        enc.text("Namespace")
+        enc.text(f.metric_namespace)
+        if has_names {
+            enc.text("MetricNames")
+            enc_str_list(mut enc, f.metric_names)
+        }
+    }
+}
+
+priv fn enc_stream_stats_configs(mut enc: cbor.Encoder, cfgs: Vec<MetricStreamStatsConfig>) {
+    enc.array(cfgs.len())
+    for c in cfgs {
+        enc.map(2u64)
+        enc.text("IncludeMetrics")
+        enc.array(c.include_metrics.len())
+        for m in c.include_metrics {
+            enc.map(2u64)
+            enc.text("Namespace")
+            enc.text(m.metric_namespace)
+            enc.text("MetricName")
+            enc.text(m.metric_name)
+        }
+        enc.text("AdditionalStatistics")
+        enc_str_list(mut enc, c.additional_statistics)
+    }
+}
+
+priv fn CloudWatchState.c_put_metric_stream(
+    mut s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let ms = MetricStream {
+        account_id: acct.clone(),
+        aws_region: aws_region.clone(),
+        name: cbor_field_str(doc, root, data, "Name") ?? "",
+        arn: "",
+        firehose_arn: cbor_field_str(doc, root, data, "FirehoseArn") ?? "",
+        role_arn: cbor_field_str(doc, root, data, "RoleArn") ?? "",
+        state: "running",
+        output_format: cbor_field_str(doc, root, data, "OutputFormat") ?? "",
+        creation_date_ms: now_ms,
+        last_update_date_ms: now_ms,
+        include_linked_accounts_metrics: cbor_field_bool(doc, root, data, "IncludeLinkedAccountsMetrics") ?? false,
+        include_filters: cbor_field_stream_filters(doc, root, data, "IncludeFilters"),
+        exclude_filters: cbor_field_stream_filters(doc, root, data, "ExcludeFilters"),
+        statistics_configurations: cbor_field_stream_stats_configs(doc, root, data, "StatisticsConfigurations"),
+        tags: cbor_field_tags_map(doc, root, data, "Tags"),
+    }
+    match put_metric_stream_internal(mut s, move ms, now_ms) {
+        .Err(err) => err.to_cbor_response(req_id),
+        .Ok(stored) => {
+            let enc = cbor.Encoder.new()
+            enc.map(1u64)
+            enc.text("Arn")
+            enc.text(stored.arn)
+            cbor_ok(move enc, req_id)
+        },
+    }
+}
+
+priv fn CloudWatchState.c_get_metric_stream(
+    s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let name = cbor_field_str(doc, root, data, "Name") ?? ""
+    match get_metric_stream_internal(s, acct, aws_region, name) {
+        .Err(err) => err.to_cbor_response(req_id),
+        .Ok(ms) => {
+            let fields: u64 = 9u64
+                + (if !ms.include_filters.is_empty() { 1u64 } else { 0u64 })
+                + (if !ms.exclude_filters.is_empty() { 1u64 } else { 0u64 })
+                + (if !ms.statistics_configurations.is_empty() { 1u64 } else { 0u64 })
+            let enc = cbor.Encoder.new()
+            enc.map(fields)
+            enc.text("Arn")
+            enc.text(ms.arn)
+            enc.text("Name")
+            enc.text(ms.name)
+            enc.text("FirehoseArn")
+            enc.text(ms.firehose_arn)
+            enc.text("RoleArn")
+            enc.text(ms.role_arn)
+            enc.text("State")
+            enc.text(ms.state)
+            enc.text("OutputFormat")
+            enc.text(ms.output_format)
+            enc.text("CreationDate")
+            enc_timestamp(mut enc, ms.creation_date_ms)
+            enc.text("LastUpdateDate")
+            enc_timestamp(mut enc, ms.last_update_date_ms)
+            enc.text("IncludeLinkedAccountsMetrics")
+            enc.bool(ms.include_linked_accounts_metrics)
+            if !ms.include_filters.is_empty() {
+                enc.text("IncludeFilters")
+                enc_stream_filters(mut enc, ms.include_filters)
+            }
+            if !ms.exclude_filters.is_empty() {
+                enc.text("ExcludeFilters")
+                enc_stream_filters(mut enc, ms.exclude_filters)
+            }
+            if !ms.statistics_configurations.is_empty() {
+                enc.text("StatisticsConfigurations")
+                enc_stream_stats_configs(mut enc, ms.statistics_configurations)
+            }
+            cbor_ok(move enc, req_id)
+        },
+    }
+}
+
+priv fn CloudWatchState.c_list_metric_streams(
+    s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let items = list_metric_streams_internal(s, acct, aws_region)
+    let limit = (cbor_field_i64(doc, root, data, "MaxResults") ?? 500i64).to_u64()
+    let start_idx = parse_offset_token(cbor_field_str(doc, root, data, "NextToken"))
+    let end_idx = compute_page_end(start_idx, limit, items.len())
+    let has_next = end_idx < items.len()
+    let enc = cbor.Encoder.new()
+    enc.map(if has_next { 2u64 } else { 1u64 })
+    enc.text("Entries")
+    enc.array(end_idx - start_idx)
+    for i in start_idx..end_idx {
+        let ms = items[i]
+        enc.map(7u64)
+        enc.text("Arn")
+        enc.text(ms.arn)
+        enc.text("Name")
+        enc.text(ms.name)
+        enc.text("FirehoseArn")
+        enc.text(ms.firehose_arn)
+        enc.text("State")
+        enc.text(ms.state)
+        enc.text("OutputFormat")
+        enc.text(ms.output_format)
+        enc.text("CreationDate")
+        enc_timestamp(mut enc, ms.creation_date_ms)
+        enc.text("LastUpdateDate")
+        enc_timestamp(mut enc, ms.last_update_date_ms)
+    }
+    if has_next {
+        enc.text("NextToken")
+        enc.text("$end_idx")
+    }
+    cbor_ok(move enc, req_id)
+}
+
+priv fn CloudWatchState.c_delete_metric_stream(
+    mut s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let name = cbor_field_str(doc, root, data, "Name") ?? ""
+    if delete_metric_stream_internal(mut s, acct, aws_region, name) is .Some(err) {
+        return err.to_cbor_response(req_id)
+    }
+    cbor_empty_ok(req_id)
+}
+
+priv fn CloudWatchState.c_start_metric_streams(
+    mut s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let names_opt: Option<Vec<str>> = match doc.get_text(root, data, "Names") {
+        .Some(_) => .Some(cbor_field_str_list(doc, root, data, "Names")),
+        .None => .None,
+    }
+    if set_metric_streams_state_internal(mut s, acct, aws_region, names_opt, "running", now_ms, "ValidationException") is .Some(err) {
+        return err.to_cbor_response(req_id)
+    }
+    cbor_empty_ok(req_id)
+}
+
+priv fn CloudWatchState.c_stop_metric_streams(
+    mut s: CloudWatchState,
+    doc: cbor.Doc,
+    root: cbor.NodeId,
+    data: [u8],
+    acct: str,
+    aws_region: str,
+    now_ms: i64,
+    req_id: str,
+) -> floci_core.AwsResponse {
+    let names_opt: Option<Vec<str>> = match doc.get_text(root, data, "Names") {
+        .Some(_) => .Some(cbor_field_str_list(doc, root, data, "Names")),
+        .None => .None,
+    }
+    if set_metric_streams_state_internal(mut s, acct, aws_region, names_opt, "stopped", now_ms, "ValidationException") is .Some(err) {
+        return err.to_cbor_response(req_id)
+    }
+    cbor_empty_ok(req_id)
 }

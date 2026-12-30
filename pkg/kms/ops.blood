@@ -350,12 +350,7 @@ priv fn handle_create_key(
     let arn = floci_core.build_arn(caller.partition, "kms", caller.aws_region, caller.account_id, "key/$key_id")
     let mat_len = key_material_len_for_spec(key_spec)
     let key_material = s.rng.next_bytes(mat_len)
-    let public_key_der: Vec<u8> = match key_family(key_spec) {
-        .Ed25519 => ed25519_spki_der_from_seed(key_material),
-        .Ecc => ed25519_spki_der_from_seed(key_material),
-        .Rsa => ed25519_spki_der_from_seed(key_material),
-        _ => [],
-    }
+    let public_key_der: Vec<u8> = public_key_der_for_spec(key_spec, key_material)
 
     let key = KmsKey {
         account_id: caller.account_id.clone(),
@@ -1101,6 +1096,10 @@ priv fn handle_sign(
             caller.request_id,
         )
     }
+    match validate_sign_verify_input(alg, msg_type, msg) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
+    }
     let sig = sign_asymmetric(key.key_spec, key.key_material, alg, msg_type, msg)
 
     let w = std.json.Writer.new()
@@ -1157,6 +1156,10 @@ priv fn handle_verify(
             floci_core.AwsError.validation("SigningAlgorithm '$alg' is not compatible with KeySpec ${key.key_spec}."),
             caller.request_id,
         )
+    }
+    match validate_sign_verify_input(alg, msg_type, msg) {
+        .Ok(_) => (),
+        .Err(e) => return err_resp(e, caller.request_id),
     }
     if !verify_asymmetric(key.key_spec, key.public_key_der, alg, msg_type, msg, sig) {
         return err_resp(
@@ -1806,4 +1809,150 @@ pub fn KmsState.handle(
             caller.request_id,
         )
     }
+}
+/// Input parameters for AWS Encryption SDK format-v1 envelope encryption under a KMS key.
+pub struct AwsSdkEncryptRequest {
+    pub account_id: str,
+    pub aws_region: str,
+    pub key_id: str,
+    pub plaintext: str,
+    pub base_context: Map<str, str>,
+}
+
+/// Encrypts `plaintext` as a base64 AWS Encryption SDK format-v1 message (algorithm suite `0x0378`:
+/// AES-256-GCM IV12 Tag16 HKDF-SHA384 ECDSA-P384) under a symmetric KMS key in `s`, matching
+/// Cognito `CustomEmailSender` / `CustomSMSSender` encryption semantics.
+pub fn KmsState.encrypt_aws_encryption_sdk_v1(
+    mut s: KmsState,
+    req: AwsSdkEncryptRequest,
+) -> Result<str, floci_core.AwsError> {
+    let key = resolve_key(s, req.account_id, req.aws_region, req.key_id)?
+    check_key_usable_for_crypto(key)?
+    if key.key_spec != "SYMMETRIC_DEFAULT" || key.key_usage != "ENCRYPT_DECRYPT" {
+        return .Err(floci_core.AwsError.bad_request(
+            "InvalidKeyUsageException",
+            "Custom sender encryption requires a symmetric ENCRYPT_DECRYPT key.",
+        ))
+    }
+
+    let sig_seed = s.rng.next_bytes(48u64)
+    let comp_pub = ecdsa_p384_compressed_pub(sig_seed)
+    let pub_b64 = std.enc.base64_str(comp_pub, .Standard)
+
+    let enc_ctx: Map<str, str> = Map.new()
+    for pair in req.base_context.entries() {
+        let _ = enc_ctx.put(pair.0.clone(), pair.1.clone())
+    }
+    let _ = enc_ctx.put("aws-crypto-public-key", pub_b64)
+
+    let aad = canonical_encryption_context(enc_ctx)
+    let plaintext_dk = s.rng.next_bytes(32u64)
+    let kms_nonce = s.rng.next_bytes(12u64)
+    let edk_ct = seal_bkms_envelope(key.key_id, key.key_material, kms_nonce, plaintext_dk, aad)?
+
+    let message_id = s.rng.next_bytes(16u64)
+
+    // HKDF-SHA384 (format v1): PRK = HMAC-SHA384(0^48, dk), OKM = HMAC-SHA384(PRK, 0x0378 || msg_id || 0x01)[0..32]
+    let zero_salt: Vec<u8> = []
+    for _ in 0u64..48u64 {
+        zero_salt.push(0u8)
+    }
+    let prk_arr = std.crypto.hmac_sha384(zero_salt, plaintext_dk)
+    let prk = array48_to_vec(prk_arr)
+    let info_buf = std.bytes.Bytes.with_capacity(19u64)
+    info_buf.push_u16_be(0x0378u16)
+    info_buf.push_bytes(message_id)
+    info_buf.push_byte(1u8)
+    let okm_arr = std.crypto.hmac_sha384(prk, info_buf.view_of())
+    let cipher_key: Vec<u8> = []
+    for i in 0u64..32u64 {
+        cipher_key.push(okm_arr[i])
+    }
+
+    // Serialize sorted encryption context
+    let pairs = enc_ctx.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    let ctx_buf = std.bytes.Bytes.with_capacity(128u64)
+    ctx_buf.push_u16_be(pairs.len().to_u16())
+    for pair in pairs {
+        ctx_buf.push_u16_be(pair.0.len().to_u16())
+        ctx_buf.push_str(pair.0)
+        ctx_buf.push_u16_be(pair.1.len().to_u16())
+        ctx_buf.push_str(pair.1)
+    }
+    let ctx_bytes = std.bytes.Bytes.into_vec(move ctx_buf)
+
+    // Message header
+    let msg = std.bytes.Bytes.with_capacity(512u64)
+    msg.push_byte(1u8)
+    msg.push_byte(0x80u8)
+    msg.push_u16_be(0x0378u16)
+    msg.push_bytes(message_id)
+    msg.push_u16_be(ctx_bytes.len().to_u16())
+    msg.push_bytes(ctx_bytes)
+    msg.push_u16_be(1u16)
+    msg.push_u16_be(7u16)
+    msg.push_str("aws-kms")
+    msg.push_u16_be(key.arn.len().to_u16())
+    msg.push_str(key.arn)
+    msg.push_u16_be(edk_ct.len().to_u16())
+    msg.push_bytes(edk_ct)
+    msg.push_byte(2u8)
+    msg.push_u32_be(0u32)
+    msg.push_byte(12u8)
+    msg.push_u32_be(4096u32)
+
+    // Header authentication tag (12-byte zero IV, empty plaintext, header bytes as AAD)
+    let header_iv: Vec<u8> = []
+    for _ in 0u64..12u64 {
+        header_iv.push(0u8)
+    }
+    let header_aad: Vec<u8> = []
+    let hdr_view = msg.view_of()
+    for i in 0u64..hdr_view.len() {
+        header_aad.push(hdr_view[i])
+    }
+    let empty_pt: Vec<u8> = []
+    let header_tag = std.bytes.Bytes.with_capacity(16u64)
+    std.crypto.aes_gcm_seal(cipher_key, header_iv, header_aad, empty_pt, mut header_tag) catch {
+        _ => return .Err(floci_core.AwsError.internal("AWS Encryption SDK header seal failed")),
+    }
+    msg.push_bytes(header_iv)
+    msg.push_bytes(header_tag.view_of())
+
+    // Single final frame (sequence number 1)
+    let content = std.bytes.of_str(req.plaintext)
+    let frame_iv_buf = std.bytes.Bytes.with_capacity(12u64)
+    frame_iv_buf.push_u64_be(0u64)
+    frame_iv_buf.push_u32_be(1u32)
+    let frame_iv = std.bytes.Bytes.into_vec(move frame_iv_buf)
+
+    let frame_aad_buf = std.bytes.Bytes.with_capacity(64u64)
+    frame_aad_buf.push_bytes(message_id)
+    frame_aad_buf.push_str("AWSKMSEncryptionClient Final Frame")
+    frame_aad_buf.push_u32_be(1u32)
+    frame_aad_buf.push_u64_be(content.len())
+    let frame_aad = std.bytes.Bytes.into_vec(move frame_aad_buf)
+
+    let frame_sealed = std.bytes.Bytes.with_capacity(content.len() + 16u64)
+    std.crypto.aes_gcm_seal(cipher_key, frame_iv, frame_aad, content, mut frame_sealed) catch {
+        _ => return .Err(floci_core.AwsError.internal("AWS Encryption SDK frame seal failed")),
+    }
+    msg.push_u32_be(0xFFFFFFFFu32)
+    msg.push_u32_be(1u32)
+    msg.push_bytes(frame_iv)
+    msg.push_u32_be(content.len().to_u32())
+    msg.push_bytes(frame_sealed.view_of())
+
+    // Footer: ECDSA P-384 SHA-384 DER signature over entire header + body
+    let to_sign: Vec<u8> = []
+    let body_view = msg.view_of()
+    for i in 0u64..body_view.len() {
+        to_sign.push(body_view[i])
+    }
+    let sig = ecdsa_p384_sign_fixed_len(sig_seed, to_sign, 103u64)
+    msg.push_u16_be(sig.len().to_u16())
+    msg.push_bytes(sig)
+
+    .Ok(std.enc.base64_str(msg.view_of(), .Standard))
 }

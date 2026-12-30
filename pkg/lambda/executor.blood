@@ -108,7 +108,7 @@ const Module = require("module");
 const { pathToFileURL } = require("url");
 
 async function main() {
-  const ctxPath = process.argv[1];
+  const ctxPath = process.argv[process.argv.length - 1];
   const cfg = JSON.parse(fs.readFileSync(ctxPath, "utf8"));
 
   if (cfg.env && typeof cfg.env === "object") {
@@ -127,6 +127,68 @@ async function main() {
     process.env.NODE_PATH = extraNodePaths.concat(process.env.NODE_PATH ? [process.env.NODE_PATH] : []).join(path.delimiter);
     Module._initPaths();
   }
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    try {
+      return origLoad.apply(this, arguments);
+    } catch (e) {
+      if (request !== "@aws-sdk/client-sqs" || !e || e.code !== "MODULE_NOT_FOUND") {
+        throw e;
+      }
+      const http = require("http");
+      const https = require("https");
+      class SendMessageCommand { constructor(input) { this.op = "SendMessage"; this.input = input || {}; } }
+      class SendMessageBatchCommand { constructor(input) { this.op = "SendMessageBatch"; this.input = input || {}; } }
+      class ReceiveMessageCommand { constructor(input) { this.op = "ReceiveMessage"; this.input = input || {}; } }
+      class DeleteMessageCommand { constructor(input) { this.op = "DeleteMessage"; this.input = input || {}; } }
+      class SQSClient {
+        constructor(clientCfg) { this.cfg = clientCfg || {}; }
+        send(cmd) {
+          return new Promise((resolve, reject) => {
+            const ep = this.cfg.endpoint
+              || process.env.AWS_ENDPOINT_URL_SQS
+              || process.env.AWS_ENDPOINT_URL
+              || (cmd.input && cmd.input.QueueUrl)
+              || "http://127.0.0.1:4566";
+            const u = new URL(String(ep));
+            const payload = JSON.stringify(cmd.input || {});
+            const region = this.cfg.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
+            const transport = u.protocol === "https:" ? https : http;
+            const req = transport.request({
+              hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
+              port: u.port || (u.protocol === "https:" ? 443 : 80),
+              path: "/",
+              method: "POST",
+              headers: {
+                "Content-Type": "application/x-amz-json-1.0",
+                "X-Amz-Target": "AmazonSQS." + cmd.op,
+                "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/" + region + "/sqs/aws4_request, SignedHeaders=host, Signature=00",
+                "Content-Length": Buffer.byteLength(payload),
+              },
+            }, (res) => {
+              let data = "";
+              res.on("data", (chunk) => { data += chunk; });
+              res.on("end", () => {
+                let parsed = {};
+                try { parsed = data ? JSON.parse(data) : {}; } catch (_) {}
+                if (res.statusCode >= 400) {
+                  const err = new Error(parsed.message || parsed.Message || ("SQS HTTP " + res.statusCode));
+                  err.name = parsed.__type || "SQSServiceException";
+                  reject(err);
+                } else {
+                  resolve(parsed);
+                }
+              });
+            });
+            req.on("error", reject);
+            req.write(payload);
+            req.end();
+          });
+        }
+      }
+      return { SQSClient, SendMessageCommand, SendMessageBatchCommand, ReceiveMessageCommand, DeleteMessageCommand };
+    }
+  };
 
   const rawEvent = fs.readFileSync(cfg.event_path, "utf8");
   const event = rawEvent.trim() ? JSON.parse(rawEvent) : {};
@@ -867,4 +929,91 @@ pub fn execute_function(
         log_tail: tail,
         logs,
     }
+}
+/// Spawns a Python or Node.js Lambda handler in a detached background process so that async
+/// triggers (such as Cognito `CustomEmailSender`) can call back into the gateway HTTP server
+/// without blocking the reactor thread. The temporary workspace is removed on process exit.
+pub fn spawn_function_detached(
+    fn_cfg: LambdaFunction,
+    layer_zips: Vec<Vec<u8>>,
+    payload: [u8],
+    endpoint_url: str,
+    request_id: str,
+    now_ms: i64,
+    invoked_arn: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let rt_lower = floci_core.ascii_lower(fn_cfg.runtime)
+    let is_node = rt_lower.starts_with("nodejs")
+    let is_py = rt_lower.starts_with("python")
+    if !is_node && !is_py {
+        return false
+    }
+    let work_dir = make_work_dir(request_id)
+    let task_dir = "$work_dir/task"
+    let opt_dir = "$work_dir/opt"
+
+    let setup_ok: bool = try {
+        std.sys.Fs.make_dir_all(task_dir) catch { _ => fail LambdaExecError { message: "mkdir task" } }
+        std.sys.Fs.make_dir_all(opt_dir) catch { _ => fail LambdaExecError { message: "mkdir opt" } }
+        if !fn_cfg.code_bytes.is_empty() {
+            extract_zip_to_dir(fn_cfg.code_bytes, task_dir, false)?
+        }
+        for lz in layer_zips {
+            if !lz.is_empty() {
+                extract_zip_to_dir(lz, opt_dir, false)?
+            }
+        }
+        true
+    } catch {
+        LambdaExecError { .. } => false,
+    }
+    if !setup_ok {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        return false
+    }
+
+    let log_group = if fn_cfg.log_group.is_empty() {
+        "/aws/lambda/${fn_cfg.function_name}"
+    } else {
+        fn_cfg.log_group.clone()
+    }
+    let date_prefix = format_log_date_prefix(now_ms)
+    let stream_hex = request_id.replace("-", "")
+    let log_stream = "$date_prefix/[${fn_cfg.version}]$stream_hex"
+    let env_map = build_runtime_env_map(fn_cfg, task_dir, opt_dir, log_group, log_stream, endpoint_url)
+
+    let ctx_res: Option<(str, str)> = try {
+        let pair = write_ctx_and_event(
+            work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,
+            log_group, log_stream, env_map, payload,
+        )?
+        .Some(pair)
+    } catch {
+        LambdaExecError { .. } => .None,
+    }
+    let .Some((ctx_path, _res_path)) = ctx_res else {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        return false
+    }
+
+    let shim_path = if is_node { "$work_dir/shim.js" } else { "$work_dir/shim.py" }
+    let shim_src = if is_node { NODE_SHIM } else { PYTHON_SHIM }
+    let prog = if is_node { "node" } else { "python3" }
+    let wrote = (try std.sys.Fs.write(shim_path, std.bytes.of_str(shim_src))) is .Ok(_)
+    if !wrote {
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+        return false
+    }
+
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("(\"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1; rm -rf \"$4\") </dev/null >/dev/null 2>&1 &")
+    cmd.args.push("floci-lambda-bg")
+    cmd.args.push(prog)
+    cmd.args.push(shim_path)
+    cmd.args.push(ctx_path)
+    cmd.args.push(work_dir)
+    cmd.cwd = task_dir
+    cmd.timeout_ns = 5_000_000_000u64
+    (try std.sys.Process.run_status(cmd)) is .Ok(_)
 }

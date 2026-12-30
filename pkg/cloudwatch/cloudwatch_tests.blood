@@ -536,3 +536,136 @@ test "Logs Insights stats aggregation and alarm comparison operators" {
     let d1 = cw.handle_metrics_query("DescribeAlarms", query_req("AlarmNames.member.1=low-traffic"))
     assert d1.body_str().contains("<StateValue>ALARM</StateValue>")
 }
+
+test "CloudWatch gzip PutMetricData, DescribeAlarms LogAlarms, MetricStreams, and Query GET semantics" {
+    let cw = CloudWatchState.new(80u64)
+
+    // 1. Gzip-compressed JSON 1.0 PutMetricData with 100 metrics
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Namespace", "TestApp/Compressed")
+    w.key("MetricData")
+    w.begin_array()
+    for i in 0u64..100u64 {
+        w.begin_object()
+        w.field_str("MetricName", "BatchRequests")
+        w.field_f64("Value", 1.0)
+        w.field_str("Unit", "Count")
+        w.key("Dimensions")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("Name", "Host")
+        w.field_str("Value", "host-$i")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let gz_body = std.compress.gzip.compress(std.bytes.of_str(w.finish()))
+    let gz_req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.0")
+        .with_header("content-encoding", "gzip")
+        .with_body(move gz_body)
+    let put_res = cw.handle_metrics_json("PutMetricData", gz_req)
+    assert put_res.status == 200u16
+
+    let lm_req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-amz-json-1.0")
+        .with_body_str("{\"Namespace\":\"TestApp/Compressed\",\"MetricName\":\"BatchRequests\"}")
+    let lm_res = cw.handle_metrics_json("ListMetrics", lm_req)
+    assert lm_res.status == 200u16
+    let lm_val = floci_core.parse_json_str(lm_res.body_str()) ?? std.json.Value.Null
+    assert floci_core.json_list(lm_val, "Metrics").len() == 100u64
+
+    // 2. DescribeAlarms returns LogAlarms in JSON 1.0, CBOR, and Query XML
+    let da_j = cw.handle_metrics_json("DescribeAlarms", floci_core.AwsRequest.new(.Post, "/").with_body_str("{}"))
+    assert da_j.status == 200u16
+    assert da_j.body_str().contains("\"LogAlarms\":[]")
+
+    let da_q = cw.handle_metrics_query("DescribeAlarms", query_req(""))
+    assert da_q.status == 200u16
+    assert da_q.body_str().contains("<LogAlarms></LogAlarms>")
+
+    let da_c_enc = cbor.Encoder.new()
+    da_c_enc.map(0u64)
+    let da_c = cw.handle_metrics_cbor("DescribeAlarms", cbor_req("DescribeAlarms", da_c_enc.finish()))
+    assert da_c.status == 200u16
+    let da_doc = cbor.Doc.parse(da_c.body) catch { cbor.Error { .. } => { assert false; return } }
+    assert da_doc.get_text(da_doc.root(), da_c.body, "LogAlarms") is .Some(_)
+
+    // 3. MetricStreams lifecycle + start/stop unknown names skipped + empty Names no-op
+    let pms = cw.handle_metrics_json(
+        "PutMetricStream",
+        floci_core.AwsRequest.new(.Post, "/").with_body_str(
+            "{\"Name\":\"s1\",\"FirehoseArn\":\"arn:aws:firehose:us-east-1:000000000000:deliverystream/m\",\"RoleArn\":\"arn:aws:iam::000000000000:role/r\",\"OutputFormat\":\"json\"}"
+        ),
+    )
+    assert pms.status == 200u16
+    assert pms.body_str().contains("metric-stream/s1")
+
+    let stop_res = cw.handle_metrics_json(
+        "StopMetricStreams",
+        floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Names\":[\"s1\",\"missing-stream\"]}"),
+    )
+    assert stop_res.status == 200u16
+    let gms1 = cw.handle_metrics_json("GetMetricStream", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Name\":\"s1\"}"))
+    assert gms1.status == 200u16
+    assert gms1.body_str().contains("\"State\":\"stopped\"")
+
+    let start_empty = cw.handle_metrics_json("StartMetricStreams", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Names\":[]}"))
+    assert start_empty.status == 200u16
+    let gms2 = cw.handle_metrics_json("GetMetricStream", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Name\":\"s1\"}"))
+    assert gms2.body_str().contains("\"State\":\"stopped\"")
+
+    let start_res = cw.handle_metrics_json(
+        "StartMetricStreams",
+        floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Names\":[\"missing-stream\",\"s1\"]}"),
+    )
+    assert start_res.status == 200u16
+    let gms3 = cw.handle_metrics_json("GetMetricStream", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Name\":\"s1\"}"))
+    assert gms3.body_str().contains("\"State\":\"running\"")
+
+    // Snapshot persistence roundtrip for metric streams
+    let snap = cw.export_json()
+    let cw2 = CloudWatchState.new(81u64)
+    cw2.import_json(snap)
+    let lms = cw2.handle_metrics_query("ListMetricStreams", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Action=ListMetricStreams"))
+    assert lms.status == 200u16
+    assert lms.body_str().contains("<Name>s1</Name>")
+
+    // DeleteMetricStream
+    let dms = cw.handle_metrics_json("DeleteMetricStream", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Name\":\"s1\"}"))
+    assert dms.status == 200u16
+    let gms_gone = cw.handle_metrics_json("GetMetricStream", floci_core.AwsRequest.new(.Post, "/").with_body_str("{\"Name\":\"s1\"}"))
+    assert gms_gone.status == 404u16
+
+    // 4. Query GET version/Operation/error semantics
+    let g_op = cw.handle_metrics_query("", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Operation=ListMetrics"))
+    assert g_op.status == 200u16
+    assert g_op.body_str().contains("ListMetricsResponse")
+
+    let g_no_act = cw.handle_metrics_query("", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01"))
+    assert g_no_act.status == 404u16
+    assert g_no_act.body_str().contains("UnknownOperationException")
+
+    let g_unk = cw.handle_metrics_query("DefinitelyUnknownAction", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Action=DefinitelyUnknownAction"))
+    assert g_unk.status == 404u16
+    assert g_unk.body_str().contains("<Code>InvalidAction</Code>")
+
+    let g_empty_act = cw.handle_metrics_query("", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Action="))
+    assert g_empty_act.status == 404u16
+    assert g_empty_act.body_str().contains("<Code>InvalidAction</Code>")
+
+    let g_bad_dash = cw.handle_metrics_query("PutDashboard", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Action=PutDashboard"))
+    assert g_bad_dash.status == 400u16
+    assert g_bad_dash.body_str().contains("ErrorResponse")
+
+    assert cw.handle_metrics_query("ListMetrics", floci_core.AwsRequest.new(.Get, "/").with_query("Action=ListMetrics")).status == 200u16
+    assert cw.handle_metrics_query("ListMetrics", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2009-05-15&Action=ListMetrics")).status == 200u16
+    assert cw.handle_metrics_query("ListMetrics", floci_core.AwsRequest.new(.Get, "/").with_query("Version=&Action=ListMetrics")).status == 404u16
+    assert cw.handle_metrics_query("ListMetrics", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2000-01-01&Action=ListMetrics")).status == 404u16
+    assert cw.handle_metrics_query("ListMetricStreams", floci_core.AwsRequest.new(.Get, "/").with_query("Action=ListMetricStreams")).status == 404u16
+    assert cw.handle_metrics_query("ListMetricStreams", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2009-05-15&Action=ListMetricStreams")).status == 404u16
+    assert cw.handle_metrics_query("ListMetricStreams", floci_core.AwsRequest.new(.Get, "/").with_query("Version=2010-08-01&Action=ListMetricStreams")).status == 200u16
+}

@@ -1,10 +1,13 @@
 /// Unified cross-service AWS emulator gateway for blood-floci.
 ///
-/// Routes every incoming AWS HTTP request across all 11 Tier 1 services, resolves IAM/STS caller
+/// Routes every incoming AWS HTTP request across all 20 specialized service packages plus the
+/// universal 150-service stateful fallback engine (`floci_universal`), resolves IAM/STS caller
 /// identities, enforces optional IAM policy evaluation, wires cross-service side effects
 /// (S3 notifications, SNS fan-out, EventBridge targets, SQS->Lambda ESM, Lambda->CloudWatch Logs,
-/// Lambda S3 code fetch, SSM->SecretsManager references, CloudWatch Logs subscriptions), and
-/// persists state to Blood's pure-Blood `kv.KvDb` LSM engine.
+/// Lambda S3 code fetch, SSM->SecretsManager references, CloudWatch Logs subscriptions,
+/// Cognito Lambda triggers, Firehose->S3 delivery, Step Functions ASL task execution,
+/// API Gateway execute-api downstream calls, and CloudFormation real resource provisioning),
+/// and persists state to Blood's pure-Blood `kv.KvDb` LSM engine.
 namespace floci_gateway
 
 @derive(Eq, Show)
@@ -14,7 +17,8 @@ pub enum GatewayError {
     Server(str),
 }
 
-/// Complete live emulator holding all 11 Tier 1 service states, local CA, and optional KV store.
+/// Complete live emulator holding all specialized AWS service states, universal 150-service fallback,
+/// local CA, and optional KV store.
 pub linear struct FlociGateway {
     pub cfg: floci_core.EmulatorConfig,
     pub ca: FlociCaBundle,
@@ -30,6 +34,16 @@ pub linear struct FlociGateway {
     pub cloudwatch: floci_cloudwatch.CloudWatchState,
     pub eventbridge: floci_eventbridge.EventBridgeState,
     pub lambda: floci_lambda.LambdaState,
+    pub cognito: floci_cognito.CognitoState,
+    pub streaming: floci_streaming.StreamingState,
+    pub stepfunctions: floci_stepfunctions.StepFunctionsState,
+    pub cloudformation: floci_cloudformation.CloudFormationState,
+    pub apigateway: floci_apigateway.ApiGatewayState,
+    pub ec2: floci_ec2.Ec2State,
+    pub edge: floci_edge.EdgeState,
+    pub platform: floci_platform.PlatformState,
+    pub universal: floci_universal.UniversalState,
+    pub mqtt_bridge: std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
     priv rng: floci_core.Rng64,
 }
 
@@ -78,6 +92,16 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
         cloudwatch: floci_cloudwatch.CloudWatchState.new(109u64),
         eventbridge: floci_eventbridge.EventBridgeState.new(110u64),
         lambda: floci_lambda.LambdaState.new(111u64, cfg.lambda_executor_mode, cfg.docker_socket),
+        cognito: floci_cognito.CognitoState.new(112u64),
+        streaming: floci_streaming.StreamingState.new(113u64),
+        stepfunctions: floci_stepfunctions.StepFunctionsState.new(114u64),
+        cloudformation: floci_cloudformation.CloudFormationState.new(115u64),
+        apigateway: floci_apigateway.ApiGatewayState.new(116u64),
+        ec2: floci_ec2.Ec2State.new(117u64),
+        edge: floci_edge.EdgeState.new(118u64),
+        platform: floci_platform.PlatformState.new(119u64),
+        universal: floci_universal.UniversalState.new(120u64),
+        mqtt_bridge: std.sync.Shared.new_mutex<MqttGatewayBridge>(MqttGatewayBridge.new(cfg.default_account_id, cfg.default_region)),
         rng: floci_core.Rng64.new(0xF10C1_0001u64),
     }
     if gw.store.is_persistent() {
@@ -92,7 +116,8 @@ pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs } {
         g.persist_all()
         let _ = try g.store.flush()
     }
-    let FlociGateway { store, .. } = move g
+    let FlociGateway { store, mqtt_bridge, .. } = move g
+    std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge)
     store.close()
 }
 
@@ -116,9 +141,18 @@ priv fn FlociGateway.restore_all(mut g: FlociGateway) needs { std.sys.Fs } {
     if load_snap_str(mut g.store, "_snap/cloudwatch") is .Some(d) { g.cloudwatch.import_json(d) }
     if load_snap_str(mut g.store, "_snap/eventbridge") is .Some(d) { g.eventbridge.import_json(d) }
     if load_snap_str(mut g.store, "_snap/lambda") is .Some(d) { g.lambda.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/cognito") is .Some(d) { g.cognito.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/streaming") is .Some(d) { g.streaming.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/stepfunctions") is .Some(d) { g.stepfunctions.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/cloudformation") is .Some(d) { g.cloudformation.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/apigateway") is .Some(d) { g.apigateway.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/ec2") is .Some(d) { g.ec2.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/edge") is .Some(d) { g.edge.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/platform") is .Some(d) { g.platform.import_json(d) }
+    if load_snap_str(mut g.store, "_snap/universal") is .Some(d) { g.universal.import_json(d) }
 }
 
-/// Persists snapshots of all 11 services to `StateStore` (no-op in `.Memory` mode).
+/// Persists snapshots of all service domains to `StateStore` (no-op in `.Memory` mode).
 pub fn FlociGateway.persist_all(mut g: FlociGateway) needs { std.sys.Fs } {
     if !g.store.is_persistent() {
         return
@@ -134,9 +168,18 @@ pub fn FlociGateway.persist_all(mut g: FlociGateway) needs { std.sys.Fs } {
     let _ = try g.store.put_str("_snap/cloudwatch", g.cloudwatch.export_json())
     let _ = try g.store.put_str("_snap/eventbridge", g.eventbridge.export_json())
     let _ = try g.store.put_str("_snap/lambda", g.lambda.export_json())
+    let _ = try g.store.put_str("_snap/cognito", g.cognito.export_json())
+    let _ = try g.store.put_str("_snap/streaming", g.streaming.export_json())
+    let _ = try g.store.put_str("_snap/stepfunctions", g.stepfunctions.export_json())
+    let _ = try g.store.put_str("_snap/cloudformation", g.cloudformation.export_json())
+    let _ = try g.store.put_str("_snap/apigateway", g.apigateway.export_json())
+    let _ = try g.store.put_str("_snap/ec2", g.ec2.export_json())
+    let _ = try g.store.put_str("_snap/edge", g.edge.export_json())
+    let _ = try g.store.put_str("_snap/platform", g.platform.export_json())
+    let _ = try g.store.put_str("_snap/universal", g.universal.export_json())
 }
 
-priv fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { std.sys.Fs } {
+fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { std.sys.Fs } {
     if !g.store.is_persistent() {
         return
     }
@@ -162,10 +205,28 @@ priv fn FlociGateway.persist_service(mut g: FlociGateway, service: str) needs { 
         let _ = try g.store.put_str("_snap/eventbridge", g.eventbridge.export_json())
     } else if service == "lambda" {
         let _ = try g.store.put_str("_snap/lambda", g.lambda.export_json())
+    } else if service == "cognito" || service == "cognito-idp" || service == "cognito-identity" {
+        let _ = try g.store.put_str("_snap/cognito", g.cognito.export_json())
+    } else if service == "streaming" || service == "kinesis" || service == "firehose" || service == "pipes" || service == "scheduler" {
+        let _ = try g.store.put_str("_snap/streaming", g.streaming.export_json())
+    } else if service == "states" || service == "stepfunctions" {
+        let _ = try g.store.put_str("_snap/stepfunctions", g.stepfunctions.export_json())
+    } else if service == "cloudformation" {
+        let _ = try g.store.put_str("_snap/cloudformation", g.cloudformation.export_json())
+    } else if service == "apigateway" || service == "apigatewayv2" {
+        let _ = try g.store.put_str("_snap/apigateway", g.apigateway.export_json())
+    } else if service == "ec2" || service == "elb" || service == "elasticloadbalancing" || service == "autoscaling" {
+        let _ = try g.store.put_str("_snap/ec2", g.ec2.export_json())
+    } else if service == "edge" || service == "route53" || service == "route53resolver" || service == "cloudfront" || service == "cloudfront-keyvaluestore" || service == "acm" || service == "email" || service == "ses" || service == "sesv2" {
+        let _ = try g.store.put_str("_snap/edge", g.edge.export_json())
+    } else if service == "platform" {
+        let _ = try g.store.put_str("_snap/platform", g.platform.export_json())
+    } else if service == "universal" {
+        let _ = try g.store.put_str("_snap/universal", g.universal.export_json())
     }
 }
 
-/// Clears all 11 service states and wipes persistent storage.
+/// Clears all service states and wipes persistent storage.
 pub fn FlociGateway.reset_state(mut g: FlociGateway) needs { std.sys.Fs } {
     g.iam.clear()
     g.s3.clear()
@@ -178,6 +239,15 @@ pub fn FlociGateway.reset_state(mut g: FlociGateway) needs { std.sys.Fs } {
     g.cloudwatch.clear()
     g.eventbridge.clear()
     g.lambda.clear()
+    g.cognito.clear()
+    g.streaming.clear()
+    g.stepfunctions.clear()
+    g.cloudformation.clear()
+    g.apigateway.clear()
+    g.ec2.clear()
+    g.edge.clear()
+    g.platform.clear()
+    g.universal.clear()
     let _ = try g.store.clear_all()
 }
 
@@ -197,6 +267,15 @@ priv fn format_protocol_error(
                 else if claim.service == "sts" { floci_iam.STS_XMLNS }
                 else if claim.service == "sns" { "http://sns.amazonaws.com/doc/2010-03-31/" }
                 else if claim.service == "sqs" { "http://queue.amazonaws.com/doc/2012-11-05/" }
+                else if claim.service == "ec2" { floci_ec2.EC2_XMLNS }
+                else if claim.service == "elb" { floci_ec2.ELB_CLASSIC_XMLNS }
+                else if claim.service == "elasticloadbalancing" { floci_ec2.ELB_V2_XMLNS }
+                else if claim.service == "autoscaling" { floci_ec2.AUTOSCALING_XMLNS }
+                else if claim.service == "cloudformation" { "http://cloudformation.amazonaws.com/doc/2010-05-15/" }
+                else if claim.service == "email" || claim.service == "ses" { "http://ses.amazonaws.com/doc/2010-12-01/" }
+                else if claim.service == "rds" || claim.service == "neptune" || claim.service == "docdb" { "http://rds.amazonaws.com/doc/2014-10-31/" }
+                else if claim.service == "redshift" { "http://redshift.amazonaws.com/doc/2012-12-01/" }
+                else if claim.service == "elasticache" { "http://elasticache.amazonaws.com/doc/2015-02-02/" }
                 else { "http://monitoring.amazonaws.com/doc/2010-08-01/" }
             err.to_query_xml_response(xmlns, req_id)
         },
@@ -298,7 +377,7 @@ priv fn FlociGateway.dispatch_async_dest(
     }
 }
 
-priv fn FlociGateway.invoke_lambda_and_side_effects(
+fn FlociGateway.invoke_lambda_and_side_effects(
     mut g: FlociGateway,
     account_id: str,
     aws_region: str,
@@ -360,7 +439,7 @@ priv fn build_sns_lambda_event_json(d: floci_sns.SnsDelivery, now_ms: i64) -> st
     w.finish()
 }
 
-priv fn FlociGateway.dispatch_sns_deliveries(
+fn FlociGateway.dispatch_sns_deliveries(
     mut g: FlociGateway,
     account_id: str,
     aws_region: str,
@@ -393,7 +472,7 @@ priv fn extract_log_group_from_arn(arn: str) -> str {
     rest[0..colon].clone()
 }
 
-priv fn FlociGateway.dispatch_eb_deliveries(
+fn FlociGateway.dispatch_eb_deliveries(
     mut g: FlociGateway,
     account_id: str,
     aws_region: str,
@@ -425,7 +504,7 @@ priv fn FlociGateway.dispatch_eb_deliveries(
     }
 }
 
-priv fn FlociGateway.dispatch_s3_events(
+fn FlociGateway.dispatch_s3_events(
     mut g: FlociGateway,
     events: Vec<floci_s3.S3NotificationEvent>,
     now_ms: i64,
@@ -613,6 +692,58 @@ priv fn ensure_request_id_header(mut resp: floci_core.AwsResponse, req_id: str) 
     }
 }
 
+priv fn split_host_execute_api_path(path: str) -> (str, str) {
+    let trimmed = if path.starts_with("/") { path[1u64..path.len()].clone() } else { path.clone() }
+    if trimmed.is_empty() {
+        return (r"$default", "/")
+    }
+    let slash_opt: Option<u64> = try trimmed.find("/")
+    if slash_opt is .Some(idx) {
+        let stage = trimmed[0u64..idx].clone()
+        let rest = trimmed[idx..trimmed.len()].clone()
+        (stage, if rest.is_empty() { "/" } else { rest })
+    } else {
+        (trimmed, "/")
+    }
+}
+
+priv fn extract_path_api_id(path: str) -> str {
+    let trimmed = if path.starts_with("/") { path[1u64..path.len()].clone() } else { path.clone() }
+    let parts = trimmed.split("/")
+    if parts.len() >= 2u64 && (parts[0u64] == "execute-api" || parts[0u64] == "restapis") {
+        return parts[1u64].clone()
+    }
+    ""
+}
+
+priv fn is_platform_service(svc: str) -> bool {
+    svc == "ecr" || svc == "ecs" || svc == "eks"
+        || svc == "rds" || svc == "neptune" || svc == "docdb"
+        || svc == "redshift" || svc == "elasticache"
+        || svc == "appconfig" || svc == "appconfigdata"
+        || svc == "glue" || svc == "config" || svc == "configservice"
+        || svc == "servicediscovery" || svc == "cloudmap" || svc == "sagemaker"
+        || svc == "iot" || svc == "iotdata" || svc == "iot-data"
+        || svc == "s3vectors" || svc == "s3tables" || svc == "resource-groups"
+}
+
+priv fn FlociGateway.dispatch_universal_or_unsupported(
+    mut g: FlociGateway,
+    claim: floci_core.ProtocolClaim,
+    req: floci_core.AwsRequest,
+) -> floci_core.AwsResponse needs { std.sys.Fs } {
+    if g.universal.supports_service(claim.service) {
+        let r = g.universal.handle(claim.service, claim.operation, claim.protocol, req)
+        g.persist_service("universal")
+        return r
+    }
+    format_protocol_error(
+        claim,
+        floci_core.AwsError.new("UnsupportedService", "Service '${claim.service}' is not supported.", 501u16),
+        req,
+    )
+}
+
 /// Dispatches one transport-independent AWS or control-plane request through the full emulator stack.
 pub fn FlociGateway.handle_aws_request(
     mut g: FlociGateway,
@@ -621,7 +752,12 @@ pub fn FlociGateway.handle_aws_request(
 ) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     // 1. Control-plane endpoints (/health, /_floci/*, /_localstack/*)
     if floci_core.is_control_plane_path(raw_req.path) {
-        let cp = handle_control_plane(raw_req, g.cfg, g.ca)
+        let ses_json = if raw_req.path.ends_with("/ses/messages") {
+            g.edge.sent_emails_json()
+        } else {
+            "{\"messages\":[]}"
+        }
+        let cp = handle_control_plane(raw_req, g.cfg, g.ca, ses_json)
         if cp.did_reset {
             g.reset_state()
         }
@@ -664,7 +800,7 @@ pub fn FlociGateway.handle_aws_request(
         }
     }
 
-    // 6. Dispatch to the owning Tier 1 service and execute cross-service side effects
+    // 6. Dispatch to the owning service package (or universal 150-service engine) and execute cross-service side effects
     let resp = if claim.service == "sts" {
         let r = g.iam.handle_sts(req)
         g.persist_service("sts")
@@ -687,9 +823,24 @@ pub fn FlociGateway.handle_aws_request(
             .AwsQuery => g.sqs.handle_query(claim.operation, req),
             _ => g.sqs.handle_json(claim.operation, req),
         }
+        if claim.operation == "ReceiveMessage" && r.status == 200u16 && !r.body_str().contains("MessageId") {
+            let wait_secs: i64 = match claim.protocol {
+                .AwsQuery => req.form_params().get_i64("WaitTimeSeconds") ?? (req.query_params().get_i64("WaitTimeSeconds") ?? 0i64),
+                _ => floci_core.json_i64(floci_core.parse_json_or_empty(req.body), "WaitTimeSeconds") ?? 0i64,
+            }
+            if wait_secs > 0i64 {
+                let capped = if wait_secs > 20i64 { 20i64 } else { wait_secs }
+                std.sys.Clock.sleep(std.time.Duration { ns: capped * 1_000_000_000i64 })
+                r = match claim.protocol {
+                    .AwsQuery => g.sqs.handle_query(claim.operation, req),
+                    _ => g.sqs.handle_json(claim.operation, req),
+                }
+            }
+        }
         g.persist_service("sqs")
         if claim.operation == "SendMessage" || claim.operation == "SendMessageBatch" {
             g.pump_sqs_esms(now_ms)
+            g.pump_pipes(now_ms)
         }
         r
     } else if claim.service == "sns" {
@@ -751,6 +902,7 @@ pub fn FlociGateway.handle_aws_request(
     } else if claim.service == "cloudwatch" {
         let r = match claim.protocol {
             .RpcV2Cbor | .AwsCborTarget => g.cloudwatch.handle_metrics_cbor(claim.operation, req),
+            .AwsJson10 | .AwsJson11 => g.cloudwatch.handle_metrics_json(claim.operation, req),
             _ => g.cloudwatch.handle_metrics_query(claim.operation, req),
         }
         g.persist_service("cloudwatch")
@@ -763,10 +915,26 @@ pub fn FlociGateway.handle_aws_request(
         }
         res.response
     } else if claim.service == "lambda" {
-        let res = g.lambda.handle(req)
+        let role_assumable: Option<bool> = match floci_lambda.extract_web_execution_role_arn(req) {
+            .Some(role_arn) => {
+                let found = false
+                for pair in g.iam.roles.entries() {
+                    if pair.1.arn == role_arn
+                        && pair.1.assume_role_policy_document.contains("lambda.amazonaws.com")
+                        && pair.1.assume_role_policy_document.contains("Allow")
+                    {
+                        found = true
+                        break
+                    }
+                }
+                .Some(found)
+            },
+            .None => .None,
+        }
+        let res = g.lambda.handle_with_s3_and_role_check(req, .None, role_assumable)
         let final_res = if res.s3_code_fetch is .Some((bucket, key)) {
             let s3_bytes = g.s3.get_object_bytes_internal(req.caller.account_id, bucket, key)
-            g.lambda.handle_with_s3_code(req, s3_bytes)
+            g.lambda.handle_with_s3_and_role_check(req, s3_bytes, role_assumable)
         } else {
             res
         }
@@ -779,12 +947,225 @@ pub fn FlociGateway.handle_aws_request(
         }
         g.persist_service("lambda")
         final_res.response
+    } else if claim.service == "cognito-idp" {
+        let res = if claim.protocol is .Rest {
+            g.cognito.handle_well_known(req)
+        } else {
+            g.cognito.handle_idp(claim.operation, req)
+        }
+        if res.handled {
+            g.persist_service("cognito")
+            if !res.triggers.is_empty() {
+                g.dispatch_cognito_triggers(req.caller.account_id, req.caller.aws_region, res.triggers, now_ms)
+            }
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "cognito-identity" {
+        let r = g.cognito.handle_identity(claim.operation, req)
+        g.persist_service("cognito")
+        r
+    } else if claim.service == "kinesis" {
+        let res = g.streaming.handle_kinesis(claim.operation, req)
+        if res.handled {
+            g.persist_service("streaming")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "firehose" {
+        let res = g.streaming.handle_firehose(claim.operation, req)
+        if res.handled {
+            g.persist_service("streaming")
+            if !res.s3_deliveries.is_empty() {
+                g.dispatch_firehose_s3_deliveries(res.s3_deliveries, now_ms)
+            }
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "pipes" {
+        let res = g.streaming.handle_pipes(req)
+        if res.handled {
+            g.persist_service("streaming")
+            g.pump_pipes(now_ms)
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "scheduler" {
+        let res = g.streaming.handle_scheduler(req)
+        if res.handled {
+            g.persist_service("streaming")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "states" || claim.service == "stepfunctions" {
+        let res = g.stepfunctions.handle(claim.operation, req)
+        if res.handled {
+            g.persist_service("states")
+            if !res.pending_tasks.is_empty() {
+                g.drain_sfn_tasks(req.caller.account_id, req.caller.aws_region, res.pending_tasks, now_ms)
+            }
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "cloudformation" {
+        let res = g.cloudformation.handle(claim.operation, req)
+        if res.handled {
+            if !res.actions.is_empty() {
+                let stack_name = req.form_params().get("StackName")
+                    ?? req.query_params().get("StackName")
+                    ?? ""
+                g.execute_cfn_actions(stack_name, res.actions, now_ms)
+            }
+            g.persist_service("cloudformation")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "apigateway" || claim.service == "apigatewayv2" {
+        if floci_core.extract_execute_api_host_id(req.host) is .Some(host_api_id) {
+            let (stage, exec_path) = split_host_execute_api_path(req.path)
+            let res = g.apigateway.handle_execute_api(host_api_id, stage, exec_path, req)
+            g.complete_apigw_result(host_api_id, res, req, now_ms)
+        } else {
+            let res = if claim.service == "apigatewayv2" {
+                g.apigateway.handle_v2(req)
+            } else {
+                g.apigateway.handle_v1(req)
+            }
+            if res.handled {
+                g.persist_service("apigateway")
+                let api_id = extract_path_api_id(req.path)
+                g.complete_apigw_result(api_id, res, req, now_ms)
+            } else {
+                g.dispatch_universal_or_unsupported(claim, req)
+            }
+        }
+    } else if claim.service == "ec2" {
+        let res = g.ec2.handle_ec2(claim.operation, req)
+        if res.handled {
+            g.persist_service("ec2")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "elb" {
+        let res = g.ec2.handle_elb(claim.operation, req)
+        if res.handled {
+            g.persist_service("ec2")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "elasticloadbalancing" {
+        if g.verify_elbv2_certs(claim.operation, req) is .Some(cert_err) {
+            cert_err
+        } else {
+            let res = g.ec2.handle_elbv2(claim.operation, req)
+            if res.handled {
+                g.persist_service("ec2")
+                res.response
+            } else {
+                g.dispatch_universal_or_unsupported(claim, req)
+            }
+        }
+    } else if claim.service == "autoscaling" {
+        let res = g.ec2.handle_autoscaling(claim.operation, req)
+        if res.handled {
+            g.persist_service("ec2")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "route53" {
+        let res = g.edge.handle_route53(req)
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "route53resolver" {
+        let res = g.edge.handle_route53resolver(claim.operation, req)
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "cloudfront" || claim.service == "cloudfront-keyvaluestore" {
+        let res = g.edge.handle_cloudfront(req)
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "acm" {
+        let res = g.edge.handle_acm(claim.operation, req)
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "sesv2" {
+        let res = g.edge.handle_ses_v2(req)
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "email" || claim.service == "ses" {
+        let res = if (claim.protocol is .Rest) && req.path.starts_with("/v2/") {
+            g.edge.handle_ses_v2(req)
+        } else {
+            g.edge.handle_ses_v1(claim.operation, req)
+        }
+        if res.handled {
+            g.persist_service("edge")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if is_platform_service(claim.service) {
+        let res = g.platform.handle(claim.service, claim.operation, req)
+        if res.handled {
+            if claim.service == "sagemaker" && claim.operation == "CreateTrainingJob" && res.response.status < 300u16 {
+                g.maybe_write_sagemaker_artifact(req, now_ms)
+            }
+            if (claim.service == "iotdata" || claim.service == "iot-data") && res.response.status < 300u16 {
+                g.dispatch_iot_topic_rules(req, now_ms)
+                g.dispatch_iot_mqtt_side_effects(req)
+            }
+            if claim.service == "resource-groups" && res.response.status < 300u16 {
+                g.sync_resource_group_ec2(req)
+            }
+            g.persist_service("platform")
+            res.response
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "cloudcontrol" {
+        if g.handle_cloudcontrol_slr(claim.operation, req, now_ms) is .Some(cc_resp) {
+            cc_resp
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
+    } else if claim.service == "tagging" && claim.operation == "GetResources" {
+        if g.handle_tagging_get_resources(req) is .Some(tag_resp) {
+            tag_resp
+        } else {
+            g.dispatch_universal_or_unsupported(claim, req)
+        }
     } else {
-        format_protocol_error(
-            claim,
-            floci_core.AwsError.new("UnsupportedService", "Service '${claim.service}' is not supported.", 501u16),
-            req,
-        )
+        g.dispatch_universal_or_unsupported(claim, req)
     }
 
     ensure_request_id_header(mut resp, req_id)

@@ -1,0 +1,573 @@
+/// OpenAPI 2.0 (Swagger) and 3.0 JSON importer and exporter for API Gateway REST v1.
+namespace floci_apigateway
+
+priv struct OpenApiImportPlan {
+    priv name: str,
+    priv description: Option<str>,
+    priv version: Option<str>,
+    priv binary_media_types: Vec<str>,
+    priv policy: Option<str>,
+    priv endpoint_types: Vec<str>,
+    priv warnings: Vec<str>,
+    priv models: Map<str, ModelConfig>,
+    priv validators: Map<str, RequestValidator>,
+    priv validator_ids_by_name: Map<str, str>,
+    priv resources: Map<str, ApiResource>,
+    priv root_resource_id: str,
+}
+
+priv fn import_openapi_plan(
+    mut rng: floci_core.Rng64,
+    doc: std.json.Value,
+    existing_root_id: Option<str>,
+    existing_resources: Option<Map<str, ApiResource>>,
+    existing_models: Option<Map<str, ModelConfig>>,
+    existing_validators: Option<Map<str, RequestValidator>>,
+    merge_mode: bool,
+    endpoint_types_param: Option<str>,
+) -> Option<OpenApiImportPlan> {
+    if !doc.is_object() {
+        return .None
+    }
+
+    let is_oas3 = floci_core.json_str(doc, "openapi") is .Some(_)
+    let is_swagger2 = floci_core.json_str(doc, "swagger") is .Some(_)
+    if !is_oas3 && !is_swagger2 {
+        return .None
+    }
+
+    let warnings: Vec<str> = []
+
+    let info_opt = floci_core.json_get(doc, "info")
+    let name = if info_opt is .Some(info) {
+        floci_core.json_str_or(info, "title", "ImportedApi")
+    } else {
+        "ImportedApi"
+    }
+    let description: Option<str> = if info_opt is .Some(info) {
+        floci_core.json_str(info, "description")
+    } else {
+        .None
+    }
+    let version: Option<str> = if info_opt is .Some(info) {
+        floci_core.json_str(info, "version")
+    } else {
+        .None
+    }
+
+    let binary_media_types = floci_core.json_str_list(doc, "x-amazon-apigateway-binary-media-types")
+    let policy: Option<str> = if floci_core.json_get(doc, "x-amazon-apigateway-policy") is .Some(pol) {
+        if pol.as_str() is .Some(ps) {
+            .Some(ps)
+        } else {
+            .Some(pol.encode())
+        }
+    } else {
+        .None
+    }
+
+    let endpoint_types: Vec<str> = []
+    if endpoint_types_param is .Some(et_raw) {
+        for part in et_raw.split(",") {
+            let t = floci_core.ascii_upper(part.trim())
+            if !t.is_empty() {
+                endpoint_types.push(t)
+            }
+        }
+    }
+    if endpoint_types.is_empty() {
+        if floci_core.json_get(doc, "x-amazon-apigateway-endpoint-configuration") is .Some(epc) {
+            for t in floci_core.json_str_list(epc, "types") {
+                endpoint_types.push(floci_core.ascii_upper(t))
+            }
+        }
+    }
+    if endpoint_types.is_empty() {
+        endpoint_types.push("EDGE")
+    }
+
+    // Seed models from existing if merging.
+    let models: Map<str, ModelConfig> = if merge_mode {
+        if existing_models is .Some(em) { em.clone() } else { Map.new() }
+    } else {
+        Map.new()
+    }
+
+    // Extract schemas from components.schemas (OAS 3) or definitions (Swagger 2).
+    let schemas_opt: Option<std.json.Value> = if is_oas3 {
+        if floci_core.json_get(doc, "components") is .Some(comp) {
+            floci_core.json_get(comp, "schemas")
+        } else {
+            .None
+        }
+    } else {
+        floci_core.json_get(doc, "definitions")
+    }
+    if schemas_opt is .Some(schemas_obj) {
+        for entry in floci_core.json_entries(schemas_obj) {
+            let model_name = entry.0.clone()
+            let schema_json = entry.1.encode()
+            let model_id = if models.lookup(model_name) is .Some(prev) {
+                prev.id
+            } else {
+                next_apigw_id(mut rng, 6u64)
+            }
+            let _ = models.put(model_name.clone(), ModelConfig {
+                id: model_id,
+                name: model_name,
+                description: floci_core.json_str(entry.1, "description"),
+                schema: schema_json,
+                content_type: "application/json",
+            })
+        }
+    }
+
+    // Extract x-amazon-apigateway-request-validators.
+    let validators: Map<str, RequestValidator> = if merge_mode {
+        if existing_validators is .Some(ev) { ev.clone() } else { Map.new() }
+    } else {
+        Map.new()
+    }
+    let validator_ids_by_name: Map<str, str> = Map.new()
+    for pair in validators.entries() {
+        let _ = validator_ids_by_name.put(pair.1.name.clone(), pair.0.clone())
+    }
+
+    if floci_core.json_get(doc, "x-amazon-apigateway-request-validators") is .Some(vals_obj) {
+        for entry in floci_core.json_entries(vals_obj) {
+            let vname = entry.0.clone()
+            let vbody = floci_core.json_bool(entry.1, "validateRequestBody") ?? false
+            let vparams = floci_core.json_bool(entry.1, "validateRequestParameters") ?? false
+            let vid = if validator_ids_by_name.lookup(vname) is .Some(prev_id) {
+                prev_id
+            } else {
+                next_apigw_id(mut rng, 6u64)
+            }
+            let _ = validators.put(vid.clone(), RequestValidator {
+                id: vid.clone(),
+                name: vname.clone(),
+                validate_request_body: vbody,
+                validate_request_parameters: vparams,
+            })
+            let _ = validator_ids_by_name.put(vname, vid)
+        }
+    }
+
+    let default_validator_name = floci_core.json_str(doc, "x-amazon-apigateway-request-validator")
+
+    // Seed resources with root `/` (reusing root id if overwriting/merging).
+    let resources: Map<str, ApiResource> = if merge_mode {
+        if existing_resources is .Some(er) { er.clone() } else { Map.new() }
+    } else {
+        Map.new()
+    }
+    let root_id = if existing_root_id is .Some(rid) { rid.clone() } else { next_apigw_id(mut rng, 10u64) }
+    if !resources.contains(root_id) {
+        let _ = resources.put(root_id.clone(), ApiResource {
+            id: root_id.clone(),
+            parent_id: .None,
+            path_part: .None,
+            path: "/",
+            resource_methods: Map.new(),
+        })
+    }
+
+    // Build path -> resource_id lookup index.
+    let path_to_id: Map<str, str> = Map.new()
+    for pair in resources.entries() {
+        let _ = path_to_id.put(pair.1.path.clone(), pair.0.clone())
+    }
+
+    // Swagger 2.0 top-level consumes fallback for request body content type.
+    let top_consumes = floci_core.json_str_list(doc, "consumes")
+
+    // Walk paths.
+    if floci_core.json_get(doc, "paths") is .Some(paths_obj) {
+        for path_entry in floci_core.json_entries(paths_obj) {
+            let raw_path = path_entry.0
+            let path_item = path_entry.1
+            if !path_item.is_object() {
+                continue
+            }
+            let norm_path = normalize_exec_path(raw_path)
+            let res_id = ensure_resource_for_path(mut rng, mut resources, mut path_to_id, root_id, norm_path)
+
+            for op_entry in floci_core.json_entries(path_item) {
+                let op_key = op_entry.0
+                let op_val = op_entry.1
+                let .Some(http_method) = openapi_method_name(op_key) else {
+                    continue
+                }
+                if !op_val.is_object() {
+                    continue
+                }
+
+                // Check operation `security` field: must be an array if present.
+                if floci_core.json_get(op_val, "security") is .Some(sec_val) {
+                    if !sec_val.is_array() {
+                        warnings.push("Invalid 'security' definition on '$http_method $norm_path': expected an array. Ignoring.")
+                    }
+                }
+
+                // Request validator selection.
+                let val_name_opt: Option<str> = if floci_core.json_str(op_val, "x-amazon-apigateway-request-validator") is .Some(vn) {
+                    .Some(vn)
+                } else {
+                    default_validator_name.clone()
+                }
+                let req_val_id: Option<str> = if val_name_opt is .Some(vn) {
+                    if validator_ids_by_name.lookup(vn) is .Some(vid) {
+                        .Some(vid)
+                    } else if validators.contains(vn) {
+                        .Some(vn)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+
+                // Request parameters & request models.
+                let req_params: Map<str, bool> = Map.new()
+                let req_models: Map<str, str> = Map.new()
+
+                // OpenAPI 3.0 requestBody.content.<contentType>.schema.$ref
+                if floci_core.json_get(op_val, "requestBody") is .Some(rb) {
+                    if floci_core.json_get(rb, "content") is .Some(content_obj) {
+                        for ct_entry in floci_core.json_entries(content_obj) {
+                            let ct = ct_entry.0.clone()
+                            if floci_core.json_get(ct_entry.1, "schema") is .Some(schema_v) {
+                                if extract_model_name_from_schema(schema_v) is .Some(mname) {
+                                    let _ = req_models.put(ct, mname)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Parameters (Swagger 2.0 body/query/header/path & OpenAPI 3.0 query/header/path).
+                let op_consumes = floci_core.json_str_list(op_val, "consumes")
+                for param in floci_core.json_list(op_val, "parameters") {
+                    let loc = floci_core.ascii_lower(floci_core.json_str_or(param, "in", ""))
+                    let pname = floci_core.json_str_or(param, "name", "")
+                    let required = floci_core.json_bool(param, "required") ?? false
+                    if loc == "query" && !pname.is_empty() {
+                        let _ = req_params.put("method.request.querystring.$pname", required)
+                    } else if loc == "header" && !pname.is_empty() {
+                        let _ = req_params.put("method.request.header.$pname", required)
+                    } else if loc == "path" && !pname.is_empty() {
+                        let _ = req_params.put("method.request.path.$pname", true)
+                    } else if loc == "body" {
+                        if floci_core.json_get(param, "schema") is .Some(schema_v) {
+                            if extract_model_name_from_schema(schema_v) is .Some(mname) {
+                                if !op_consumes.is_empty() {
+                                    for ct in op_consumes {
+                                        let _ = req_models.put(ct.clone(), mname.clone())
+                                    }
+                                } else if !top_consumes.is_empty() {
+                                    for ct in top_consumes {
+                                        let _ = req_models.put(ct.clone(), mname.clone())
+                                    }
+                                } else {
+                                    let _ = req_models.put("application/json", mname)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Method responses.
+                let method_responses: Map<str, MethodResponse> = Map.new()
+                if floci_core.json_get(op_val, "responses") is .Some(resps_obj) {
+                    for resp_entry in floci_core.json_entries(resps_obj) {
+                        let code = resp_entry.0.clone()
+                        let rparams: Map<str, bool> = Map.new()
+                        if floci_core.json_get(resp_entry.1, "headers") is .Some(hdrs) {
+                            for h in floci_core.json_entries(hdrs) {
+                                let _ = rparams.put("method.response.header.${h.0}", false)
+                            }
+                        }
+                        let _ = method_responses.put(code.clone(), MethodResponse {
+                            status_code: code,
+                            response_parameters: move rparams,
+                            response_models: Map.new(),
+                        })
+                    }
+                }
+
+                // x-amazon-apigateway-integration.
+                let integration_opt: Option<IntegrationConfig> = .None
+                if floci_core.json_get(op_val, "x-amazon-apigateway-integration") is .Some(int_val) {
+                    if int_val.is_object() {
+                        let raw_type = floci_core.json_str_or(int_val, "type", "")
+                        if canonical_v1_integration_type(raw_type) is .Some(canon_type) {
+                            let int_responses: Map<str, IntegrationResponse> = Map.new()
+                            if floci_core.json_get(int_val, "responses") is .Some(ir_obj) {
+                                for ir_entry in floci_core.json_entries(ir_obj) {
+                                    let sel = if ir_entry.0 == "default" { "" } else { ir_entry.0.clone() }
+                                    let sc = floci_core.json_str_or(ir_entry.1, "statusCode", "200")
+                                    let _ = int_responses.put(sc.clone(), IntegrationResponse {
+                                        status_code: sc,
+                                        selection_pattern: sel,
+                                        content_handling: floci_core.json_str(ir_entry.1, "contentHandling"),
+                                        response_parameters: floci_core.json_str_map(ir_entry.1, "responseParameters"),
+                                        response_templates: floci_core.json_str_map(ir_entry.1, "responseTemplates"),
+                                    })
+                                }
+                            }
+                            let int_http_method: Option<str> = if floci_core.json_str(int_val, "httpMethod") is .Some(hm) {
+                                .Some(floci_core.ascii_upper(hm))
+                            } else {
+                                .None
+                            }
+                            integration_opt = .Some(IntegrationConfig {
+                                integration_type: canon_type,
+                                http_method: int_http_method,
+                                uri: floci_core.json_str(int_val, "uri"),
+                                passthrough_behavior: floci_core.ascii_upper(floci_core.json_str_or(int_val, "passthroughBehavior", "WHEN_NO_MATCH")),
+                                content_handling: floci_core.json_str(int_val, "contentHandling"),
+                                timeout_in_millis: floci_core.json_i64(int_val, "timeoutInMillis") ?? 29000i64,
+                                connection_type: floci_core.ascii_upper(floci_core.json_str_or(int_val, "connectionType", "INTERNET")),
+                                connection_id: floci_core.json_str(int_val, "connectionId"),
+                                credentials: floci_core.json_str(int_val, "credentials"),
+                                cache_namespace: floci_core.json_str(int_val, "cacheNamespace"),
+                                cache_key_parameters: floci_core.json_str_list(int_val, "cacheKeyParameters"),
+                                request_parameters: floci_core.json_str_map(int_val, "requestParameters"),
+                                request_templates: floci_core.json_str_map(int_val, "requestTemplates"),
+                                integration_responses: move int_responses,
+                            })
+                        } else {
+                            warnings.push("Unknown integration type '$raw_type' for '$http_method $norm_path'. Ignoring.")
+                        }
+                    }
+                }
+
+                let method_cfg = MethodConfig {
+                    http_method: http_method.clone(),
+                    authorization_type: "NONE",
+                    authorizer_id: .None,
+                    api_key_required: false,
+                    operation_name: floci_core.json_str(op_val, "operationId"),
+                    authorization_scopes: [],
+                    request_validator_id: req_val_id,
+                    request_parameters: move req_params,
+                    request_models: move req_models,
+                    method_responses: move method_responses,
+                    method_integration: move integration_opt,
+                }
+
+                if resources.lookup(res_id) is .Some(res) {
+                    let _ = res.resource_methods.put(http_method, move method_cfg)
+                    let _ = resources.put(res_id.clone(), move res)
+                }
+            }
+        }
+    }
+
+    .Some(OpenApiImportPlan {
+        name,
+        description,
+        version,
+        binary_media_types,
+        policy,
+        endpoint_types,
+        warnings,
+        models,
+        validators,
+        validator_ids_by_name,
+        resources,
+        root_resource_id: root_id,
+    })
+}
+
+priv fn openapi_method_name(key: str) -> Option<str> {
+    let low = floci_core.ascii_lower(key)
+    if low == "x-amazon-apigateway-any-method" || low == "any" {
+        return .Some("ANY")
+    }
+    if low == "get" { return .Some("GET") }
+    if low == "post" { return .Some("POST") }
+    if low == "put" { return .Some("PUT") }
+    if low == "delete" { return .Some("DELETE") }
+    if low == "patch" { return .Some("PATCH") }
+    if low == "head" { return .Some("HEAD") }
+    if low == "options" { return .Some("OPTIONS") }
+    .None
+}
+
+priv fn extract_model_name_from_schema(schema: std.json.Value) -> Option<str> {
+    let .Some(ref_str) = floci_core.json_str(schema, r"$ref") else { return .None }
+    let oas = "#/components/schemas/"
+    if ref_str.starts_with(oas) {
+        return .Some(ref_str[oas.len()..ref_str.len()].clone())
+    }
+    let swg = "#/definitions/"
+    if ref_str.starts_with(swg) {
+        return .Some(ref_str[swg.len()..ref_str.len()].clone())
+    }
+    let marker = "/models/"
+    if find_opt(ref_str, marker) is .Some(pos) {
+        return .Some(ref_str[pos + marker.len()..ref_str.len()].clone())
+    }
+    .None
+}
+
+priv fn ensure_resource_for_path(
+    mut rng: floci_core.Rng64,
+    mut resources: Map<str, ApiResource>,
+    mut path_to_id: Map<str, str>,
+    root_id: str,
+    full_path: str,
+) -> str {
+    if path_to_id.lookup(full_path) is .Some(existing) {
+        return existing
+    }
+    let segs = split_path_segments(full_path)
+    let cur_id = root_id.clone()
+    let cur_path = ""
+    for seg in segs {
+        cur_path.push("/")
+        cur_path.push(seg)
+        if path_to_id.lookup(cur_path) is .Some(found_id) {
+            cur_id = found_id
+        } else {
+            let new_id = next_apigw_id(mut rng, 6u64)
+            let _ = resources.put(new_id.clone(), ApiResource {
+                id: new_id.clone(),
+                parent_id: .Some(cur_id),
+                path_part: .Some(seg.clone()),
+                path: cur_path.clone(),
+                resource_methods: Map.new(),
+            })
+            let _ = path_to_id.put(cur_path.clone(), new_id.clone())
+            cur_id = new_id
+        }
+    }
+    cur_id
+}
+
+/// Exports a REST API stage as Swagger 2.0 or OpenAPI 3.0 JSON (`GET /restapis/{id}/stages/{stageName}/exports/{exportType}`).
+priv fn export_stage_openapi(api: RestApi, stage_name: str, export_type: str, include_extensions: bool) -> str {
+    let is_oas3 = floci_core.eq_ascii_ci(export_type, "oas30")
+    let resources = api.resources.clone()
+    let models = api.models.clone()
+    if api.stages.lookup(stage_name) is .Some(st) {
+        if api.deployments.lookup(st.deployment_id) is .Some(dep) {
+            resources = dep.snapshot.resources.clone()
+            models = dep.snapshot.models.clone()
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if is_oas3 {
+        w.field_str("openapi", "3.0.1")
+    } else {
+        w.field_str("swagger", "2.0")
+    }
+    w.key("info")
+    w.begin_object()
+    w.field_str("title", api.name)
+    if api.description is .Some(d) { w.field_str("description", d) }
+    w.field_str("version", api.version ?? "1.0")
+    w.end_object()
+
+    if is_oas3 {
+        w.key("servers")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("url", "https://${api.id}.execute-api.${api.aws_region}.amazonaws.com/$stage_name")
+        w.end_object()
+        w.end_array()
+    } else {
+        w.field_str("basePath", "/$stage_name")
+    }
+
+    // Paths
+    w.key("paths")
+    w.begin_object()
+    let res_pairs = resources.entries()
+    res_pairs.sort_by({ a, b => a.1.path.cmp(b.1.path) })
+    for rpair in res_pairs {
+        let res = rpair.1
+        if res.resource_methods.is_empty() {
+            continue
+        }
+        w.key(res.path)
+        w.begin_object()
+        let m_pairs = res.resource_methods.entries()
+        m_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+        for mpair in m_pairs {
+            let mkey = if mpair.0 == "ANY" { "x-amazon-apigateway-any-method" } else { floci_core.ascii_lower(mpair.0) }
+            let m = mpair.1
+            w.key(mkey)
+            w.begin_object()
+            w.key("responses")
+            w.begin_object()
+            if m.method_responses.is_empty() {
+                w.key("200")
+                w.begin_object()
+                w.field_str("description", "200 response")
+                w.end_object()
+            } else {
+                let mr_pairs = m.method_responses.entries()
+                mr_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+                for mr in mr_pairs {
+                    w.key(mr.0)
+                    w.begin_object()
+                    w.field_str("description", "${mr.0} response")
+                    w.end_object()
+                }
+            }
+            w.end_object()
+
+            if include_extensions {
+                if m.method_integration is .Some(integ) {
+                    w.key("x-amazon-apigateway-integration")
+                    w.begin_object()
+                    w.field_str("type", floci_core.ascii_lower(integ.integration_type))
+                    if integ.http_method is .Some(hm) { w.field_str("httpMethod", hm) }
+                    if integ.uri is .Some(u) { w.field_str("uri", u) }
+                    w.field_str("passthroughBehavior", floci_core.ascii_lower(integ.passthrough_behavior))
+                    if !integ.request_templates.is_empty() {
+                        w.key("requestTemplates")
+                        floci_core.write_str_map(mut w, integ.request_templates)
+                    }
+                    w.end_object()
+                }
+            }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+
+    // Schemas / definitions
+    let model_pairs = models.entries()
+    model_pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    if !model_pairs.is_empty() {
+        if is_oas3 {
+            w.key("components")
+            w.begin_object()
+            w.key("schemas")
+            w.begin_object()
+            for mp in model_pairs {
+                w.key(mp.0)
+                w.raw(mp.1.schema) catch { std.json.Bad { .. } => { w.begin_object(); w.end_object() } }
+            }
+            w.end_object()
+            w.end_object()
+        } else {
+            w.key("definitions")
+            w.begin_object()
+            for mp in model_pairs {
+                w.key(mp.0)
+                w.raw(mp.1.schema) catch { std.json.Bad { .. } => { w.begin_object(); w.end_object() } }
+            }
+            w.end_object()
+        }
+    }
+
+    w.end_object()
+    w.finish()
+}

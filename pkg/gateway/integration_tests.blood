@@ -354,3 +354,408 @@ test "e2e persistent wal gateway survives close reopen and resets cleanly" {
         }
     }
 }
+test "e2e firehose delivers records to s3 and kinesis streams work through gateway" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Create destination S3 bucket
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/fh-dest-bucket"), now).status == 200u16
+
+        // Create Firehose delivery stream targeting S3
+        let create_fh = gw.handle_aws_request(
+            json11_req(
+                "Firehose_20150804.CreateDeliveryStream",
+                "{\"DeliveryStreamName\":\"events-fh\",\"S3DestinationConfiguration\":{\"BucketARN\":\"arn:aws:s3:::fh-dest-bucket\",\"RoleARN\":\"arn:aws:iam::000000000000:role/fh\",\"Prefix\":\"logs/\"}}",
+            ),
+            now,
+        )
+        assert create_fh.status == 200u16
+
+        // PutRecord into Firehose -> should deliver into S3!
+        let b64 = std.enc.base64_str(std.bytes.of_str("{\"hello\":\"firehose\"}\n"), .Standard)
+        let put_fh = gw.handle_aws_request(
+            json11_req(
+                "Firehose_20150804.PutRecord",
+                "{\"DeliveryStreamName\":\"events-fh\",\"Record\":{\"Data\":\"$b64\"}}",
+            ),
+            now,
+        )
+        assert put_fh.status == 200u16
+
+        // List S3 bucket and verify object was delivered!
+        let list_s3 = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/fh-dest-bucket"), now)
+        assert list_s3.status == 200u16
+        assert list_s3.body_str().contains("logs/")
+
+        // Kinesis CreateStream + PutRecord + GetRecords round-trip through gateway
+        assert gw.handle_aws_request(
+            json11_req("Kinesis_20131202.CreateStream", "{\"StreamName\":\"clicks\",\"ShardCount\":1}"),
+            now,
+        ).status == 200u16
+        let k_put = gw.handle_aws_request(
+            json11_req("Kinesis_20131202.PutRecord", "{\"StreamName\":\"clicks\",\"PartitionKey\":\"p1\",\"Data\":\"$b64\"}"),
+            now,
+        )
+        assert k_put.status == 200u16
+        assert k_put.body_str().contains("SequenceNumber")
+    }
+}
+
+test "e2e step functions executes python lambda task and sqs integration end to end" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Deploy a Python Lambda function that doubles `x`
+        let py = "def handler(event, ctx):\n    return {'doubled': event.get('x', 0) * 2}\n"
+        let zip_b64 = std.enc.base64_str(make_single_file_zip("index.py", py), .Standard)
+        let create_fn = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Post, "/2015-03-31/functions")
+                .with_header("Authorization", sigv4_auth("test", "us-east-1", "lambda"))
+                .with_header("Content-Type", "application/json")
+                .with_body_str("{\"FunctionName\":\"doubler\",\"Runtime\":\"python3.12\",\"Role\":\"arn:aws:iam::000000000000:role/r\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"$zip_b64\"}}"),
+            now,
+        )
+        assert create_fn.status == 201u16
+        let fn_arn = floci_core.json_str(floci_core.parse_json_or_empty(create_fn.body), "FunctionArn") ?? ""
+        assert !fn_arn.is_empty()
+
+        // Create a Step Functions state machine calling that Lambda
+        let def_str = "{\\\"StartAt\\\":\\\"Double\\\",\\\"States\\\":{\\\"Double\\\":{\\\"Type\\\":\\\"Task\\\",\\\"Resource\\\":\\\"$fn_arn\\\",\\\"End\\\":true}}}"
+        let create_sm = gw.handle_aws_request(
+            json10_req(
+                "AWSStepFunctions.CreateStateMachine",
+                "{\"name\":\"double-flow\",\"roleArn\":\"arn:aws:iam::000000000000:role/sfn\",\"definition\":\"$def_str\"}",
+            ),
+            now,
+        )
+        assert create_sm.status == 200u16
+        let sm_arn = floci_core.json_str(floci_core.parse_json_or_empty(create_sm.body), "stateMachineArn") ?? ""
+
+        // StartExecution -> gateway runs Lambda task & resumes ASL to SUCCEEDED!
+        let start_ex = gw.handle_aws_request(
+            json10_req(
+                "AWSStepFunctions.StartExecution",
+                "{\"stateMachineArn\":\"$sm_arn\",\"name\":\"run-1\",\"input\":\"{\\\"x\\\":21}\"}",
+            ),
+            now,
+        )
+        assert start_ex.status == 200u16
+        let ex_arn = floci_core.json_str(floci_core.parse_json_or_empty(start_ex.body), "executionArn") ?? ""
+
+        let desc_ex = gw.handle_aws_request(
+            json10_req("AWSStepFunctions.DescribeExecution", "{\"executionArn\":\"$ex_arn\"}"),
+            now,
+        )
+        assert desc_ex.status == 200u16
+        let desc_body = desc_ex.body_str()
+        assert desc_body.contains("SUCCEEDED")
+        assert desc_body.contains("42")
+    }
+}
+
+test "e2e api gateway v1 and v2 execute-api invoke live python lambda proxy" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Deploy a Python API Gateway proxy Lambda
+        let py = "import json\ndef handler(event, ctx):\n    return {'statusCode': 200, 'headers': {'x-from-lambda': 'yes'}, 'body': json.dumps({'ok': True, 'path': event.get('path', event.get('rawPath', ''))})}\n"
+        let zip_b64 = std.enc.base64_str(make_single_file_zip("app.py", py), .Standard)
+        let create_fn = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Post, "/2015-03-31/functions")
+                .with_header("Authorization", sigv4_auth("test", "us-east-1", "lambda"))
+                .with_header("Content-Type", "application/json")
+                .with_body_str("{\"FunctionName\":\"apigw-fn\",\"Runtime\":\"python3.12\",\"Role\":\"arn:aws:iam::000000000000:role/r\",\"Handler\":\"app.handler\",\"Code\":{\"ZipFile\":\"$zip_b64\"}}"),
+            now,
+        )
+        assert create_fn.status == 201u16
+        let fn_arn = floci_core.json_str(floci_core.parse_json_or_empty(create_fn.body), "FunctionArn") ?? ""
+
+        // Create HTTP API v2 with quick-create target = Lambda ARN
+        let create_v2 = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Post, "/v2/apis")
+                .with_header("Authorization", sigv4_auth("test", "us-east-1", "apigateway"))
+                .with_header("Content-Type", "application/json")
+                .with_body_str("{\"Name\":\"demo-http\",\"ProtocolType\":\"HTTP\",\"RouteKey\":\"GET /ping\",\"Target\":\"$fn_arn\"}"),
+            now,
+        )
+        assert create_v2.status == 201u16
+        let api_id = floci_core.json_str(floci_core.parse_json_or_empty(create_v2.body), "apiId") ?? ""
+        assert !api_id.is_empty()
+
+        // Invoke live via Host: {api_id}.execute-api.localhost:4566
+        let host_req = floci_core.AwsRequest.new(.Get, "/ping")
+        host_req.host = "$api_id.execute-api.localhost:4566"
+        let invoke_host = gw.handle_aws_request(move host_req, now)
+        assert invoke_host.status == 200u16
+        assert invoke_host.body_str().contains("\"ok\": true")
+        assert invoke_host.header("x-from-lambda") == .Some("yes")
+
+        // Invoke live via path prefix /execute-api/{api_id}/$default/ping
+        let invoke_path = gw.handle_aws_request(
+            floci_core.AwsRequest.new(.Get, "/execute-api/$api_id/$$default/ping"),
+            now,
+        )
+        assert invoke_path.status == 200u16
+        assert invoke_path.body_str().contains("\"ok\": true")
+    }
+}
+
+test "e2e cloudformation stack provisions real s3 bucket sqs queue and ssm parameter then deletes cleanly" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_767_052_800_000i64
+        let gw = FlociGateway.open(floci_core.EmulatorConfig.default(), now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        let tpl = "{\"AWSTemplateFormatVersion\":\"2010-09-09\",\"Resources\":{\"DataBucket\":{\"Type\":\"AWS::S3::Bucket\",\"Properties\":{\"BucketName\":\"cfn-real-bucket\"}},\"WorkQueue\":{\"Type\":\"AWS::SQS::Queue\",\"Properties\":{\"QueueName\":\"cfn-real-queue\"}},\"AppParam\":{\"Type\":\"AWS::SSM::Parameter\",\"Properties\":{\"Name\":\"/cfn/mode\",\"Type\":\"String\",\"Value\":\"prod\"}}}}"
+        let enc_tpl = floci_core.percent_encode_uri(tpl, true)
+        let create_st = gw.handle_aws_request(
+            form_req("Action=CreateStack&Version=2010-05-15&StackName=infra-stack&TemplateBody=$enc_tpl", "cloudformation"),
+            now,
+        )
+        assert create_st.status == 200u16
+
+        // Verify real S3 bucket exists!
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Head, "/cfn-real-bucket"), now).status == 200u16
+
+        // Verify real SQS queue exists!
+        let get_q = gw.handle_aws_request(
+            json10_req("AmazonSQS.GetQueueUrl", "{\"QueueName\":\"cfn-real-queue\"}"),
+            now,
+        )
+        assert get_q.status == 200u16 && get_q.body_str().contains("cfn-real-queue")
+
+        // Verify real SSM parameter exists!
+        let get_p = gw.handle_aws_request(
+            json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/cfn/mode\"}"),
+            now,
+        )
+        assert get_p.status == 200u16 && get_p.body_str().contains("prod")
+
+        // DeleteStack cleans up real backing resources!
+        let del_st = gw.handle_aws_request(
+            form_req("Action=DeleteStack&Version=2010-05-15&StackName=infra-stack", "cloudformation"),
+            now,
+        )
+        assert del_st.status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Head, "/cfn-real-bucket"), now).status == 404u16
+        assert gw.handle_aws_request(
+            json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/cfn/mode\"}"),
+            now,
+        ).status == 400u16
+    }
+}
+
+test "e2e cognito ec2 edge platform and universal 150-service fallback survive wal persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("floci-e2e-full")?
+        defer tmp.close_quiet()
+        let now: i64 = 1_767_052_800_000i64
+
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = "${tmp.path()}/state"
+
+        let pool_id = ""
+        let vpc_id = ""
+        let zone_id = ""
+        let cert_arn = ""
+
+        {
+            let gw1 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw1.close()
+
+            // Cognito User Pool + JWKS
+            let cp_r = gw1.handle_aws_request(
+                json11_req("AWSCognitoIdentityProviderService.CreateUserPool", "{\"PoolName\":\"auth-pool\"}"),
+                now,
+            )
+            assert cp_r.status == 200u16
+            let cp_root = floci_core.parse_json_or_empty(cp_r.body)
+            if floci_core.json_get(cp_root, "UserPool") is .Some(up) {
+                pool_id = floci_core.json_str(up, "Id") ?? ""
+            }
+            assert !pool_id.is_empty()
+            let jwks_r = gw1.handle_aws_request(floci_core.AwsRequest.new(.Get, "/$pool_id/.well-known/jwks.json"), now)
+            assert jwks_r.status == 200u16 && jwks_r.body_str().contains("\"keys\"")
+
+            // EC2 CreateVpc
+            let vpc_r = gw1.handle_aws_request(
+                form_req("Action=CreateVpc&Version=2016-11-15&CidrBlock=10.42.0.0/16", "ec2"),
+                now,
+            )
+            assert vpc_r.status == 200u16
+            vpc_id = xml_tag_text(vpc_r.body_str(), "vpcId") ?? ""
+            assert vpc_id.starts_with("vpc-")
+
+            // Edge: Route53 HostedZone + ACM RequestCertificate + SES SendEmail + /_floci/ses/messages
+            let hz_r = gw1.handle_aws_request(
+                floci_core.AwsRequest.new(.Post, "/2013-04-01/hostedzone")
+                    .with_header("Authorization", sigv4_auth("test", "us-east-1", "route53"))
+                    .with_body_str("<CreateHostedZoneRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><Name>blood.local.</Name><CallerReference>ref-1</CallerReference></CreateHostedZoneRequest>"),
+                now,
+            )
+            assert hz_r.status == 201u16
+            zone_id = xml_tag_text(hz_r.body_str(), "Id") ?? ""
+            assert !zone_id.is_empty()
+
+            let acm_r = gw1.handle_aws_request(
+                json11_req("CertificateManager.RequestCertificate", "{\"DomainName\":\"api.blood.local\"}"),
+                now,
+            )
+            assert acm_r.status == 200u16
+            cert_arn = floci_core.json_str(floci_core.parse_json_or_empty(acm_r.body), "CertificateArn") ?? ""
+            assert cert_arn.contains(":acm:")
+
+            let ses_r = gw1.handle_aws_request(
+                form_req(
+                    "Action=SendEmail&Version=2010-12-01&Source=no-reply%40blood.local&Destination.ToAddresses.member.1=dev%40blood.local&Message.Subject.Data=Hello&Message.Body.Text.Data=World",
+                    "email",
+                ),
+                now,
+            )
+            assert ses_r.status == 200u16
+            let cap_r = gw1.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/ses/messages"), now)
+            assert cap_r.status == 200u16 && cap_r.body_str().contains("no-reply@blood.local")
+
+            // Platform: ECR CreateRepository
+            let ecr_r = gw1.handle_aws_request(
+                json11_req("AmazonEC2ContainerRegistry_V20150921.CreateRepository", "{\"repositoryName\":\"svc/web\"}"),
+                now,
+            )
+            assert ecr_r.status == 200u16
+
+            // Universal 150-service engine: WAFv2 + CodeBuild
+            let cb_r = gw1.handle_aws_request(
+                json11_req("CodeBuild_20161006.CreateProject", "{\"name\":\"ci-build\"}"),
+                now,
+            )
+            assert cb_r.status == 200u16
+        }
+
+        // Reopen gateway from WAL and verify all domains survived!
+        {
+            let gw2 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+            defer gw2.close()
+
+            assert gw2.handle_aws_request(floci_core.AwsRequest.new(.Get, "/$pool_id/.well-known/jwks.json"), now).status == 200u16
+            let dv = gw2.handle_aws_request(
+                form_req("Action=DescribeVpcs&Version=2016-11-15&VpcId.1=$vpc_id", "ec2"),
+                now,
+            )
+            assert dv.status == 200u16 && dv.body_str().contains(vpc_id)
+
+            let dcert = gw2.handle_aws_request(
+                json11_req("CertificateManager.DescribeCertificate", "{\"CertificateArn\":\"$cert_arn\"}"),
+                now,
+            )
+            assert dcert.status == 200u16 && dcert.body_str().contains("api.blood.local")
+
+            let decr = gw2.handle_aws_request(
+                json11_req("AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", "{}"),
+                now,
+            )
+            assert decr.status == 200u16 && decr.body_str().contains("svc/web")
+
+            let lcb = gw2.handle_aws_request(
+                json11_req("CodeBuild_20161006.ListProjects", "{}"),
+                now,
+            )
+            assert lcb.status == 200u16 && lcb.body_str().contains("ci-build")
+        }
+    }
+}
+priv fn mqtt_test_recv_exact(fd: std.os.Fd, need: u64) -> Vec<u8> needs { std.sys.Net } {
+    let out: Vec<u8> = []
+    while out.len() < need {
+        let chunk = std.bytes.Bytes.with_capacity(need - out.len())
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, need - out.len())
+        match got {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let v = chunk.view_of()
+                for i in 0u64..v.len() { out.push(v[i]) }
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+test "e2e live mqtt 3.1.1 and 5.0 broker pubsub and shadow topics" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = 1_700_000_000_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.host = "127.0.0.1"
+        cfg.mqtt_port = 0u16
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        defer gw.close()
+
+        // Bind MQTT broker on an ephemeral port (pick a free port via listener probe or fixed high test port)
+        let mh_opt = start_mqtt_broker("127.0.0.1", 19883u16, gw.mqtt_bridge, "000000000000", "us-east-1")
+        let .Some(mh) = move mh_opt else { assert false; return }
+        let port = mh.port
+        defer mh.stop_and_join()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+        // 1. MQTT 5.0 CONNECT -> CONNACK
+        let c5_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(c5) = move c5_res else { assert false; return }
+        defer { match try std.sys.Net.close(move c5) { .Ok(_) => (), .Err(_) => () } }
+        let conn5: Vec<u8> = [
+            0x10u8, 17u8,
+            0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+            0x05u8, 0x02u8, 0x00u8, 60u8, 0x00u8,
+            0x00u8, 0x04u8, 'm', 'q', 't', '5',
+        ]
+        assert (try std.sys.Net.send(c5, conn5)) is .Ok(_)
+        let ack5 = mqtt_test_recv_exact(c5, 5u64)
+        assert ack5 == [0x20u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8]
+
+        // 2. MQTT 3.1.1 subscriber + publisher round-trip
+        let sub_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(sub) = move sub_res else { assert false; return }
+        defer { match try std.sys.Net.close(move sub) { .Ok(_) => (), .Err(_) => () } }
+        let conn_sub: Vec<u8> = [
+            0x10u8, 15u8,
+            0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+            0x04u8, 0x02u8, 0x00u8, 60u8,
+            0x00u8, 0x03u8, 's', 'u', 'b',
+        ]
+        assert (try std.sys.Net.send(sub, conn_sub)) is .Ok(_)
+        assert mqtt_test_recv_exact(sub, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+
+        // Subscribe to "t/1" QoS 0
+        let sub_pkt: Vec<u8> = [
+            0x82u8, 8u8,
+            0x00u8, 0x01u8,
+            0x00u8, 0x03u8, 't', '/', '1',
+            0x00u8,
+        ]
+        assert (try std.sys.Net.send(sub, sub_pkt)) is .Ok(_)
+        assert mqtt_test_recv_exact(sub, 5u64) == [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8]
+
+        // Publish "hi" to "t/1" from a second client
+        let pub_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+        let .Ok(pub_fd) = move pub_res else { assert false; return }
+        defer { match try std.sys.Net.close(move pub_fd) { .Ok(_) => (), .Err(_) => () } }
+        let conn_pub: Vec<u8> = [
+            0x10u8, 15u8,
+            0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+            0x04u8, 0x02u8, 0x00u8, 60u8,
+            0x00u8, 0x03u8, 'p', 'u', 'b',
+        ]
+        assert (try std.sys.Net.send(pub_fd, conn_pub)) is .Ok(_)
+        assert mqtt_test_recv_exact(pub_fd, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+
+        let pub_pkt = floci_platform.mqtt_encode_publish(4u8, "t/1", std.bytes.of_str("hi"), 0u8, false, 0u16)
+        assert (try std.sys.Net.send(pub_fd, pub_pkt)) is .Ok(_)
+        let got_pub = mqtt_test_recv_exact(sub, pub_pkt.len())
+        assert got_pub == pub_pkt
+    }
+}

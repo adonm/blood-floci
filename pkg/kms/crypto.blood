@@ -1,9 +1,8 @@
 /// Real cryptographic primitives for `floci_kms` using `std.crypto`:
 /// - AES-256-GCM authenticated encryption with `"BKMS"` envelope and AAD binding `key_id` + canonical `EncryptionContext`.
 /// - HMAC-SHA256 / SHA384 / SHA512 MAC generation and constant-time verification.
-/// - Ed25519 asymmetric key derivation (RFC 8410 X.509 SPKI DER public key), signing, and verification
-///   (`ED25519`/`ECC_NIST_EDWARDS25519` uses native RFC 8032 Ed25519; `ECC_*` and `RSA_*` spec variants
-///   use domain-separated Ed25519-backed signing so Sign/Verify/GetPublicKey roundtrip cleanly in `caps: []`).
+/// - Real asymmetric signing, verification, and X.509 SPKI DER public keys for Ed25519/Ed25519ph,
+///   ECDSA (P-256, P-384, P-521, secp256k1), and RSA (2048, 3072, 4096 PKCS#1 v1.5 and PSS).
 namespace floci_kms
 
 /// Canonical, collision-free serialization of AWS KMS `EncryptionContext` (keys sorted lexicographically).
@@ -140,7 +139,7 @@ pub fn open_bkms_envelope(
 pub fn compute_hmac(algorithm: str, key_material: [u8], message: [u8]) -> Result<Vec<u8>, floci_core.AwsError> {
     if algorithm == "HMAC_SHA_256" {
         let tag = std.crypto.hmac_sha256(key_material, message)
-        return .Ok(array32_to_vec(tag))
+        return .Ok(floci_core.array32_to_vec(tag))
     }
     if algorithm == "HMAC_SHA_384" {
         let tag = std.crypto.hmac_sha384(key_material, message)
@@ -148,7 +147,7 @@ pub fn compute_hmac(algorithm: str, key_material: [u8], message: [u8]) -> Result
     }
     if algorithm == "HMAC_SHA_512" {
         let tag = std.crypto.hmac_sha512(key_material, message)
-        return .Ok(array64_to_vec(tag))
+        return .Ok(floci_core.array64_to_vec(tag))
     }
     if algorithm == "HMAC_SHA_224" {
         let tag = std.crypto.hmac_sha256(key_material, message)
@@ -206,36 +205,95 @@ pub fn ed25519_spki_der_from_seed(seed: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn signing_payload(key_spec: str, algorithm: str, message_type: str, message: [u8]) -> Vec<u8> {
-    // Native RFC 8032 Ed25519 for ED25519/ECC_NIST_EDWARDS25519 with RAW + ED25519_SHA_512
-    // so signatures are directly verifiable with standard Ed25519 tools using the DER public key.
-    if (key_spec == "ED25519" || key_spec == "ECC_NIST_EDWARDS25519")
-        && algorithm == "ED25519_SHA_512"
-        && message_type == "RAW"
-    {
-        let raw: Vec<u8> = []
-        for i in 0u64..message.len() {
-            raw.push(message[i])
-        }
-        return raw
+/// Builds the X.509 SubjectPublicKeyInfo DER public key for any asymmetric KMS `KeySpec`.
+pub fn public_key_der_for_spec(key_spec: str, key_material: [u8]) -> Vec<u8> {
+    match key_family(key_spec) {
+        .Ed25519 => ed25519_spki_der_from_seed(key_material),
+        .Ecc => ecc_spki_der_from_seed(key_spec, key_material),
+        .Rsa => rsa_spki_der_from_seed(key_spec, key_material),
+        _ => [],
     }
-    // For ED25519_PH_SHA_512 RAW, hash message with SHA-512 before domain-separated Ed25519 sign.
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("BKMS-SIG\x00")
-    buf.push_str(algorithm)
-    buf.push_byte(0u8)
-    buf.push_str(message_type)
-    buf.push_byte(0u8)
-    if algorithm == "ED25519_PH_SHA_512" && message_type == "RAW" {
-        let digest = std.crypto.sha512(message)
-        buf.push_bytes(array64_to_vec(digest))
-    } else {
-        buf.push_bytes(message)
-    }
-    std.bytes.Bytes.into_vec(move buf)
 }
 
-/// Signs `message` with real `std.crypto.ed25519_sign_bytes`.
+/// Validates AWS KMS `MessageType` and digest length constraints for `Sign` and `Verify`.
+pub fn validate_sign_verify_input(
+    algorithm: str,
+    message_type: str,
+    message: [u8],
+) -> Result<(), floci_core.AwsError> {
+    if algorithm == "ED25519_SHA_512" {
+        if message_type != "RAW" {
+            return .Err(floci_core.AwsError.validation(
+                "MessageType $message_type is not supported for SigningAlgorithm ED25519_SHA_512.",
+            ))
+        }
+        return .Ok(())
+    }
+    if algorithm == "ED25519_PH_SHA_512" {
+        if message_type != "DIGEST" {
+            return .Err(floci_core.AwsError.validation(
+                "MessageType $message_type is not supported for SigningAlgorithm ED25519_PH_SHA_512.",
+            ))
+        }
+        if message.len() != 64u64 {
+            return .Err(floci_core.AwsError.validation(
+                "Digest is invalid length for algorithm ED25519_PH_SHA_512.",
+            ))
+        }
+        return .Ok(())
+    }
+    if message_type == "DIGEST" {
+        let expected: u64 = if algorithm.ends_with("_256") {
+            32u64
+        } else if algorithm.ends_with("_384") {
+            48u64
+        } else if algorithm.ends_with("_512") {
+            64u64
+        } else {
+            0u64
+        }
+        if expected > 0u64 && message.len() != expected {
+            return .Err(floci_core.AwsError.validation(
+                "Digest is invalid length for algorithm $algorithm.",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+priv fn ed25519_payload(algorithm: str, message: [u8]) -> Vec<u8> {
+    if algorithm == "ED25519_PH_SHA_512" {
+        // RFC 8032 dom2(1, "") domain-separated pre-hash payload
+        let buf = std.bytes.Bytes.with_capacity(34u64 + message.len())
+        buf.push_str("SigEd25519 no Ed25519 collisions")
+        buf.push_byte(1u8)
+        buf.push_byte(0u8)
+        buf.push_bytes(message)
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(message.len())
+    for i in 0u64..message.len() {
+        raw.push(message[i])
+    }
+    raw
+}
+
+priv fn ed25519_sign_for_alg(seed: [u8], algorithm: str, message: [u8]) -> Vec<u8> {
+    let payload = ed25519_payload(algorithm, message)
+    let sig = if seed.len() == 32u64 {
+        std.crypto.ed25519_sign_slice(seed, payload)
+    } else {
+        let seed32: [u8; 32] = [0u8; 32]
+        let n = if seed.len() < 32u64 { seed.len() } else { 32u64 }
+        for i in 0u64..n {
+            seed32[i] = seed[i]
+        }
+        std.crypto.ed25519_sign_bytes(seed32, payload)
+    }
+    floci_core.array64_to_vec(sig)
+}
+
+/// Signs `message` using real Ed25519, ECDSA, or RSA cryptography according to `key_spec`.
 pub fn sign_asymmetric(
     key_spec: str,
     seed: [u8],
@@ -243,17 +301,15 @@ pub fn sign_asymmetric(
     message_type: str,
     message: [u8],
 ) -> Vec<u8> {
-    let payload = signing_payload(key_spec, algorithm, message_type, message)
-    let seed32: [u8; 32] = [0u8; 32]
-    let n = if seed.len() < 32u64 { seed.len() } else { 32u64 }
-    for i in 0u64..n {
-        seed32[i] = seed[i]
+    match key_family(key_spec) {
+        .Ed25519 => ed25519_sign_for_alg(seed, algorithm, message),
+        .Ecc => ecdsa_sign(key_spec, seed, algorithm, message_type, message),
+        .Rsa => rsa_sign(key_spec, seed, algorithm, message_type, message),
+        _ => [],
     }
-    let sig = std.crypto.ed25519_sign_bytes(seed32, payload)
-    array64_to_vec(sig)
 }
 
-/// Verifies `signature` over `message` with real `std.crypto.ed25519_verify_bytes`.
+/// Verifies `signature` over `message` against `public_key_der` using real Ed25519, ECDSA, or RSA.
 pub fn verify_asymmetric(
     key_spec: str,
     public_key_der: [u8],
@@ -262,36 +318,27 @@ pub fn verify_asymmetric(
     message: [u8],
     signature: [u8],
 ) -> bool {
-    if public_key_der.len() != 44u64 || signature.len() != 64u64 {
-        return false
+    match key_family(key_spec) {
+        .Ed25519 => {
+            if public_key_der.len() != 44u64 || signature.len() != 64u64 {
+                return false
+            }
+            let pub32: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                pub32[i] = public_key_der[12u64 + i]
+            }
+            let payload = ed25519_payload(algorithm, message)
+            std.crypto.ed25519_verify_bytes(pub32, payload, signature) == .Valid
+        },
+        .Ecc => ecdsa_verify(key_spec, public_key_der, algorithm, message_type, message, signature),
+        .Rsa => rsa_verify(key_spec, public_key_der, algorithm, message_type, message, signature),
+        _ => false,
     }
-    let pub32: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        pub32[i] = public_key_der[12u64 + i]
-    }
-    let payload = signing_payload(key_spec, algorithm, message_type, message)
-    std.crypto.ed25519_verify_bytes(pub32, payload, signature) == .Valid
-}
-
-priv fn array32_to_vec(arr: [u8; 32]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0u64..32u64 {
-        out.push(arr[i])
-    }
-    out
 }
 
 priv fn array48_to_vec(arr: [u8; 48]) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0u64..48u64 {
-        out.push(arr[i])
-    }
-    out
-}
-
-priv fn array64_to_vec(arr: [u8; 64]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0u64..64u64 {
         out.push(arr[i])
     }
     out

@@ -1,0 +1,650 @@
+/// AWS Classic Load Balancer (ELB `2012-06-01`) Query XML emulator.
+namespace floci_ec2
+
+priv fn classic_default_instance_protocol(proto: str) -> str {
+    let up = floci_core.ascii_upper(proto.trim())
+    if up == "HTTP" || up == "HTTPS" {
+        "HTTP"
+    } else {
+        "TCP"
+    }
+}
+
+priv fn parse_classic_listeners(p: floci_core.QueryParams, prefix: str) -> Vec<ClassicListener> fails { floci_core.AwsError } {
+    let groups = p.indexed_groups(prefix)
+    let out: Vec<ClassicListener> = []
+    for g in groups {
+        let proto_raw = g.lookup_str("Protocol") ?? ""
+        if proto_raw.is_empty() {
+            fail floci_core.AwsError.bad_request("ValidationError", "Listener Protocol is required.")
+        }
+        let proto = floci_core.ascii_upper(proto_raw.trim())
+        let lb_port_str = g.lookup_str("LoadBalancerPort") ?? ""
+        let inst_port_str = g.lookup_str("InstancePort") ?? ""
+        let lb_port = std.num.parse_u64(lb_port_str.trim()) catch {
+            _ => fail floci_core.AwsError.bad_request("ValidationError", "Invalid LoadBalancerPort.")
+        }
+        let inst_port = std.num.parse_u64(inst_port_str.trim()) catch {
+            _ => fail floci_core.AwsError.bad_request("ValidationError", "Invalid InstancePort.")
+        }
+        let inst_proto_raw = g.lookup_str("InstanceProtocol") ?? ""
+        let inst_proto = if inst_proto_raw.trim().is_empty() {
+            classic_default_instance_protocol(proto)
+        } else {
+            floci_core.ascii_upper(inst_proto_raw.trim())
+        }
+        let ssl_cert = g.lookup_str("SSLCertificateId") ?? ""
+        out.push(ClassicListener {
+            protocol: proto,
+            lb_port,
+            instance_protocol: inst_proto,
+            instance_port: inst_port,
+            ssl_certificate_id: ssl_cert,
+        })
+    }
+    out
+}
+
+priv fn parse_classic_instance_ids(p: floci_core.QueryParams) -> Vec<str> {
+    let groups = p.indexed_groups("Instances")
+    let out: Vec<str> = []
+    for g in groups {
+        if g.lookup_str("InstanceId") is .Some(id) {
+            if !id.is_empty() { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn write_classic_health_check_xml(mut w: floci_core.XmlWriter, hc: ClassicHealthCheck) {
+    w.open("HealthCheck")
+    w.elem("Target", hc.target)
+    w.elem_u64("Interval", hc.interval)
+    w.elem_u64("Timeout", hc.timeout)
+    w.elem_u64("UnhealthyThreshold", hc.unhealthy_threshold)
+    w.elem_u64("HealthyThreshold", hc.healthy_threshold)
+    w.close("HealthCheck")
+}
+
+priv fn write_classic_lb_xml(mut w: floci_core.XmlWriter, lb: ClassicLoadBalancer) {
+    w.elem("LoadBalancerName", lb.name)
+    w.elem("DNSName", lb.dns_name)
+    w.elem("CanonicalHostedZoneName", lb.canonical_hosted_zone_name)
+    w.elem("CanonicalHostedZoneNameID", lb.canonical_hosted_zone_id)
+    w.open("ListenerDescriptions")
+    for l in lb.listeners {
+        w.open("member")
+        w.open("Listener")
+        w.elem("Protocol", l.protocol)
+        w.elem_u64("LoadBalancerPort", l.lb_port)
+        w.elem("InstanceProtocol", l.instance_protocol)
+        w.elem_u64("InstancePort", l.instance_port)
+        if !l.ssl_certificate_id.is_empty() {
+            w.elem("SSLCertificateId", l.ssl_certificate_id)
+        }
+        w.close("Listener")
+        w.open("PolicyNames")
+        w.close("PolicyNames")
+        w.close("member")
+    }
+    w.close("ListenerDescriptions")
+    w.open("Policies")
+    w.open("AppCookieStickinessPolicies")
+    w.close("AppCookieStickinessPolicies")
+    w.open("LBCookieStickinessPolicies")
+    w.close("LBCookieStickinessPolicies")
+    w.open("OtherPolicies")
+    w.close("OtherPolicies")
+    w.close("Policies")
+    w.open("BackendServerDescriptions")
+    w.close("BackendServerDescriptions")
+    w.open("AvailabilityZones")
+    for az in lb.availability_zones { w.elem("member", az) }
+    w.close("AvailabilityZones")
+    w.open("Subnets")
+    for sn in lb.subnets { w.elem("member", sn) }
+    w.close("Subnets")
+    if !lb.vpc_id.is_empty() { w.elem("VPCId", lb.vpc_id) }
+    w.open("Instances")
+    for iid in lb.instance_ids {
+        w.open("member")
+        w.elem("InstanceId", iid)
+        w.close("member")
+    }
+    w.close("Instances")
+    write_classic_health_check_xml(mut w, lb.health_check)
+    w.open("SecurityGroups")
+    for sg in lb.security_groups { w.elem("member", sg) }
+    w.close("SecurityGroups")
+    w.elem("CreatedTime", floci_core.format_iso8601_millis(lb.created_time_ms))
+    w.elem("Scheme", lb.scheme)
+}
+
+priv fn elb_ok(action: str, request_id: str, result_xml: str) -> floci_core.AwsResponse {
+    floci_core.aws_query_response(action, ELB_CLASSIC_XMLNS, request_id, result_xml)
+}
+
+priv fn elb_empty(action: str, request_id: str) -> floci_core.AwsResponse {
+    floci_core.aws_query_response(action, ELB_CLASSIC_XMLNS, request_id, "")
+}
+
+priv fn handle_elb_create_lb(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    now_ms: i64,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    if name.is_empty() {
+        fail floci_core.AwsError.bad_request("ValidationError", "LoadBalancerName is required.")
+    }
+    let key = scope_key(account_id, aws_region, name)
+    let listeners = parse_classic_listeners(p, "Listeners")?
+    let subnets = p.indexed_list("Subnets")
+    let azs = p.indexed_list("AvailabilityZones")
+    let sgs = p.indexed_list("SecurityGroups")
+    let scheme = param_non_empty(p, "Scheme") ?? "internet-facing"
+
+    let vpc_id = ""
+    if !subnets.is_empty() {
+        for sub_id in subnets {
+            if s.subnets.lookup_str(scope_key(account_id, aws_region, sub_id)) is .Some(sub) {
+                if vpc_id.is_empty() { vpc_id = sub.vpc_id }
+                if !str_vec_contains(azs, sub.availability_zone) {
+                    azs.push(sub.availability_zone)
+                }
+            }
+        }
+    }
+    if vpc_id.is_empty() {
+        vpc_id = find_default_vpc_id(s, account_id, aws_region) ?? "vpc-00000000"
+    }
+    if azs.is_empty() {
+        azs = ["${aws_region}a"]
+    }
+    if sgs.is_empty() {
+        if find_default_sg_for_vpc(s, account_id, aws_region, vpc_id) is .Some(dg) {
+            sgs = [dg]
+        }
+    }
+
+    let tags: Map<str, str> = Map.new()
+    for pair in p.indexed_pairs("Tags", "Key", "Value") {
+        let _ = tags.put(pair.0.clone(), pair.1.clone())
+    }
+
+    if s.classic_lbs.lookup_str(key) is .Some(existing) {
+        if existing.listeners == listeners {
+            let w = floci_core.XmlWriter.new()
+            w.elem("DNSName", existing.dns_name)
+            return elb_ok("CreateLoadBalancer", request_id, w.finish())
+        }
+        fail floci_core.AwsError.bad_request(
+            "DuplicateLoadBalancerName",
+            "LoadBalancer name already exists for this account with different configuration.",
+        )
+    }
+
+    let suffix = s.rng.next_u64() % 1_000_000_000u64
+    let dns = if scheme == "internal" {
+        "internal-$name-$suffix.$aws_region.elb.amazonaws.com"
+    } else {
+        "$name-$suffix.$aws_region.elb.amazonaws.com"
+    }
+    let hc_target = if !listeners.is_empty() {
+        "TCP:${listeners[0u64].instance_port}"
+    } else {
+        "TCP:80"
+    }
+    let lb = ClassicLoadBalancer {
+        name: name.clone(),
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        dns_name: dns.clone(),
+        canonical_hosted_zone_name: dns.clone(),
+        canonical_hosted_zone_id: "Z35SXDOTRQ7X7K",
+        scheme,
+        vpc_id,
+        availability_zones: azs,
+        subnets,
+        security_groups: sgs,
+        listeners,
+        instance_ids: [],
+        health_check: ClassicHealthCheck {
+            target: hc_target,
+            interval: 30u64,
+            timeout: 5u64,
+            unhealthy_threshold: 2u64,
+            healthy_threshold: 10u64,
+        },
+        cross_zone_enabled: false,
+        idle_timeout: 60u64,
+        connection_draining_enabled: false,
+        connection_draining_timeout: 300u64,
+        created_time_ms: now_ms,
+        tags,
+    }
+    let _ = s.classic_lbs.put(key, move lb)
+    let w = floci_core.XmlWriter.new()
+    w.elem("DNSName", dns)
+    elb_ok("CreateLoadBalancer", request_id, w.finish())
+}
+
+priv fn handle_elb_create_listeners(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let key = scope_key(account_id, aws_region, name)
+    let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let incoming = parse_classic_listeners(p, "Listeners")?
+    for nl in incoming {
+        let matched = false
+        for existing in lb.listeners {
+            if existing.lb_port == nl.lb_port {
+                if existing == nl {
+                    matched = true
+                } else {
+                    fail floci_core.AwsError.bad_request(
+                        "DuplicateListener",
+                        "A listener already exists for $name with LoadBalancerPort ${nl.lb_port}, but with a different configuration.",
+                    )
+                }
+            }
+        }
+        if !matched {
+            lb.listeners.push(nl.clone())
+        }
+    }
+    let _ = s.classic_lbs.put(key, move lb)
+    elb_empty("CreateLoadBalancerListeners", request_id)
+}
+
+priv fn handle_elb_delete_listeners(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let key = scope_key(account_id, aws_region, name)
+    let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let ports: Vec<u64> = []
+    for raw in p.indexed_list("LoadBalancerPorts") {
+        let parsed_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+        if parsed_opt is .Some(port) {
+            ports.push(port)
+        }
+    }
+    let kept: Vec<ClassicListener> = []
+    for l in lb.listeners {
+        let drop = false
+        for dp in ports {
+            if l.lb_port == dp { drop = true }
+        }
+        if !drop { kept.push(l.clone()) }
+    }
+    lb.listeners = kept
+    let _ = s.classic_lbs.put(key, move lb)
+    elb_empty("DeleteLoadBalancerListeners", request_id)
+}
+
+priv fn handle_elb_describe_lbs(
+    s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let names = p.indexed_list("LoadBalancerNames")
+    let pfx = scope_prefix(account_id, aws_region)
+    for nm in names {
+        if !s.classic_lbs.contains_str(scope_key(account_id, aws_region, nm)) {
+            fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "There is no ACTIVE Load Balancer named '$nm'")
+        }
+    }
+    let list: Vec<ClassicLoadBalancer> = []
+    for pair in s.classic_lbs.entries() {
+        if !pair.0.starts_with(pfx) { continue }
+        if !names.is_empty() && !str_vec_contains(names, pair.1.name) { continue }
+        list.push(pair.1.clone())
+    }
+    list.sort_by({ a, b => a.name.cmp(b.name) })
+    let w = floci_core.XmlWriter.new()
+    w.open("LoadBalancerDescriptions")
+    for lb in list {
+        w.open("member")
+        write_classic_lb_xml(mut w, lb)
+        w.close("member")
+    }
+    w.close("LoadBalancerDescriptions")
+    elb_ok("DescribeLoadBalancers", request_id, w.finish())
+}
+
+priv fn handle_elb_delete_lb(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    if name.is_empty() {
+        fail floci_core.AwsError.bad_request("ValidationError", "LoadBalancerName is required.")
+    }
+    let _ = s.classic_lbs.remove(scope_key(account_id, aws_region, name))
+    elb_empty("DeleteLoadBalancer", request_id)
+}
+
+priv fn handle_elb_configure_health_check(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let key = scope_key(account_id, aws_region, name)
+    let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let hc = ClassicHealthCheck {
+        target: param_non_empty(p, "HealthCheck.Target") ?? lb.health_check.target,
+        interval: p.get_u64("HealthCheck.Interval") ?? lb.health_check.interval,
+        timeout: p.get_u64("HealthCheck.Timeout") ?? lb.health_check.timeout,
+        unhealthy_threshold: p.get_u64("HealthCheck.UnhealthyThreshold") ?? lb.health_check.unhealthy_threshold,
+        healthy_threshold: p.get_u64("HealthCheck.HealthyThreshold") ?? lb.health_check.healthy_threshold,
+    }
+    lb.health_check = hc.clone()
+    let _ = s.classic_lbs.put(key, move lb)
+    let w = floci_core.XmlWriter.new()
+    write_classic_health_check_xml(mut w, hc)
+    elb_ok("ConfigureHealthCheck", request_id, w.finish())
+}
+
+priv fn handle_elb_register_instances(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+    is_deregister: bool,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let key = scope_key(account_id, aws_region, name)
+    let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let iids = parse_classic_instance_ids(p)
+    if is_deregister {
+        let kept: Vec<str> = []
+        for cur in lb.instance_ids {
+            if !str_vec_contains(iids, cur) { kept.push(cur.clone()) }
+        }
+        lb.instance_ids = kept
+    } else {
+        for iid in iids {
+            if !str_vec_contains(lb.instance_ids, iid) {
+                lb.instance_ids.push(iid.clone())
+            }
+        }
+    }
+    let out_ids = lb.instance_ids.clone()
+    let _ = s.classic_lbs.put(key, move lb)
+    let w = floci_core.XmlWriter.new()
+    w.open("Instances")
+    for iid in out_ids {
+        w.open("member")
+        w.elem("InstanceId", iid)
+        w.close("member")
+    }
+    w.close("Instances")
+    let action = if is_deregister {
+        "DeregisterInstancesFromLoadBalancer"
+    } else {
+        "RegisterInstancesWithLoadBalancer"
+    }
+    elb_ok(action, request_id, w.finish())
+}
+
+priv fn handle_elb_describe_instance_health(
+    s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let .Some(lb) = s.classic_lbs.lookup_str(scope_key(account_id, aws_region, name)) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let req_ids = parse_classic_instance_ids(p)
+    let check_ids = if req_ids.is_empty() { lb.instance_ids } else { req_ids }
+    let w = floci_core.XmlWriter.new()
+    w.open("InstanceStates")
+    for iid in check_ids {
+        let in_service = str_vec_contains(lb.instance_ids, iid)
+        w.open("member")
+        w.elem("InstanceId", iid)
+        w.elem("State", if in_service { "InService" } else { "OutOfService" })
+        w.elem("ReasonCode", if in_service { "N/A" } else { "Instance" })
+        w.elem("Description", if in_service { "N/A" } else { "Instance is not currently registered with the LoadBalancer." })
+        w.close("member")
+    }
+    w.close("InstanceStates")
+    elb_ok("DescribeInstanceHealth", request_id, w.finish())
+}
+
+priv fn handle_elb_describe_attributes(
+    s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let .Some(lb) = s.classic_lbs.lookup_str(scope_key(account_id, aws_region, name)) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    let w = floci_core.XmlWriter.new()
+    w.open("LoadBalancerAttributes")
+    w.open("CrossZoneLoadBalancing")
+    w.elem_bool("Enabled", lb.cross_zone_enabled)
+    w.close("CrossZoneLoadBalancing")
+    w.open("ConnectionDraining")
+    w.elem_bool("Enabled", lb.connection_draining_enabled)
+    w.elem_u64("Timeout", lb.connection_draining_timeout)
+    w.close("ConnectionDraining")
+    w.open("ConnectionSettings")
+    w.elem_u64("IdleTimeout", lb.idle_timeout)
+    w.close("ConnectionSettings")
+    w.close("LoadBalancerAttributes")
+    elb_ok("DescribeLoadBalancerAttributes", request_id, w.finish())
+}
+
+priv fn handle_elb_modify_attributes(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let name = param_non_empty(p, "LoadBalancerName") ?? ""
+    let key = scope_key(account_id, aws_region, name)
+    let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+        fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $name.")
+    }
+    if p.get_bool("LoadBalancerAttributes.CrossZoneLoadBalancing.Enabled") is .Some(v) { lb.cross_zone_enabled = v }
+    if p.get_bool("LoadBalancerAttributes.ConnectionDraining.Enabled") is .Some(v) { lb.connection_draining_enabled = v }
+    if p.get_u64("LoadBalancerAttributes.ConnectionDraining.Timeout") is .Some(v) { lb.connection_draining_timeout = v }
+    if p.get_u64("LoadBalancerAttributes.ConnectionSettings.IdleTimeout") is .Some(v) { lb.idle_timeout = v }
+    let w = floci_core.XmlWriter.new()
+    w.elem("LoadBalancerName", name)
+    w.open("LoadBalancerAttributes")
+    w.open("CrossZoneLoadBalancing")
+    w.elem_bool("Enabled", lb.cross_zone_enabled)
+    w.close("CrossZoneLoadBalancing")
+    w.open("ConnectionDraining")
+    w.elem_bool("Enabled", lb.connection_draining_enabled)
+    w.elem_u64("Timeout", lb.connection_draining_timeout)
+    w.close("ConnectionDraining")
+    w.open("ConnectionSettings")
+    w.elem_u64("IdleTimeout", lb.idle_timeout)
+    w.close("ConnectionSettings")
+    w.close("LoadBalancerAttributes")
+    let _ = s.classic_lbs.put(key, move lb)
+    elb_ok("ModifyLoadBalancerAttributes", request_id, w.finish())
+}
+
+priv fn handle_elb_add_tags(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let names = p.indexed_list("LoadBalancerNames")
+    let tags = p.indexed_pairs("Tags", "Key", "Value")
+    for nm in names {
+        let key = scope_key(account_id, aws_region, nm)
+        let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+            fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $nm.")
+        }
+        for pair in tags {
+            let _ = lb.tags.put(pair.0.clone(), pair.1.clone())
+        }
+        let _ = s.classic_lbs.put(key, move lb)
+    }
+    elb_empty("AddTags", request_id)
+}
+
+priv fn handle_elb_remove_tags(
+    mut s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let names = p.indexed_list("LoadBalancerNames")
+    let groups = p.indexed_groups("Tags")
+    let keys: Vec<str> = []
+    for g in groups {
+        if g.lookup_str("Key") is .Some(k) { keys.push(k) }
+    }
+    for nm in names {
+        let key = scope_key(account_id, aws_region, nm)
+        let .Some(lb) = s.classic_lbs.lookup_str(key) else {
+            fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $nm.")
+        }
+        for k in keys {
+            let _ = lb.tags.remove(k)
+        }
+        let _ = s.classic_lbs.put(key, move lb)
+    }
+    elb_empty("RemoveTags", request_id)
+}
+
+priv fn handle_elb_describe_tags(
+    s: Ec2State,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    request_id: str,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let names = p.indexed_list("LoadBalancerNames")
+    let w = floci_core.XmlWriter.new()
+    w.open("TagDescriptions")
+    for nm in names {
+        let .Some(lb) = s.classic_lbs.lookup_str(scope_key(account_id, aws_region, nm)) else {
+            fail floci_core.AwsError.bad_request("LoadBalancerNotFound", "Cannot find Load Balancer $nm.")
+        }
+        w.open("member")
+        w.elem("LoadBalancerName", nm)
+        w.open("Tags")
+        let pairs = lb.tags.entries()
+        pairs.sort_by({ a, b => a.0.cmp(b.0) })
+        for pair in pairs {
+            w.open("member")
+            w.elem("Key", pair.0)
+            w.elem("Value", pair.1)
+            w.close("member")
+        }
+        w.close("Tags")
+        w.close("member")
+    }
+    w.close("TagDescriptions")
+    elb_ok("DescribeTags", request_id, w.finish())
+}
+
+priv fn dispatch_elb_inner(
+    mut s: Ec2State,
+    operation: str,
+    p: floci_core.QueryParams,
+    account_id: str,
+    aws_region: str,
+    now_ms: i64,
+    request_id: str,
+) -> Option<floci_core.AwsResponse> fails { floci_core.AwsError } {
+    match operation {
+        "CreateLoadBalancer" => .Some(handle_elb_create_lb(mut s, p, account_id, aws_region, now_ms, request_id)?),
+        "DescribeLoadBalancers" => .Some(handle_elb_describe_lbs(s, p, account_id, aws_region, request_id)?),
+        "DeleteLoadBalancer" => .Some(handle_elb_delete_lb(mut s, p, account_id, aws_region, request_id)?),
+        "CreateLoadBalancerListeners" => .Some(handle_elb_create_listeners(mut s, p, account_id, aws_region, request_id)?),
+        "DeleteLoadBalancerListeners" => .Some(handle_elb_delete_listeners(mut s, p, account_id, aws_region, request_id)?),
+        "ConfigureHealthCheck" => .Some(handle_elb_configure_health_check(mut s, p, account_id, aws_region, request_id)?),
+        "RegisterInstancesWithLoadBalancer" => .Some(handle_elb_register_instances(mut s, p, account_id, aws_region, request_id, false)?),
+        "DeregisterInstancesFromLoadBalancer" => .Some(handle_elb_register_instances(mut s, p, account_id, aws_region, request_id, true)?),
+        "DescribeInstanceHealth" => .Some(handle_elb_describe_instance_health(s, p, account_id, aws_region, request_id)?),
+        "DescribeLoadBalancerAttributes" => .Some(handle_elb_describe_attributes(s, p, account_id, aws_region, request_id)?),
+        "ModifyLoadBalancerAttributes" => .Some(handle_elb_modify_attributes(mut s, p, account_id, aws_region, request_id)?),
+        "AddTags" => .Some(handle_elb_add_tags(mut s, p, account_id, aws_region, request_id)?),
+        "RemoveTags" => .Some(handle_elb_remove_tags(mut s, p, account_id, aws_region, request_id)?),
+        "DescribeTags" => .Some(handle_elb_describe_tags(s, p, account_id, aws_region, request_id)?),
+        _ => .None,
+    }
+}
+
+/// Dispatches an AWS Classic ELB (`2012-06-01`) Query XML operation.
+pub fn Ec2State.handle_elb(
+    mut s: Ec2State,
+    operation: str,
+    req: floci_core.AwsRequest,
+) -> Ec2DispatchResult {
+    let account_id = req.caller.account_id.clone()
+    let aws_region = req.caller.aws_region.clone()
+    let now_ms = req.caller.now_epoch_ms
+    let request_id = req.caller.request_id.clone()
+    s.ensure_seeded(account_id, aws_region)
+    let p = merged_params(req)
+
+    let res = dispatch_elb_inner(mut s, operation, p, account_id, aws_region, now_ms, request_id) catch {
+        e => return Ec2DispatchResult {
+            response: e.to_query_xml_response(ELB_CLASSIC_XMLNS, request_id),
+            handled: true,
+        }
+    }
+    if res is .Some(resp) {
+        Ec2DispatchResult { response: resp, handled: true }
+    } else {
+        Ec2DispatchResult {
+            response: floci_core.aws_query_error(
+                400u16,
+                "UnsupportedOperation",
+                "Operation $operation is not supported.",
+                ELB_CLASSIC_XMLNS,
+                request_id,
+            ),
+            handled: false,
+        }
+    }
+}

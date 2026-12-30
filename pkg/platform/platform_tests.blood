@@ -1,0 +1,819 @@
+/// Comprehensive VM tests for `floci_platform` covering every service domain, Floci compatibility
+/// edge case, real cosine/Euclidean vector ranking, IoT shadow merge, and persistence round-trip.
+namespace floci_platform
+
+priv fn mk_json_req(body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", AMZ_JSON_11)
+        .with_body_str(body)
+}
+
+priv fn mk_query_req(form: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-www-form-urlencoded")
+        .with_body_str(form)
+}
+
+priv fn mk_rest_req(method: floci_core.AwsMethod, path: str, body: str) -> floci_core.AwsRequest {
+    let r = floci_core.AwsRequest.new(method, path)
+    if !body.is_empty() {
+        r.with_header("content-type", "application/json").with_body_str(body)
+    } else {
+        r
+    }
+}
+
+priv fn resp_json(res: PlatformDispatchResult) -> std.json.Value {
+    floci_core.parse_json_or_empty(res.response.body)
+}
+
+test "ecr lifecycle auth images and policies" {
+    let st = PlatformState.new(42u64)
+
+    // Create repository
+    let cr = st.handle("ecr", "CreateRepository", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    assert (cr.handled && cr.response.status == 200u16)
+    let repo_val = floci_core.json_get(resp_json(cr), "repository") ?? std.json.object().finish()
+    let repo_arn = floci_core.json_str_or(repo_val, "repositoryArn", "")
+    let repo_uri = floci_core.json_str_or(repo_val, "repositoryUri", "")
+    assert (repo_arn.starts_with("arn:aws:ecr:us-east-1:000000000000:repository/floci-it/app"))
+    assert (repo_uri.contains("localhost:") && repo_uri.contains("floci-it/app"))
+
+    // Duplicate create fails with RepositoryAlreadyExistsException
+    let dup = st.handle("ecr", "CreateRepository", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    assert (dup.response.status == 400u16 && dup.response.body_str().contains("RepositoryAlreadyExistsException"))
+
+    // Describe missing fails with RepositoryNotFoundException
+    let miss = st.handle("ecr", "DescribeRepositories", mk_json_req("{\"repositoryNames\":[\"nope\"]}"))
+    assert (miss.response.status == 400u16 && miss.response.body_str().contains("RepositoryNotFoundException"))
+
+    // GetAuthorizationToken returns valid base64 AWS:<token> + proxyEndpoint
+    let auth = st.handle("ecr", "GetAuthorizationToken", mk_json_req("{}"))
+    assert (auth.response.status == 200u16)
+    let adata = floci_core.json_list(resp_json(auth), "authorizationData")
+    assert (adata.len() == 1u64)
+    let tok_b64 = floci_core.json_str_or(adata[0], "authorizationToken", "")
+    let proxy = floci_core.json_str_or(adata[0], "proxyEndpoint", "")
+    assert (proxy.starts_with("http"))
+    let decoded = decode_base64_opt(tok_b64)
+    let decoded_str_opt: Option<str> = try std.text.from_utf8_slice(decoded)
+    let decoded_str = decoded_str_opt ?? ""
+    assert (decoded_str.starts_with("AWS:"))
+
+    // Layer upload + availability + PutImage + DescribeImages + ListImages + BatchGetImage
+    let init = st.handle("ecr", "InitiateLayerUpload", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    let uid = floci_core.json_str_or(resp_json(init), "uploadId", "")
+    assert (!uid.is_empty())
+    let comp = st.handle("ecr", "CompleteLayerUpload", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"uploadId\":\"$uid\",\"layerDigests\":[\"sha256:aaa111\"]}"))
+    assert (comp.response.status == 200u16)
+    let chk = st.handle("ecr", "BatchCheckLayerAvailability", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"layerDigests\":[\"sha256:aaa111\",\"sha256:missing\"]}"))
+    assert (chk.response.body_str().contains("AVAILABLE") && chk.response.body_str().contains("UNAVAILABLE"))
+
+    let put_img = st.handle("ecr", "PutImage", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"imageTag\":\"v1\",\"imageManifest\":\"{\\\"schemaVersion\\\":2}\"}"))
+    assert (put_img.response.status == 200u16)
+    let listed = st.handle("ecr", "ListImages", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    assert (floci_core.json_list(resp_json(listed), "imageIds").len() == 1u64)
+
+    // Immutability check
+    let mut_r = st.handle("ecr", "PutImageTagMutability", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"imageTagMutability\":\"IMMUTABLE\"}"))
+    assert (mut_r.response.status == 200u16)
+    let overwrite = st.handle("ecr", "PutImage", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"imageTag\":\"v1\",\"imageManifest\":\"{\\\"schemaVersion\\\":2,\\\"v\\\":2}\"}"))
+    assert (overwrite.response.status == 400u16 && overwrite.response.body_str().contains("ImageTagAlreadyExistsException"))
+
+    // Lifecycle & Repository policies + Tagging
+    let lp_put = st.handle("ecr", "PutLifecyclePolicy", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"lifecyclePolicyText\":\"{\\\"rules\\\":[]}\"}"))
+    assert (lp_put.response.status == 200u16)
+    let lp_get = st.handle("ecr", "GetLifecyclePolicy", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    assert (floci_core.json_str_or(resp_json(lp_get), "lifecyclePolicyText", "") == "{\"rules\":[]}")
+    let rp_put = st.handle("ecr", "SetRepositoryPolicy", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"policyText\":\"{\\\"Version\\\":\\\"2012-10-17\\\"}\"}"))
+    assert (rp_put.response.status == 200u16)
+    let rp_get = st.handle("ecr", "GetRepositoryPolicy", mk_json_req("{\"repositoryName\":\"floci-it/app\"}"))
+    assert (floci_core.json_str_or(resp_json(rp_get), "policyText", "").contains("2012-10-17"))
+
+    let _ = st.handle("ecr", "TagResource", mk_json_req("{\"resourceArn\":\"$repo_arn\",\"tags\":[{\"Key\":\"env\",\"Value\":\"dev\"}]}"))
+    let lt = st.handle("ecr", "ListTagsForResource", mk_json_req("{\"resourceArn\":\"$repo_arn\"}"))
+    assert (lt.response.body_str().contains("env") && lt.response.body_str().contains("dev"))
+
+    // Delete without force fails when images exist; force succeeds
+    let del_no_force = st.handle("ecr", "DeleteRepository", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"force\":false}"))
+    assert (del_no_force.response.status == 400u16 && del_no_force.response.body_str().contains("RepositoryNotEmptyException"))
+    let del_force = st.handle("ecr", "DeleteRepository", mk_json_req("{\"repositoryName\":\"floci-it/app\",\"force\":true}"))
+    assert (del_force.response.status == 200u16)
+}
+
+test "ecs and eks workflows" {
+    let st = PlatformState.new(43u64)
+
+    // ECS
+    let cl = st.handle("ecs", "CreateCluster", mk_json_req("{\"clusterName\":\"prod\"}"))
+    assert (cl.response.status == 200u16 && cl.response.body_str().contains("cluster/prod"))
+    let td = st.handle("ecs", "RegisterTaskDefinition", mk_json_req("{\"family\":\"web\",\"containerDefinitions\":[{\"name\":\"app\",\"image\":\"nginx\"}]}"))
+    assert (td.response.status == 200u16 && td.response.body_str().contains("task-definition/web:1"))
+    let sv = st.handle("ecs", "CreateService", mk_json_req("{\"cluster\":\"prod\",\"serviceName\":\"api\",\"taskDefinition\":\"web:1\",\"desiredCount\":2}"))
+    assert (sv.response.status == 200u16)
+    let upd = st.handle("ecs", "UpdateService", mk_json_req("{\"cluster\":\"prod\",\"service\":\"api\",\"desiredCount\":4}"))
+    assert (upd.response.body_str().contains("\"desiredCount\":4"))
+    let run = st.handle("ecs", "RunTask", mk_json_req("{\"cluster\":\"prod\",\"taskDefinition\":\"web:1\",\"count\":1}"))
+    let tasks = floci_core.json_list(resp_json(run), "tasks")
+    assert (tasks.len() == 1u64)
+    let tarn = floci_core.json_str_or(tasks[0], "taskArn", "")
+    let stop = st.handle("ecs", "StopTask", mk_json_req("{\"cluster\":\"prod\",\"task\":\"$tarn\",\"reason\":\"done\"}"))
+    assert (stop.response.body_str().contains("STOPPED"))
+    let fams = st.handle("ecs", "ListTaskDefinitionFamilies", mk_json_req("{}"))
+    assert (fams.response.body_str().contains("web"))
+
+    // EKS
+    let ecl = st.handle("eks", "", mk_rest_req(.Post, "/clusters", "{\"name\":\"k8s-main\",\"roleArn\":\"arn:aws:iam::000000000000:role/eks\"}"))
+    assert (ecl.response.status == 200u16 && ecl.response.body_str().contains("k8s-main"))
+    let ng = st.handle("eks", "", mk_rest_req(.Post, "/clusters/k8s-main/node-groups", "{\"nodegroupName\":\"ng1\",\"nodeRole\":\"arn:aws:iam::000000000000:role/ng\",\"subnets\":[\"subnet-1\"]}"))
+    assert (ng.response.status == 200u16)
+    let fp = st.handle("eks", "", mk_rest_req(.Post, "/clusters/k8s-main/fargate-profiles", "{\"fargateProfileName\":\"fp1\",\"podExecutionRoleArn\":\"arn:aws:iam::000000000000:role/fp\"}"))
+    assert (fp.response.status == 200u16)
+    let ad = st.handle("eks", "", mk_rest_req(.Post, "/clusters/k8s-main/addons", "{\"addonName\":\"vpc-cni\",\"addonVersion\":\"v1.18.0\"}"))
+    assert (ad.response.status == 200u16)
+    let ae = st.handle("eks", "", mk_rest_req(.Post, "/clusters/k8s-main/access-entries", "{\"principalArn\":\"arn:aws:iam::000000000000:role/dev\"}"))
+    assert (ae.response.status == 200u16)
+    let enc_arn = floci_core.percent_encode_uri("arn:aws:iam::000000000000:role/dev", true)
+    let ae_get = st.handle("eks", "", mk_rest_req(.Get, "/clusters/k8s-main/access-entries/$enc_arn", ""))
+    assert (ae_get.response.status == 200u16 && ae_get.response.body_str().contains("role/dev"))
+}
+
+test "neptune rds redshift and elasticache" {
+    let st = PlatformState.new(44u64)
+
+    // Neptune cluster + instance + delete guard (matches test_neptune.py)
+    let c1 = st.handle("neptune", "CreateDBCluster", mk_query_req("Action=CreateDBCluster&DBClusterIdentifier=nep-1&Engine=neptune"))
+    assert (c1.response.status == 200u16 && c1.response.body_str().contains("arn:aws:neptune:") && c1.response.body_str().contains("<Port>8182</Port>"))
+    let c_dup = st.handle("neptune", "CreateDBCluster", mk_query_req("Action=CreateDBCluster&DBClusterIdentifier=nep-1&Engine=neptune"))
+    assert (c_dup.response.status == 400u16 && c_dup.response.body_str().contains("DBClusterAlreadyExistsFault"))
+    let c_mod = st.handle("neptune", "ModifyDBCluster", mk_query_req("Action=ModifyDBCluster&DBClusterIdentifier=nep-1&EnableIAMDatabaseAuthentication=true"))
+    assert (c_mod.response.body_str().contains("<IAMDatabaseAuthenticationEnabled>true</IAMDatabaseAuthenticationEnabled>"))
+
+    let i1 = st.handle("neptune", "CreateDBInstance", mk_query_req("Action=CreateDBInstance&DBInstanceIdentifier=nep-inst-1&DBClusterIdentifier=nep-1&DBInstanceClass=db.r5.large&Engine=neptune"))
+    assert (i1.response.status == 200u16 && i1.response.body_str().contains("arn:aws:neptune:"))
+    let del_guard = st.handle("neptune", "DeleteDBCluster", mk_query_req("Action=DeleteDBCluster&DBClusterIdentifier=nep-1&SkipFinalSnapshot=true"))
+    assert (del_guard.response.status == 400u16 && del_guard.response.body_str().contains("InvalidDBClusterStateFault"))
+
+    let i_mod = st.handle("neptune", "ModifyDBInstance", mk_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=nep-inst-1&DBInstanceClass=db.r5.xlarge"))
+    assert (i_mod.response.body_str().contains("<DBInstanceClass>db.r5.xlarge</DBInstanceClass>"))
+    let _ = st.handle("neptune", "DeleteDBInstance", mk_query_req("Action=DeleteDBInstance&DBInstanceIdentifier=nep-inst-1"))
+    let c_del = st.handle("neptune", "DeleteDBCluster", mk_query_req("Action=DeleteDBCluster&DBClusterIdentifier=nep-1&SkipFinalSnapshot=true"))
+    assert (c_del.response.status == 200u16)
+
+    // Redshift parameter group empty-list reset (matches test_redshift_parameter_groups.py!)
+    let pg = st.handle("redshift", "CreateClusterParameterGroup", mk_query_req("Action=CreateClusterParameterGroup&ParameterGroupName=rs-pg1&ParameterGroupFamily=redshift-1.0&Description=test"))
+    assert (pg.response.status == 200u16)
+    let _ = st.handle("redshift", "ModifyClusterParameterGroup", mk_query_req("Action=ModifyClusterParameterGroup&ParameterGroupName=rs-pg1&Parameters.Parameter.1.ParameterName=max_cursor_result_set_size&Parameters.Parameter.1.ParameterValue=1000"))
+    let bad_reset = st.handle("redshift", "ResetClusterParameterGroup", mk_query_req("Action=ResetClusterParameterGroup&ParameterGroupName=rs-pg1&ResetAllParameters=false&Parameters="))
+    assert (bad_reset.response.status == 400u16 && bad_reset.response.body_str().contains("InvalidParameterCombination"))
+    let user_params = st.handle("redshift", "DescribeClusterParameters", mk_query_req("Action=DescribeClusterParameters&ParameterGroupName=rs-pg1&Source=user"))
+    assert (user_params.response.body_str().contains("<ParameterValue>1000</ParameterValue>"))
+    let ok_reset = st.handle("redshift", "ResetClusterParameterGroup", mk_query_req("Action=ResetClusterParameterGroup&ParameterGroupName=rs-pg1&ResetAllParameters=true&Parameters="))
+    assert (ok_reset.response.status == 200u16)
+    let restored = st.handle("redshift", "DescribeClusterParameters", mk_query_req("Action=DescribeClusterParameters&ParameterGroupName=rs-pg1"))
+    assert (restored.response.body_str().contains("<ParameterName>max_cursor_result_set_size</ParameterName><ParameterValue>0</ParameterValue>") && restored.response.body_str().contains("<Source>engine-default</Source>"))
+
+    // ElastiCache
+    let ec = st.handle("elasticache", "CreateCacheCluster", mk_query_req("Action=CreateCacheCluster&CacheClusterId=redis-1&Engine=redis"))
+    assert (ec.response.status == 200u16 && ec.response.body_str().contains("6379"))
+    let rg = st.handle("elasticache", "CreateReplicationGroup", mk_query_req("Action=CreateReplicationGroup&ReplicationGroupId=rg-1&ReplicationGroupDescription=ha"))
+    assert (rg.response.status == 200u16 && rg.response.body_str().contains("rg-1"))
+}
+
+test "appconfig labels rollback ambiguity isolation and caching" {
+    let st = PlatformState.new(45u64)
+
+    // Create App, Env, Profile
+    let app_r = st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"my-app\"}"))
+    assert (app_r.response.status == 201u16)
+    let app_id = floci_core.json_str_or(resp_json(app_r), "Id", "")
+
+    let env_r = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments", "{\"Name\":\"prod\"}"))
+    let env_id = floci_core.json_str_or(resp_json(env_r), "Id", "")
+
+    let prof_r = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/configurationprofiles", "{\"Name\":\"settings\",\"LocationUri\":\"hosted\",\"Type\":\"AWS.Freeform\"}"))
+    let prof_id = floci_core.json_str_or(resp_json(prof_r), "Id", "")
+
+    // Hosted versions + labels + stale Latest-Version-Number conflict (409) before duplicate label (400)
+    let v1_req = floci_core.AwsRequest.new(.Post, "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions")
+        .with_header("Content-Type", "application/json")
+        .with_header("VersionLabel", "release-v1")
+        .with_body_str("{\"v\":1}")
+    let v1 = st.handle("appconfig", "", v1_req)
+    assert (v1.response.status == 201u16 && v1.response.header("Version-Number") == .Some("1") && v1.response.header("VersionLabel") == .Some("release-v1"))
+
+    // Invalid numeric label rejected
+    let bad_lbl = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions")
+        .with_header("Content-Type", "text/plain")
+        .with_header("VersionLabel", "123")
+        .with_body_str("x"))
+    assert (bad_lbl.response.status == 400u16)
+
+    // Create v2 with Latest-Version-Number: 1 and label "+1"
+    let v2 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions")
+        .with_header("Content-Type", "application/json")
+        .with_header("Latest-Version-Number", "1")
+        .with_header("VersionLabel", "+1")
+        .with_body_str("{\"v\":2}"))
+    assert (v2.response.status == 201u16 && v2.response.header("Version-Number") == .Some("2"))
+
+    // Retry with stale Latest-Version-Number: 1 & same label -> 409 ConflictException!
+    let stale = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions")
+        .with_header("Content-Type", "application/json")
+        .with_header("Latest-Version-Number", "1")
+        .with_header("VersionLabel", "+1")
+        .with_body_str("{\"v\":2}"))
+    assert (stale.response.status == 409u16 && stale.response.header("x-amzn-errortype") == .Some("ConflictException"))
+
+    // Duplicate label with current Latest-Version-Number: 2 -> 400 BadRequestException!
+    let dup_lbl = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions")
+        .with_header("Content-Type", "application/json")
+        .with_header("Latest-Version-Number", "2")
+        .with_header("VersionLabel", "+1")
+        .with_body_str("{\"v\":3}"))
+    assert (dup_lbl.response.status == 400u16)
+
+    // Create baking strategy (FinalBakeTimeInMinutes=1)
+    let strat_r = st.handle("appconfig", "", mk_rest_req(.Post, "/deploymentstrategies", "{\"Name\":\"bake-1m\",\"DeploymentDurationInMinutes\":0,\"FinalBakeTimeInMinutes\":1,\"GrowthFactor\":100,\"ReplicateTo\":\"NONE\"}"))
+    let bake_id = floci_core.json_str_or(resp_json(strat_r), "Id", "")
+
+    // Deploy v1 immediately (AllAtOnce -> COMPLETE), then v2 by label "+1" with bake_id (-> BAKING)
+    let d1 = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"release-v1\",\"DeploymentStrategyId\":\"AppConfig.AllAtOnce\"}"))
+    assert (d1.response.status == 201u16 && floci_core.json_str_or(resp_json(d1), "State", "") == "COMPLETE")
+
+    let d2 = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"+1\",\"DeploymentStrategyId\":\"$bake_id\"}"))
+    assert (d2.response.status == 201u16 && floci_core.json_str_or(resp_json(d2), "State", "") == "BAKING")
+    assert (floci_core.json_str_or(resp_json(d2), "ConfigurationVersion", "") == "2")
+    assert (floci_core.json_str_or(resp_json(d2), "VersionLabel", "") == "+1")
+
+    // Legacy GetConfiguration caching: first fetch 200, cached fetch 204 with NO Content-Type!
+    let g_fresh = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, "/applications/$app_id/environments/$env_id/configurations/$prof_id").with_query("client_id=c1"))
+    assert (g_fresh.response.status == 200u16 && g_fresh.response.body_str() == "{\"v\":2}")
+    let g_cached = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, "/applications/$app_id/environments/$env_id/configurations/$prof_id").with_query("client_id=c1&client_configuration_version=2"))
+    assert (g_cached.response.status == 204u16 && g_cached.response.body.is_empty() && g_cached.response.header("content-type") == .None)
+
+    // AppConfigData session + rotating token + unchanged empty body
+    let sess_r = st.handle("appconfigdata", "", mk_rest_req(.Post, "/configurationsessions", "{\"ApplicationIdentifier\":\"my-app\",\"EnvironmentIdentifier\":\"prod\",\"ConfigurationProfileIdentifier\":\"settings\"}"))
+    assert (sess_r.response.status == 201u16)
+    let tok1 = floci_core.json_str_or(resp_json(sess_r), "InitialConfigurationToken", "")
+    let poll1 = st.handle("appconfigdata", "", floci_core.AwsRequest.new(.Get, "/configuration").with_query("configuration_token=$tok1"))
+    assert (poll1.response.status == 200u16 && poll1.response.body_str() == "{\"v\":2}" && poll1.response.header("Version-Label") == .Some("+1"))
+    let tok2 = poll1.response.header("Next-Poll-Configuration-Token") ?? ""
+    assert (!tok2.is_empty() && tok2 != tok1)
+    let poll2 = st.handle("appconfigdata", "", floci_core.AwsRequest.new(.Get, "/configuration").with_query("configuration_token=$tok2"))
+    assert (poll2.response.status == 200u16 && poll2.response.body.is_empty())
+
+    // Region isolation: token from us-east-1 fails in us-west-2 with BadRequestException!
+    let tok3 = poll2.response.header("Next-Poll-Configuration-Token") ?? ""
+    let west_caller = floci_core.CallerContext.default().with_region("us-west-2")
+    let cross_reg = st.handle("appconfigdata", "", floci_core.AwsRequest.new(.Get, "/configuration").with_query("configuration_token=$tok3").with_caller(west_caller))
+    assert (cross_reg.response.status == 400u16 && cross_reg.response.header("x-amzn-errortype") == .Some("BadRequestException"))
+
+    // StopDeployment without Allow-Revert fails on BAKING; with Allow-Revert=true transitions to ROLLED_BACK and restores v1!
+    let bad_stop = st.handle("appconfig", "", mk_rest_req(.Delete, "/applications/$app_id/environments/$env_id/deployments/2", ""))
+    assert (bad_stop.response.status == 400u16)
+    let ok_stop = st.handle("appconfig", "", floci_core.AwsRequest.new(.Delete, "/applications/$app_id/environments/$env_id/deployments/2").with_header("Allow-Revert", "true"))
+    assert (ok_stop.response.status == 202u16 && floci_core.json_str_or(resp_json(ok_stop), "State", "") == "ROLLED_BACK")
+    let after_rb = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, "/applications/$app_id/environments/$env_id/configurations/$prof_id").with_query("client_id=c1"))
+    assert (after_rb.response.status == 200u16 && after_rb.response.body_str() == "{\"v\":1}")
+
+    // Ambiguous app name refused (400), exact ID still works!
+    let _ = st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"my-app\"}"))
+    let _ = st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"$app_id\"}"))
+    let amb = st.handle("appconfigdata", "", mk_rest_req(.Post, "/configurationsessions", "{\"ApplicationIdentifier\":\"my-app\",\"EnvironmentIdentifier\":\"$env_id\",\"ConfigurationProfileIdentifier\":\"$prof_id\"}"))
+    assert (amb.response.status == 400u16)
+    let exact = st.handle("appconfigdata", "", mk_rest_req(.Post, "/configurationsessions", "{\"ApplicationIdentifier\":\"$app_id\",\"EnvironmentIdentifier\":\"$env_id\",\"ConfigurationProfileIdentifier\":\"$prof_id\"}"))
+    assert (exact.response.status == 201u16)
+}
+
+test "glue config cloudmap and sagemaker" {
+    let st = PlatformState.new(46u64)
+
+    // Glue
+    let gdb = st.handle("glue", "CreateDatabase", mk_json_req("{\"DatabaseInput\":{\"Name\":\"analytics\",\"Description\":\"bi\"},\"Tags\":{\"Env\":\"dev\"}}"))
+    assert (gdb.response.status == 200u16)
+    let gtags = st.handle("glue", "GetTags", mk_json_req("{\"ResourceArn\":\"arn:aws:glue:us-east-1:000000000000:database/analytics\"}"))
+    assert (gtags.response.body_str().contains("Env") && gtags.response.body_str().contains("dev"))
+    let gtbl = st.handle("glue", "CreateTable", mk_json_req("{\"DatabaseName\":\"analytics\",\"TableInput\":{\"Name\":\"events\"}}"))
+    assert (gtbl.response.status == 200u16)
+    let gjob = st.handle("glue", "CreateJob", mk_json_req("{\"Name\":\"etl-1\",\"Role\":\"arn:aws:iam::000000000000:role/glue\",\"Command\":{\"Name\":\"glueetl\"}}"))
+    assert (gjob.response.status == 200u16)
+    let jrun = st.handle("glue", "StartJobRun", mk_json_req("{\"JobName\":\"etl-1\"}"))
+    let rid = floci_core.json_str_or(resp_json(jrun), "JobRunId", "")
+    let grun = st.handle("glue", "GetJobRun", mk_json_req("{\"JobName\":\"etl-1\",\"RunId\":\"$rid\"}"))
+    assert (grun.response.body_str().contains("SUCCEEDED"))
+
+    // AWS Config (recorder/channel guard + compliance loop + retention)
+    let _ = st.handle("config", "PutConfigurationRecorder", mk_json_req("{\"ConfigurationRecorder\":{\"name\":\"default\",\"roleARN\":\"arn:aws:iam::000000000000:role/cfg\"}}"))
+    let no_ch = st.handle("config", "StartConfigurationRecorder", mk_json_req("{\"ConfigurationRecorderName\":\"default\"}"))
+    assert (no_ch.response.status == 400u16 && no_ch.response.body_str().contains("NoAvailableDeliveryChannelException"))
+    let _ = st.handle("config", "PutDeliveryChannel", mk_json_req("{\"DeliveryChannel\":{\"name\":\"ch1\",\"s3BucketName\":\"cfg-bkt\"}}"))
+    let start_ok = st.handle("config", "StartConfigurationRecorder", mk_json_req("{\"ConfigurationRecorderName\":\"default\"}"))
+    assert (start_ok.response.status == 200u16)
+    let del_guard = st.handle("config", "DeleteDeliveryChannel", mk_json_req("{\"DeliveryChannelName\":\"ch1\"}"))
+    assert (del_guard.response.status == 400u16 && del_guard.response.body_str().contains("LastDeliveryChannelDeleteFailedException"))
+    let _ = st.handle("config", "PutConfigRule", mk_json_req("{\"ConfigRule\":{\"ConfigRuleName\":\"r1\",\"Source\":{\"Owner\":\"CUSTOM_LAMBDA\",\"SourceIdentifier\":\"arn:aws:lambda:us-east-1:000000000000:function:f\"}}}"))
+    let eval_ok = st.handle("config", "PutEvaluations", mk_json_req("{\"ResultToken\":\"r1\",\"Evaluations\":[{\"ComplianceResourceType\":\"AWS::S3::Bucket\",\"ComplianceResourceId\":\"b1\",\"ComplianceType\":\"NON_COMPLIANT\",\"OrderingTimestamp\":1700000000}]}"))
+    assert (eval_ok.response.status == 200u16)
+    let comp = st.handle("config", "DescribeComplianceByConfigRule", mk_json_req("{\"ConfigRuleNames\":[\"r1\"]}"))
+    assert (comp.response.body_str().contains("NON_COMPLIANT"))
+
+    // CloudMap DNS config + SRV 63 vs 64 char limit (matches test_cloudmap_dns_configuration.py!)
+    let cns = st.handle("servicediscovery", "CreatePrivateDnsNamespace", mk_json_req("{\"Name\":\"app.internal\",\"Vpc\":\"vpc-1\"}"))
+    let op_id = floci_core.json_str_or(resp_json(cns), "OperationId", "")
+    let gop = st.handle("servicediscovery", "GetOperation", mk_json_req("{\"OperationId\":\"$op_id\"}"))
+    let op_obj = floci_core.json_get(resp_json(gop), "Operation") ?? std.json.object().finish()
+    let ns_id = floci_core.json_str_map(op_obj, "Targets").lookup_str("NAMESPACE") ?? ""
+    assert (!ns_id.is_empty())
+    let csvc = st.handle("servicediscovery", "CreateService", mk_json_req("{\"Name\":\"backend\",\"NamespaceId\":\"$ns_id\",\"DnsConfig\":{\"RoutingPolicy\":\"WEIGHTED\",\"DnsRecords\":[{\"Type\":\"SRV\",\"TTL\":45}]}}"))
+    let svc_obj = floci_core.json_get(resp_json(csvc), "Service") ?? std.json.object().finish()
+    let svc_id = floci_core.json_str_or(svc_obj, "Id", "")
+    let lbl63 = std.text.repeat("a", 63u64)
+    let lbl64 = std.text.repeat("a", 64u64)
+    let bad_reg = st.handle("servicediscovery", "RegisterInstance", mk_json_req("{\"ServiceId\":\"$svc_id\",\"InstanceId\":\"$lbl64\",\"Attributes\":{\"AWS_INSTANCE_PORT\":\"8080\",\"AWS_INSTANCE_IPV4\":\"192.0.2.1\"}}"))
+    assert (bad_reg.response.status == 400u16 && bad_reg.response.body_str().contains("InvalidInput"))
+    let ok_reg = st.handle("servicediscovery", "RegisterInstance", mk_json_req("{\"ServiceId\":\"$svc_id\",\"InstanceId\":\"$lbl63\",\"Attributes\":{\"AWS_INSTANCE_PORT\":\"8080\",\"AWS_INSTANCE_IPV4\":\"192.0.2.1\"}}"))
+    assert (ok_reg.response.status == 200u16)
+    let disc = st.handle("servicediscovery", "DiscoverInstances", mk_json_req("{\"NamespaceName\":\"app.internal\",\"ServiceName\":\"backend\"}"))
+    assert (disc.response.body_str().contains("192.0.2.1"))
+
+    // SageMaker
+    let sm_m = st.handle("sagemaker", "CreateModel", mk_json_req("{\"ModelName\":\"m1\",\"PrimaryContainer\":{\"Image\":\"busybox\"},\"ExecutionRoleArn\":\"arn:aws:iam::000000000000:role/r\"}"))
+    assert (sm_m.response.status == 200u16)
+    let sm_ec = st.handle("sagemaker", "CreateEndpointConfig", mk_json_req("{\"EndpointConfigName\":\"ec1\",\"ProductionVariants\":[{\"VariantName\":\"All\",\"ModelName\":\"m1\",\"InitialInstanceCount\":1,\"InstanceType\":\"ml.t2.medium\"}]}"))
+    assert (sm_ec.response.status == 200u16)
+    let sm_ep = st.handle("sagemaker", "CreateEndpoint", mk_json_req("{\"EndpointName\":\"ep1\",\"EndpointConfigName\":\"ec1\"}"))
+    assert (sm_ep.response.status == 200u16)
+    let sm_tj = st.handle("sagemaker", "CreateTrainingJob", mk_json_req("{\"TrainingJobName\":\"tj1\",\"RoleArn\":\"arn:aws:iam::000000000000:role/r\",\"OutputDataConfig\":{\"S3OutputPath\":\"s3://sm-bkt/out\"}}"))
+    assert (sm_tj.response.status == 200u16)
+    let sm_td = st.handle("sagemaker", "DescribeTrainingJob", mk_json_req("{\"TrainingJobName\":\"tj1\"}"))
+    assert (sm_td.response.body_str().contains("Completed") && sm_td.response.body_str().contains("s3://sm-bkt/out/tj1/output/model.tar.gz"))
+}
+
+test "iot shadow merge s3vectors cosine and s3tables" {
+    let st = PlatformState.new(47u64)
+
+    // IoT Core + Device Shadow merge & version conflict (matches test_iot.py!)
+    let t1 = st.handle("iot", "", mk_rest_req(.Post, "/things/sensor-1", "{\"attributePayload\":{\"attributes\":{\"env\":\"prod\"}}}"))
+    assert (t1.response.status == 200u16)
+    let sh1 = st.handle("iotdata", "", mk_rest_req(.Post, "/things/sensor-1/shadow", "{\"state\":{\"desired\":{\"color\":\"blue\",\"mode\":\"auto\"}}}"))
+    assert (sh1.response.status == 200u16 && floci_core.json_i64(resp_json(sh1), "version") == .Some(1i64))
+    let sh2 = st.handle("iotdata", "", mk_rest_req(.Post, "/things/sensor-1/shadow", "{\"version\":1,\"state\":{\"desired\":{\"color\":null},\"reported\":{\"mode\":\"manual\"}}}"))
+    assert (sh2.response.status == 200u16 && floci_core.json_i64(resp_json(sh2), "version") == .Some(2i64))
+    let sh_get = st.handle("iotdata", "", mk_rest_req(.Get, "/things/sensor-1/shadow", ""))
+    let sh_txt = sh_get.response.body_str()
+    assert (!sh_txt.contains("blue") && sh_txt.contains("\"mode\":\"auto\"") && sh_txt.contains("\"delta\""))
+    let sh_conflict = st.handle("iotdata", "", mk_rest_req(.Post, "/things/sensor-1/shadow", "{\"version\":1,\"state\":{\"desired\":{\"mode\":\"off\"}}}"))
+    assert (sh_conflict.response.status == 409u16 && sh_conflict.response.body_str().contains("Version conflict"))
+
+    // S3 Vectors: REAL cosine similarity ranking + Euclidean distance ranking!
+    let vb = st.handle("s3vectors", "", mk_rest_req(.Post, "/CreateVectorBucket", "{\"vectorBucketName\":\"emb-bucket\"}"))
+    assert (vb.response.status == 200u16)
+    let ci = st.handle("s3vectors", "", mk_rest_req(.Post, "/CreateIndex", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"cos-idx\",\"dataType\":\"float32\",\"dimension\":3,\"distanceMetric\":\"cosine\"}"))
+    assert (ci.response.status == 200u16)
+    let pv = st.handle("s3vectors", "", mk_rest_req(.Post, "/PutVectors", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"cos-idx\",\"vectors\":[{\"key\":\"opposite\",\"data\":{\"float32\":[-1.0,0.0,0.0]},\"metadata\":{\"cat\":\"a\"}},{\"key\":\"ortho\",\"data\":{\"float32\":[0.0,1.0,0.0]},\"metadata\":{\"cat\":\"a\"}},{\"key\":\"exact\",\"data\":{\"float32\":[1.0,0.0,0.0]},\"metadata\":{\"cat\":\"a\"}},{\"key\":\"close\",\"data\":{\"float32\":[0.9,0.43589,0.0]},\"metadata\":{\"cat\":\"b\"}}]}"))
+    assert (pv.response.status == 200u16)
+    let qv = st.handle("s3vectors", "", mk_rest_req(.Post, "/QueryVectors", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"cos-idx\",\"queryVector\":{\"float32\":[1.0,0.0,0.0]},\"topK\":3,\"returnDistance\":true,\"returnMetadata\":true}"))
+    assert (qv.response.status == 200u16)
+    let matches = floci_core.json_list(resp_json(qv), "vectors")
+    assert (matches.len() == 3u64)
+    assert (floci_core.json_str_or(matches[0], "key", "") == "exact")
+    assert (floci_core.json_str_or(matches[1], "key", "") == "close")
+    assert (floci_core.json_str_or(matches[2], "key", "") == "ortho")
+    let d0 = floci_core.json_f64(matches[0], "distance") ?? 9.0
+    let d1 = floci_core.json_f64(matches[1], "distance") ?? 9.0
+    let d2 = floci_core.json_f64(matches[2], "distance") ?? 9.0
+    assert (d0 < 0.0001 && d1 > 0.05 && d1 < 0.15 && d2 > 0.99 && d2 < 1.01)
+
+    // Metadata filter in QueryVectors
+    let qv_flt = st.handle("s3vectors", "", mk_rest_req(.Post, "/QueryVectors", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"cos-idx\",\"queryVector\":{\"float32\":[1.0,0.0,0.0]},\"topK\":2,\"filter\":{\"cat\":\"a\"}}"))
+    let fmatches = floci_core.json_list(resp_json(qv_flt), "vectors")
+    assert (fmatches.len() == 2u64 && floci_core.json_str_or(fmatches[0], "key", "") == "exact" && floci_core.json_str_or(fmatches[1], "key", "") == "ortho")
+
+    // Euclidean index ranking
+    let ei = st.handle("s3vectors", "", mk_rest_req(.Post, "/CreateIndex", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"euc-idx\",\"dataType\":\"float32\",\"dimension\":2,\"distanceMetric\":\"euclidean\"}"))
+    assert (ei.response.status == 200u16)
+    let _ = st.handle("s3vectors", "", mk_rest_req(.Post, "/PutVectors", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"euc-idx\",\"vectors\":[{\"key\":\"far\",\"data\":{\"float32\":[3.0,4.0]}},{\"key\":\"near\",\"data\":{\"float32\":[0.0,2.0]}}]}"))
+    let eqv = st.handle("s3vectors", "", mk_rest_req(.Post, "/QueryVectors", "{\"vectorBucketName\":\"emb-bucket\",\"indexName\":\"euc-idx\",\"queryVector\":{\"float32\":[0.0,0.0]},\"topK\":2,\"returnDistance\":true}"))
+    let ematches = floci_core.json_list(resp_json(eqv), "vectors")
+    assert (floci_core.json_str_or(ematches[0], "key", "") == "near")
+    let ed0 = floci_core.json_f64(ematches[0], "distance") ?? 99.0
+    let ed1 = floci_core.json_f64(ematches[1], "distance") ?? 99.0
+    assert (ed0 > 1.99 && ed0 < 2.01 && ed1 > 4.99 && ed1 < 5.01)
+
+    // S3 Tables lifecycle + metadata location update + rename + bucket policy
+    let tb = st.handle("s3tables", "", mk_rest_req(.Put, "/buckets", "{\"name\":\"lake-bkt\"}"))
+    assert (tb.response.status == 200u16)
+    let barn = floci_core.json_str_or(resp_json(tb), "arn", "")
+    let enc_barn = floci_core.percent_encode_uri(barn, true)
+    let _ = st.handle("s3tables", "", mk_rest_req(.Put, "/buckets/$enc_barn/policy", "{\"resourcePolicy\":\"{\\\"Version\\\":\\\"2012-10-17\\\"}\"}"))
+    let bpol = st.handle("s3tables", "", mk_rest_req(.Get, "/buckets/$enc_barn/policy", ""))
+    assert (bpol.response.status == 200u16 && bpol.response.body_str().contains("2012-10-17"))
+    let ns = st.handle("s3tables", "", mk_rest_req(.Put, "/namespaces/$enc_barn", "{\"namespace\":[\"raw\"]}"))
+    assert (ns.response.status == 200u16)
+    let ct = st.handle("s3tables", "", mk_rest_req(.Put, "/tables/$enc_barn/raw", "{\"name\":\"clicks\",\"format\":\"ICEBERG\"}"))
+    assert (ct.response.status == 200u16)
+    let vt1 = floci_core.json_str_or(resp_json(ct), "versionToken", "")
+    let upd_ml = st.handle("s3tables", "", mk_rest_req(.Put, "/tables/$enc_barn/raw/clicks/metadata-location", "{\"versionToken\":\"$vt1\",\"metadataLocation\":\"s3://lake/meta/v1.json\"}"))
+    assert (upd_ml.response.status == 200u16)
+    let vt2 = floci_core.json_str_or(resp_json(upd_ml), "versionToken", "")
+    assert (vt2 != vt1)
+    let ren = st.handle("s3tables", "", mk_rest_req(.Put, "/tables/$enc_barn/raw/clicks/rename", "{\"newName\":\"clicks_v2\",\"versionToken\":\"$vt2\"}"))
+    assert (ren.response.status == 204u16)
+    let gt = st.handle("s3tables", "", floci_core.AwsRequest.new(.Get, "/get-table").with_query("tableBucketARN=$enc_barn&namespace=raw&name=clicks_v2"))
+    assert (gt.response.status == 200u16 && gt.response.body_str().contains("s3://lake/meta/v1.json"))
+}
+
+test "unhandled fallthrough and persistence round trip" {
+    let st = PlatformState.new(99u64)
+
+    // Unknown service or unknown op returns handled: false
+    let u1 = st.handle("unknownservice", "DoThing", mk_json_req("{}"))
+    assert (!u1.handled)
+    let u2 = st.handle("ecr", "NonExistentOp", mk_json_req("{}"))
+    assert (!u2.handled)
+
+    // Populate state across every domain
+    let _ = st.handle("ecr", "CreateRepository", mk_json_req("{\"repositoryName\":\"persist/repo\"}"))
+    let _ = st.handle("neptune", "CreateDBCluster", mk_query_req("Action=CreateDBCluster&DBClusterIdentifier=nep-persist&Engine=neptune"))
+    let app_r = st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"persist-app\"}"))
+    let app_id = floci_core.json_str_or(resp_json(app_r), "Id", "")
+    let _ = st.handle("glue", "CreateDatabase", mk_json_req("{\"DatabaseInput\":{\"Name\":\"persist_db\"}}"))
+    let _ = st.handle("iotdata", "", mk_rest_req(.Post, "/things/dev-p/shadow", "{\"state\":{\"desired\":{\"k\":7}}}"))
+    let _ = st.handle("s3vectors", "", mk_rest_req(.Post, "/CreateVectorBucket", "{\"vectorBucketName\":\"vb-p\"}"))
+    let _ = st.handle("s3vectors", "", mk_rest_req(.Post, "/CreateIndex", "{\"vectorBucketName\":\"vb-p\",\"indexName\":\"idx-p\",\"dataType\":\"float32\",\"dimension\":2,\"distanceMetric\":\"cosine\"}"))
+    let _ = st.handle("s3vectors", "", mk_rest_req(.Post, "/PutVectors", "{\"vectorBucketName\":\"vb-p\",\"indexName\":\"idx-p\",\"vectors\":[{\"key\":\"v1\",\"data\":{\"float32\":[1.0,0.0]}}]}"))
+
+    // Export -> clear -> verify empty -> import -> verify restored!
+    let snap = st.export_json()
+    st.clear()
+    let gone = st.handle("ecr", "DescribeRepositories", mk_json_req("{\"repositoryNames\":[\"persist/repo\"]}"))
+    assert (gone.response.status == 400u16)
+
+    let st2 = PlatformState.new(1u64)
+    st2.import_json(snap)
+    assert (st2.handle("ecr", "DescribeRepositories", mk_json_req("{\"repositoryNames\":[\"persist/repo\"]}")).response.status == 200u16)
+    assert (st2.handle("neptune", "DescribeDBClusters", mk_query_req("Action=DescribeDBClusters&DBClusterIdentifier=nep-persist")).response.status == 200u16)
+    assert (st2.handle("appconfig", "", mk_rest_req(.Get, "/applications/$app_id", "")).response.status == 200u16)
+    assert (st2.handle("glue", "GetDatabase", mk_json_req("{\"Name\":\"persist_db\"}")).response.status == 200u16)
+    let sh_restored = st2.handle("iotdata", "", mk_rest_req(.Get, "/things/dev-p/shadow", ""))
+    assert (sh_restored.response.status == 200u16 && sh_restored.response.body_str().contains("\"k\":7"))
+    let q_restored = st2.handle("s3vectors", "", mk_rest_req(.Post, "/QueryVectors", "{\"vectorBucketName\":\"vb-p\",\"indexName\":\"idx-p\",\"queryVector\":{\"float32\":[1.0,0.0]},\"topK\":1}"))
+    assert (q_restored.response.status == 200u16 && q_restored.response.body_str().contains("\"v1\""))
+}
+test "appconfig hosted version label filtering pagination and deleted deployed version" {
+    let st = PlatformState.new(101u64)
+    let app_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"lbl-app\"}"))), "Id", "")
+    let prof_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/configurationprofiles", "{\"Name\":\"cfg\",\"LocationUri\":\"hosted\",\"Type\":\"AWS.Freeform\"}"))), "Id", "")
+    let env_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments", "{\"Name\":\"dev\"}"))), "Id", "")
+
+    let base_p = "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions"
+    let _ = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_header("VersionLabel", "build:10").with_body_str("a"))
+    let _ = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_body_str("b"))
+    let _ = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_header("VersionLabel", "build:11").with_body_str("c"))
+    let _ = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_header("VersionLabel", "preview").with_body_str("d"))
+
+    // Exact miss, exact hit, prefix hit, wildcard (excludes unlabeled v2!)
+    let exact_miss = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=build:1"))
+    assert (floci_core.json_list(resp_json(exact_miss), "Items").len() == 0u64)
+    let pfx_hit = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=build:1*"))
+    assert (floci_core.json_list(resp_json(pfx_hit), "Items").len() == 2u64)
+    let wild_hit = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=*"))
+    assert (floci_core.json_list(resp_json(wild_hit), "Items").len() == 3u64)
+
+    // NextToken bound to version_label filter: changing filter fails 400!
+    let page1 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=build*&max_results=1"))
+    let ntok = floci_core.json_str_or(resp_json(page1), "NextToken", "")
+    assert (!ntok.is_empty())
+    let enc_ntok = floci_core.percent_encode_uri(ntok, true)
+    let bad_page = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=build:*&next_token=$enc_ntok"))
+    assert (bad_page.response.status == 400u16)
+    let ok_page2 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, base_p).with_query("version_label=build*&max_results=1&next_token=$enc_ntok"))
+    assert (ok_page2.response.status == 200u16 && floci_core.json_list(resp_json(ok_page2), "Items").len() == 1u64)
+
+    // Deploy labeled version, delete it, create replacement -> monotonic version > 4, legacy 404, data empty & no Version-Label
+    let _ = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"preview\",\"DeploymentStrategyId\":\"AppConfig.AllAtOnce\"}"))
+    let _ = st.handle("appconfig", "", mk_rest_req(.Delete, "$base_p/4", ""))
+    let repl = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_header("VersionLabel", "replacement").with_body_str("e"))
+    assert (repl.response.header("Version-Number") == .Some("5"))
+    let leg_miss = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, "/applications/$app_id/environments/$env_id/configurations/$prof_id").with_query("client_id=r"))
+    assert (leg_miss.response.status == 404u16)
+    let sess = st.handle("appconfigdata", "", mk_rest_req(.Post, "/configurationsessions", "{\"ApplicationIdentifier\":\"$app_id\",\"EnvironmentIdentifier\":\"$env_id\",\"ConfigurationProfileIdentifier\":\"$prof_id\"}"))
+    let tok = floci_core.json_str_or(resp_json(sess), "InitialConfigurationToken", "")
+    let latest = st.handle("appconfigdata", "", floci_core.AwsRequest.new(.Get, "/configuration").with_query("configuration_token=$tok"))
+    assert (latest.response.status == 200u16 && latest.response.body.is_empty() && latest.response.header("Version-Label") == .None)
+}
+
+test "appconfig binary empty cached configuration and complete revert" {
+    let st = PlatformState.new(102u64)
+    let app_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications", "{\"Name\":\"bin-app\"}"))), "Id", "")
+    let prof_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/configurationprofiles", "{\"Name\":\"bin\",\"LocationUri\":\"hosted\",\"Type\":\"AWS.Freeform\"}"))), "Id", "")
+    let env_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments", "{\"Name\":\"local\"}"))), "Id", "")
+    let bake_id = floci_core.json_str_or(resp_json(st.handle("appconfig", "", mk_rest_req(.Post, "/deploymentstrategies", "{\"Name\":\"bake\",\"DeploymentDurationInMinutes\":0,\"FinalBakeTimeInMinutes\":1,\"GrowthFactor\":100,\"ReplicateTo\":\"NONE\"}"))), "Id", "")
+
+    let base_p = "/applications/$app_id/configurationprofiles/$prof_id/hostedconfigurationversions"
+    let bin_bytes: Vec<u8> = [0u8, 255u8, 65u8, 128u8]
+    let v1 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "application/octet-stream").with_body(bin_bytes.clone()))
+    assert (v1.response.status == 201u16 && v1.response.body == bin_bytes)
+    let v2 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "application/octet-stream").with_body([]))
+    assert (v2.response.status == 201u16 && v2.response.body.is_empty())
+
+    // Deploy zero-padded "01"
+    let d1 = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"01\",\"DeploymentStrategyId\":\"AppConfig.AllAtOnce\"}"))
+    assert (floci_core.json_str_or(resp_json(d1), "ConfigurationVersion", "") == "01")
+    let g1 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Get, "/applications/$app_id/environments/$env_id/configurations/$prof_id").with_query("client_id=c"))
+    assert (g1.response.status == 200u16 && g1.response.body == bin_bytes && g1.response.header("Configuration-Version") == .Some("01"))
+
+    // Deploy empty v2 with bake strategy, delete v1 -> StopDeployment(Allow-Revert) MUST fail 400 and leave BAKING unchanged!
+    let d2 = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"2\",\"DeploymentStrategyId\":\"$bake_id\"}"))
+    assert (floci_core.json_str_or(resp_json(d2), "State", "") == "BAKING")
+    let _ = st.handle("appconfig", "", mk_rest_req(.Delete, "$base_p/1", ""))
+    let fail_rb = st.handle("appconfig", "", floci_core.AwsRequest.new(.Delete, "/applications/$app_id/environments/$env_id/deployments/2").with_header("Allow-Revert", "true"))
+    assert (fail_rb.response.status == 400u16)
+    let still_baking = st.handle("appconfig", "", mk_rest_req(.Get, "/applications/$app_id/environments/$env_id/deployments/2", ""))
+    assert (floci_core.json_str_or(resp_json(still_baking), "State", "") == "BAKING")
+
+    // Deploy v2 immediately (COMPLETE), revert it (with no previous existing version -> check COMPLETE -> REVERTED when previous exists)
+    let v3 = st.handle("appconfig", "", floci_core.AwsRequest.new(.Post, base_p).with_header("Content-Type", "text/plain").with_body_str("v3"))
+    assert (v3.response.header("Version-Number") == .Some("3"))
+    let d3 = st.handle("appconfig", "", mk_rest_req(.Post, "/applications/$app_id/environments/$env_id/deployments", "{\"ConfigurationProfileId\":\"$prof_id\",\"ConfigurationVersion\":\"3\",\"DeploymentStrategyId\":\"AppConfig.AllAtOnce\"}"))
+    let d3_completed = floci_core.json_str_or(resp_json(d3), "CompletedAt", "")
+    let rev = st.handle("appconfig", "", floci_core.AwsRequest.new(.Delete, "/applications/$app_id/environments/$env_id/deployments/3").with_header("Allow-Revert", "true"))
+    assert (rev.response.status == 202u16 && floci_core.json_str_or(resp_json(rev), "State", "") == "REVERTED")
+    assert (floci_core.json_str_or(resp_json(rev), "CompletedAt", "") == d3_completed)
+
+    // DeleteDeploymentStrategy works on AWS SDK's /deployementstrategies/{id} typo path!
+    let del_st = st.handle("appconfig", "", mk_rest_req(.Delete, "/deployementstrategies/$bake_id", ""))
+    assert (del_st.response.status == 204u16)
+}
+
+test "aws config compliance loop pagination and external evaluation" {
+    let st = PlatformState.new(103u64)
+
+    // PutEvaluations TestMode=true does not persist; invalid token returns InvalidResultTokenException
+    let _ = st.handle("config", "PutConfigRule", mk_json_req("{\"ConfigRule\":{\"ConfigRuleName\":\"r-custom\",\"Source\":{\"Owner\":\"CUSTOM_LAMBDA\",\"SourceIdentifier\":\"arn:aws:lambda:us-east-1:000000000000:function:fn\"}}}"))
+    let tm = st.handle("config", "PutEvaluations", mk_json_req("{\"ResultToken\":\"r-custom\",\"TestMode\":true,\"Evaluations\":[{\"ComplianceResourceType\":\"AWS::S3::Bucket\",\"ComplianceResourceId\":\"b1\",\"ComplianceType\":\"NON_COMPLIANT\",\"OrderingTimestamp\":1700000000}]}"))
+    assert (tm.response.status == 200u16)
+    let c0 = st.handle("config", "DescribeComplianceByConfigRule", mk_json_req("{\"ConfigRuleNames\":[\"r-custom\"]}"))
+    assert (c0.response.body_str().contains("INSUFFICIENT_DATA"))
+    let bad_tok = st.handle("config", "PutEvaluations", mk_json_req("{\"ResultToken\":\"bogus\",\"Evaluations\":[]}"))
+    assert (bad_tok.response.status == 400u16 && bad_tok.response.body_str().contains("InvalidResultTokenException"))
+
+    // PutExternalEvaluation rejects non-process-check rule, accepts AWS_CONFIG_PROCESS_CHECK
+    let ext_bad = st.handle("config", "PutExternalEvaluation", mk_json_req("{\"ConfigRuleName\":\"r-custom\",\"ExternalEvaluation\":{\"ComplianceResourceType\":\"AWS::EC2::Instance\",\"ComplianceResourceId\":\"i-1\",\"ComplianceType\":\"COMPLIANT\",\"OrderingTimestamp\":1700000000}}"))
+    assert (ext_bad.response.status == 400u16 && ext_bad.response.body_str().contains("InvalidParameterValueException"))
+    let _ = st.handle("config", "PutConfigRule", mk_json_req("{\"ConfigRule\":{\"ConfigRuleName\":\"r-proc\",\"Source\":{\"Owner\":\"AWS\",\"SourceIdentifier\":\"AWS_CONFIG_PROCESS_CHECK\"}}}"))
+    let ext_ok = st.handle("config", "PutExternalEvaluation", mk_json_req("{\"ConfigRuleName\":\"r-proc\",\"ExternalEvaluation\":{\"ComplianceResourceType\":\"AWS::EC2::Instance\",\"ComplianceResourceId\":\"i-1\",\"ComplianceType\":\"COMPLIANT\",\"OrderingTimestamp\":1700000000}}"))
+    assert (ext_ok.response.status == 200u16)
+    let sum_rt = st.handle("config", "GetComplianceSummaryByResourceType", mk_json_req("{\"ResourceTypes\":[\"AWS::EC2::Instance\"]}"))
+    assert (sum_rt.response.body_str().contains("\"CappedCount\":1"))
+    let _ = st.handle("config", "DeleteEvaluationResults", mk_json_req("{\"ConfigRuleName\":\"r-proc\"}"))
+    let c_reset = st.handle("config", "DescribeComplianceByConfigRule", mk_json_req("{\"ConfigRuleNames\":[\"r-proc\"]}"))
+    assert (c_reset.response.body_str().contains("INSUFFICIENT_DATA"))
+
+    // Retention lifecycle
+    let ret = st.handle("config", "PutRetentionConfiguration", mk_json_req("{\"RetentionPeriodInDays\":365}"))
+    assert (ret.response.body_str().contains("\"RetentionPeriodInDays\":365"))
+    let _ = st.handle("config", "DeleteRetentionConfiguration", mk_json_req("{\"RetentionConfigurationName\":\"default\"}"))
+    assert (floci_core.json_list(resp_json(st.handle("config", "DescribeRetentionConfigurations", mk_json_req("{}"))), "RetentionConfigurations").len() == 0u64)
+
+    // Pagination over 30 rules (25 + 7 total including r-custom & r-proc -> first page 25 + NextToken)
+    for i in 0..30u64 {
+        let _ = st.handle("config", "PutConfigRule", mk_json_req("{\"ConfigRule\":{\"ConfigRuleName\":\"pg-$i\",\"Source\":{\"Owner\":\"CUSTOM_LAMBDA\",\"SourceIdentifier\":\"arn:aws:lambda:us-east-1:000000000000:function:fn\"}}}"))
+    }
+    let p1 = st.handle("config", "DescribeConfigRules", mk_json_req("{}"))
+    assert (floci_core.json_list(resp_json(p1), "ConfigRules").len() == 25u64)
+    let nt = floci_core.json_str_or(resp_json(p1), "NextToken", "")
+    assert (!nt.is_empty())
+    let p2 = st.handle("config", "DescribeConfigRules", mk_json_req("{\"NextToken\":\"$nt\"}"))
+    assert (floci_core.json_list(resp_json(p2), "ConfigRules").len() == 7u64)
+}
+
+test "iot things certs policies groups rules and retained messages" {
+    let st = PlatformState.new(104u64)
+
+    // Endpoint
+    let ep = st.handle("iot", "", floci_core.AwsRequest.new(.Get, "/endpoint").with_query("endpointType=iot:Data-ATS"))
+    assert (ep.response.status == 200u16 && !floci_core.json_str_or(resp_json(ep), "endpointAddress", "").is_empty())
+
+    // Idempotent CreateThing vs conflict, UpdateThing expectedVersion, Tags
+    let c1 = st.handle("iot", "", mk_rest_req(.Post, "/things/t1", "{\"attributePayload\":{\"attributes\":{\"env\":\"py\"}}}"))
+    let t_arn = floci_core.json_str_or(resp_json(c1), "thingArn", "")
+    let c1_idem = st.handle("iot", "", mk_rest_req(.Post, "/things/t1", "{\"attributePayload\":{\"attributes\":{\"env\":\"py\"}}}"))
+    assert (c1_idem.response.status == 200u16)
+    let c1_dup = st.handle("iot", "", mk_rest_req(.Post, "/things/t1", "{}"))
+    assert (c1_dup.response.status == 409u16 && c1_dup.response.header("x-amzn-errortype") == .Some("ResourceAlreadyExistsException"))
+    let u_bad = st.handle("iot", "", mk_rest_req(.Patch, "/things/t1", "{\"expectedVersion\":99,\"attributePayload\":{\"attributes\":{\"env\":\"x\"}}}"))
+    assert (u_bad.response.status == 409u16 && u_bad.response.header("x-amzn-errortype") == .Some("VersionConflictException"))
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/tags", "{\"resourceArn\":\"$t_arn\",\"tags\":[{\"Key\":\"k1\",\"Value\":\"v1\"}]}"))
+    let enc_t_arn = floci_core.percent_encode_uri(t_arn, true)
+    let tg = st.handle("iot", "", floci_core.AwsRequest.new(.Get, "/tags").with_query("resourceArn=$enc_t_arn"))
+    assert (tg.response.status == 200u16 && tg.response.body_str().contains("v1"))
+    let tg_miss = st.handle("iot", "", floci_core.AwsRequest.new(.Get, "/tags").with_query("resourceArn=arn:aws:iot:us-east-1:000000000000:thing/missing"))
+    assert (tg_miss.response.status == 404u16)
+
+    // Cert lifecycle & CSR
+    let cert_r = st.handle("iot", "", floci_core.AwsRequest.new(.Post, "/keys-and-certificate").with_query("setAsActive=true"))
+    let cid = floci_core.json_str_or(resp_json(cert_r), "certificateId", "")
+    let carn = floci_core.json_str_or(resp_json(cert_r), "certificateArn", "")
+    assert (cert_r.response.body_str().contains("BEGIN CERTIFICATE") && cert_r.response.body_str().contains("PrivateKey"))
+    let del_act = st.handle("iot", "", mk_rest_req(.Delete, "/certificates/$cid", ""))
+    assert (del_act.response.status == 400u16)
+    let bad_st = st.handle("iot", "", floci_core.AwsRequest.new(.Put, "/certificates/$cid").with_query("newStatus=PENDING_TRANSFER"))
+    assert (bad_st.response.status == 400u16)
+    let csr_r = st.handle("iot", "", floci_core.AwsRequest.new(.Post, "/certificates").with_query("setAsActive=false").with_body_str("{\"certificateSigningRequest\":\"csr\"}"))
+    assert (csr_r.response.status == 200u16 && !csr_r.response.body_str().contains("keyPair"))
+
+    // Policies + versions + attachment guard
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/policies/pol1", "{\"policyDocument\":\"{\\\"Version\\\":\\\"2012-10-17\\\"}\"}"))
+    let pv2 = st.handle("iot", "", floci_core.AwsRequest.new(.Post, "/policies/pol1/version").with_query("setAsDefault=true").with_body_str("{\"policyDocument\":\"{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[{\\\"Effect\\\":\\\"Allow\\\"}]}\"}"))
+    assert (floci_core.json_str_or(resp_json(pv2), "policyVersionId", "") == "2")
+    let _ = st.handle("iot", "", mk_rest_req(.Put, "/target-policies/pol1", "{\"target\":\"$carn\"}"))
+    let del_att = st.handle("iot", "", mk_rest_req(.Delete, "/policies/pol1", ""))
+    assert (del_att.response.status == 400u16)
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/target-policies/pol1", "{\"target\":\"$carn\"}"))
+    let del_pol = st.handle("iot", "", mk_rest_req(.Delete, "/policies/pol1", ""))
+    assert (del_pol.response.status == 200u16)
+
+    // ThingTypes, ThingGroups, TopicRules, Retained Messages
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/thing-types/tt1", "{\"thingTypeProperties\":{\"thingTypeDescription\":\"d\",\"searchableAttributes\":[\"model\"]}}"))
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/thing-groups/g1", "{\"thingGroupProperties\":{\"thingGroupDescription\":\"fleet\"}}"))
+    let _ = st.handle("iot", "", mk_rest_req(.Put, "/thing-groups/addThingToThingGroup", "{\"thingGroupName\":\"g1\",\"thingName\":\"t1\"}"))
+    let in_grp = st.handle("iot", "", mk_rest_req(.Get, "/thing-groups/g1/things", ""))
+    assert (in_grp.response.body_str().contains("t1"))
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/rules/r1", "{\"sql\":\"SELECT * FROM 'a/b'\",\"actions\":[]}"))
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/rules/r1/disable", ""))
+    assert (st.handle("iot", "", mk_rest_req(.Get, "/rules", "")).response.body_str().contains("\"ruleDisabled\":true"))
+
+    let _ = st.handle("iotdata", "", floci_core.AwsRequest.new(.Post, "/topics/devices/d1/state").with_query("retain=true&qos=1").with_body_str("hello-iot"))
+    let ret_get = st.handle("iotdata", "", mk_rest_req(.Get, "/retainedMessage/devices/d1/state", ""))
+    assert (ret_get.response.status == 200u16 && floci_core.json_i64(resp_json(ret_get), "qos") == .Some(1i64))
+    let _ = st.handle("iotdata", "", floci_core.AwsRequest.new(.Post, "/topics/devices/d1/state").with_query("retain=true").with_body([]))
+    let ret_gone = st.handle("iotdata", "", mk_rest_req(.Get, "/retainedMessage/devices/d1/state", ""))
+    assert (ret_gone.response.status == 404u16)
+}
+
+test "databases snapshots subnet parameter groups start stop and tags" {
+    let st = PlatformState.new(105u64)
+
+    // RDS cluster + snapshot + subnet group + parameter group + start/stop + tags
+    let _ = st.handle("rds", "CreateDBCluster", mk_query_req("Action=CreateDBCluster&DBClusterIdentifier=pg-cl&Engine=aurora-postgresql"))
+    let snap = st.handle("rds", "CreateDBClusterSnapshot", mk_query_req("Action=CreateDBClusterSnapshot&DBClusterIdentifier=pg-cl&DBClusterSnapshotIdentifier=pg-snap"))
+    assert (snap.response.status == 200u16 && snap.response.body_str().contains("pg-snap"))
+    let stopped = st.handle("rds", "StopDBCluster", mk_query_req("Action=StopDBCluster&DBClusterIdentifier=pg-cl"))
+    assert (stopped.response.body_str().contains("<Status>stopped</Status>"))
+    let started = st.handle("rds", "StartDBCluster", mk_query_req("Action=StartDBCluster&DBClusterIdentifier=pg-cl"))
+    assert (started.response.body_str().contains("<Status>available</Status>"))
+    let _ = st.handle("rds", "CreateDBSubnetGroup", mk_query_req("Action=CreateDBSubnetGroup&DBSubnetGroupName=sng1&DBSubnetGroupDescription=desc&SubnetIds.member.1=subnet-a"))
+    let _ = st.handle("rds", "CreateDBParameterGroup", mk_query_req("Action=CreateDBParameterGroup&DBParameterGroupName=dpg1&DBParameterGroupFamily=postgres15&Description=d"))
+    let _ = st.handle("rds", "ModifyDBParameterGroup", mk_query_req("Action=ModifyDBParameterGroup&DBParameterGroupName=dpg1&Parameters.Parameter.1.ParameterName=max_connections&Parameters.Parameter.1.ParameterValue=250"))
+    let dparams = st.handle("rds", "DescribeDBParameters", mk_query_req("Action=DescribeDBParameters&DBParameterGroupName=dpg1&Source=user"))
+    assert (dparams.response.body_str().contains("<ParameterValue>250</ParameterValue>"))
+    let cl_arn = "arn:aws:rds:us-east-1:000000000000:cluster:pg-cl"
+    let _ = st.handle("rds", "AddTagsToResource", mk_query_req("Action=AddTagsToResource&ResourceName=$cl_arn&Tags.Tag.1.Key=env&Tags.Tag.1.Value=prod"))
+    let rtags = st.handle("rds", "ListTagsForResource", mk_query_req("Action=ListTagsForResource&ResourceName=$cl_arn"))
+    assert (rtags.response.body_str().contains("<Key>env</Key><Value>prod</Value>"))
+
+    // Redshift default params + cluster + tags
+    let def_p = st.handle("redshift", "DescribeDefaultClusterParameters", mk_query_req("Action=DescribeDefaultClusterParameters&ParameterGroupFamily=redshift-1.0"))
+    assert (def_p.response.status == 200u16 && def_p.response.body_str().contains("max_cursor_result_set_size"))
+    let rsc = st.handle("redshift", "CreateCluster", mk_query_req("Action=CreateCluster&ClusterIdentifier=dw1&NodeType=dc2.large&MasterUsername=admin"))
+    assert (rsc.response.status == 200u16 && rsc.response.body_str().contains("5439"))
+    let _ = st.handle("redshift", "CreateTags", mk_query_req("Action=CreateTags&ResourceName=arn:aws:redshift:us-east-1:000000000000:cluster:dw1&Tags.Tag.1.Key=team&Tags.Tag.1.Value=data"))
+    let rs_tags = st.handle("redshift", "DescribeTags", mk_query_req("Action=DescribeTags&ResourceName=arn:aws:redshift:us-east-1:000000000000:cluster:dw1"))
+    assert (rs_tags.response.body_str().contains("<Key>team</Key><Value>data</Value>"))
+
+    // ElastiCache subnet & parameter groups
+    let ecsg = st.handle("elasticache", "CreateCacheSubnetGroup", mk_query_req("Action=CreateCacheSubnetGroup&CacheSubnetGroupName=ec-sg&CacheSubnetGroupDescription=d&SubnetIds.member.1=subnet-1"))
+    assert (ecsg.response.status == 200u16)
+    let ecpg = st.handle("elasticache", "CreateCacheParameterGroup", mk_query_req("Action=CreateCacheParameterGroup&CacheParameterGroupName=ec-pg&CacheParameterGroupFamily=redis7&Description=d"))
+    assert (ecpg.response.status == 200u16)
+}
+test "iot jobs topic rule matching resource groups and ecr localhost uri" {
+    let st = PlatformState.new(106u64)
+
+    // ECR normalizes 127.0.0.1 host to localhost in repositoryUri
+    let ecr_req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Host", "127.0.0.1:4566")
+        .with_body_str("{\"repositoryName\":\"app-py\"}")
+    let ecr_res = st.handle("ecr", "CreateRepository", ecr_req)
+    assert ecr_res.response.status == 200u16
+    assert ecr_res.response.body_str().contains("localhost:4566/app-py")
+
+    // IoT Jobs lifecycle: CreateJob -> DescribeJob (IN_PROGRESS) -> pending -> start $next -> update SUCCEEDED
+    let thing_arn = "arn:aws:iot:us-east-1:000000000000:thing/device-1"
+    let cj = st.handle("iot", "", mk_rest_req(.Put, "/jobs/job-1", "{\"targets\":[\"$thing_arn\"],\"document\":\"{\\\"op\\\":\\\"reboot\\\"}\",\"description\":\"reboot job\"}"))
+    assert cj.response.status == 200u16
+    let dj = st.handle("iot", "", mk_rest_req(.Get, "/jobs/job-1", ""))
+    assert dj.response.body_str().contains("\"status\":\"IN_PROGRESS\"")
+    let pend = st.handle("iot", "", mk_rest_req(.Get, "/things/device-1/jobs", ""))
+    assert pend.response.body_str().contains("\"queuedJobs\":[") && pend.response.body_str().contains("\"jobId\":\"job-1\"")
+    let started = st.handle("iot", "", mk_rest_req(.Put, "/things/device-1/jobs/$$next", "{\"statusDetails\":{\"phase\":\"dl\"}}"))
+    assert started.response.body_str().contains("\"status\":\"IN_PROGRESS\"") && started.response.body_str().contains("\"versionNumber\":2")
+    let upd = st.handle("iot", "", mk_rest_req(.Post, "/things/device-1/jobs/job-1", "{\"status\":\"SUCCEEDED\",\"expectedVersion\":2,\"includeJobExecutionState\":true,\"includeJobDocument\":true}"))
+    assert upd.response.status == 200u16
+    assert upd.response.body_str().contains("\"status\":\"SUCCEEDED\"") && upd.response.body_str().contains("reboot")
+
+    // IoT Topic Rule SQL matching
+    let _ = st.handle("iot", "", mk_rest_req(.Post, "/rules/sqs-rule", "{\"sql\":\"SELECT * FROM 'devices/+/rules'\",\"actions\":[{\"sqs\":{\"queueUrl\":\"http://localhost:4566/000000000000/q1\",\"useBase64\":false}}]}"))
+    let matched = st.matching_iot_rule_sqs_actions("000000000000", "us-east-1", "devices/abc/rules")
+    assert matched.len() == 1u64
+    assert matched[0].0 == "http://localhost:4566/000000000000/q1"
+
+    // Resource Groups CRUD + GroupResources + UngroupResources
+    let cg = st.handle("resource-groups", "", mk_rest_req(.Post, "/groups", "{\"Name\":\"cr-pool\",\"Configuration\":[{\"Type\":\"AWS::EC2::CapacityReservationPool\"}]}"))
+    assert cg.response.status == 200u16
+    let grp_arn = "arn:aws:resource-groups:us-east-1:000000000000:group/cr-pool"
+    assert cg.response.body_str().contains(grp_arn)
+    let cr_arn = "arn:aws:ec2:us-east-1:000000000000:capacity-reservation/cr-123"
+    let gr = st.handle("resource-groups", "", mk_rest_req(.Post, "/group-resources", "{\"Group\":\"$grp_arn\",\"ResourceArns\":[\"$cr_arn\"]}"))
+    assert gr.response.status == 200u16 && gr.response.body_str().contains(cr_arn)
+    let lr = st.handle("resource-groups", "", mk_rest_req(.Post, "/list-group-resources", "{\"Group\":\"$grp_arn\"}"))
+    assert lr.response.body_str().contains(cr_arn)
+    let dg = st.handle("resource-groups", "", mk_rest_req(.Post, "/delete-group", "{\"Group\":\"$grp_arn\"}"))
+    assert dg.response.status == 200u16
+}
+test "mqtt 3.1.1 and 5.0 codec topic matching and reserved shadow operations" {
+    // 1. Topic filter matching (exact, +, #, $ exclusion)
+    assert mqtt_topic_matches("devices/dev1/telemetry", "devices/dev1/telemetry")
+    assert mqtt_topic_matches("devices/+/telemetry", "devices/dev1/telemetry")
+    assert mqtt_topic_matches("devices/#", "devices/dev1/telemetry/temp")
+    assert !mqtt_topic_matches("#", "$$aws/events/presence/connected/c1")
+    assert !mqtt_topic_matches("+/events/#", "$$aws/events/presence/connected/c1")
+    assert mqtt_topic_matches("$$aws/events/presence/disconnected/c1", "$$aws/events/presence/disconnected/c1")
+
+    // 2. Encode & decode PUBLISH QoS 1 for v4 and v5
+    let pub4 = mqtt_encode_publish(4u8, "devices/x/cmd", std.bytes.of_str("hello"), 1u8, false, 7u16)
+    let dec4 = mqtt_try_decode_packet(pub4, 4u8)
+    assert dec4 is .Decoded { .. }
+    match dec4 {
+        .Decoded { packet: .Publish { topic, qos, packet_id, payload, .. }, consumed } => {
+            assert consumed == pub4.len()
+            assert topic == "devices/x/cmd"
+            assert qos == 1u8
+            assert packet_id == 7u16
+            assert payload == std.bytes.of_str("hello")
+        },
+        _ => assert false,
+    }
+
+    let pub5 = mqtt_encode_publish(5u8, "a/b", std.bytes.of_str("v5"), 0u8, true, 0u16)
+    let dec5 = mqtt_try_decode_packet(pub5, 5u8)
+    match dec5 {
+        .Decoded { packet: .Publish { topic, qos, retain, payload, .. }, consumed } => {
+            assert consumed == pub5.len()
+            assert topic == "a/b"
+            assert qos == 0u8
+            assert retain
+            assert payload == std.bytes.of_str("v5")
+        },
+        _ => assert false,
+    }
+
+    // 3. CONNACK & SUBACK encodings
+    assert mqtt_encode_connack(4u8, false, 0u8) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+    assert mqtt_encode_connack(4u8, true, 0u8) == [0x20u8, 0x02u8, 0x01u8, 0x00u8]
+    assert mqtt_encode_connack(5u8, false, 0u8) == [0x20u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8]
+    assert mqtt_encode_suback(4u8, 1u16, [1u8]) == [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8]
+
+    // 4. Reserved shadow update -> get -> delete with clientToken and version parity
+    let shadows: Map<str, IotShadow> = Map.new()
+    let upd = apply_mqtt_shadow_request(
+        mut shadows,
+        "000000000000",
+        "us-east-1",
+        "$$aws/things/t1/shadow/update",
+        std.bytes.of_str("{\"state\":{\"desired\":{\"color\":\"blue\"}},\"clientToken\":\"u1\"}"),
+        1700000000i64,
+    )
+    let .Some((u_top, u_body)) = upd else { assert false; return }
+    assert u_top == "$$aws/things/t1/shadow/update/accepted"
+    assert u_body.contains("\"color\":\"blue\"")
+    assert u_body.contains("\"clientToken\":\"u1\"")
+
+    let got = apply_mqtt_shadow_request(
+        mut shadows,
+        "000000000000",
+        "us-east-1",
+        "$$aws/things/t1/shadow/get",
+        std.bytes.of_str("{\"clientToken\":\"g1\"}"),
+        1700000001i64,
+    )
+    let .Some((g_top, g_body)) = got else { assert false; return }
+    assert g_top == "$$aws/things/t1/shadow/get/accepted"
+    assert g_body.contains("\"version\":1")
+    assert g_body.contains("\"clientToken\":\"g1\"")
+
+    let del = apply_mqtt_shadow_request(
+        mut shadows,
+        "000000000000",
+        "us-east-1",
+        "$$aws/things/t1/shadow/delete",
+        std.bytes.of_str("{\"clientToken\":\"d1\"}"),
+        1700000002i64,
+    )
+    let .Some((d_top, d_body)) = del else { assert false; return }
+    assert d_top == "$$aws/things/t1/shadow/delete/accepted"
+    assert d_body.contains("\"version\":1")
+    assert d_body.contains("\"clientToken\":\"d1\"")
+}

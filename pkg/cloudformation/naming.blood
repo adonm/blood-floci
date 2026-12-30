@@ -1,0 +1,458 @@
+/// Deterministic AWS-faithful physical resource naming and default Fn::GetAtt attributes.
+namespace floci_cloudformation
+
+/// Computed physical ID and default Fn::GetAtt attribute map for a CloudFormation resource.
+pub struct ResourceIdentity {
+    pub physical_id: str,
+    pub attrs: Map<str, str>,
+}
+
+/// Generates a CloudFormation-style physical name `<stack>-<logical>-<random13>` respecting
+/// per-resource length and case constraints while preserving the trailing uniqueness suffix.
+pub fn generate_physical_name(
+    mut rng: floci_core.Rng64,
+    stack_name: str,
+    logical_id: str,
+    max_len: u64,
+    lowercase: bool,
+) -> str {
+    let suffix = if lowercase {
+        floci_core.ascii_lower(rng.next_upper_alnum(13u64))
+    } else {
+        rng.next_upper_alnum(13u64)
+    }
+    let raw_base = "$stack_name-$logical_id"
+    let base = if lowercase {
+        sanitize_bucket_chars(floci_core.ascii_lower(raw_base))
+    } else {
+        sanitize_name_chars(raw_base)
+    }
+    let full = if base.is_empty() { suffix.clone() } else { "$base-$suffix" }
+    if max_len == 0u64 || full.len() <= max_len {
+        return full
+    }
+    if max_len <= suffix.len() + 1u64 {
+        return suffix[0..max_len].clone()
+    }
+    let keep = max_len - suffix.len() - 1u64
+    let prefix = if base.len() > keep { base[0..keep].clone() } else { base.clone() }
+    let trimmed = trim_trailing_dashes(prefix)
+    if trimmed.is_empty() {
+        suffix
+    } else {
+        "$trimmed-$suffix"
+    }
+}
+
+priv fn sanitize_bucket_chars(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash = true
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => "bucket" }
+    trim_trailing_dashes(res)
+}
+
+priv fn sanitize_name_chars(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => "res" }
+    trim_trailing_dashes(res)
+}
+
+priv fn trim_trailing_dashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 { "" } else { s[0..end].clone() }
+}
+
+priv fn prop_str(props: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = floci_core.json_str(props, key) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn normalize_iam_path(props: std.json.Value) -> str {
+    let p = prop_str(props, "Path") ?? "/"
+    let out = if p.starts_with("/") { p } else { "/$p" }
+    if out.ends_with("/") { out } else { "$out/" }
+}
+
+priv fn last_segment(s: str, sep: u8) -> str {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == sep {
+            return s[i + 1u64..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Computes the deterministic physical ID and realistic default `Fn::GetAtt` attributes
+/// for a CloudFormation resource.
+pub fn compute_resource_identity(
+    mut rng: floci_core.Rng64,
+    resource_type: str,
+    stack_name: str,
+    logical_id: str,
+    props: std.json.Value,
+    existing_physical_id: Option<str>,
+    account_id: str,
+    aws_region: str,
+    partition: str,
+    base_url: str,
+) -> ResourceIdentity {
+    let attrs: Map<str, str> = Map.new()
+    let suffix = url_suffix_for_partition(partition)
+
+    if resource_type == "AWS::S3::Bucket" {
+        let name = if prop_str(props, "BucketName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 63u64, true)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:s3:::$name")
+        let _ = attrs.put("DomainName", "$name.s3.$suffix")
+        let _ = attrs.put("DualStackDomainName", "$name.s3.dualstack.$aws_region.$suffix")
+        let _ = attrs.put("RegionalDomainName", "$name.s3.$aws_region.$suffix")
+        let _ = attrs.put("WebsiteURL", "http://$name.s3-website-$aws_region.$suffix")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::SQS::Queue" {
+        let is_fifo = floci_core.json_bool(props, "FifoQueue") ?? false
+        let queue_name = if prop_str(props, "QueueName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            last_segment(prev, '/')
+        } else if is_fifo {
+            let base_n = generate_physical_name(mut rng, stack_name, logical_id, 75u64, false)
+            "$base_n.fifo"
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 80u64, false)
+        }
+        let b = if base_url.is_empty() { "https://sqs.$aws_region.$suffix" } else { base_url }
+        let url = "$b/$account_id/$queue_name"
+        let arn = "arn:$partition:sqs:$aws_region:$account_id:$queue_name"
+        let _ = attrs.put("Arn", arn)
+        let _ = attrs.put("QueueName", queue_name)
+        let _ = attrs.put("QueueUrl", url.clone())
+        return ResourceIdentity { physical_id: url, attrs }
+    }
+
+    if resource_type == "AWS::SNS::Topic" {
+        let is_fifo = floci_core.json_bool(props, "FifoTopic") ?? false
+        let topic_name = if prop_str(props, "TopicName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            last_segment(prev, ':')
+        } else if is_fifo {
+            let base_n = generate_physical_name(mut rng, stack_name, logical_id, 251u64, false)
+            "$base_n.fifo"
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 256u64, false)
+        }
+        let arn = "arn:$partition:sns:$aws_region:$account_id:$topic_name"
+        let _ = attrs.put("TopicArn", arn.clone())
+        let _ = attrs.put("Arn", arn.clone())
+        let _ = attrs.put("TopicName", topic_name)
+        return ResourceIdentity { physical_id: arn, attrs }
+    }
+
+    if resource_type == "AWS::DynamoDB::Table" {
+        let name = if prop_str(props, "TableName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 255u64, false)
+        }
+        let arn = "arn:$partition:dynamodb:$aws_region:$account_id:table/$name"
+        let _ = attrs.put("Arn", arn.clone())
+        let _ = attrs.put("StreamArn", "$arn/stream/2026-01-01T00:00:00.000")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::IAM::Role" {
+        let name = if prop_str(props, "RoleName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 64u64, false)
+        }
+        let path = normalize_iam_path(props)
+        let arn = "arn:$partition:iam::$account_id:role$path$name"
+        let role_id = rng.aws_id("AROA", 17u64)
+        let _ = attrs.put("Arn", arn)
+        let _ = attrs.put("RoleId", role_id)
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::IAM::User" {
+        let name = if prop_str(props, "UserName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 64u64, false)
+        }
+        let path = normalize_iam_path(props)
+        let arn = "arn:$partition:iam::$account_id:user$path$name"
+        let user_id = rng.aws_id("AIDA", 17u64)
+        let _ = attrs.put("Arn", arn)
+        let _ = attrs.put("UserId", user_id)
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::IAM::Policy" {
+        let name = if prop_str(props, "PolicyName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 128u64, false)
+        }
+        let _ = attrs.put("Id", name.clone())
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::IAM::ManagedPolicy" {
+        let name = if prop_str(props, "ManagedPolicyName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            last_segment(prev, '/')
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 128u64, false)
+        }
+        let path = normalize_iam_path(props)
+        let arn = "arn:$partition:iam::$account_id:policy$path$name"
+        let _ = attrs.put("Arn", arn.clone())
+        let _ = attrs.put("PolicyArn", arn.clone())
+        return ResourceIdentity { physical_id: arn, attrs }
+    }
+
+    if resource_type == "AWS::IAM::InstanceProfile" {
+        let name = if prop_str(props, "InstanceProfileName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 128u64, false)
+        }
+        let path = normalize_iam_path(props)
+        let _ = attrs.put("Arn", "arn:$partition:iam::$account_id:instance-profile$path$name")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::Lambda::Function" {
+        let name = if prop_str(props, "FunctionName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 64u64, false)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:lambda:$aws_region:$account_id:function:$name")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::KMS::Key" {
+        let key_id = existing_physical_id.clone() ?? rng.next_uuid()
+        let arn = "arn:$partition:kms:$aws_region:$account_id:key/$key_id"
+        let _ = attrs.put("Arn", arn)
+        let _ = attrs.put("KeyId", key_id.clone())
+        return ResourceIdentity { physical_id: key_id, attrs }
+    }
+
+    if resource_type == "AWS::KMS::Alias" {
+        let alias = prop_str(props, "AliasName") ?? existing_physical_id.clone() ?? "alias/${generate_physical_name(mut rng, stack_name, logical_id, 128u64, true)}"
+        let _ = attrs.put("AliasName", alias.clone())
+        return ResourceIdentity { physical_id: alias, attrs }
+    }
+
+    if resource_type == "AWS::SSM::Parameter" {
+        let name = if prop_str(props, "Name") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 200u64, false)
+        }
+        let clean = if name.starts_with("/") { name[1u64..name.len()].clone() } else { name.clone() }
+        let _ = attrs.put("Type", prop_str(props, "Type") ?? "String")
+        let _ = attrs.put("Value", prop_str(props, "Value") ?? "")
+        let _ = attrs.put("Arn", "arn:$partition:ssm:$aws_region:$account_id:parameter/$clean")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::SecretsManager::Secret" {
+        let arn = if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            let name = prop_str(props, "Name") ?? generate_physical_name(mut rng, stack_name, logical_id, 64u64, false)
+            let tail = rng.next_alnum(6u64)
+            "arn:$partition:secretsmanager:$aws_region:$account_id:secret:$name-$tail"
+        }
+        let _ = attrs.put("Id", arn.clone())
+        let _ = attrs.put("Arn", arn.clone())
+        return ResourceIdentity { physical_id: arn, attrs }
+    }
+
+    if resource_type == "AWS::Logs::LogGroup" {
+        let name = if prop_str(props, "LogGroupName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 512u64, false)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:logs:$aws_region:$account_id:log-group:$name:*")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::Events::EventBus" {
+        let name = if prop_str(props, "Name") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 256u64, false)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:events:$aws_region:$account_id:event-bus/$name")
+        let _ = attrs.put("Name", name.clone())
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::Events::Rule" {
+        let name = if prop_str(props, "Name") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 64u64, false)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:events:$aws_region:$account_id:rule/$name")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::StepFunctions::StateMachine" {
+        let name = if prop_str(props, "StateMachineName") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            last_segment(prev, ':')
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 80u64, false)
+        }
+        let arn = "arn:$partition:states:$aws_region:$account_id:stateMachine:$name"
+        let _ = attrs.put("Arn", arn.clone())
+        let _ = attrs.put("Name", name)
+        return ResourceIdentity { physical_id: arn, attrs }
+    }
+
+    if resource_type == "AWS::ApiGateway::RestApi" {
+        let api_id = existing_physical_id.clone() ?? floci_core.ascii_lower(rng.next_upper_alnum(10u64))
+        let root_id = floci_core.ascii_lower(rng.next_upper_alnum(10u64))
+        let _ = attrs.put("RestApiId", api_id.clone())
+        let _ = attrs.put("RootResourceId", root_id)
+        return ResourceIdentity { physical_id: api_id, attrs }
+    }
+
+    if resource_type == "AWS::EC2::VPC" {
+        let vpc_id = existing_physical_id.clone() ?? "vpc-${rng.next_hex(8u64)}"
+        let cidr = prop_str(props, "CidrBlock") ?? "10.0.0.0/16"
+        let _ = attrs.put("VpcId", vpc_id.clone())
+        let _ = attrs.put("CidrBlock", cidr)
+        let _ = attrs.put("DefaultSecurityGroup", "sg-${rng.next_hex(8u64)}")
+        let _ = attrs.put("DefaultNetworkAcl", "acl-${rng.next_hex(8u64)}")
+        return ResourceIdentity { physical_id: vpc_id, attrs }
+    }
+
+    if resource_type == "AWS::EC2::Subnet" {
+        let subnet_id = existing_physical_id.clone() ?? "subnet-${rng.next_hex(8u64)}"
+        let az = prop_str(props, "AvailabilityZone") ?? "${aws_region}a"
+        let _ = attrs.put("SubnetId", subnet_id.clone())
+        let _ = attrs.put("AvailabilityZone", az)
+        let _ = attrs.put("VpcId", prop_str(props, "VpcId") ?? "")
+        return ResourceIdentity { physical_id: subnet_id, attrs }
+    }
+
+    if resource_type == "AWS::EC2::SecurityGroup" {
+        let sg_id = existing_physical_id.clone() ?? "sg-${rng.next_hex(8u64)}"
+        let _ = attrs.put("GroupId", sg_id.clone())
+        let _ = attrs.put("VpcId", prop_str(props, "VpcId") ?? "")
+        return ResourceIdentity { physical_id: sg_id, attrs }
+    }
+
+    if resource_type == "AWS::EC2::PrefixList" {
+        let pl_id = existing_physical_id.clone() ?? "pl-${rng.next_hex(17u64)}"
+        let arn = "arn:$partition:ec2:$aws_region:$account_id:prefix-list/$pl_id"
+        let _ = attrs.put("PrefixListId", pl_id.clone())
+        let _ = attrs.put("Arn", arn)
+        let _ = attrs.put("OwnerId", account_id.clone())
+        let _ = attrs.put("Version", "1")
+        return ResourceIdentity { physical_id: pl_id, attrs }
+    }
+
+    if resource_type == "AWS::EC2::Instance" {
+        let inst_id = existing_physical_id.clone() ?? "i-${rng.next_hex(17u64)}"
+        let _ = attrs.put("InstanceId", inst_id.clone())
+        let _ = attrs.put("PrivateIp", "10.0.0.10")
+        let _ = attrs.put("PublicIp", "54.0.0.10")
+        let _ = attrs.put("PrivateDnsName", "ip-10-0-0-10.ec2.internal")
+        let _ = attrs.put("PublicDnsName", "ec2-54-0-0-10.$aws_region.compute.$suffix")
+        return ResourceIdentity { physical_id: inst_id, attrs }
+    }
+
+    if resource_type == "AWS::Kinesis::Stream" {
+        let name = if prop_str(props, "Name") is .Some(n) {
+            n
+        } else if existing_physical_id is .Some(prev) {
+            prev.clone()
+        } else {
+            generate_physical_name(mut rng, stack_name, logical_id, 128u64, false)
+        }
+        let _ = attrs.put("Arn", "arn:$partition:kinesis:$aws_region:$account_id:stream/$name")
+        return ResourceIdentity { physical_id: name, attrs }
+    }
+
+    if resource_type == "AWS::Route53::HostedZone" {
+        let zone_id = existing_physical_id.clone() ?? "Z${rng.next_upper_alnum(13u64)}"
+        let _ = attrs.put("Id", zone_id.clone())
+        let _ = attrs.put("NameServers", "ns-1.awsdns-01.com,ns-2.awsdns-02.net")
+        return ResourceIdentity { physical_id: zone_id, attrs }
+    }
+
+    // Generic fallback for any other AWS::* or Custom::* resource type.
+    let phys = existing_physical_id.clone() ?? generate_physical_name(mut rng, stack_name, logical_id, 128u64, false)
+    let _ = attrs.put("Arn", "arn:$partition:cloudformation:$aws_region:$account_id:resource/$phys")
+    let _ = attrs.put("Id", phys.clone())
+    ResourceIdentity { physical_id: phys, attrs }
+}

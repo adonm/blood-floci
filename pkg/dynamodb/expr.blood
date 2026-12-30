@@ -566,6 +566,12 @@ priv fn eval_contains_val(av: AttrValue, sv: AttrValue) -> bool {
         .S { val: hs } => {
             if sv is .S { val: nd } { hs.contains(nd) } else { false }
         },
+        .B { val: hb } => {
+            let .B { val: nb } = sv else { return false }
+            let .Ok(bh) = decode_b64(hb) else { return false }
+            let .Ok(bn) = decode_b64(nb) else { return false }
+            bytes_contains(bh, bn)
+        },
         .Ss { vals } => {
             if sv is .S { val: nd } { str_set_contains(vals, nd) } else { false }
         },
@@ -801,113 +807,432 @@ priv fn flatten_and_terms(expr: CondExpr, mut out: Vec<CondExpr>) {
 
 // ── Legacy Expected / KeyConditions / QueryFilter / ScanFilter ─────────────────
 
-priv fn eval_legacy_condition_map(
-    cond_map_json: std.json.Value,
-    item: Map<str, AttrValue>,
-    conditional_op: str,
-) -> Result<bool, str> {
-    let entries = floci_core.json_entries(cond_map_json)
-    if entries.is_empty() {
-        return .Ok(true)
+priv fn json_get_non_null(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(child) = floci_core.json_get(v, key) else { return .None }
+    if child.is_null() {
+        return .None
     }
-    let use_or = conditional_op == "OR"
+    .Some(child)
+}
+
+priv fn legacy_comparison_operators_set() -> str {
+    "[IN, NULL, BETWEEN, LT, NOT_CONTAINS, EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]"
+}
+
+priv fn validation_envelope(msg: str) -> str {
+    if msg.starts_with("1 validation error detected: ") {
+        return msg.clone()
+    }
+    "1 validation error detected: $msg"
+}
+
+priv fn invalid_param_msg(problem: str) -> str {
+    "One or more parameter values were invalid: $problem"
+}
+
+priv fn enum_constraint_msg(val: str, path: str, allowed_set: str) -> str {
+    "Value '$val' at '$path' failed to satisfy constraint: Member must satisfy enum value set: $allowed_set"
+}
+
+priv fn is_valid_comparison_op(op: str) -> bool {
+    op == "IN"
+        || op == "NULL"
+        || op == "BETWEEN"
+        || op == "LT"
+        || op == "NOT_CONTAINS"
+        || op == "EQ"
+        || op == "GT"
+        || op == "NOT_NULL"
+        || op == "NE"
+        || op == "LE"
+        || op == "BEGINS_WITH"
+        || op == "GE"
+        || op == "CONTAINS"
+}
+
+priv fn is_ordered_type(t: str) -> bool {
+    t == "S" || t == "N" || t == "B"
+}
+
+priv fn legacy_op_allows_type(op: str, t: str) -> bool {
+    if op == "EQ" || op == "NE" {
+        return true
+    }
+    if op == "CONTAINS" || op == "NOT_CONTAINS" {
+        return is_ordered_type(t) || t == "BOOL" || t == "NULL"
+    }
+    if op == "BEGINS_WITH" {
+        return t == "S" || t == "B"
+    }
+    is_ordered_type(t)
+}
+
+priv fn validate_comparison_operand_count(op: str, count: u64) -> Result<(), str> {
+    let fits = if op == "NULL" || op == "NOT_NULL" {
+        count == 0u64
+    } else if op == "BETWEEN" {
+        count == 2u64
+    } else if op == "IN" {
+        count > 0u64
+    } else {
+        count == 1u64
+    }
+    if !fits {
+        return .Err(invalid_param_msg("Invalid number of argument(s) for the $op ComparisonOperator"))
+    }
+    .Ok(())
+}
+
+priv fn validate_comparison_operands(op: str, operands: Vec<AttrValue>) -> Result<(), str> {
+    let _ = match validate_comparison_operand_count(op, operands.len()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if !operands.is_empty() {
+        let first_type = attr_type_code(operands[0u64])
+        for v in operands {
+            let t = attr_type_code(v)
+            if t != first_type {
+                return .Err(invalid_param_msg("AttributeValues inside AttributeValueList must be of same type"))
+            }
+            if !legacy_op_allows_type(op, t) {
+                return .Err(invalid_param_msg("ComparisonOperator $op is not valid for $t AttributeValue type"))
+            }
+        }
+    }
+    if op == "BETWEEN" {
+        let ord = attr_cmp_scalar(operands[0u64], operands[1u64])
+        if ord is .Greater {
+            return .Err(invalid_param_msg("The BETWEEN condition was provided a range where the lower bound is greater than the upper bound"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_attr_list_field(spec: std.json.Value, attr_name: str) -> Result<Vec<AttrValue>, str> {
+    let vals: Vec<AttrValue> = []
+    let .Some(list_val) = json_get_non_null(spec, "AttributeValueList") else {
+        return .Ok(vals)
+    }
+    match list_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let av = match attr_from_json(items[i]) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                vals.push(av)
+            }
+        },
+        _ => return .Err(invalid_param_msg("AttributeValueList must be a list for Attribute: $attr_name")),
+    }
+    .Ok(vals)
+}
+
+priv fn read_expected_operands(spec: std.json.Value, attr_name: str) -> Result<Vec<AttrValue>, str> {
+    let vals: Vec<AttrValue> = []
+    if json_get_non_null(spec, "Value") is .Some(vj) {
+        let av = match attr_from_json(vj) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        vals.push(av)
+    }
+    let list_vals = match parse_attr_list_field(spec, attr_name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    for v in list_vals {
+        vals.push(v.clone())
+    }
+    .Ok(vals)
+}
+
+priv fn validate_expected_members(attr_name: str, spec: std.json.Value) -> Result<(), str> {
+    if spec.is_null() {
+        return .Err(invalid_param_msg("ExpectedAttributeValue must not be null for Attribute: $attr_name"))
+    }
+    if !(spec is .Object { .. }) {
+        return .Err(invalid_param_msg("ExpectedAttributeValue must be an object for Attribute: $attr_name"))
+    }
+    let op_opt = json_get_non_null(spec, "ComparisonOperator")
+    let exists_opt = json_get_non_null(spec, "Exists")
+    let value_opt = json_get_non_null(spec, "Value")
+    let list_opt = json_get_non_null(spec, "AttributeValueList")
+    let has_op = op_opt is .Some(_)
+    let has_exists = exists_opt is .Some(_)
+    let has_value = value_opt is .Some(_)
+    let has_list = list_opt is .Some(_)
+
+    if has_exists && has_op {
+        return .Err(invalid_param_msg("Exists and ComparisonOperator cannot be used together for Attribute: $attr_name"))
+    }
+    if has_value && has_list {
+        return .Err(invalid_param_msg("Value and AttributeValueList cannot be used together for Attribute: $attr_name"))
+    }
+    if has_op {
+        let op = floci_core.json_str_or(spec, "ComparisonOperator", "")
+        if !has_value && !has_list && op != "NULL" && op != "NOT_NULL" {
+            return .Err(invalid_param_msg("Value or AttributeValueList must be used with ComparisonOperator: $op for Attribute: $attr_name"))
+        }
+        return .Ok(())
+    }
+    if has_list {
+        return .Err(invalid_param_msg("AttributeValueList can only be used with a ComparisonOperator for Attribute: $attr_name"))
+    }
+    let expects_value = if has_exists {
+        floci_core.json_bool(spec, "Exists") ?? false
+    } else {
+        true
+    }
+    if expects_value && !has_value {
+        let ex_str = if has_exists { "true" } else { "null" }
+        return .Err(invalid_param_msg("Value must be provided when Exists is $ex_str for Attribute: $attr_name"))
+    }
+    if !expects_value && has_value {
+        return .Err(invalid_param_msg("Value cannot be used when Exists is false for Attribute: $attr_name"))
+    }
+    .Ok(())
+}
+
+/// Validates legacy `Expected` map entries following AWS DynamoDB's two-pass validation rules.
+priv fn validate_expected_map(expected: std.json.Value) -> Result<(), str> {
+    if expected.is_null() {
+        return .Ok(())
+    }
+    if !(expected is .Object { .. }) {
+        return .Err(invalid_param_msg("Expected must be a map"))
+    }
+    let entries = floci_core.json_entries(expected)
+    for pair in entries {
+        let _ = match validate_expected_members(pair.0, pair.1) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
     for pair in entries {
         let attr_name = pair.0
         let spec = pair.1
-        let actual = item.lookup_str(attr_name)
-        let matched = match eval_single_legacy_cond(spec, actual) {
-            .Ok(b) => b,
+        if attr_name.is_empty() {
+            return .Err("Empty attribute name")
+        }
+        let operands = match read_expected_operands(spec, attr_name) {
+            .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
-        if use_or && matched {
-            return .Ok(true)
-        }
-        if !use_or && !matched {
-            return .Ok(false)
-        }
-    }
-    .Ok(!use_or)
-}
-
-priv fn eval_single_legacy_cond(spec: std.json.Value, actual: Option<AttrValue>) -> Result<bool, str> {
-    if floci_core.json_str(spec, "ComparisonOperator") is .Some(op) {
-        let vals_json = floci_core.json_list(spec, "AttributeValueList")
-        let vals: Vec<AttrValue> = []
-        for vj in vals_json {
-            let av = match attr_from_json(vj) {
-                .Ok(x) => x,
+        if json_get_non_null(spec, "ComparisonOperator") is .Some(op_val) {
+            let op = op_val.as_str() ?? ""
+            if !is_valid_comparison_op(op) {
+                return .Err(enum_constraint_msg(
+                    op,
+                    "expected.$attr_name.member.comparisonOperator",
+                    legacy_comparison_operators_set(),
+                ))
+            }
+            let _ = match validate_comparison_operands(op, operands) {
+                .Ok(_) => (),
                 .Err(e) => return .Err(e),
             }
-            vals.push(av)
         }
-        if op == "NULL" { return .Ok(actual is .None) }
-        if op == "NOT_NULL" { return .Ok(actual is .Some(_)) }
-        if op == "EQ" {
-            if vals.is_empty() { return .Err("EQ requires 1 value") }
-            return .Ok(eval_cmp_values(.Eq, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "NE" {
-            if vals.is_empty() { return .Err("NE requires 1 value") }
-            return .Ok(eval_cmp_values(.Ne, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "LT" {
-            if vals.is_empty() { return .Err("LT requires 1 value") }
-            return .Ok(eval_cmp_values(.Lt, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "LE" {
-            if vals.is_empty() { return .Err("LE requires 1 value") }
-            return .Ok(eval_cmp_values(.Le, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "GT" {
-            if vals.is_empty() { return .Err("GT requires 1 value") }
-            return .Ok(eval_cmp_values(.Gt, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "GE" {
-            if vals.is_empty() { return .Err("GE requires 1 value") }
-            return .Ok(eval_cmp_values(.Ge, actual, .Some(vals[0u64].clone())))
-        }
-        if op == "BETWEEN" {
-            if vals.len() < 2u64 { return .Err("BETWEEN requires 2 values") }
-            let .Some(a) = actual else { return .Ok(false) }
-            if !attr_is_ordered_pair(a, vals[0u64]) || !attr_is_ordered_pair(a, vals[1u64]) {
-                return .Ok(false)
+    }
+    .Ok(())
+}
+
+/// Validates `ConditionalOperator` against its paired legacy map (`Expected`, `QueryFilter`, or `ScanFilter`).
+priv fn validate_conditional_operator(body: std.json.Value, filter_field: str) -> Result<(), str> {
+    let .Some(cop_val) = json_get_non_null(body, "ConditionalOperator") else {
+        return .Ok(())
+    }
+    let cop = cop_val.as_str() ?? ""
+    let count: u64 = match json_get_non_null(body, filter_field) {
+        .Some(map_val) => floci_core.json_entries(map_val).len(),
+        .None => 0u64,
+    }
+    if count == 0u64 {
+        return .Err("ConditionalOperator cannot be used without Filter or Expected")
+    }
+    if count == 1u64 {
+        return .Err("ConditionalOperator can only be used when Filter or Expected has two or more elements")
+    }
+    if cop != "AND" && cop != "OR" {
+        return .Err(enum_constraint_msg(cop, "conditionalOperator", "[AND, OR]"))
+    }
+    .Ok(())
+}
+
+/// Rejects mixing legacy non-expression parameters with expression parameters on write operations.
+priv fn validate_mixed_write_params(body: std.json.Value, include_attr_updates: bool) -> Result<(), str> {
+    let non_expr: Vec<str> = []
+    if json_get_non_null(body, "Expected") is .Some(_) {
+        non_expr.push("Expected")
+    }
+    if json_get_non_null(body, "ConditionalOperator") is .Some(_) {
+        non_expr.push("ConditionalOperator")
+    }
+    if include_attr_updates && json_get_non_null(body, "AttributeUpdates") is .Some(_) {
+        non_expr.push("AttributeUpdates")
+    }
+    let expr_params: Vec<str> = []
+    if json_get_non_null(body, "ConditionExpression") is .Some(_) {
+        expr_params.push("ConditionExpression")
+    }
+    if include_attr_updates && json_get_non_null(body, "UpdateExpression") is .Some(_) {
+        expr_params.push("UpdateExpression")
+    }
+    if !non_expr.is_empty() && !expr_params.is_empty() {
+        let ne_joined = std.text.join(non_expr, ", ")
+        let ex_joined = std.text.join(expr_params, ", ")
+        return .Err("Can not use both expression and non-expression parameters in the same request: Non-expression parameters: {$ne_joined} Expression parameters: {$ex_joined}")
+    }
+    .Ok(())
+}
+
+/// Validates legacy write parameters (`Expected`, `ConditionalOperator`, `AttributeUpdates`) before item/table execution.
+priv fn validate_write_legacy_params(body: std.json.Value, include_attr_updates: bool) -> Result<(), str> {
+    let _ = match validate_mixed_write_params(body, include_attr_updates) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(validation_envelope(e)),
+    }
+    if include_attr_updates {
+        if json_get_non_null(body, "AttributeUpdates") is .Some(au) {
+            let _ = match validate_legacy_attribute_updates(au) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(validation_envelope(e)),
             }
-            let c1 = attr_cmp_scalar(a, vals[0u64])
-            let c2 = attr_cmp_scalar(a, vals[1u64])
-            return .Ok(((c1 is .Greater) || (c1 is .Equal)) && ((c2 is .Less) || (c2 is .Equal)))
         }
-        if op == "IN" {
-            let .Some(a) = actual else { return .Ok(false) }
-            for v in vals {
-                if attr_eq(a, v) { return .Ok(true) }
-            }
-            return .Ok(false)
+    }
+    let _ = match validate_conditional_operator(body, "Expected") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(validation_envelope(e)),
+    }
+    if json_get_non_null(body, "Expected") is .Some(exp) {
+        let _ = match validate_expected_map(exp) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(validation_envelope(e)),
         }
-        if op == "BEGINS_WITH" {
-            if vals.is_empty() { return .Err("BEGINS_WITH requires 1 value") }
-            let .Some(a) = actual else { return .Ok(false) }
-            return .Ok(eval_begins_with(a, vals[0u64]))
+    }
+    .Ok(())
+}
+
+/// Validates legacy `KeyConditions`, `QueryFilter`, or `ScanFilter` map entries.
+priv fn validate_read_condition_map(conds: std.json.Value, member_path: str) -> Result<(), str> {
+    if conds.is_null() {
+        return .Ok(())
+    }
+    if !(conds is .Object { .. }) {
+        return .Err(invalid_param_msg("$member_path must be a map"))
+    }
+    let entries = floci_core.json_entries(conds)
+    for pair in entries {
+        let attr_name = pair.0
+        let spec = pair.1
+        if spec.is_null() {
+            return .Err("The filter condition for an attribute cannot be null: $attr_name")
         }
-        if op == "CONTAINS" {
-            if vals.is_empty() { return .Err("CONTAINS requires 1 value") }
-            let .Some(a) = actual else { return .Ok(false) }
-            return .Ok(eval_contains_val(a, vals[0u64]))
+        let operands = match parse_attr_list_field(spec, attr_name) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
         }
-        if op == "NOT_CONTAINS" {
-            if vals.is_empty() { return .Err("NOT_CONTAINS requires 1 value") }
-            let .Some(a) = actual else { return .Ok(true) }
-            return .Ok(!eval_contains_val(a, vals[0u64]))
+        let .Some(op_val) = json_get_non_null(spec, "ComparisonOperator") else {
+            return .Err("Value null at '$member_path.$attr_name.member.comparisonOperator' failed to satisfy constraint: Member must not be null")
         }
-        return .Err("Unsupported ComparisonOperator: $op")
+        let op = op_val.as_str() ?? ""
+        if !is_valid_comparison_op(op) {
+            return .Err(enum_constraint_msg(
+                op,
+                "$member_path.$attr_name.member.comparisonOperator",
+                legacy_comparison_operators_set(),
+            ))
+        }
+        let _ = match validate_comparison_operands(op, operands) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+priv fn eval_legacy_comparison(op: str, vals: Vec<AttrValue>, actual: Option<AttrValue>) -> bool {
+    if op == "NULL" { return actual is .None }
+    if op == "NOT_NULL" { return actual is .Some(_) }
+    if op == "EQ" {
+        if vals.is_empty() { return false }
+        return eval_cmp_values(.Eq, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "NE" {
+        if vals.is_empty() { return true }
+        return eval_cmp_values(.Ne, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "LT" {
+        if vals.is_empty() { return false }
+        return eval_cmp_values(.Lt, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "LE" {
+        if vals.is_empty() { return false }
+        return eval_cmp_values(.Le, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "GT" {
+        if vals.is_empty() { return false }
+        return eval_cmp_values(.Gt, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "GE" {
+        if vals.is_empty() { return false }
+        return eval_cmp_values(.Ge, actual, .Some(vals[0u64].clone()))
+    }
+    if op == "BETWEEN" {
+        if vals.len() < 2u64 { return false }
+        let .Some(a) = actual else { return false }
+        if !attr_is_ordered_pair(a, vals[0u64]) || !attr_is_ordered_pair(a, vals[1u64]) {
+            return false
+        }
+        let c1 = attr_cmp_scalar(a, vals[0u64])
+        let c2 = attr_cmp_scalar(a, vals[1u64])
+        return ((c1 is .Greater) || (c1 is .Equal)) && ((c2 is .Less) || (c2 is .Equal))
+    }
+    if op == "IN" {
+        let .Some(a) = actual else { return false }
+        for v in vals {
+            if attr_eq(a, v) { return true }
+        }
+        return false
+    }
+    if op == "BEGINS_WITH" {
+        if vals.is_empty() { return false }
+        let .Some(a) = actual else { return false }
+        return eval_begins_with(a, vals[0u64])
+    }
+    if op == "CONTAINS" {
+        if vals.is_empty() { return false }
+        let .Some(a) = actual else { return false }
+        return eval_contains_val(a, vals[0u64])
+    }
+    if op == "NOT_CONTAINS" {
+        if vals.is_empty() { return false }
+        let .Some(a) = actual else { return false }
+        return !eval_contains_val(a, vals[0u64])
+    }
+    false
+}
+
+priv fn eval_single_expected_cond(
+    attr_name: str,
+    spec: std.json.Value,
+    actual: Option<AttrValue>,
+) -> Result<bool, str> {
+    if floci_core.json_str(spec, "ComparisonOperator") is .Some(op) {
+        let vals = match read_expected_operands(spec, attr_name) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(eval_legacy_comparison(op, vals, actual))
     }
 
     // Legacy Expected shorthand: Exists + optional Value
     let exists_opt = floci_core.json_bool(spec, "Exists")
-    let val_opt = floci_core.json_get(spec, "Value")
     if exists_opt is .Some(false) {
         return .Ok(actual is .None)
     }
-    if val_opt is .Some(vj) {
+    if json_get_non_null(spec, "Value") is .Some(vj) {
         let expected_av = match attr_from_json(vj) {
             .Ok(x) => x,
             .Err(e) => return .Err(e),
@@ -919,6 +1244,44 @@ priv fn eval_single_legacy_cond(spec: std.json.Value, actual: Option<AttrValue>)
         return .Ok(actual is .Some(_))
     }
     .Ok(true)
+}
+
+priv fn eval_legacy_condition_map(
+    cond_map_json: std.json.Value,
+    item: Map<str, AttrValue>,
+    conditional_op: str,
+    is_expected: bool,
+) -> Result<bool, str> {
+    let entries = floci_core.json_entries(cond_map_json)
+    if entries.is_empty() {
+        return .Ok(true)
+    }
+    let use_or = conditional_op == "OR"
+    for pair in entries {
+        let attr_name = pair.0
+        let spec = pair.1
+        let actual = item.lookup_str(attr_name)
+        let matched = if is_expected {
+            match eval_single_expected_cond(attr_name, spec, actual) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            let op = floci_core.json_str_or(spec, "ComparisonOperator", "EQ")
+            let vals = match parse_attr_list_field(spec, attr_name) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            eval_legacy_comparison(op, vals, actual)
+        }
+        if use_or && matched {
+            return .Ok(true)
+        }
+        if !use_or && !matched {
+            return .Ok(false)
+        }
+    }
+    .Ok(!use_or)
 }
 
 // ── UpdateExpression AST, Parser, and Evaluator ────────────────────────────────
@@ -1533,6 +1896,58 @@ priv fn apply_update_expression(
     .Ok(touched)
 }
 
+/// Validates legacy `AttributeUpdates` entries (`Action` enum, missing `Value`, and operand types).
+priv fn validate_legacy_attribute_updates(updates_json: std.json.Value) -> Result<(), str> {
+    if updates_json.is_null() {
+        return .Ok(())
+    }
+    if !(updates_json is .Object { .. }) {
+        return .Err(invalid_param_msg("AttributeUpdates must be a map"))
+    }
+    let entries = floci_core.json_entries(updates_json)
+    for pair in entries {
+        let attr_name = pair.0
+        let spec = pair.1
+        if attr_name.is_empty() {
+            return .Err("Empty attribute name")
+        }
+        if spec.is_null() {
+            return .Err("Supplied AttributeValueUpdate is empty, must contain one of the supported actions: $attr_name is null")
+        }
+        let action = if json_get_non_null(spec, "Action") is .Some(act_val) {
+            let a = act_val.as_str() ?? ""
+            if a != "ADD" && a != "DELETE" && a != "PUT" {
+                return .Err(enum_constraint_msg(
+                    a,
+                    "attributeUpdates.$attr_name.member.action",
+                    "[ADD, DELETE, PUT]",
+                ))
+            }
+            a
+        } else {
+            "PUT"
+        }
+        let .Some(vj) = json_get_non_null(spec, "Value") else {
+            if action != "DELETE" {
+                return .Err(invalid_param_msg("Only DELETE action is allowed when no attribute value is specified"))
+            }
+            continue
+        }
+        let av = match attr_from_json(vj) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        let t = attr_type_code(av)
+        if action == "ADD" && t != "N" && t != "SS" && t != "NS" && t != "BS" && t != "L" {
+            return .Err(invalid_param_msg("ADD action is not supported for the type $t"))
+        }
+        if action == "DELETE" && t != "SS" && t != "NS" && t != "BS" {
+            return .Err(invalid_param_msg("DELETE action with value is not supported for the type $t"))
+        }
+    }
+    .Ok(())
+}
+
 /// Applies legacy `AttributeUpdates` (`PUT`, `ADD`, `DELETE`) to an item.
 priv fn apply_legacy_attribute_updates(
     mut item: Map<str, AttrValue>,
@@ -1550,7 +1965,7 @@ priv fn apply_legacy_attribute_updates(
             touched.push(attr_name.clone())
         }
         if action == "PUT" {
-            let .Some(vj) = floci_core.json_get(spec, "Value") else {
+            let .Some(vj) = json_get_non_null(spec, "Value") else {
                 let _ = item.remove(attr_name)
                 continue
             }
@@ -1560,8 +1975,8 @@ priv fn apply_legacy_attribute_updates(
             }
             let _ = item.put(attr_name.clone(), move av)
         } else if action == "ADD" {
-            let .Some(vj) = floci_core.json_get(spec, "Value") else {
-                return .Err("ADD AttributeUpdate requires Value")
+            let .Some(vj) = json_get_non_null(spec, "Value") else {
+                return .Err(invalid_param_msg("Only DELETE action is allowed when no attribute value is specified"))
             }
             let av = match attr_from_json(vj) {
                 .Ok(x) => x,
@@ -1572,7 +1987,7 @@ priv fn apply_legacy_attribute_updates(
                 .Err(e) => return .Err(e),
             }
         } else if action == "DELETE" {
-            if floci_core.json_get(spec, "Value") is .Some(vj) {
+            if json_get_non_null(spec, "Value") is .Some(vj) {
                 let av = match attr_from_json(vj) {
                     .Ok(x) => x,
                     .Err(e) => return .Err(e),
@@ -1585,7 +2000,7 @@ priv fn apply_legacy_attribute_updates(
                 let _ = item.remove(attr_name)
             }
         } else {
-            return .Err("Unsupported AttributeUpdates Action: $action")
+            return .Err(enum_constraint_msg(action, "attributeUpdates.$attr_name.member.action", "[ADD, DELETE, PUT]"))
         }
     }
     .Ok(touched)

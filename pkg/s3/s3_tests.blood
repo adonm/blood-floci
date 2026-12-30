@@ -811,3 +811,110 @@ test "virtual-hosted bucket ops and snapshot roundtrip of multipart uploads and 
     assert comp.response.status == 200u16
     assert s2.handle(req(.Get, "/vhost-b/pending.bin"), .None).response.body_str() == "chunk1"
 }
+
+test "multipart composite SHA256 and CRC32 checksums, GetObjectAttributes ObjectParts, and CopyObject full-object checksum" {
+    let s = S3State.new(31u64)
+    mk_bucket(mut s, "ck-bucket")
+
+    let p1 = "part-one-payload-alpha"
+    let p2 = "part-two-payload-beta!"
+    let p3 = "part-three-payload-gamma"
+    let full_str = "$p1$p2$p3"
+    let full_bytes = std.bytes.of_str(full_str)
+
+    let init = s.handle(req(.Post, "/ck-bucket/mp.bin").with_query("uploads"), .None)
+    assert init.response.status == 200u16
+    let .Some(ir) = floci_core.parse_xml(init.response.body) else { assert false; return }
+    let .Some(uid) = ir.child_text("UploadId") else { assert false; return }
+
+    let u1 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=1&uploadId=$uid").with_body_str(p1), .None)
+    let u2 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=2&uploadId=$uid").with_body_str(p2), .None)
+    let u3 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=3&uploadId=$uid").with_body_str(p3), .None)
+    let et1 = u1.response.header("ETag") ?? ""
+    let et2 = u2.response.header("ETag") ?? ""
+    let et3 = u3.response.header("ETag") ?? ""
+
+    let comp = s.handle(
+        req(.Post, "/ck-bucket/mp.bin")
+            .with_query("uploadId=$uid")
+            .with_body_str("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$et1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$et2</ETag></Part><Part><PartNumber>3</PartNumber><ETag>$et3</ETag></Part></CompleteMultipartUpload>"),
+        .None,
+    )
+    assert comp.response.status == 200u16
+
+    // Expected composite SHA256 and CRC32
+    let raw_sha = std.bytes.Bytes.new()
+    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p1)))
+    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p2)))
+    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p3)))
+    let sha_base = floci_core.sha256_base64(raw_sha.view_of())
+    let exp_sha = "$sha_base-3"
+
+    let raw_crc = std.bytes.Bytes.new()
+    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p1)))
+    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p2)))
+    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p3)))
+    let crc_base = floci_core.crc32_base64(raw_crc.view_of())
+    let exp_crc = "$crc_base-3"
+
+    let head = s.handle(req(.Head, "/ck-bucket/mp.bin").with_header("x-amz-checksum-mode", "ENABLED"), .None)
+    assert head.response.status == 200u16
+    assert head.response.header("x-amz-checksum-type") == .Some("COMPOSITE")
+    assert head.response.header("x-amz-checksum-sha256") == .Some(exp_sha)
+    assert head.response.header("x-amz-checksum-crc32") == .Some(exp_crc)
+
+    // GetObjectAttributes strips -3 suffix from Checksum and includes ObjectParts with per-part checksums
+    let attr = s.handle(
+        req(.Get, "/ck-bucket/mp.bin")
+            .with_query("attributes")
+            .with_header("x-amz-object-attributes", "Checksum,ObjectParts"),
+        .None,
+    )
+    assert attr.response.status == 200u16
+    let attr_xml = attr.response.body_str()
+    assert attr_xml.contains("<ChecksumSHA256>$sha_base</ChecksumSHA256>")
+    assert attr_xml.contains("<ChecksumCRC32>$crc_base</ChecksumCRC32>")
+    assert attr_xml.contains("<ChecksumType>COMPOSITE</ChecksumType>")
+    assert attr_xml.contains("<PartsCount>3</PartsCount>")
+    assert attr_xml.contains("<ChecksumSHA256>${floci_core.sha256_base64(std.bytes.of_str(p1))}</ChecksumSHA256>")
+    assert attr_xml.contains("<ChecksumCRC32>${floci_core.crc32_base64(std.bytes.of_str(p2))}</ChecksumCRC32>")
+
+    // CopyObject produces a single FULL_OBJECT checksum (no -3 suffix, no ObjectParts)
+    let cp = s.handle(
+        req(.Put, "/ck-bucket/copy.bin").with_header("x-amz-copy-source", "/ck-bucket/mp.bin"),
+        .None,
+    )
+    assert cp.response.status == 200u16
+    let full_sha = floci_core.sha256_base64(full_bytes)
+    let full_crc = floci_core.crc32_base64(full_bytes)
+    let full_etag = "\"${floci_core.md5_hex(full_bytes)}\""
+    let cp_xml = cp.response.body_str()
+    assert cp_xml.contains("<ChecksumSHA256>$full_sha</ChecksumSHA256>")
+    assert cp_xml.contains("<ChecksumCRC32>$full_crc</ChecksumCRC32>")
+    assert cp_xml.contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
+    assert cp_xml.contains("<ETag>$full_etag</ETag>")
+
+    let cp_head = s.handle(req(.Head, "/ck-bucket/copy.bin").with_header("x-amz-checksum-mode", "ENABLED"), .None)
+    assert cp_head.response.header("x-amz-checksum-sha256") == .Some(full_sha)
+    assert cp_head.response.header("x-amz-checksum-type") == .Some("FULL_OBJECT")
+    assert cp_head.response.header("ETag") == .Some(full_etag)
+
+    let cp_attr = s.handle(
+        req(.Get, "/ck-bucket/copy.bin")
+            .with_query("attributes")
+            .with_header("x-amz-object-attributes", "Checksum,ObjectParts"),
+        .None,
+    )
+    assert cp_attr.response.body_str().contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
+    assert !cp_attr.response.body_str().contains("<ObjectParts>")
+
+    // Snapshot roundtrip preserves ObjectParts
+    let snap = s.export_json()
+    let s2 = S3State.new(32u64)
+    s2.import_json(snap)
+    let attr2 = s2.handle(
+        req(.Get, "/ck-bucket/mp.bin").with_query("attributes").with_header("x-amz-object-attributes", "ObjectParts"),
+        .None,
+    )
+    assert attr2.response.body_str().contains("<PartsCount>3</PartsCount>")
+}
