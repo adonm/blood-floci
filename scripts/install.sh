@@ -36,7 +36,7 @@ OPTIONS:
 
 EXAMPLES:
   curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh
-  curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.3.1 sh
+  curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | BLOOD_FLOCI_VERSION=v0.3.2 sh
   curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh -s -- --alias-floci
   curl -fsSL https://github.com/adonm/blood-floci/releases/latest/download/install.sh | sh -s -- uninstall
 EOF

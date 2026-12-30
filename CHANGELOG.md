@@ -2,7 +2,7 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
-## [Unreleased]
+## [v0.3.2] - 2026-12-30
 
 ### Added
 - **Kinesis `SubscribeToShard` Binary Event Stream (`pkg/streaming`)**: Added `SubscribeToShard` with CRC32-verified AWS binary event-stream framing (`initial-response` + `SubscribeToShardEvent`), records/continuation sequence numbers, child shards, and empty-shard support, completing the upstream Go SDK compatibility suite.
