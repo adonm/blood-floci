@@ -14,12 +14,19 @@ priv fn put_metric_data_internal(
     for d in datums {
         let norm_dims = normalize_dimensions(d.dimensions)
         let dkey = dims_canonical_key(norm_dims)
-        let sample = MetricSample {
+        let skey = metric_series_key(acct, aws_region, metric_ns, d.metric_name)
+        let series = s.samples.lookup_str(skey) ?? MetricSeries {
             account_id: acct.clone(),
             aws_region: aws_region.clone(),
             metric_namespace: metric_ns.clone(),
             metric_name: d.metric_name.clone(),
-            dimensions: norm_dims,
+            dim_defs: Map.new(),
+            points: MetricPoint.SoA.new(),
+        }
+        if !series.dim_defs.contains_str(dkey) {
+            let _ = series.dim_defs.put(dkey.clone(), move norm_dims)
+        }
+        series.points.push(MetricPoint {
             dim_key: dkey,
             timestamp_ms: d.timestamp_ms,
             sample_count: d.sample_count,
@@ -27,11 +34,8 @@ priv fn put_metric_data_internal(
             min_val: d.min_val,
             max_val: d.max_val,
             unit: if d.unit.is_empty() { "None" } else { d.unit.clone() },
-        }
-        let skey = metric_series_key(acct, aws_region, metric_ns, d.metric_name)
-        let list = s.samples.lookup_str(skey) ?? []
-        list.push(move sample)
-        let _ = s.samples.put(skey, move list)
+        })
+        let _ = s.samples.put(skey, move series)
         if !touched_names.contains(d.metric_name) {
             touched_names.push(d.metric_name.clone())
         }
@@ -65,23 +69,24 @@ priv fn list_metrics_internal(
 ) -> Vec<MetricIdentity> {
     let seen: Map<str, MetricIdentity> = Map.new()
     for pair in s.samples.entries() {
-        for sample in pair.1 {
-            if sample.account_id != acct || sample.aws_region != aws_region { continue }
-            if ns_filter is .Some(nf) {
-                if !nf.is_empty() && sample.metric_namespace != nf { continue }
-            }
-            if name_filter is .Some(mn) {
-                if !mn.is_empty() && sample.metric_name != mn { continue }
-            }
-            if !dim_filters.is_empty() && !dims_match_filters(sample.dimensions, dim_filters) {
+        let ser = pair.1
+        if ser.account_id != acct || ser.aws_region != aws_region { continue }
+        if ns_filter is .Some(nf) {
+            if !nf.is_empty() && ser.metric_namespace != nf { continue }
+        }
+        if name_filter is .Some(mn) {
+            if !mn.is_empty() && ser.metric_name != mn { continue }
+        }
+        for dpair in ser.dim_defs.entries() {
+            if !dim_filters.is_empty() && !dims_match_filters(dpair.1, dim_filters) {
                 continue
             }
-            let id_key = "${sample.metric_namespace}\n${sample.metric_name}\n${sample.dim_key}"
+            let id_key = "${ser.metric_namespace}\n${ser.metric_name}\n${dpair.0}"
             if !seen.contains_str(id_key) {
                 let _ = seen.put(id_key, MetricIdentity {
-                    metric_namespace: sample.metric_namespace.clone(),
-                    metric_name: sample.metric_name.clone(),
-                    dimensions: sample.dimensions.clone(),
+                    metric_namespace: ser.metric_namespace.clone(),
+                    metric_name: ser.metric_name.clone(),
+                    dimensions: dpair.1.clone(),
                 })
             }
         }
@@ -122,36 +127,45 @@ priv fn get_metric_statistics_internal(
     unit_filter: Option<str>,
 ) -> Vec<Datapoint> {
     let skey = metric_series_key(acct, aws_region, metric_ns, metric_name)
-    let .Some(list) = s.samples.lookup_str(skey) else { return [] }
+    let .Some(series) = s.samples.lookup_str(skey) else { return [] }
     let want_dkey = dims_canonical_key(dims)
     let p_sec = if period_sec > 0i64 { period_sec } else { 60i64 }
     let buckets: Map<i64, BucketAcc> = Map.new()
 
-    for sample in list {
-        if sample.dim_key != want_dkey { continue }
-        if sample.timestamp_ms < start_ms || sample.timestamp_ms > end_ms { continue }
+    // Columnar SoA scan: filter contiguous i64 timestamps first before touching strings or stats columns.
+    let cols = series.points.view_of()
+    let n = series.points.len()
+    for i in 0u64..n {
+        let ts_ms = cols.timestamp_ms[i]
+        if ts_ms < start_ms || ts_ms > end_ms { continue }
+        if cols.dim_key[i] != want_dkey { continue }
+        let unit = cols.unit[i]
         if unit_filter is .Some(uf) {
-            if !uf.is_empty() && uf != "None" && sample.unit != uf { continue }
+            if !uf.is_empty() && uf != "None" && unit != uf { continue }
         }
-        let ts_sec = sample.timestamp_ms / 1000i64
+        let ts_sec = ts_ms / 1000i64
         let bucket_sec = (ts_sec / p_sec) * p_sec
         let bucket_ms = bucket_sec * 1000i64
+        let sc = cols.sample_count[i]
+        let sv = cols.sum[i]
+        let mn = cols.min_val[i]
+        let mx = cols.max_val[i]
         let acc = match buckets.lookup(bucket_ms) {
             .Some(prev) => BucketAcc {
                 timestamp_ms: bucket_ms,
-                sample_count: prev.sample_count + sample.sample_count,
-                sum: prev.sum + sample.sum,
-                min_val: if sample.min_val < prev.min_val { sample.min_val } else { prev.min_val },
-                max_val: if sample.max_val > prev.max_val { sample.max_val } else { prev.max_val },
-                unit: if prev.unit != "None" { prev.unit } else { sample.unit.clone() },
+                sample_count: prev.sample_count + sc,
+                sum: prev.sum + sv,
+                min_val: if mn < prev.min_val { mn } else { prev.min_val },
+                max_val: if mx > prev.max_val { mx } else { prev.max_val },
+                unit: if prev.unit != "None" { prev.unit } else { unit.clone() },
             },
             .None => BucketAcc {
                 timestamp_ms: bucket_ms,
-                sample_count: sample.sample_count,
-                sum: sample.sum,
-                min_val: sample.min_val,
-                max_val: sample.max_val,
-                unit: sample.unit.clone(),
+                sample_count: sc,
+                sum: sv,
+                min_val: mn,
+                max_val: mx,
+                unit: unit.clone(),
             },
         }
         let _ = buckets.put(bucket_ms, move acc)

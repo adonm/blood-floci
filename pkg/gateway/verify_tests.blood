@@ -683,3 +683,193 @@ test "verify: gateway dispatch status request-id cors and crash-freedom property
         }
     }
 }
+
+// =============================================================================
+// 3. Per-Entity Persistence, External S3 Blob Store & 4 Storage Modes (Track B3)
+// =============================================================================
+
+priv fn gw_storage_disk_writes(g: FlociGateway) -> u64 {
+    g.store.with({ st => st.disk_writes() })
+}
+
+priv fn gw_storage_disk_blob_writes(g: FlociGateway) -> u64 {
+    g.store.with({ st => st.disk_blob_writes() })
+}
+
+priv fn gw_storage_dirty_count(g: FlociGateway) -> u64 {
+    g.store.with({ st => st.dirty_count() })
+}
+
+priv fn gw_storage_list_keys(g: FlociGateway, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    g.store.with({ st =>
+        let ents = st.scan_prefix(prefix) catch { floci_storage.StorageError.Io(_) | floci_storage.StorageError.Kv(_) => [] }
+        let out: Vec<str> = []
+        for e in ents {
+            out.push(e.key.clone())
+        }
+        out
+    })
+}
+
+priv fn gw_storage_list_blobs(g: FlociGateway) -> Vec<str> needs { std.sys.Fs } {
+    g.store.with({ st => st.list_blob_hashes() })
+}
+
+priv fn gw_storage_get_raw(g: FlociGateway, key: str) -> Option<str> needs { std.sys.Fs } {
+    g.store.with({ mut st =>
+        match try st.get_str(key) {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+    })
+}
+
+test "verify: per-entity KV layout, S3 external binary blobs + GC, and incremental single-entity writes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live } {
+        let now = 1_767_052_800_000i64
+        let dir = "/mem/b3-per-entity"
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = dir
+
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+
+        // 1. S3 bucket + two objects sharing identical binary payload (tests content-addressed blob dedup)
+        let bin_payload: Vec<u8> = [0u8, 1u8, 2u8, 255u8, 254u8, 137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/blobs-bkt"), now).status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/blobs-bkt/a.bin").with_body(bin_payload.clone()), now).status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/blobs-bkt/b.bin").with_body(bin_payload.clone()), now).status == 200u16
+
+        // Verify per-entity keys and external blob storage (no legacy _snap/s3, no inline data_b64)
+        let s3_keys = gw_storage_list_keys(gw, "s3/")
+        assert s3_keys.contains("s3/000000000000/us-east-1/bucket/blobs-bkt")
+        assert s3_keys.contains("s3/000000000000/us-east-1/obj/blobs-bkt/a.bin")
+        assert s3_keys.contains("s3/000000000000/us-east-1/obj/blobs-bkt/b.bin")
+        assert gw_storage_get_raw(gw, "_snap/s3") is .None
+        let a_meta = gw_storage_get_raw(gw, "s3/000000000000/us-east-1/obj/blobs-bkt/a.bin") ?? ""
+        assert a_meta.contains("\"blob_hash\"")
+        assert !a_meta.contains("data_b64")
+        let blobs_before = gw_storage_list_blobs(gw)
+        assert blobs_before.len() == 1u64
+
+        // Incremental write check: mutating 1 new object only commits 1 KV entry (plus 1 blob)
+        let writes_before = gw_storage_disk_writes(gw)
+        let diff_payload: Vec<u8> = [42u8, 43u8, 44u8, 45u8]
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/blobs-bkt/c.bin").with_body(diff_payload.clone()), now).status == 200u16
+        let writes_after = gw_storage_disk_writes(gw)
+        // Only c.bin + _meta (rng/seq changed) should be written, NOT bucket or a.bin or b.bin!
+        assert writes_after - writes_before <= 2u64
+        assert gw_storage_list_blobs(gw).len() == 2u64
+
+        // Delete c.bin and verify blob GC reclaims its unreferenced blob immediately
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Delete, "/blobs-bkt/c.bin"), now).status == 204u16
+        assert gw_storage_list_blobs(gw).len() == 1u64
+
+        // 2. Seed DynamoDB, SQS, SNS, SSM, SecretsManager, KMS and verify per-entity KV keys
+        assert gw.handle_aws_request(json10_req("DynamoDB_20120810.CreateTable", "{\"TableName\":\"ent-tbl\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}"), now).status == 200u16
+        assert gw.handle_aws_request(json10_req("DynamoDB_20120810.PutItem", "{\"TableName\":\"ent-tbl\",\"Item\":{\"pk\":{\"S\":\"u1\"},\"v\":{\"S\":\"one\"}}}"), now).status == 200u16
+        assert gw.handle_aws_request(json10_req("DynamoDB_20120810.PutItem", "{\"TableName\":\"ent-tbl\",\"Item\":{\"pk\":{\"S\":\"u2\"},\"v\":{\"S\":\"two\"}}}"), now).status == 200u16
+
+        let ddb_writes_0 = gw_storage_disk_writes(gw)
+        assert gw.handle_aws_request(json10_req("DynamoDB_20120810.PutItem", "{\"TableName\":\"ent-tbl\",\"Item\":{\"pk\":{\"S\":\"u2\"},\"v\":{\"S\":\"two-updated\"}}}"), now).status == 200u16
+        // Updating 1 DynamoDB item only writes that 1 item key (not table or u1!)
+        assert gw_storage_disk_writes(gw) - ddb_writes_0 == 1u64
+
+        assert gw.handle_aws_request(json10_req("AmazonSQS.CreateQueue", "{\"QueueName\":\"ent-q\"}"), now).status == 200u16
+        assert gw.handle_aws_request(form_req("Action=CreateTopic&Version=2010-03-31&Name=ent-topic", "sns"), now).status == 200u16
+        assert gw.handle_aws_request(json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/ent/p1\",\"Value\":\"v1\",\"Type\":\"String\"}"), now).status == 200u16
+        assert gw.handle_aws_request(json11_req("secretsmanager.CreateSecret", "{\"Name\":\"ent-sec\",\"SecretString\":\"top-secret\"}"), now).status == 200u16
+        assert gw.handle_aws_request(json11_req("TrentService.CreateKey", "{\"Description\":\"ent-kms\"}"), now).status == 200u16
+
+        assert gw_storage_list_keys(gw, "dynamodb/").len() >= 4u64
+        assert gw_storage_list_keys(gw, "sqs/").len() >= 2u64
+        assert gw_storage_list_keys(gw, "sns/").len() >= 2u64
+        assert gw_storage_list_keys(gw, "ssm/").len() >= 2u64
+        assert gw_storage_list_keys(gw, "secretsmanager/").len() >= 2u64
+        assert gw_storage_list_keys(gw, "kms/").len() >= 2u64
+
+        gw.close()
+
+        // 3. Reopen and verify exact byte-for-byte S3 blob + all 7 core service entity states survive
+        let gw2 = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        defer gw2.close()
+
+        let get_a = gw2.handle_aws_request(floci_core.AwsRequest.new(.Get, "/blobs-bkt/a.bin"), now)
+        assert get_a.status == 200u16
+        assert get_a.body == bin_payload
+
+        let get_u2 = gw2.handle_aws_request(json10_req("DynamoDB_20120810.GetItem", "{\"TableName\":\"ent-tbl\",\"Key\":{\"pk\":{\"S\":\"u2\"}}}"), now)
+        assert get_u2.status == 200u16
+        assert get_u2.body_str().contains("two-updated")
+
+        let get_p1 = gw2.handle_aws_request(json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/ent/p1\"}"), now)
+        assert get_p1.status == 200u16
+        assert get_p1.body_str().contains("v1")
+
+        let get_sec = gw2.handle_aws_request(json11_req("secretsmanager.GetSecretValue", "{\"SecretId\":\"ent-sec\"}"), now)
+        assert get_sec.status == 200u16
+        assert get_sec.body_str().contains("top-secret")
+
+        let list_keys = gw2.handle_aws_request(json11_req("TrentService.ListKeys", "{}"), now)
+        assert list_keys.status == 200u16
+        assert list_keys.body_str().contains("KeyId")
+    }
+}
+
+test "verify: distinct semantics across all 4 storage modes (memory, wal, hybrid, persistent)" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live } {
+        let now = 1_767_052_800_000i64
+
+        // 1. Memory mode: zero disk writes
+        let mem_cfg = floci_core.EmulatorConfig.default()
+        mem_cfg.storage_mode = .Memory
+        let g_mem = FlociGateway.open(mem_cfg, now) catch { _ => { assert false; return } }
+        assert g_mem.handle_aws_request(json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/m/k\",\"Value\":\"1\",\"Type\":\"String\"}"), now).status == 200u16
+        assert gw_storage_disk_writes(g_mem) == 0u64
+        assert gw_storage_dirty_count(g_mem) == 0u64
+        g_mem.close()
+
+        // 2. Hybrid mode: buffers writes in memory until flush/close, then survives reopen
+        let hyb_cfg = floci_core.EmulatorConfig.default()
+        hyb_cfg.storage_mode = .Hybrid
+        hyb_cfg.persistent_path = "/mem/b3-hybrid"
+        let g_hyb = FlociGateway.open(hyb_cfg, now) catch { _ => { assert false; return } }
+        assert g_hyb.handle_aws_request(floci_core.AwsRequest.new(.Put, "/hyb-bkt"), now).status == 200u16
+        assert g_hyb.handle_aws_request(floci_core.AwsRequest.new(.Put, "/hyb-bkt/obj").with_body_str("hybrid-body"), now).status == 200u16
+        assert g_hyb.handle_aws_request(json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/hyb/k\",\"Value\":\"buffered\",\"Type\":\"String\"}"), now).status == 200u16
+        assert gw_storage_disk_writes(g_hyb) == 0u64
+        assert gw_storage_disk_blob_writes(g_hyb) == 0u64
+        assert gw_storage_dirty_count(g_hyb) > 0u64
+        let _ = try g_hyb.flush_store()
+        assert gw_storage_dirty_count(g_hyb) == 0u64
+        assert gw_storage_disk_writes(g_hyb) > 0u64
+        assert gw_storage_disk_blob_writes(g_hyb) == 1u64
+        g_hyb.close()
+
+        let g_hyb2 = FlociGateway.open(hyb_cfg, now) catch { _ => { assert false; return } }
+        let hyb_obj = g_hyb2.handle_aws_request(floci_core.AwsRequest.new(.Get, "/hyb-bkt/obj"), now)
+        assert hyb_obj.status == 200u16
+        assert hyb_obj.body_str() == "hybrid-body"
+        let hyb_p = g_hyb2.handle_aws_request(json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/hyb/k\"}"), now)
+        assert hyb_p.status == 200u16
+        assert hyb_p.body_str().contains("buffered")
+        g_hyb2.close()
+
+        // 3. Persistent mode: immediate sync write + checkpoint marker, survives reopen
+        let per_cfg = floci_core.EmulatorConfig.default()
+        per_cfg.storage_mode = .Persistent
+        per_cfg.persistent_path = "/mem/b3-persistent"
+        let g_per = FlociGateway.open(per_cfg, now) catch { _ => { assert false; return } }
+        assert g_per.handle_aws_request(json11_req("AmazonSSM.PutParameter", "{\"Name\":\"/per/k\",\"Value\":\"synced\",\"Type\":\"String\"}"), now).status == 200u16
+        assert gw_storage_disk_writes(g_per) > 0u64
+        assert gw_storage_dirty_count(g_per) == 0u64
+        g_per.close()
+
+        let g_per2 = FlociGateway.open(per_cfg, now) catch { _ => { assert false; return } }
+        assert gw_storage_list_keys(g_per2, "ssm/").len() >= 2u64
+        let per_p = g_per2.handle_aws_request(json11_req("AmazonSSM.GetParameter", "{\"Name\":\"/per/k\"}"), now)
+        assert per_p.status == 200u16
+        assert per_p.body_str().contains("synced")
+        g_per2.close()
+    }
+}

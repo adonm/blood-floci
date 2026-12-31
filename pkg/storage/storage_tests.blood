@@ -48,3 +48,161 @@ test "scoped_key contract enforces canonical format" {
     let k = scoped_key("000000000000", "s3", "bucket/obj")
     assert k == "000000000000/s3/bucket/obj"
 }
+
+test "storage modes: Memory makes zero disk writes, Wal/Persistent write immediately, Hybrid buffers until flush or threshold" {
+    provide { std.sys.MemFs } {
+        // 1. Memory mode: zero filesystem side effects even when given a directory path.
+        {
+            let mem_store = StateStore.open(.Memory, "/mem-never-created")?
+            defer mem_store.close()
+            assert !mem_store.is_persistent()
+            assert mem_store.mode() == .Memory
+            assert (try mem_store.put_str("s3/000000000000/us-east-1/bucket/b1", "{}")) is .Ok(_)
+            let h_mem = floci_core.blob_sha256_hex(std.bytes.of_str("hello-mem"))
+            assert (try mem_store.put_blob(h_mem, std.bytes.of_str("hello-mem"))) is .Ok(_)
+            assert mem_store.disk_writes() == 0u64
+            assert mem_store.disk_blob_writes() == 0u64
+            assert !(std.sys.Fs.exists("/mem-never-created")?)
+        }
+
+        // 2. Hybrid mode: buffers dirty puts/blobs in memory until threshold or flush/close.
+        let hyb_dir = "/hybrid-mode-test"
+        let bbytes = std.bytes.of_str("binary-hybrid-payload")
+        let bh = floci_core.blob_sha256_hex(bbytes)
+        {
+            let hyb = StateStore.open(.Hybrid, hyb_dir)?
+            defer hyb.close()
+            hyb.set_hybrid_flush_threshold(4u64)
+            assert hyb.mode() == .Hybrid
+            assert (try hyb.put_str("ssm/000000000000/us-east-1/param/a", "{\"v\":1}")) is .Ok(_)
+            assert (try hyb.put_str("ssm/000000000000/us-east-1/param/b", "{\"v\":2}")) is .Ok(_)
+            assert hyb.dirty_count() == 2u64
+            assert hyb.disk_writes() == 0u64
+            assert (hyb.get_str("ssm/000000000000/us-east-1/param/a")?) == .Some("{\"v\":1}")
+            assert (try hyb.put_blob(bh, bbytes)) is .Ok(_)
+            assert (try hyb.put_str("ssm/000000000000/us-east-1/param/c", "{\"v\":3}")) is .Ok(_)
+            assert hyb.dirty_count() == 0u64
+            assert hyb.disk_writes() == 3u64
+            assert hyb.disk_blob_writes() == 1u64
+            assert (try hyb.put_str("ssm/000000000000/us-east-1/param/d", "{\"v\":4}")) is .Ok(_)
+            assert (try hyb.delete("ssm/000000000000/us-east-1/param/b")) is .Ok(_)
+            assert hyb.dirty_count() == 2u64
+        }
+        {
+            let hyb2 = StateStore.open(.Hybrid, hyb_dir)?
+            defer hyb2.close()
+            assert (hyb2.get_str("ssm/000000000000/us-east-1/param/a")?) == .Some("{\"v\":1}")
+            assert (hyb2.get_str("ssm/000000000000/us-east-1/param/b")?) is .None
+            assert (hyb2.get_str("ssm/000000000000/us-east-1/param/d")?) == .Some("{\"v\":4}")
+            assert hyb2.get_blob(bh) == .Some(bbytes)
+        }
+
+        // 3. Wal mode: immediate async WAL writes without compaction flush on every op.
+        let wal_dir = "/wal-mode-test"
+        {
+            let wal = StateStore.open(.Wal, wal_dir)?
+            defer wal.close()
+            assert wal.mode() == .Wal
+            assert (try wal.put_str("kms/000000000000/us-east-1/key/k1", "{\"id\":\"k1\"}")) is .Ok(_)
+            assert wal.disk_writes() == 1u64
+            assert wal.dirty_count() == 0u64
+        }
+        {
+            let wal2 = StateStore.open(.Wal, wal_dir)?
+            defer wal2.close()
+            assert (wal2.get_str("kms/000000000000/us-east-1/key/k1")?) == .Some("{\"id\":\"k1\"}")
+        }
+
+        // 4. Persistent mode: synchronous per-entity durable commits + durable blobs.
+        let per_dir = "/persistent-mode-test"
+        let pbytes: Vec<u8> = [0u8, 1u8, 255u8, 128u8, 42u8]
+        let ph = floci_core.blob_sha256_hex(pbytes)
+        {
+            let per = StateStore.open(.Persistent, per_dir)?
+            defer per.close()
+            assert per.mode() == .Persistent
+            assert (try per.put_blob(ph, pbytes)) is .Ok(_)
+            assert (try per.put_blob(ph, pbytes)) is .Ok(_)
+            assert per.disk_blob_writes() == 1u64
+            assert (std.sys.Fs.exists("/persistent-mode-test/blobs/$ph.blob")?)
+        }
+        {
+            let per2 = StateStore.open(.Persistent, per_dir)?
+            defer per2.close()
+            assert per2.get_blob(ph) == .Some(pbytes)
+            let removed = per2.gc_blobs([])
+            assert removed == 1u64
+            assert !(std.sys.Fs.exists("/persistent-mode-test/blobs/$ph.blob")?)
+            assert per2.get_blob(ph) is .None
+        }
+    }
+}
+
+test "sync_entities writes only modified and deleted entity keys across restart" {
+    provide { std.sys.MemFs } {
+        let dir = "/sync-entities-test"
+        let k1 = entity_key("ssm", "000000000000", "us-east-1", "param/p1")
+        let k2 = entity_key("ssm", "000000000000", "us-east-1", "param/p2")
+        let k3 = entity_key("ssm", "000000000000", "us-east-1", "param/p3")
+        let batch1: Vec<floci_core.EntityRecord> = [
+            floci_core.EntityRecord { key: k1.clone(), json: "{\"v\":1}" },
+            floci_core.EntityRecord { key: k2.clone(), json: "{\"v\":2}" },
+            floci_core.EntityRecord { key: k3.clone(), json: "{\"v\":3}" },
+        ]
+        let batch2: Vec<floci_core.EntityRecord> = [
+            floci_core.EntityRecord { key: k1.clone(), json: "{\"v\":1}" },
+            floci_core.EntityRecord { key: k2.clone(), json: "{\"v\":22}" },
+        ]
+        {
+            let st = StateStore.open(.Persistent, dir)?
+            defer st.close()
+            let m1 = st.sync_entities("ssm/", batch1)?
+            assert m1 == 3u64
+            assert st.disk_writes() == 3u64
+            let m2 = st.sync_entities("ssm/", batch1)?
+            assert m2 == 0u64
+            assert st.disk_writes() == 3u64
+            let m3 = st.sync_entities("ssm/", batch2)?
+            assert m3 == 2u64
+            assert st.disk_writes() == 5u64
+        }
+        {
+            let st2 = StateStore.open(.Persistent, dir)?
+            defer st2.close()
+            let loaded = st2.scan_prefix("ssm/")?
+            assert loaded.len() == 2u64
+            st2.seed_entity_hashes(loaded)
+            let m4 = st2.sync_entities("ssm/", batch2)?
+            assert m4 == 0u64
+            assert st2.disk_writes() == 0u64
+        }
+    }
+}
+
+test "native TempDir: persistent per-entity KV and binary blob round-trip with GC" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("floci-storage-blob")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let raw: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0xFFu8]
+        let hash = floci_core.blob_sha256_hex(raw)
+        {
+            let st = StateStore.open(.Persistent, dir)?
+            defer st.close()
+            let delta = floci_core.EntityDelta.empty()
+            delta.put_blob(hash, move raw.clone())
+            delta.put(entity_key("s3", "000000000000", "us-east-1", "obj/bkt/img.png"), "{\"blob_hash\":\"$hash\"}")
+            let n = st.apply_entity_delta(delta)?
+            assert n == 1u64
+        }
+        {
+            let st2 = StateStore.open(.Persistent, dir)?
+            defer st2.close()
+            assert st2.get_blob(hash) == .Some(raw)
+            let ents = st2.scan_prefix("s3/")?
+            assert ents.len() == 1u64
+            assert st2.gc_blobs([]) == 1u64
+            assert st2.get_blob(hash) is .None
+        }
+    }
+}

@@ -202,7 +202,16 @@ priv fn setup_and_warmup(port: u16) -> str needs { std.sys.Net } fails { Error }
     qurl
 }
 
-priv fn run_worker_slice(args: WorkerArgs) -> Vec<f64> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+priv fn payload_size_for_kind(kind: WorkloadKind) -> u64 {
+    match kind {
+        .S3Put1k | .S3Get1k => 1024u64,
+        .S3Put64k | .S3Get64k => 65536u64,
+        .DdbPutItem | .DdbGetItem => 128u64,
+        .SqsSendRecv => 64u64,
+    }
+}
+
+priv fn run_worker_slice(args: WorkerArgs) -> LatencySample.SoA needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let client = HttpClient.new(args.port)
     defer client.close()
 
@@ -216,7 +225,8 @@ priv fn run_worker_slice(args: WorkerArgs) -> Vec<f64> needs { std.sys.Net, std.
     }
 
     let count = if args.end_idx > args.start_idx { args.end_idx - args.start_idx } else { 0u64 }
-    let lats: Vec<f64> = Vec.with_capacity(count)
+    let samples = LatencySample.SoA.with_capacity(count)
+    let pbytes = payload_size_for_kind(args.kind)
     let i = args.start_idx
     while i < args.end_idx {
         let ts = std.time.Instant { ns: std.sys.Clock.now() }
@@ -239,13 +249,13 @@ priv fn run_worker_slice(args: WorkerArgs) -> Vec<f64> needs { std.sys.Net, std.
         }
         let te = std.time.Instant { ns: std.sys.Clock.now() }
         let dt_ms = std.time.since(ts, te).ns.to_f64() / 1_000_000.0
-        lats.push(dt_ms)
+        samples.push(LatencySample { op_index: i, latency_ms: dt_ms, payload_bytes: pbytes })
         i += 1u64
     }
-    lats
+    samples
 }
 
-priv fn worker_thread_entry(move args: WorkerArgs) -> Result<Vec<f64>, Error> needs { std.sys.Net, std.sys.Clock } {
+priv fn worker_thread_entry(move args: WorkerArgs) -> Result<LatencySample.SoA, Error> needs { std.sys.Net, std.sys.Clock } {
     try run_worker_slice(args)
 }
 
@@ -269,7 +279,7 @@ priv fn run_parallel_workload(
 
     let t0 = std.time.Instant { ns: std.sys.Clock.now() }
     if workers == 1u64 {
-        let lats = run_worker_slice(WorkerArgs {
+        let samples = run_worker_slice(WorkerArgs {
             port,
             kind,
             start_idx: 0u64,
@@ -278,12 +288,12 @@ priv fn run_parallel_workload(
         })?
         let t1 = std.time.Instant { ns: std.sys.Clock.now() }
         let elapsed_s = std.time.since(t0, t1).ns.to_f64() / 1_000_000_000.0
-        return summarize_latencies(lats, elapsed_s)
+        return summarize_sample_buffer(samples, elapsed_s)
     }
 
     let base = total / workers
     let extra = total % workers
-    let threads: Vec<std.sys.Thread<Result<Vec<f64>, Error>>> = Vec.with_capacity(workers)
+    let threads: Vec<std.sys.Thread<Result<LatencySample.SoA, Error>>> = Vec.with_capacity(workers)
     let cursor: u64 = 0u64
     let spawn_err: Option<Error> = .None
     for w in 0..workers {
@@ -296,7 +306,7 @@ priv fn run_parallel_workload(
             queue_url: queue_url.clone(),
         }
         cursor += share
-        let res = std.sys.Thread.spawn<WorkerArgs, Result<Vec<f64>, Error>>(
+        let res = std.sys.Thread.spawn<WorkerArgs, Result<LatencySample.SoA, Error>>(
             move wargs,
             std.sys.Thread.Options {},
             { move a => worker_thread_entry(move a) },
@@ -310,14 +320,20 @@ priv fn run_parallel_workload(
         }
     }
 
-    let all_lats: Vec<f64> = Vec.with_capacity(total)
+    let all_samples = LatencySample.SoA.with_capacity(total)
     let first_err: Option<Error> = spawn_err
     std.Vec.drain_with(move threads) { move t =>
         let outcome = std.sys.Thread.join(move t)
         match outcome {
             .Ok(part) => {
-                for v in part {
-                    all_lats.push(v)
+                let cols = part.view_of()
+                let n = part.len()
+                for idx in 0u64..n {
+                    all_samples.push(LatencySample {
+                        op_index: cols.op_index[idx],
+                        latency_ms: cols.latency_ms[idx],
+                        payload_bytes: cols.payload_bytes[idx],
+                    })
                 }
             },
             .Err(e) => {
@@ -332,7 +348,7 @@ priv fn run_parallel_workload(
     }
     let t1 = std.time.Instant { ns: std.sys.Clock.now() }
     let elapsed_s = std.time.since(t0, t1).ns.to_f64() / 1_000_000_000.0
-    summarize_latencies(all_lats, elapsed_s)
+    summarize_sample_buffer(all_samples, elapsed_s)
 }
 
 /// Runs setup, warmup, and all 7 HTTP workloads (S3 1K/64K, DynamoDB, SQS) against `127.0.0.1:<port>`.
