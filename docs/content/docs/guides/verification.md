@@ -62,3 +62,11 @@ Every push and PR to `main` runs `.github/workflows/ci.yml`:
 8. `blood bench --samples 2 --min-ms 10` microbenchmark smoke check (38 benchmarks across 13 packages) + `blood profile` (`--prove`, `--static`, `--alloc --heap-live --save/--compare`) ratchet
 9. Release builds of `blood-floci` and `floci-bench` plus live CLI, `/_floci/health`, `/_floci/info`, and `floci-bench` smoke tests
 10. Bloody documentation check (`bloody check --strict && bloody build`)
+## Ecosystem & IaC Parity Suites (Wave 4)
+
+Alongside unit, property, refinement, and sanitizer gates, `blood-floci` runs live ecosystem compatibility suites locally (via `mise`) and nightly in `.github/workflows/compat.yml`:
+
+- **Upstream Node.js SDK (`sdk-test-node`):** **507 / 507 (100%)** on both dual HTTP+`--tls` and full HTTPS+`--tls` (plus **486 / 486** plain HTTP), exercising HTTP/1.1, HTTPS TLS 1.3, HTTP/2 (`h2` ALPN & `h2c` prior knowledge), RFC 6455 WebSockets (`ws://` & `wss://`), `@connections`, and `execute-api` subdomain routing.
+- **Multi-SDK Smoke (`mise run test-sdk-smoke`):** Runs `tests/sdk-smoke/run-sdk-smoke.sh` against live `blood-floci --tls` across Node.js, Python `boto3`, Go `aws-sdk-go-v2`, and AWS CLI v2 (plus Java SDK v2 in nightly CI).
+- **Container-Backed Parity (`mise run test-containers`):** Runs `tests/containers/run-containers.sh` against live rootless Podman / Docker (Valkey RESP wire protocol, ECR `registry:2` OCI Distribution v2 blob/manifest push-pull, plus MySQL, MariaDB, DocumentDB, Neptune, OpenSearch, and MSK control-plane parity) with zero leaked containers.
+- **Terraform & AWS CDK E2E (`mise run test-iac`):** Runs `tests/iac/run-terraform.sh` (18 resources across 10 AWS services: IAM, S3, DynamoDB, SQS, SNS, EventBridge, Lambda, API Gateway v2, RDS, CloudFormation) and `tests/iac/run-cdk.sh` (`CDKToolkit` bootstrap, S3 asset staging, ChangeSet deploy/update, and teardown).

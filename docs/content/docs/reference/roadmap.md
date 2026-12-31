@@ -53,11 +53,11 @@ icon: list
 - **Add `verify.refine` refinement checks (Done):** Added 5 snapshot-backed `Spec.refine_out` / `try_refine_out` proofs with mutation gates across `pkg/rds` (`bsqlite` SQL translation/transactions), `pkg/s3tables` (Iceberg atomic commits), `pkg/stepfunctions` (ASL execution), `pkg/universal` (multi-protocol CRUD/framing), and `pkg/gateway` (specialized vs universal service routing).
 - **Sanitizer & determinism CI gates (Done):** Added `mise run test-guard`, `test-asan`, `test-tsan`, `test-sanitizers`, and `test-fuzz-deep` plus a dedicated `sanitizers` CI job running `--guard`, `--asan`, and `--tsan` on every push/PR and nightly full pure `--guard` + `--seeds 32` + `--fuzz 10s` sweeps.
 
-## Wave 4 — AWS Ecosystem & Compatibility Parity (`v0.7` → `v1.0`)
+## Wave 4 — AWS Ecosystem & Compatibility Parity (`v0.7` → `v1.0`) — Complete
 
-- **100% Node.js SDK parity:** Close remaining gaps on the full `sdk-test-node` HTTP/1.1 & `--tls` suite (`459/490` → `490/490`) and wire automated Python/Go/Java/Node smoke suites into nightly CI.
-- **Expanded container-backed parity tests:** Add automated Podman/Docker compatibility tests for MySQL, MariaDB, DocumentDB, Neptune, ElastiCache, OpenSearch, MSK, and ECR.
-- **Terraform & AWS CDK E2E fixture suite:** Maintain a reproducible IaC smoke suite (`terraform apply`/`destroy`, CDK bootstrap + deploy) exercising CloudFormation, IAM, S3, DynamoDB, Lambda, API Gateway, SQS/SNS/EventBridge, and RDS together.
+- **100% Node.js SDK parity (Done):** Added pure-Blood `BoundMuxServer` (simultaneous HTTP/1.1 + HTTPS TLS 1.3, HTTP/2 `h2` ALPN & `h2c` prior knowledge, RFC 6455 WebSockets `ws://` & `wss://`) + `WsHub` + `execute-api` subdomain cross-region routing, reaching **507/507 (100%)** on both dual HTTP+`--tls` and full HTTPS+`--tls` (plus **486/486** plain HTTP) and wiring Python/Go/Node/Java smoke suites into `.github/workflows/compat.yml` (`mise run test-sdk-smoke`).
+- **Expanded container-backed parity tests (Done):** Added deterministic spec/control-plane parity tests (`pkg/gateway/container_parity_tests.blood`) plus `tests/containers/run-containers.sh` (`mise run test-containers`) covering live Podman `valkey:8-alpine` RESP + `registry:2` OCI v2 push/pull alongside MySQL, MariaDB, DocumentDB, Neptune, OpenSearch, and MSK with 0 leaked containers.
+- **Terraform & AWS CDK E2E fixture suite (Done):** Added `tests/iac/terraform/` + `run-terraform.sh` (18 resources across 10 AWS services: IAM, S3, DynamoDB, SQS, SNS, EventBridge, Lambda, API Gateway v2, RDS, CloudFormation) and `tests/iac/cdk/` + `run-cdk.sh` (`CDKToolkit` bootstrap + ChangeSet deploy/update/destroy), wired into `mise run test-iac` and `.github/workflows/compat.yml`.
 
 ## Upstream Blood Platform Tracking
 

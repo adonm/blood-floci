@@ -32,7 +32,7 @@ blood pkg fetch
 mise run check       # blood check --all-errors
 mise run lint        # blood lint (0 warnings/errors)
 mise run audit       # bandage audit (0 new findings)
-mise run test-fast   # 334 pure VM tests + 106 fast native tests (--skip-tag slow)
+mise run test-fast   # 336 pure VM tests + 110 fast native tests (--skip-tag slow)
 ```
 :::
 
@@ -46,8 +46,11 @@ mise run test-fast   # 334 pure VM tests + 106 fast native tests (--skip-tag slo
 | `mise run test-vm` | All `22` pure `caps: []` packages on the Blood VM lane (`334` tests) |
 | `mise run test-native-fast` | Fast native I/O & fake-layer tests (`106` tests, `--skip-tag slow`) |
 | `mise run test-native` | All `6` native packages including `@tag("slow")` live TCP/Podman suites (`123` tests) |
-| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `440` tests) |
-| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `457` tests) |
+| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `446` tests) |
+| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `464` tests) |
+| `mise run test-sdk-smoke` | Live multi-SDK smoke suite (Node HTTP/1.1+H2+TLS, Python `boto3`, Go `aws-sdk-go-v2`, AWS CLI) |
+| `mise run test-containers` | Live Podman/Docker container parity suite (ElastiCache Valkey, ECR `registry:2`, MySQL/MariaDB, DocDB, Neptune, OpenSearch, MSK) |
+| `mise run test-iac` | Live Terraform (10-service apply/verify/destroy) and AWS CDK (bootstrap + ChangeSet deploy/update/destroy) E2E fixtures |
 | `mise run test-fuzz` | `23` VM fuzz roots across all `22` pure packages (`--seeds 16` + `--fuzz 2s`) |
 | `mise run test-fuzz-deep` | Extended VM fuzzing (`--seeds 32` + `--fuzz 10s`) across all `22` pure packages |
 | `mise run test-guard` | Runtime guard checks (`--guard`) across fast native suites + core pure packages |
