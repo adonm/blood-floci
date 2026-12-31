@@ -1,858 +1,383 @@
-/// AWS API Gateway REST v1 control-plane router, handlers, and JSON serializers.
+/// AWS API Gateway REST v1 control-plane router and core API/resource/method/integration/model handlers.
 namespace floci_apigateway
 
 /// Dispatches an AWS API Gateway REST v1 request (including `/restapis/{id}/{stage}/_user_request_/...`).
 pub fn ApiGatewayState.handle_v1(mut s: ApiGatewayState, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
     let segs = split_path_segments(req.path)
-    if segs.is_empty() {
-        return ApiGatewayDispatchResult.unhandled()
-    }
-
+    if segs.is_empty() { return ApiGatewayDispatchResult.unhandled() }
     let first = segs[0]
-
-    // Live execute-api prefix: /execute-api/{apiId}/{stage}[/{path...}]
     if first == "execute-api" && segs.len() >= 3u64 {
-        let api_id = segs[1].clone()
-        let stage = segs[2].clone()
         let tail = join_path_tail(segs, 3u64)
-        let exec_path = if tail.is_empty() { "/" } else { "/$tail" }
-        return s.handle_execute_api(api_id, stage, exec_path, req)
+        return s.handle_execute_api(segs[1].clone(), segs[2].clone(), if tail.is_empty() { "/" } else { "/$tail" }, req)
     }
+    if first == "restapis" && segs.len() >= 4u64 && segs[3] == "_user_request_" {
+        let tail = join_path_tail(segs, 4u64)
+        return s.handle_execute_api(segs[1].clone(), segs[2].clone(), if tail.is_empty() { "/" } else { "/$tail" }, req)
+    }
+    let req_id = req.caller.request_id.clone()
+    dispatch_v1_inner(mut s, req, segs) catch { e => err_to_dispatch(e, req_id) }
+}
 
-    // REST APIs & live _user_request_ execution
-    if first == "restapis" {
-        if segs.len() >= 4u64 && segs[3] == "_user_request_" {
-            let api_id = segs[1].clone()
-            let stage = segs[2].clone()
-            let tail = join_path_tail(segs, 4u64)
-            let exec_path = if tail.is_empty() { "/" } else { "/$tail" }
-            return s.handle_execute_api(api_id, stage, exec_path, req)
-        }
-        return dispatch_v1_restapis(mut s, req, segs)
-    }
-
-    if first == "apikeys" {
-        return dispatch_v1_apikeys(mut s, req, segs)
-    }
-    if first == "usageplans" {
-        return dispatch_v1_usageplans(mut s, req, segs)
-    }
-    if first == "domainnames" {
-        return dispatch_v1_domainnames(mut s, req, segs)
-    }
-    if first == "vpclinks" {
-        return dispatch_v1_vpclinks(mut s, req, segs)
-    }
-    if first == "account" && segs.len() == 1u64 {
-        return dispatch_v1_account(mut s, req)
-    }
-    if first == "tags" && segs.len() >= 2u64 {
-        return dispatch_v1_tags(mut s, req, segs)
-    }
-
+priv fn dispatch_v1_inner(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let first = segs[0]
+    if first == "restapis" { return dispatch_v1_restapis(mut s, req, segs)? }
+    if first == "apikeys" { return dispatch_v1_apikeys(mut s, req, segs)? }
+    if first == "usageplans" { return dispatch_v1_usageplans(mut s, req, segs)? }
+    if first == "domainnames" { return dispatch_v1_domainnames(mut s, req, segs)? }
+    if first == "vpclinks" { return dispatch_v1_vpclinks(mut s, req, segs)? }
+    if first == "account" && segs.len() == 1u64 { return dispatch_v1_account(mut s, req) }
+    if first == "tags" && segs.len() >= 2u64 { return dispatch_tags_for_arn(mut s, req, segs, 1u64, false)? }
     ApiGatewayDispatchResult.unhandled()
+}
+
+// ────────────────────────── Shared v1 Lookups & Helpers ──────────────────────────
+
+priv fn v1_api(s: ApiGatewayState, req: floci_core.AwsRequest, api_id: str) -> RestApi fails { floci_core.AwsError } {
+    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
+        fail apigw_not_found("Invalid API identifier specified ${req.caller.account_id}:$api_id")
+    }
+    api
+}
+
+priv fn v1_resource(s: ApiGatewayState, req: floci_core.AwsRequest, api_id: str, res_id: str) -> (RestApi, ApiResource) fails { floci_core.AwsError } {
+    let api = v1_api(s, req, api_id)?
+    let .Some(res) = api.resources.get_cloned(res_id) else { fail apigw_not_found("Invalid Resource identifier specified") }
+    (api, res)
+}
+
+priv fn v1_method(s: ApiGatewayState, req: floci_core.AwsRequest, api_id: str, res_id: str, hm: str) -> (RestApi, ApiResource, MethodConfig) fails { floci_core.AwsError } {
+    let (api, res) = v1_resource(s, req, api_id, res_id)?
+    let .Some(m) = res.resource_methods.get_cloned(hm) else { fail apigw_not_found("Invalid Method identifier specified") }
+    (api, res, m)
+}
+
+priv fn v1_integration(s: ApiGatewayState, req: floci_core.AwsRequest, api_id: str, res_id: str, hm: str) -> (RestApi, ApiResource, MethodConfig, IntegrationConfig) fails { floci_core.AwsError } {
+    let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+    let .Some(integ) = m.method_integration.clone() else { fail apigw_not_found("Invalid Integration identifier specified") }
+    (api, res, m, integ)
+}
+
+priv fn v1_put_method_state(mut s: ApiGatewayState, api_id: str, move api: RestApi, res_id: str, move res: ApiResource, hm: str, move m: MethodConfig) {
+    res.resource_methods.insert(hm.clone(), move m)
+    api.resources.insert(res_id.clone(), move res)
+    s.rest_apis.insert(api_id.clone(), move api)
+}
+
+priv fn has_embed_methods(req: floci_core.AwsRequest) -> bool {
+    for v in req.query_params().get_all("embed") { if floci_core.eq_ascii_ci(v, "methods") { return true } }
+    false
+}
+
+priv fn v1_resource_resp(status: u16, res: ApiResource, embed: bool, req_id: str) -> ApiGatewayDispatchResult {
+    if embed { v1_json_resp(status, res, req_id) } else { v1_json_resp(status, to_v1_resource_summary(res), req_id) }
 }
 
 // ────────────────────────── /restapis ──────────────────────────
 
-priv fn dispatch_v1_restapis(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
+priv fn dispatch_v1_restapis(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let n = segs.len()
-
-    // /restapis
     if n == 1u64 {
         return match req.method {
-            .Post => v1_create_or_import_rest_api(mut s, req),
+            .Post => v1_create_or_import_rest_api(mut s, req)?,
             .Get => v1_get_rest_apis(s, req),
-            _ => bad_request_response("Unsupported method on /restapis", req_id),
+            _ => fail apigw_bad_request("Unsupported method on /restapis"),
         }
     }
-
     let api_id = floci_core.percent_decode_str(segs[1])
-
-    // /restapis/{id}
     if n == 2u64 {
         return match req.method {
-            .Get => v1_get_rest_api(s, api_id, req),
-            .Put => v1_put_rest_api(mut s, api_id, req),
-            .Patch => v1_update_rest_api(mut s, api_id, req),
-            .Delete => v1_delete_rest_api(mut s, api_id, req),
-            _ => bad_request_response("Unsupported method on /restapis/{id}", req_id),
+            .Get => v1_json_resp(200u16, to_v1_rest_api_dto(v1_api(s, req, api_id)?), req.caller.request_id),
+            .Put => v1_put_rest_api(mut s, api_id, req)?,
+            .Patch => v1_update_rest_api(mut s, api_id, req)?,
+            .Delete => {
+                if s.rest_apis.remove(api_id) is .None { fail apigw_not_found("Invalid API identifier specified ${req.caller.account_id}:$api_id") }
+                empty_resp(202u16, req.caller.request_id)
+            },
+            _ => fail apigw_bad_request("Unsupported method on /restapis/{id}"),
         }
     }
-
     let sub = segs[2]
-    if sub == "resources" {
-        return dispatch_v1_resources(mut s, api_id, req, segs)
-    }
-    if sub == "models" {
-        return dispatch_v1_models(mut s, api_id, req, segs)
-    }
-    if sub == "deployments" {
-        return dispatch_v1_deployments(mut s, api_id, req, segs)
-    }
-    if sub == "stages" {
-        return dispatch_v1_stages(mut s, api_id, req, segs)
-    }
-    if sub == "authorizers" {
-        return dispatch_v1_authorizers(mut s, api_id, req, segs)
-    }
-    if sub == "requestvalidators" {
-        return dispatch_v1_validators(mut s, api_id, req, segs)
-    }
-
-    not_found_response("Unknown API Gateway REST v1 resource path", req_id)
+    if sub == "resources" { return dispatch_v1_resources(mut s, api_id, req, segs)? }
+    if sub == "models" { return dispatch_v1_models(mut s, api_id, req, segs)? }
+    if sub == "deployments" { return dispatch_v1_deployments(mut s, api_id, req, segs)? }
+    if sub == "stages" { return dispatch_v1_stages(mut s, api_id, req, segs)? }
+    if sub == "authorizers" { return dispatch_v1_authorizers(mut s, api_id, req, segs)? }
+    if sub == "requestvalidators" { return dispatch_v1_validators(mut s, api_id, req, segs)? }
+    fail apigw_not_found("Unknown API Gateway REST v1 resource path")
 }
 
-priv fn rest_api_not_found(account_id: str, api_id: str, req_id: str) -> ApiGatewayDispatchResult {
-    not_found_response("Invalid API identifier specified $account_id:$api_id", req_id)
-}
-
-priv fn v1_create_or_import_rest_api(mut s: ApiGatewayState, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
+priv fn v1_create_or_import_rest_api(mut s: ApiGatewayState, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
     let qp = req.query_params()
-    let mode = floci_core.ascii_lower(qp.get("mode") ?? "")
     let body = floci_core.parse_json_or_empty(req.body)
-
-    let is_import = mode == "import"
-        || floci_core.json_str(body, "openapi") is .Some(_)
-        || floci_core.json_str(body, "swagger") is .Some(_)
-
-    if is_import {
-        let fail_on_warnings = qp.get_bool("failonwarnings") ?? false
-        let ep_param = qp.get("endpointConfigurationTypes")
-        let .Some(plan) = import_openapi_plan(
-            mut s.rng, body, .None, .None, .None, .None, false, ep_param
-        ) else {
-            return bad_request_response("Invalid OpenAPI/Swagger definition", req_id)
-        }
-        if fail_on_warnings && !plan.warnings.is_empty() {
-            let msg = std.text.join(plan.warnings, "; ")
-            return bad_request_response("Errors found during import: $msg", req_id)
-        }
-
-        let api_id = next_apigw_id(mut s.rng, 10u64)
-        let now_s = req.caller.now_epoch_secs()
-        let api = RestApi {
-            id: api_id.clone(),
-            account_id: req.caller.account_id.clone(),
-            aws_region: req.caller.aws_region.clone(),
-            name: plan.name,
-            description: plan.description,
-            version: plan.version,
-            created_date: now_s,
-            root_resource_id: plan.root_resource_id,
-            api_key_source: "HEADER",
-            endpoint_types: plan.endpoint_types,
-            vpc_endpoint_ids: [],
-            binary_media_types: plan.binary_media_types,
-            minimum_compression_size: .None,
-            disable_execute_api_endpoint: false,
-            policy: plan.policy,
-            warnings: plan.warnings,
-            tags: std.SecureMap.with_key(floci_core.default_sip_key()),
-            resources: plan.resources,
-            models: plan.models,
-            deployments: std.SecureMap.with_key(floci_core.default_sip_key()),
-            stages: std.SecureMap.with_key(floci_core.default_sip_key()),
-            authorizers: std.SecureMap.with_key(floci_core.default_sip_key()),
-            request_validators: plan.validators,
-        }
-        let json_out = serialize_rest_api(api)
-        let _ = s.rest_apis.put(api_id.clone(), move api)
-        return ApiGatewayDispatchResult.responded(
-            floci_core.AwsResponse.json(201u16, json_out).with_request_id(req_id)
-        )
-    }
-
-    let name = floci_core.json_str_or(body, "name", "")
-    if name.trim().is_empty() {
-        return bad_request_response("No name specified for REST API", req_id)
-    }
-
+    let is_import = floci_core.ascii_lower(qp.get("mode") ?? "") == "import"
+        || floci_core.json_str(body, "openapi") is .Some(_) || floci_core.json_str(body, "swagger") is .Some(_)
     let api_id = next_apigw_id(mut s.rng, 10u64)
-    let root_id = next_apigw_id(mut s.rng, 10u64)
     let now_s = req.caller.now_epoch_secs()
 
-    let endpoint_types: Vec<str> = []
-    let vpc_endpoint_ids: Vec<str> = []
-    if floci_core.json_get(body, "endpointConfiguration") is .Some(ep) {
-        for t in floci_core.json_str_list(ep, "types") {
-            endpoint_types.push(floci_core.ascii_upper(t))
+    let api = if is_import {
+        let ep_param = qp.get("endpointConfigurationTypes")
+        let .Some(plan) = import_openapi_plan(mut s.rng, body, .None, .None, .None, .None, false, ep_param) else {
+            fail apigw_bad_request("Invalid OpenAPI/Swagger definition")
         }
-        for v in floci_core.json_str_list(ep, "vpcEndpointIds") {
-            vpc_endpoint_ids.push(v.clone())
+        if (qp.get_bool("failonwarnings") ?? false) && !plan.warnings.is_empty() {
+            fail apigw_bad_request("Errors found during import: ${std.text.join(plan.warnings, "; ")}")
+        }
+        RestApi {
+            id: api_id.clone(), account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(),
+            name: plan.name, description: plan.description, version: plan.version, created_date: now_s,
+            root_resource_id: plan.root_resource_id, api_key_source: "HEADER", endpoint_types: plan.endpoint_types,
+            vpc_endpoint_ids: [], binary_media_types: plan.binary_media_types, minimum_compression_size: .None,
+            disable_execute_api_endpoint: false, policy: plan.policy, warnings: plan.warnings,
+            tags: Map.new(), resources: plan.resources, models: plan.models,
+            deployments: Map.new(), stages: Map.new(), authorizers: Map.new(), request_validators: plan.validators,
+        }
+    } else {
+        let name = floci_core.json_str_or(body, "name", "")
+        if name.trim().is_empty() { fail apigw_bad_request("No name specified for REST API") }
+        let root_id = next_apigw_id(mut s.rng, 10u64)
+        let ep_types: Vec<str> = []
+        let vpc_ids: Vec<str> = []
+        if floci_core.json_get(body, "endpointConfiguration") is .Some(ep) {
+            for t in floci_core.json_str_list(ep, "types") { ep_types.push(floci_core.ascii_upper(t)) }
+            vpc_ids = floci_core.json_str_list(ep, "vpcEndpointIds")
+        }
+        if ep_types.is_empty() { ep_types.push("EDGE") }
+        let resources: Map<str, ApiResource> = Map.new()
+        resources.insert(root_id.clone(), ApiResource { id: root_id.clone(), parent_id: .None, path_part: .None, path: "/", resource_methods: Map.new() })
+        RestApi {
+            id: api_id.clone(), account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(),
+            name, description: floci_core.json_str(body, "description"), version: floci_core.json_str(body, "version"),
+            created_date: now_s, root_resource_id: root_id, api_key_source: floci_core.json_str_or(body, "apiKeySource", "HEADER"),
+            endpoint_types: ep_types, vpc_endpoint_ids: vpc_ids,
+            binary_media_types: floci_core.json_str_list(body, "binaryMediaTypes"),
+            minimum_compression_size: floci_core.json_i64(body, "minimumCompressionSize"),
+            disable_execute_api_endpoint: floci_core.json_bool(body, "disableExecuteApiEndpoint") ?? false,
+            policy: floci_core.json_str(body, "policy"), warnings: [],
+            tags: floci_core.json_str_map(body, "tags"), resources,
+            models: Map.new(), deployments: Map.new(), stages: Map.new(), authorizers: Map.new(), request_validators: Map.new(),
         }
     }
-    if endpoint_types.is_empty() {
-        endpoint_types.push("EDGE")
-    }
-
-    let resources: std.SecureMap<str, ApiResource> = std.SecureMap.with_key(floci_core.default_sip_key())
-    let _ = resources.put(root_id.clone(), ApiResource {
-        id: root_id.clone(),
-        parent_id: .None,
-        path_part: .None,
-        path: "/",
-        resource_methods: std.SecureMap.with_key(floci_core.default_sip_key()),
-    })
-
-    let api = RestApi {
-        id: api_id.clone(),
-        account_id: req.caller.account_id.clone(),
-        aws_region: req.caller.aws_region.clone(),
-        name,
-        description: floci_core.json_str(body, "description"),
-        version: floci_core.json_str(body, "version"),
-        created_date: now_s,
-        root_resource_id: root_id,
-        api_key_source: floci_core.json_str_or(body, "apiKeySource", "HEADER"),
-        endpoint_types,
-        vpc_endpoint_ids,
-        binary_media_types: floci_core.json_str_list(body, "binaryMediaTypes"),
-        minimum_compression_size: floci_core.json_i64(body, "minimumCompressionSize"),
-        disable_execute_api_endpoint: floci_core.json_bool(body, "disableExecuteApiEndpoint") ?? false,
-        policy: floci_core.json_str(body, "policy"),
-        warnings: [],
-        tags: floci_core.json_str_secure_map(body, "tags", floci_core.default_sip_key()),
-        resources,
-        models: std.SecureMap.with_key(floci_core.default_sip_key()),
-        deployments: std.SecureMap.with_key(floci_core.default_sip_key()),
-        stages: std.SecureMap.with_key(floci_core.default_sip_key()),
-        authorizers: std.SecureMap.with_key(floci_core.default_sip_key()),
-        request_validators: std.SecureMap.with_key(floci_core.default_sip_key()),
-    }
-
-    let json_out = serialize_rest_api(api)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(
-        floci_core.AwsResponse.json(201u16, json_out).with_request_id(req_id)
-    )
+    let dto = to_v1_rest_api_dto(api)
+    s.rest_apis.insert(api_id, move api)
+    v1_json_resp(201u16, dto, req_id)
 }
+
+@derive(std.Json) priv struct V1RestApisPage { pub item: Vec<V1RestApiDto>, @std.Json(omit_empty: true) pub position: Option<str> = .None }
 
 priv fn v1_get_rest_apis(s: ApiGatewayState, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
     let qp = req.query_params()
-    let limit = qp.get_u64("limit") ?? 500u64
-    let offset = qp.get_u64("position") ?? 0u64
-
-    let pairs = floci_core.secure_map_entries(s.rest_apis)
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    let matching: Vec<RestApi> = []
-    for pair in pairs {
-        if pair.1.aws_region == req.caller.aws_region && pair.1.account_id == req.caller.account_id {
-            matching.push(pair.1.clone())
-        }
+    let matching: Vec<V1RestApiDto> = []
+    for api in floci_core.sorted_map_values<RestApi>(s.rest_apis) {
+        if api.aws_region == req.caller.aws_region && api.account_id == req.caller.account_id { matching.push(to_v1_rest_api_dto(api)) }
     }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("item")
-    w.begin_array()
-    let end_idx = if offset + limit < matching.len() { offset + limit } else { matching.len() }
-    let i = offset
-    while i < end_idx {
-        write_rest_api_object(mut w, matching[i])
-        i += 1u64
-    }
-    w.end_array()
-    if end_idx < matching.len() {
-        w.field_str("position", "$end_idx")
-    }
-    w.end_object()
-    ApiGatewayDispatchResult.responded(
-        floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id)
-    )
+    let page = floci_core.paginate_vec<V1RestApiDto>(matching, qp.get("position"), qp.get_u64("limit") ?? 500u64, 500u64, 500u64)
+    v1_json_resp(200u16, V1RestApisPage { item: page.items, position: page.next_token }, req.caller.request_id)
 }
 
-priv fn v1_get_rest_api(s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    ApiGatewayDispatchResult.responded(
-        floci_core.AwsResponse.ok_json(serialize_rest_api(api)).with_request_id(req_id)
-    )
-}
-
-priv fn v1_put_rest_api(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
+priv fn v1_put_rest_api(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v1_api(s, req, api_id)?
     let qp = req.query_params()
-    let mode = floci_core.ascii_lower(qp.get("mode") ?? "merge")
-    let merge_mode = mode != "overwrite"
-    let fail_on_warnings = qp.get_bool("failonwarnings") ?? false
+    let merge_mode = floci_core.ascii_lower(qp.get("mode") ?? "merge") != "overwrite"
     let ep_param = qp.get("endpointConfigurationTypes")
     let body = floci_core.parse_json_or_empty(req.body)
-
     let .Some(plan) = import_openapi_plan(
-        mut s.rng,
-        body,
-        .Some(api.root_resource_id.clone()),
-        .Some(api.resources.clone()),
-        .Some(api.models.clone()),
-        .Some(api.request_validators.clone()),
-        merge_mode,
-        ep_param,
-    ) else {
-        return bad_request_response("Invalid OpenAPI/Swagger definition", req_id)
+        mut s.rng, body, .Some(api.root_resource_id.clone()), .Some(api.resources.clone()),
+        .Some(api.models.clone()), .Some(api.request_validators.clone()), merge_mode, ep_param,
+    ) else { fail apigw_bad_request("Invalid OpenAPI/Swagger definition") }
+    if (qp.get_bool("failonwarnings") ?? false) && !plan.warnings.is_empty() {
+        fail apigw_bad_request("Errors found during import: ${std.text.join(plan.warnings, "; ")}")
     }
-
-    if fail_on_warnings && !plan.warnings.is_empty() {
-        let msg = std.text.join(plan.warnings, "; ")
-        return bad_request_response("Errors found during import: $msg", req_id)
-    }
-
     api.name = plan.name
-    if plan.description is .Some(d) {
-        api.description = .Some(d)
-    } else if !merge_mode {
-        api.description = .None
-    }
-    if plan.version is .Some(v) {
-        api.version = .Some(v)
-    }
-    if !plan.binary_media_types.is_empty() || !merge_mode {
-        api.binary_media_types = plan.binary_media_types
-    }
-    if plan.policy is .Some(p) {
-        api.policy = .Some(p)
-    }
-    if ep_param is .Some(_) {
-        api.endpoint_types = plan.endpoint_types
-    }
-    api.warnings = plan.warnings
-    api.resources = plan.resources
-    api.models = plan.models
-    api.request_validators = plan.validators
-    api.root_resource_id = plan.root_resource_id
-
-    let json_out = serialize_rest_api(api)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(
-        floci_core.AwsResponse.ok_json(json_out).with_request_id(req_id)
-    )
+    if plan.description is .Some(d) { api.description = .Some(d) } else if !merge_mode { api.description = .None }
+    if plan.version is .Some(v) { api.version = .Some(v) }
+    if !plan.binary_media_types.is_empty() || !merge_mode { api.binary_media_types = plan.binary_media_types }
+    if plan.policy is .Some(p) { api.policy = .Some(p) }
+    if ep_param is .Some(_) { api.endpoint_types = plan.endpoint_types }
+    api.warnings = plan.warnings; api.resources = plan.resources; api.models = plan.models
+    api.request_validators = plan.validators; api.root_resource_id = plan.root_resource_id
+    let dto = to_v1_rest_api_dto(api)
+    s.rest_apis.insert(api_id.clone(), move api)
+    v1_json_resp(200u16, dto, req.caller.request_id)
 }
 
-priv fn v1_update_rest_api(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    let body = floci_core.parse_json_or_empty(req.body)
-    let ops = parse_patch_operations(body)
-    for op in ops {
-        if op.path == "/name" {
-            if op.value is .Some(v) { api.name = v.clone() }
-        } else if op.path == "/description" {
-            if op.op == "remove" { api.description = .None }
-            else if op.value is .Some(v) { api.description = .Some(v.clone()) }
-        } else if op.path == "/apiKeySource" {
-            if op.value is .Some(v) { api.api_key_source = v.clone() }
-        } else if op.path == "/minimumCompressionSize" {
-            if op.op == "remove" {
-                api.minimum_compression_size = .None
-            } else if op.value is .Some(v) {
-                if v.trim().is_empty() {
-                    api.minimum_compression_size = .None
-                } else if parse_i64_opt(v) is .Some(n) {
-                    api.minimum_compression_size = .Some(n)
-                }
+priv fn v1_update_rest_api(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v1_api(s, req, api_id)?
+    for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+        if op.path == "/name" { if op.value is .Some(v) { api.name = v.clone() } }
+        else if op.path == "/description" { patch_opt_str(mut api.description, op) }
+        else if op.path == "/apiKeySource" { if op.value is .Some(v) { api.api_key_source = v.clone() } }
+        else if op.path == "/minimumCompressionSize" {
+            if op.op == "remove" { api.minimum_compression_size = .None }
+            else if op.value is .Some(v) {
+                if v.trim().is_empty() { api.minimum_compression_size = .None }
+                else if parse_i64_opt(v) is .Some(n) { api.minimum_compression_size = .Some(n) }
             }
         } else if op.path == "/disableExecuteApiEndpoint" {
-            if op.value is .Some(v) {
-                if parse_bool_str(v) is .Some(b) {
-                    api.disable_execute_api_endpoint = b
-                }
-            }
-        } else if op.path == "/policy" {
-            if op.op == "remove" { api.policy = .None }
-            else if op.value is .Some(v) { api.policy = .Some(v.clone()) }
-        } else if op.path.starts_with("/binaryMediaTypes/") {
-            let mt = decode_json_pointer_token(op.path[18u64..op.path.len()].clone())
-            if op.op == "add" {
-                if !api.binary_media_types.contains(mt) {
-                    api.binary_media_types.push(mt)
-                }
-            } else if op.op == "remove" {
-                let kept: Vec<str> = []
-                for item in api.binary_media_types {
-                    if item != mt { kept.push(item.clone()) }
-                }
-                api.binary_media_types = kept
-            } else if op.op == "replace" {
+            if op.value is .Some(v) { if parse_bool_str(v) is .Some(b) { api.disable_execute_api_endpoint = b } }
+        } else if op.path == "/policy" { patch_opt_str(mut api.policy, op) }
+        else if op.path.starts_with("/binaryMediaTypes/") {
+            if op.op == "replace" {
+                let mt = decode_json_pointer_token(op.path[18u64..op.path.len()].clone())
                 if op.value is .Some(nv) {
                     let kept: Vec<str> = []
-                    for item in api.binary_media_types {
-                        if item == mt { kept.push(nv.clone()) } else { kept.push(item.clone()) }
-                    }
+                    for item in api.binary_media_types { kept.push(if item == mt { nv.clone() } else { item.clone() }) }
                     api.binary_media_types = kept
                 }
-            }
+            } else { let _ = patch_str_list_item(mut api.binary_media_types, "/binaryMediaTypes/", op) }
         } else if op.path.starts_with("/endpointConfiguration/types") {
-            if op.value is .Some(v) {
-                api.endpoint_types = [floci_core.ascii_upper(v)]
-            }
+            if op.value is .Some(v) { api.endpoint_types = [floci_core.ascii_upper(v)] }
         }
     }
-
-    let json_out = serialize_rest_api(api)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(
-        floci_core.AwsResponse.ok_json(json_out).with_request_id(req_id)
-    )
-}
-
-priv fn v1_delete_rest_api(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    if s.rest_apis.remove(api_id) is .None {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(202u16).with_request_id(req_id))
+    let dto = to_v1_rest_api_dto(api)
+    s.rest_apis.insert(api_id.clone(), move api)
+    v1_json_resp(200u16, dto, req.caller.request_id)
 }
 
 // ────────────────────────── Resources, Methods & Integrations ──────────────────────────
 
-priv fn dispatch_v1_resources(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
+priv fn dispatch_v1_resources(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
     let n = segs.len()
-
-    // GET /restapis/{id}/resources
     if n == 3u64 {
-        if req.method is .Get {
-            return v1_get_resources(s, api_id, req)
-        }
-        return bad_request_response("Unsupported method on /resources", req_id)
+        if !(req.method is .Get) { fail apigw_bad_request("Unsupported method on /resources") }
+        let api = v1_api(s, req, api_id)?
+        let embed = has_embed_methods(req)
+        let list = api.resources.values()
+        list.sort_by({ a, b => a.path.cmp(b.path) })
+        if embed { return v1_items_resp(move list, req_id) }
+        let sums: Vec<V1ResourceSummaryDto> = []
+        for r in list { sums.push(to_v1_resource_summary(r)) }
+        return v1_items_resp(move sums, req_id)
     }
 
     let res_id = floci_core.percent_decode_str(segs[3])
-
-    // /restapis/{id}/resources/{resId}
     if n == 4u64 {
         return match req.method {
-            .Get => v1_get_resource(s, api_id, res_id, req),
-            .Post => v1_create_resource(mut s, api_id, res_id, req),
-            .Delete => v1_delete_resource(mut s, api_id, res_id, req),
-            _ => bad_request_response("Unsupported method on /resources/{resId}", req_id),
+            .Get => { let (_a, res) = v1_resource(s, req, api_id, res_id)?; v1_resource_resp(200u16, res, has_embed_methods(req), req_id) },
+            .Post => v1_create_resource(mut s, api_id, res_id, req)?,
+            .Delete => v1_delete_resource(mut s, api_id, res_id, req)?,
+            _ => fail apigw_bad_request("Unsupported method on /resources/{resId}"),
         }
     }
 
-    // /restapis/{id}/resources/{resId}/methods/{httpMethod}...
     if n >= 6u64 && segs[4] == "methods" {
-        let http_method = floci_core.ascii_upper(floci_core.percent_decode_str(segs[5]))
-
-        if n == 6u64 {
-            return match req.method {
-                .Put => v1_put_method(mut s, api_id, res_id, http_method, req),
-                .Get => v1_get_method(s, api_id, res_id, http_method, req),
-                .Patch => v1_update_method(mut s, api_id, res_id, http_method, req),
-                .Delete => v1_delete_method(mut s, api_id, res_id, http_method, req),
-                _ => bad_request_response("Unsupported method on method resource", req_id),
-            }
-        }
-
-        // .../methods/{httpMethod}/responses/{statusCode}
-        if n == 8u64 && segs[6] == "responses" {
-            let status_code = floci_core.percent_decode_str(segs[7])
-            return match req.method {
-                .Put => v1_put_method_response(mut s, api_id, res_id, http_method, status_code, req),
-                .Get => v1_get_method_response(s, api_id, res_id, http_method, status_code, req),
-                .Patch => v1_update_method_response(mut s, api_id, res_id, http_method, status_code, req),
-                .Delete => v1_delete_method_response(mut s, api_id, res_id, http_method, status_code, req),
-                _ => bad_request_response("Unsupported method on method response", req_id),
-            }
-        }
-
-        // .../methods/{httpMethod}/integration
-        if n == 7u64 && segs[6] == "integration" {
-            return match req.method {
-                .Put => v1_put_integration(mut s, api_id, res_id, http_method, req),
-                .Get => v1_get_integration(s, api_id, res_id, http_method, req),
-                .Patch => v1_update_integration(mut s, api_id, res_id, http_method, req),
-                .Delete => v1_delete_integration(mut s, api_id, res_id, http_method, req),
-                _ => bad_request_response("Unsupported method on integration", req_id),
-            }
-        }
-
-        // .../methods/{httpMethod}/integration/responses/{statusCode}
-        if n == 9u64 && segs[6] == "integration" && segs[7] == "responses" {
-            let status_code = floci_core.percent_decode_str(segs[8])
-            return match req.method {
-                .Put => v1_put_integration_response(mut s, api_id, res_id, http_method, status_code, req),
-                .Get => v1_get_integration_response(s, api_id, res_id, http_method, status_code, req),
-                .Patch => v1_update_integration_response(mut s, api_id, res_id, http_method, status_code, req),
-                .Delete => v1_delete_integration_response(mut s, api_id, res_id, http_method, status_code, req),
-                _ => bad_request_response("Unsupported method on integration response", req_id),
-            }
-        }
+        return dispatch_v1_method_routes(mut s, api_id, res_id, floci_core.ascii_upper(floci_core.percent_decode_str(segs[5])), req, segs)?
     }
-
-    not_found_response("Invalid Resource identifier specified", req_id)
+    fail apigw_not_found("Invalid Resource identifier specified")
 }
 
-priv fn has_embed_methods(req: floci_core.AwsRequest) -> bool {
-    let qp = req.query_params()
-    for v in qp.get_all("embed") {
-        if floci_core.eq_ascii_ci(v, "methods") {
-            return true
-        }
-    }
-    false
-}
-
-priv fn v1_get_resources(s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
+priv fn dispatch_v1_method_routes(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    let embed = has_embed_methods(req)
-    let pairs = floci_core.secure_map_entries(api.resources)
-    pairs.sort_by({ a, b => a.1.path.cmp(b.1.path) })
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("item")
-    w.begin_array()
-    for pair in pairs {
-        write_resource_object(mut w, pair.1, embed)
-    }
-    w.end_array()
-    w.end_object()
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-}
-
-priv fn v1_resolve_resource(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-) -> Result<(RestApi, ApiResource), ApiGatewayDispatchResult> {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return .Err(rest_api_not_found(req.caller.account_id, api_id, req_id))
-    }
-    let .Some(res) = api.resources.get_cloned(res_id) else {
-        return .Err(not_found_response("Invalid Resource identifier specified", req_id))
-    }
-    .Ok((api, res))
-}
-
-priv fn v1_resolve_method(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-) -> Result<(RestApi, ApiResource, MethodConfig), ApiGatewayDispatchResult> {
-    let (api, res) = match v1_resolve_resource(s, req, api_id, res_id) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(method_cfg) = res.resource_methods.get_cloned(http_method) else {
-        return .Err(not_found_response("Invalid Method identifier specified", req.caller.request_id))
-    }
-    .Ok((api, res, method_cfg))
-}
-
-priv fn v1_resolve_api_or_404(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-) -> Result<RestApi, ApiGatewayDispatchResult> {
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return .Err(rest_api_not_found(req.caller.account_id, api_id, req.caller.request_id))
-    }
-    .Ok(api)
-}
-
-priv fn respond_default_model_template(req_id: str) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("value", "{}")
-    w.end_object()
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-}
-
-priv fn v1_resolve_method_body(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-) -> Result<(RestApi, ApiResource, MethodConfig, std.json.Value), ApiGatewayDispatchResult> {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    .Ok((api, res, method_cfg, floci_core.parse_json_or_empty(req.body)))
-}
-
-priv fn v1_resolve_method_response(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-) -> Result<(RestApi, ApiResource, MethodConfig, MethodResponse), ApiGatewayDispatchResult> {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(mr) = method_cfg.method_responses.get_cloned(status_code) else {
-        return .Err(not_found_response("Invalid Response status code specified", req.caller.request_id))
-    }
-    .Ok((api, res, method_cfg, mr))
-}
-
-priv fn v1_resolve_integration(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-) -> Result<(RestApi, ApiResource, MethodConfig, IntegrationConfig), ApiGatewayDispatchResult> {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(integ) = method_cfg.method_integration.clone() else {
-        return .Err(not_found_response("Invalid Integration identifier specified", req.caller.request_id))
-    }
-    .Ok((api, res, method_cfg, integ))
-}
-
-priv fn v1_resolve_integration_body(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-) -> Result<(RestApi, ApiResource, MethodConfig, IntegrationConfig, std.json.Value), ApiGatewayDispatchResult> {
-    let (api, res, method_cfg, integ) = match v1_resolve_integration(s, req, api_id, res_id, http_method) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    .Ok((api, res, method_cfg, integ, floci_core.parse_json_or_empty(req.body)))
-}
-
-priv fn v1_resolve_integration_response(
-    s: ApiGatewayState,
-    req: floci_core.AwsRequest,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-) -> Result<(RestApi, ApiResource, MethodConfig, IntegrationConfig, IntegrationResponse), ApiGatewayDispatchResult> {
-    let (api, res, method_cfg, integ) = match v1_resolve_integration(s, req, api_id, res_id, http_method) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(ir) = integ.integration_responses.get_cloned(status_code) else {
-        return .Err(not_found_response("Invalid Response status code specified", req.caller.request_id))
-    }
-    .Ok((api, res, method_cfg, integ, ir))
-}
-
-priv fn v1_persist_method(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: RestApi,
-    res_id: str,
-    move res_in: ApiResource,
-    http_method: str,
-    move method_cfg: MethodConfig,
-) {
-    let api = move api_in
-    let res = move res_in
-    let _ = res.resource_methods.put(http_method.clone(), move method_cfg)
-    let _ = api.resources.put(res_id.clone(), move res)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-}
-
-priv fn v1_save_method(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api: RestApi,
-    res_id: str,
-    move res: ApiResource,
-    http_method: str,
-    move method_cfg: MethodConfig,
-    status: u16,
-    req_id: str,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_method_object(mut w, method_cfg, res_id)
-    let json_out = w.finish()
-    v1_persist_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v1_save_method_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api: RestApi,
-    res_id: str,
-    move res: ApiResource,
-    http_method: str,
-    move method_cfg_in: MethodConfig,
-    status_code: str,
-    move mr: MethodResponse,
-    status: u16,
-    req_id: str,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_method_response_object(mut w, mr)
-    let json_out = w.finish()
-    let method_cfg = move method_cfg_in
-    let _ = method_cfg.method_responses.put(status_code.clone(), move mr)
-    v1_persist_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v1_save_integration(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api: RestApi,
-    res_id: str,
-    move res: ApiResource,
-    http_method: str,
-    move method_cfg_in: MethodConfig,
-    move integ: IntegrationConfig,
-    status: u16,
-    req_id: str,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_integration_object(mut w, integ, res_id)
-    let json_out = w.finish()
-    let method_cfg = move method_cfg_in
-    method_cfg.method_integration = .Some(move integ)
-    v1_persist_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v1_save_integration_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api: RestApi,
-    res_id: str,
-    move res: ApiResource,
-    http_method: str,
-    move method_cfg_in: MethodConfig,
-    move integ_in: IntegrationConfig,
-    status_code: str,
-    move ir: IntegrationResponse,
-    status: u16,
-    req_id: str,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_integration_response_object(mut w, ir)
-    let json_out = w.finish()
-    let integ = move integ_in
-    let _ = integ.integration_responses.put(status_code.clone(), move ir)
-    let method_cfg = move method_cfg_in
-    method_cfg.method_integration = .Some(move integ)
-    v1_persist_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v1_get_resource(s: ApiGatewayState, api_id: str, res_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let (api, res) = match v1_resolve_resource(s, req, api_id, res_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let embed = has_embed_methods(req)
-    let w = std.json.Writer.new()
-    write_resource_object(mut w, res, embed)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-}
-
-priv fn v1_create_resource(mut s: ApiGatewayState, api_id: str, parent_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    let .Some(parent) = api.resources.get_cloned(parent_id) else {
-        return not_found_response("Invalid Resource identifier specified", req_id)
-    }
-    let body = floci_core.parse_json_or_empty(req.body)
-    let raw_part = floci_core.json_str_or(body, "pathPart", "")
-    let path_part = raw_part.trim()
-    if path_part.is_empty() {
-        return bad_request_response("Resource's path part cannot be empty", req_id)
-    }
-
-    let full_path = if parent.path == "/" {
-        "/$path_part"
-    } else {
-        "${parent.path}/$path_part"
-    }
-
-    for pair in floci_core.secure_map_entries(api.resources) {
-        if pair.1.path == full_path {
-            return conflict_response("Another resource with the same parent already has this name: $path_part", req_id)
+    let n = segs.len()
+    if n == 6u64 {
+        return match req.method {
+            .Put => v1_put_method(mut s, api_id, res_id, hm, req)?,
+            .Get => { let (_a, _r, m) = v1_method(s, req, api_id, res_id, hm)?; v1_json_resp(200u16, m, req_id) },
+            .Patch => v1_update_method(mut s, api_id, res_id, hm, req)?,
+            .Delete => {
+                let (api, res) = v1_resource(s, req, api_id, res_id)?
+                if res.resource_methods.remove(hm) is .None { fail apigw_not_found("Invalid Method identifier specified") }
+                api.resources.insert(res_id.clone(), move res); s.rest_apis.insert(api_id.clone(), move api)
+                empty_resp(204u16, req_id)
+            },
+            _ => fail apigw_bad_request("Unsupported method on method resource"),
         }
     }
+    if n == 7u64 && segs[6] == "integration" {
+        return match req.method {
+            .Put => v1_put_integration(mut s, api_id, res_id, hm, req)?,
+            .Get => { let (_a, _r, _m, integ) = v1_integration(s, req, api_id, res_id, hm)?; v1_json_resp(200u16, integ, req_id) },
+            .Patch => v1_update_integration(mut s, api_id, res_id, hm, req)?,
+            .Delete => {
+                let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+                if m.method_integration is .None { fail apigw_not_found("Invalid Integration identifier specified") }
+                m.method_integration = .None; v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+                empty_resp(204u16, req_id)
+            },
+            _ => fail apigw_bad_request("Unsupported method on integration"),
+        }
+    }
+    if n == 8u64 && segs[6] == "responses" {
+        return dispatch_v1_method_response(mut s, api_id, res_id, hm, floci_core.percent_decode_str(segs[7]), req)?
+    }
+    if n == 9u64 && segs[6] == "integration" && segs[7] == "responses" {
+        return dispatch_v1_integration_response(mut s, api_id, res_id, hm, floci_core.percent_decode_str(segs[8]), req)?
+    }
+    fail apigw_not_found("Invalid Resource identifier specified")
+}
 
+priv fn dispatch_v1_method_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let req_id = req.caller.request_id.clone()
+    match req.method {
+        .Put => v1_put_method_response(mut s, api_id, res_id, hm, sc, req)?,
+        .Get => {
+            let (_a, _r, m) = v1_method(s, req, api_id, res_id, hm)?
+            let .Some(mr) = m.method_responses.get_cloned(sc) else { fail apigw_not_found("Invalid Response status code specified") }
+            v1_json_resp(200u16, mr, req_id)
+        },
+        .Patch => v1_update_method_response(mut s, api_id, res_id, hm, sc, req)?,
+        .Delete => {
+            let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+            if m.method_responses.remove(sc) is .None { fail apigw_not_found("Invalid Response status code specified") }
+            v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+            empty_resp(204u16, req_id)
+        },
+        _ => fail apigw_bad_request("Unsupported method on method response"),
+    }
+}
+
+priv fn dispatch_v1_integration_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let req_id = req.caller.request_id.clone()
+    match req.method {
+        .Put => v1_put_integration_response(mut s, api_id, res_id, hm, sc, req)?,
+        .Get => {
+            let (_a, _r, _m, integ) = v1_integration(s, req, api_id, res_id, hm)?
+            let .Some(ir) = integ.integration_responses.get_cloned(sc) else { fail apigw_not_found("Invalid Response status code specified") }
+            v1_json_resp(200u16, ir, req_id)
+        },
+        .Patch => v1_update_integration_response(mut s, api_id, res_id, hm, sc, req)?,
+        .Delete => {
+            let (api, res, m, integ) = v1_integration(s, req, api_id, res_id, hm)?
+            if integ.integration_responses.remove(sc) is .None { fail apigw_not_found("Invalid Response status code specified") }
+            m.method_integration = .Some(move integ); v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+            empty_resp(204u16, req_id)
+        },
+        _ => fail apigw_bad_request("Unsupported method on integration response"),
+    }
+}
+
+priv fn v1_create_resource(mut s: ApiGatewayState, api_id: str, parent_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, parent) = v1_resource(s, req, api_id, parent_id)?
+    let path_part = floci_core.json_str_or(floci_core.parse_json_or_empty(req.body), "pathPart", "").trim()
+    if path_part.is_empty() { fail apigw_bad_request("Resource's path part cannot be empty") }
+    let full_path = if parent.path == "/" { "/$path_part" } else { "${parent.path}/$path_part" }
+    for r in api.resources.values_view() {
+        if r.path == full_path { fail apigw_conflict("Another resource with the same parent already has this name: $path_part") }
+    }
     let new_id = next_apigw_id(mut s.rng, 6u64)
-    let created = ApiResource {
-        id: new_id.clone(),
-        parent_id: .Some(parent_id.clone()),
-        path_part: .Some(path_part),
-        path: full_path,
-        resource_methods: std.SecureMap.with_key(floci_core.default_sip_key()),
-    }
-    let w = std.json.Writer.new()
-    write_resource_object(mut w, created, false)
-    let json_out = w.finish()
-    let _ = api.resources.put(new_id, move created)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(201u16, json_out).with_request_id(req_id))
+    let created = ApiResource { id: new_id.clone(), parent_id: .Some(parent_id.clone()), path_part: .Some(path_part), path: full_path, resource_methods: Map.new() }
+    let resp = v1_resource_resp(201u16, created, false, req.caller.request_id)
+    api.resources.insert(new_id, move created); s.rest_apis.insert(api_id.clone(), move api)
+    resp
 }
 
-priv fn v1_delete_resource(mut s: ApiGatewayState, api_id: str, res_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req_id)
-    }
-    let .Some(target) = api.resources.get_cloned(res_id) else {
-        return not_found_response("Invalid Resource identifier specified", req_id)
-    }
-    if target.parent_id is .None {
-        return bad_request_response("Cannot delete root resource", req_id)
-    }
+priv fn v1_delete_resource(mut s: ApiGatewayState, api_id: str, res_id: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, target) = v1_resource(s, req, api_id, res_id)?
+    if target.parent_id is .None { fail apigw_bad_request("Cannot delete root resource") }
     let prefix = "${target.path}/"
     let to_remove: Vec<str> = [res_id.clone()]
-    for pair in floci_core.secure_map_entries(api.resources) {
-        if pair.1.path.starts_with(prefix) {
-            to_remove.push(pair.0.clone())
-        }
-    }
-    for rid in to_remove {
-        let _ = api.resources.remove(rid)
-    }
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(202u16).with_request_id(req_id))
+    for pair in api.resources.entries() { if pair.1.path.starts_with(prefix) { to_remove.push(pair.0.clone()) } }
+    for rid in to_remove { let _ = api.resources.remove(rid) }
+    s.rest_apis.insert(api_id.clone(), move api)
+    empty_resp(202u16, req.caller.request_id)
 }
 
-priv fn v1_put_method(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let (api, res) = match v1_resolve_resource(s, req, api_id, res_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
+priv fn v1_put_method(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res) = v1_resource(s, req, api_id, res_id)?
     let body = floci_core.parse_json_or_empty(req.body)
-    let method_cfg = MethodConfig {
-        http_method: http_method.clone(),
+    let m = MethodConfig {
+        http_method: hm.clone(),
         authorization_type: floci_core.json_str_or(body, "authorizationType", "NONE"),
         authorizer_id: floci_core.json_str(body, "authorizerId"),
         api_key_required: floci_core.json_bool(body, "apiKeyRequired") ?? false,
@@ -860,208 +385,65 @@ priv fn v1_put_method(
         authorization_scopes: floci_core.json_str_list(body, "authorizationScopes"),
         request_validator_id: floci_core.json_str(body, "requestValidatorId"),
         request_parameters: json_bool_map_from(body, "requestParameters"),
-        request_models: floci_core.json_str_secure_map(body, "requestModels", floci_core.default_sip_key()),
-        method_responses: std.SecureMap.with_key(floci_core.default_sip_key()),
-        method_integration: .None,
+        request_models: floci_core.json_str_map(body, "requestModels"),
+        method_responses: Map.new(), method_integration: .None,
     }
-    v1_save_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, 201u16, req_id)
+    let resp = v1_json_resp(201u16, m.clone(), req.caller.request_id)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
 
-priv fn v1_get_method(
-    s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
+priv fn v1_update_method(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+    for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+        if op.path == "/authorizationType" { if op.value is .Some(v) { m.authorization_type = v.clone() } }
+        else if op.path == "/authorizerId" { patch_opt_str(mut m.authorizer_id, op) }
+        else if op.path == "/apiKeyRequired" { if op.value is .Some(v) { if parse_bool_str(v) is .Some(b) { m.api_key_required = b } } }
+        else if op.path == "/operationName" { patch_opt_str(mut m.operation_name, op) }
+        else if op.path == "/requestValidatorId" { patch_opt_str(mut m.request_validator_id, op) }
+        else if patch_bool_map(mut m.request_parameters, "/requestParameters/", op) {}
+        else if patch_str_map(mut m.request_models, "/requestModels/", op) {}
     }
-    let req_id = req.caller.request_id
-    let w = std.json.Writer.new()
-    write_method_object(mut w, method_cfg, res_id)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+    let resp = v1_json_resp(200u16, m.clone(), req.caller.request_id)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
 
-priv fn v1_update_method(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, body) = match v1_resolve_method_body(s, req, api_id, res_id, http_method) { .Ok(t) => t, .Err(e) => return e }
-    for op in parse_patch_operations(body) {
-        if op.path == "/authorizationType" {
-            if op.value is .Some(v) { method_cfg.authorization_type = v.clone() }
-        } else if op.path == "/authorizerId" {
-            if op.op == "remove" { method_cfg.authorizer_id = .None }
-            else if op.value is .Some(v) { method_cfg.authorizer_id = .Some(v.clone()) }
-        } else if op.path == "/apiKeyRequired" {
-            if op.value is .Some(v) {
-                if parse_bool_str(v) is .Some(b) { method_cfg.api_key_required = b }
-            }
-        } else if op.path == "/operationName" {
-            if op.op == "remove" { method_cfg.operation_name = .None }
-            else if op.value is .Some(v) { method_cfg.operation_name = .Some(v.clone()) }
-        } else if op.path == "/requestValidatorId" {
-            if op.op == "remove" { method_cfg.request_validator_id = .None }
-            else if op.value is .Some(v) { method_cfg.request_validator_id = .Some(v.clone()) }
-        } else if op.path.starts_with("/requestParameters/") {
-            let k = decode_json_pointer_token(op.path[19u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = method_cfg.request_parameters.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = method_cfg.request_parameters.put(k, parse_bool_str(v) ?? false)
-            }
-        } else if op.path.starts_with("/requestModels/") {
-            let k = decode_json_pointer_token(op.path[15u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = method_cfg.request_models.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = method_cfg.request_models.put(k, v.clone())
-            }
-        }
-    }
-
-    v1_save_method(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, 200u16, req.caller.request_id)
-}
-
-priv fn v1_delete_method(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let req_id = req.caller.request_id.clone()
-    let (api, res) = match v1_resolve_resource(s, req, api_id, res_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if res.resource_methods.remove(http_method) is .None {
-        return not_found_response("Invalid Method identifier specified", req_id)
-    }
-    let _ = api.resources.put(res_id.clone(), move res)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
-}
-
-priv fn v1_put_method_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, body) = match v1_resolve_method_body(s, req, api_id, res_id, http_method) { .Ok(t) => t, .Err(e) => return e }
-    let mr = MethodResponse {
-        status_code: status_code.clone(),
-        response_parameters: json_bool_map_from(body, "responseParameters"),
-        response_models: floci_core.json_str_secure_map(body, "responseModels", floci_core.default_sip_key()),
-    }
-    v1_save_method_response(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, status_code, move mr, 201u16, req.caller.request_id)
-}
-
-priv fn v1_get_method_response(
-    s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (_api, _res, _method_cfg, mr) = match v1_resolve_method_response(s, req, api_id, res_id, http_method, status_code) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let w = std.json.Writer.new()
-    write_method_response_object(mut w, mr)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
-}
-
-priv fn v1_update_method_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, mr) = match v1_resolve_method_response(s, req, api_id, res_id, http_method, status_code) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let req_id = req.caller.request_id
+priv fn v1_put_method_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
     let body = floci_core.parse_json_or_empty(req.body)
-    for op in parse_patch_operations(body) {
-        if op.path.starts_with("/responseParameters/") {
-            let k = decode_json_pointer_token(op.path[20u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = mr.response_parameters.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = mr.response_parameters.put(k, parse_bool_str(v) ?? false)
-            }
-        } else if op.path.starts_with("/responseModels/") {
-            let k = decode_json_pointer_token(op.path[16u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = mr.response_models.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = mr.response_models.put(k, v.clone())
-            }
-        }
+    let mr = MethodResponse {
+        status_code: sc.clone(),
+        response_parameters: json_bool_map_from(body, "responseParameters"),
+        response_models: floci_core.json_str_map(body, "responseModels"),
     }
-    v1_save_method_response(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, status_code, move mr, 200u16, req_id)
+    let resp = v1_json_resp(201u16, mr.clone(), req.caller.request_id)
+    m.method_responses.insert(sc.clone(), move mr)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
 
-priv fn v1_delete_method_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
+priv fn v1_update_method_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+    let .Some(mr) = m.method_responses.get_cloned(sc) else { fail apigw_not_found("Invalid Response status code specified") }
+    for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+        if patch_bool_map(mut mr.response_parameters, "/responseParameters/", op) {}
+        else if patch_str_map(mut mr.response_models, "/responseModels/", op) {}
     }
-    let req_id = req.caller.request_id
-    if method_cfg.method_responses.remove(status_code) is .None {
-        return not_found_response("Invalid Response status code specified", req_id)
-    }
-    let _ = res.resource_methods.put(http_method.clone(), move method_cfg)
-    let _ = api.resources.put(res_id.clone(), move res)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
+    let resp = v1_json_resp(200u16, mr.clone(), req.caller.request_id)
+    m.method_responses.insert(sc.clone(), move mr)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
 
-priv fn v1_put_integration(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, body) = match v1_resolve_method_body(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let req_id = req.caller.request_id
+priv fn v1_put_integration(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m) = v1_method(s, req, api_id, res_id, hm)?
+    let body = floci_core.parse_json_or_empty(req.body)
     let raw_type = floci_core.json_str_or(body, "type", "")
-    let .Some(canon_type) = canonical_v1_integration_type(raw_type) else {
-        return bad_request_response("Invalid integration type specified: $raw_type", req_id)
-    }
-    let int_http_method: Option<str> = if floci_core.json_str(body, "httpMethod") is .Some(hm) {
-        .Some(floci_core.ascii_upper(hm))
-    } else {
-        .None
-    }
+    let .Some(canon_type) = canonical_v1_integration_type(raw_type) else { fail apigw_bad_request("Invalid integration type specified: $raw_type") }
     let integ = IntegrationConfig {
         integration_type: canon_type,
-        http_method: int_http_method,
+        http_method: if floci_core.json_str(body, "httpMethod") is .Some(im) { .Some(floci_core.ascii_upper(im)) } else { .None },
         uri: floci_core.json_str(body, "uri"),
         passthrough_behavior: floci_core.ascii_upper(floci_core.json_str_or(body, "passthroughBehavior", "WHEN_NO_MATCH")),
         content_handling: floci_core.json_str(body, "contentHandling"),
@@ -1069,282 +451,122 @@ priv fn v1_put_integration(
         connection_type: floci_core.ascii_upper(floci_core.json_str_or(body, "connectionType", "INTERNET")),
         connection_id: floci_core.json_str(body, "connectionId"),
         credentials: floci_core.json_str(body, "credentials"),
-        cache_namespace: floci_core.json_str(body, "cacheNamespace"),
+        cache_namespace: floci_core.json_str(body, "cacheNamespace") ?? res_id.clone(),
         cache_key_parameters: floci_core.json_str_list(body, "cacheKeyParameters"),
-        request_parameters: floci_core.json_str_secure_map(body, "requestParameters", floci_core.default_sip_key()),
-        request_templates: floci_core.json_str_secure_map(body, "requestTemplates", floci_core.default_sip_key()),
-        integration_responses: std.SecureMap.with_key(floci_core.default_sip_key()),
+        request_parameters: floci_core.json_str_map(body, "requestParameters"),
+        request_templates: floci_core.json_str_map(body, "requestTemplates"),
+        integration_responses: Map.new(),
     }
-    v1_save_integration(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, move integ, 201u16, req_id)
+    let resp = v1_json_resp(201u16, integ.clone(), req.caller.request_id)
+    m.method_integration = .Some(move integ)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
 
-priv fn v1_get_integration(
-    s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, integ) = match v1_resolve_integration(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
+priv fn v1_update_integration(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m, integ) = v1_integration(s, req, api_id, res_id, hm)?
+    for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+        if op.path == "/uri" { patch_opt_str(mut integ.uri, op) }
+        else if op.path == "/httpMethod" { if op.value is .Some(v) { integ.http_method = .Some(floci_core.ascii_upper(v)) } }
+        else if op.path == "/passthroughBehavior" { if op.value is .Some(v) { integ.passthrough_behavior = floci_core.ascii_upper(v) } }
+        else if op.path == "/contentHandling" { patch_opt_str(mut integ.content_handling, op) }
+        else if op.path == "/timeoutInMillis" { if op.value is .Some(v) { if parse_i64_opt(v) is .Some(ms) { integ.timeout_in_millis = ms } } }
+        else if op.path == "/credentials" { patch_opt_str(mut integ.credentials, op) }
+        else if patch_str_map(mut integ.request_templates, "/requestTemplates/", op) {}
+        else if patch_str_map(mut integ.request_parameters, "/requestParameters/", op) {}
     }
-    let w = std.json.Writer.new()
-    write_integration_object(mut w, integ, res_id)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+    let resp = v1_json_resp(200u16, integ.clone(), req.caller.request_id)
+    m.method_integration = .Some(move integ)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
-priv fn v1_update_integration(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, integ, body) = match v1_resolve_integration_body(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    for op in parse_patch_operations(body) {
-        if op.path == "/uri" {
-            if op.op == "remove" { integ.uri = .None }
-            else if op.value is .Some(v) { integ.uri = .Some(v.clone()) }
-        } else if op.path == "/httpMethod" {
-            if op.value is .Some(v) { integ.http_method = .Some(floci_core.ascii_upper(v)) }
-        } else if op.path == "/passthroughBehavior" {
-            if op.value is .Some(v) { integ.passthrough_behavior = floci_core.ascii_upper(v) }
-        } else if op.path == "/contentHandling" {
-            if op.op == "remove" { integ.content_handling = .None }
-            else if op.value is .Some(v) { integ.content_handling = .Some(v.clone()) }
-        } else if op.path == "/timeoutInMillis" {
-            if op.value is .Some(v) {
-                if parse_i64_opt(v) is .Some(ms) { integ.timeout_in_millis = ms }
-            }
-        } else if op.path == "/credentials" {
-            if op.op == "remove" { integ.credentials = .None }
-            else if op.value is .Some(v) { integ.credentials = .Some(v.clone()) }
-        } else if op.path.starts_with("/requestTemplates/") {
-            let k = decode_json_pointer_token(op.path[18u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = integ.request_templates.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = integ.request_templates.put(k, v.clone())
-            }
-        } else if op.path.starts_with("/requestParameters/") {
-            let k = decode_json_pointer_token(op.path[19u64..op.path.len()].clone())
-            if op.op == "remove" {
-                let _ = integ.request_parameters.remove(k)
-            } else if op.value is .Some(v) {
-                let _ = integ.request_parameters.put(k, v.clone())
-            }
-        }
-    }
-    v1_save_integration(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, move integ, 200u16, req.caller.request_id)
-}
-priv fn v1_delete_integration(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg) = match v1_resolve_method(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if method_cfg.method_integration is .None {
-        return not_found_response("Invalid Integration identifier specified", req.caller.request_id)
-    }
-    method_cfg.method_integration = .None
-    let _ = res.resource_methods.put(http_method.clone(), move method_cfg)
-    let _ = api.resources.put(res_id.clone(), move res)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req.caller.request_id))
-}
-priv fn v1_put_integration_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, integ, body) = match v1_resolve_integration_body(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
+
+priv fn v1_put_integration_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m, integ) = v1_integration(s, req, api_id, res_id, hm)?
+    let body = floci_core.parse_json_or_empty(req.body)
     let ir = IntegrationResponse {
-        status_code: status_code.clone(),
+        status_code: sc.clone(),
         selection_pattern: floci_core.json_str_or(body, "selectionPattern", ""),
         content_handling: floci_core.json_str(body, "contentHandling"),
-        response_parameters: floci_core.json_str_secure_map(body, "responseParameters", floci_core.default_sip_key()),
-        response_templates: floci_core.json_str_secure_map(body, "responseTemplates", floci_core.default_sip_key()),
+        response_parameters: floci_core.json_str_map(body, "responseParameters"),
+        response_templates: floci_core.json_str_map(body, "responseTemplates"),
     }
-    v1_save_integration_response(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, move integ, status_code, move ir, 201u16, req.caller.request_id)
+    let resp = v1_json_resp(201u16, ir.clone(), req.caller.request_id)
+    integ.integration_responses.insert(sc.clone(), move ir)
+    m.method_integration = .Some(move integ)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
-priv fn v1_get_integration_response(
-    s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (_api, _res, _method_cfg, _integ, ir) = match v1_resolve_integration_response(s, req, api_id, res_id, http_method, status_code) {
-        .Ok(t) => t,
-        .Err(e) => return e,
+
+priv fn v1_update_integration_response(mut s: ApiGatewayState, api_id: str, res_id: str, hm: str, sc: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, res, m, integ) = v1_integration(s, req, api_id, res_id, hm)?
+    let .Some(ir) = integ.integration_responses.get_cloned(sc) else { fail apigw_not_found("Invalid Response status code specified") }
+    for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+        if op.path == "/selectionPattern" { ir.selection_pattern = if op.value is .Some(v) { v.clone() } else { "" } }
+        else if op.path == "/contentHandling" { patch_opt_str(mut ir.content_handling, op) }
+        else if patch_str_map(mut ir.response_parameters, "/responseParameters/", op) {}
+        else if patch_str_map(mut ir.response_templates, "/responseTemplates/", op) {}
     }
-    let w = std.json.Writer.new()
-    write_integration_response_object(mut w, ir)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req.caller.request_id))
+    let resp = v1_json_resp(200u16, ir.clone(), req.caller.request_id)
+    integ.integration_responses.insert(sc.clone(), move ir)
+    m.method_integration = .Some(move integ)
+    v1_put_method_state(mut s, api_id, move api, res_id, move res, hm, move m)
+    resp
 }
-priv fn v1_update_integration_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, integ, ir) = match v1_resolve_integration_response(s, req, api_id, res_id, http_method, status_code) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let body = floci_core.parse_json_or_empty(req.body)
-    for op in parse_patch_operations(body) {
-        if op.path == "/selectionPattern" {
-            ir.selection_pattern = if op.value is .Some(v) { v.clone() } else { "" }
-        } else if op.path == "/contentHandling" {
-            if op.op == "remove" { ir.content_handling = .None }
-            else if op.value is .Some(v) { ir.content_handling = .Some(v.clone()) }
-        } else if op.path.starts_with("/responseParameters/") {
-            let k = decode_json_pointer_token(op.path[20u64..op.path.len()].clone())
-            if op.op == "remove" { let _ = ir.response_parameters.remove(k) }
-            else if op.value is .Some(v) { let _ = ir.response_parameters.put(k, v.clone()) }
-        } else if op.path.starts_with("/responseTemplates/") {
-            let k = decode_json_pointer_token(op.path[19u64..op.path.len()].clone())
-            if op.op == "remove" { let _ = ir.response_templates.remove(k) }
-            else if op.value is .Some(v) { let _ = ir.response_templates.put(k, v.clone()) }
-        }
-    }
-    v1_save_integration_response(mut s, api_id, move api, res_id, move res, http_method, move method_cfg, move integ, status_code, move ir, 200u16, req.caller.request_id)
-}
-priv fn v1_delete_integration_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    res_id: str,
-    http_method: str,
-    status_code: str,
-    req: floci_core.AwsRequest,
-) -> ApiGatewayDispatchResult {
-    let (api, res, method_cfg, integ) = match v1_resolve_integration(s, req, api_id, res_id, http_method) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if integ.integration_responses.remove(status_code) is .None {
-        return not_found_response("Invalid Response status code specified", req.caller.request_id)
-    }
-    method_cfg.method_integration = .Some(move integ)
-    let _ = res.resource_methods.put(http_method.clone(), move method_cfg)
-    let _ = api.resources.put(res_id.clone(), move res)
-    let _ = s.rest_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req.caller.request_id))
-}
+
 // ────────────────────────── Models ──────────────────────────
-priv fn dispatch_v1_models(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
+
+@derive(std.Json) priv struct V1TemplateValueDto { pub value: str }
+
+priv fn dispatch_v1_models(mut s: ApiGatewayState, api_id: str, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v1_api(s, req, api_id)?
     let req_id = req.caller.request_id.clone()
-    let .Some(api) = s.rest_apis.get_cloned(api_id) else {
-        return rest_api_not_found(req.caller.account_id, api_id, req.caller.request_id)
-    }
     let n = segs.len()
     if n == 3u64 {
         if req.method is .Post {
             let body = floci_core.parse_json_or_empty(req.body)
             let name = floci_core.json_str_or(body, "name", "")
-            if name.trim().is_empty() {
-                return bad_request_response("Model name must be specified", req.caller.request_id)
-            }
-            if api.models.contains(name) {
-                return conflict_response("Model name already exists: $name", req.caller.request_id)
-            }
+            if name.trim().is_empty() { fail apigw_bad_request("Model name must be specified") }
+            if api.models.contains(name) { fail apigw_conflict("Model name already exists: $name") }
             let model = ModelConfig {
-                id: next_apigw_id(mut s.rng, 6u64),
-                name: name.clone(),
+                id: next_apigw_id(mut s.rng, 6u64), name: name.clone(),
                 description: floci_core.json_str(body, "description"),
                 schema: floci_core.json_str_or(body, "schema", "{}"),
                 content_type: floci_core.json_str_or(body, "contentType", "application/json"),
             }
-            let w = std.json.Writer.new()
-            write_model_object(mut w, model)
-            let json_out = w.finish()
-            let _ = api.models.put(name, move model)
-            let _ = s.rest_apis.put(api_id.clone(), move api)
-            return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(201u16, json_out).with_request_id(req_id))
+            let resp = v1_json_resp(201u16, model.clone(), req_id)
+            api.models.insert(name, move model); s.rest_apis.insert(api_id.clone(), move api)
+            return resp
         }
-        if req.method is .Get {
-            let pairs = floci_core.secure_map_entries(api.models)
-            pairs.sort_by({ a, b => a.0.cmp(b.0) })
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("item")
-            w.begin_array()
-            for pair in pairs {
-                write_model_object(mut w, pair.1)
-            }
-            w.end_array()
-            w.end_object()
-            return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-        }
-        return bad_request_response("Unsupported method on /models", req_id)
+        if req.method is .Get { return v1_items_resp(floci_core.sorted_map_values<ModelConfig>(api.models), req_id) }
+        fail apigw_bad_request("Unsupported method on /models")
     }
-
-    let model_name = floci_core.percent_decode_str(segs[3])
-
+    let name = floci_core.percent_decode_str(segs[3])
     if n == 5u64 && segs[4] == "default_template" && req.method is .Get {
-        if !api.models.contains(model_name) {
-            return not_found_response("Invalid Model name specified", req_id)
-        }
-        return respond_default_model_template(req_id)
+        if !api.models.contains(name) { fail apigw_not_found("Invalid Model name specified") }
+        return v1_json_resp(200u16, V1TemplateValueDto { value: "{}" }, req_id)
     }
-
     if n == 4u64 {
         if req.method is .Get {
-            let .Some(model) = api.models.get_cloned(model_name) else {
-                return not_found_response("Invalid Model name specified", req_id)
-            }
-            let w = std.json.Writer.new()
-            write_model_object(mut w, model)
-            return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+            let .Some(m) = api.models.get_cloned(name) else { fail apigw_not_found("Invalid Model name specified") }
+            return v1_json_resp(200u16, m, req_id)
         }
         if req.method is .Patch {
-            let .Some(model) = api.models.get_cloned(model_name) else {
-                return not_found_response("Invalid Model name specified", req_id)
+            let .Some(m) = api.models.get_cloned(name) else { fail apigw_not_found("Invalid Model name specified") }
+            for op in parse_patch_operations(floci_core.parse_json_or_empty(req.body)) {
+                if op.path == "/schema" { if op.value is .Some(v) { m.schema = v.clone() } }
+                else if op.path == "/description" { patch_opt_str(mut m.description, op) }
+                else if op.path == "/contentType" { if op.value is .Some(v) { m.content_type = v.clone() } }
             }
-            let body = floci_core.parse_json_or_empty(req.body)
-            for op in parse_patch_operations(body) {
-                if op.path == "/schema" {
-                    if op.value is .Some(v) { model.schema = v.clone() }
-                } else if op.path == "/description" {
-                    if op.op == "remove" { model.description = .None }
-                    else if op.value is .Some(v) { model.description = .Some(v.clone()) }
-                } else if op.path == "/contentType" {
-                    if op.value is .Some(v) { model.content_type = v.clone() }
-                }
-            }
-            let w = std.json.Writer.new()
-            write_model_object(mut w, model)
-            let json_out = w.finish()
-            let _ = api.models.put(model_name, move model)
-            let _ = s.rest_apis.put(api_id.clone(), move api)
-            return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(json_out).with_request_id(req_id))
+            let resp = v1_json_resp(200u16, m.clone(), req_id)
+            api.models.insert(name, move m); s.rest_apis.insert(api_id.clone(), move api)
+            return resp
         }
         if req.method is .Delete {
-            if api.models.remove(model_name) is .None {
-                return not_found_response("Invalid Model name specified", req_id)
-            }
-            let _ = s.rest_apis.put(api_id.clone(), move api)
-            return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(202u16).with_request_id(req_id))
+            if api.models.remove(name) is .None { fail apigw_not_found("Invalid Model name specified") }
+            s.rest_apis.insert(api_id.clone(), move api)
+            return empty_resp(202u16, req_id)
         }
     }
-
-    not_found_response("Invalid Model name specified", req_id)
+    fail apigw_not_found("Invalid Model name specified")
 }
