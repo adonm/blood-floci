@@ -1,998 +1,518 @@
 /// Cognito User Pools (`cognito-idp`) pool, client, domain, resource server, group, and IDP operations.
 namespace floci_cognito
 
-// ---------------------------------------------------------------------------
-// Shared pagination & lookup helpers
-// ---------------------------------------------------------------------------
-
-pub fn parse_pagination_offset(body: std.json.Value, field_name: str) -> u64 {
-    parse_offset_opt(floci_core.json_str(body, field_name))
+priv fn count_pool_users(s: CognitoState, pool_id: str) -> u64 {
+    let n: u64 = 0u64
+    for u in s.users.values() { if u.user_pool_id == pool_id { n += 1u64 } }
+    n
 }
 
-pub fn parse_pagination_limit(body: std.json.Value, field_name: str, default_limit: u64, max_limit: u64) -> u64 {
-    clamp_limit_opt(floci_core.json_i64(body, field_name), default_limit, max_limit)
+priv fn require_pool(s: CognitoState, pool_id: str) -> UserPool fails { floci_core.AwsError } {
+    if pool_id.is_empty() { fail bad("InvalidParameterException", "UserPoolId is required.") }
+    let .Some(pool) = s.pools.lookup_str(pool_id) else { fail bad("ResourceNotFoundException", "User pool $pool_id does not exist.") }
+    pool
 }
 
-pub fn count_pool_users(s: CognitoState, pool_id: str) -> u64 {
-    let count: u64 = 0u64
-    for u in s.users.values() {
-        if u.user_pool_id == pool_id {
-            count += 1u64
-        }
-    }
-    count
+priv fn require_client(s: CognitoState, client_id: str) -> UserPoolClient fails { floci_core.AwsError } {
+    if client_id.is_empty() { fail bad("InvalidParameterException", "ClientId is required.") }
+    let .Some(c) = s.clients.lookup_str(client_id) else { fail bad("ResourceNotFoundException", "User pool client $client_id does not exist.") }
+    c
 }
 
-pub fn require_pool(s: CognitoState, pool_id: str) -> Result<UserPool, floci_core.AwsError> {
-    if pool_id.is_empty() {
-        return bad_req("InvalidParameterException", "UserPoolId is required.")
-    }
-    let .Some(pool) = s.pools.lookup_str(pool_id) else {
-        return bad_req("ResourceNotFoundException", "User pool $pool_id does not exist.")
-    }
-    .Ok(pool)
-}
-
-pub fn require_client(s: CognitoState, client_id: str) -> Result<UserPoolClient, floci_core.AwsError> {
-    if client_id.is_empty() {
-        return bad_req("InvalidParameterException", "ClientId is required.")
-    }
-    let .Some(client) = s.clients.lookup_str(client_id) else {
-        return bad_req("ResourceNotFoundException", "User pool client $client_id does not exist.")
-    }
-    .Ok(client)
-}
-
-pub fn require_client_in_pool(
-    s: CognitoState,
-    pool_id: str,
-    client_id: str,
-) -> Result<UserPoolClient, floci_core.AwsError> {
+priv fn require_client_in_pool(s: CognitoState, pool_id: str, client_id: str) -> UserPoolClient fails { floci_core.AwsError } {
     let _ = require_pool(s, pool_id)?
-    let client = require_client(s, client_id)?
-    if client.user_pool_id != pool_id {
-        return bad_req("ResourceNotFoundException", "User pool client $client_id does not exist in user pool $pool_id.")
-    }
-    .Ok(client)
+    let c = require_client(s, client_id)?
+    if c.user_pool_id != pool_id { fail bad("ResourceNotFoundException", "User pool client $client_id does not exist in user pool $pool_id.") }
+    c
 }
 
-priv fn validate_auth_session_validity(raw_opt: Option<i64>) -> Result<i64, floci_core.AwsError> {
-    let .Some(raw) = raw_opt else {
-        return .Ok(DEFAULT_AUTH_SESSION_VALIDITY)
-    }
-    if raw < 3i64 {
-        return bad_req("InvalidParameterException", "1 validation error detected: Value '$raw' at 'authSessionValidity' failed to satisfy constraint: Member must have value greater than or equal to 3")
-    }
-    if raw > 15i64 {
-        return bad_req("InvalidParameterException", "1 validation error detected: Value '$raw' at 'authSessionValidity' failed to satisfy constraint: Member must have value less than or equal to 15")
-    }
-    .Ok(raw)
+priv fn validate_auth_session_validity(raw_opt: Option<i64>) -> i64 fails { floci_core.AwsError } {
+    let .Some(raw) = raw_opt else { return DEFAULT_AUTH_SESSION_VALIDITY }
+    if raw < 3i64 { fail bad("InvalidParameterException", "1 validation error detected: Value '$raw' at 'authSessionValidity' failed to satisfy constraint: Member must have value greater than or equal to 3") }
+    if raw > 15i64 { fail bad("InvalidParameterException", "1 validation error detected: Value '$raw' at 'authSessionValidity' failed to satisfy constraint: Member must have value less than or equal to 15") }
+    raw
 }
 
-priv fn find_pool_by_arn(s: CognitoState, resource_arn: str) -> Result<UserPool, floci_core.AwsError> {
-    for pool in s.pools.values() {
-        if pool.arn == resource_arn {
-            return .Ok(pool.clone())
-        }
-    }
-    bad_req("ResourceNotFoundException", "Resource $resource_arn not found.")
+priv fn find_pool_by_arn(s: CognitoState, resource_arn: str) -> UserPool fails { floci_core.AwsError } {
+    for pool in s.pools.values() { if pool.arn == resource_arn { return pool.clone() } }
+    fail bad("ResourceNotFoundException", "Resource $resource_arn not found.")
 }
 
-// ---------------------------------------------------------------------------
+priv fn find_idp_idx(pool: UserPool, pname: str) -> Option<u64> {
+    for i in 0u64..pool.federated_idps.len() { if pool.federated_idps[i].provider_name == pname { return .Some(i) } }
+    .None
+}
+
 // User Pool operations
-// ---------------------------------------------------------------------------
-
-priv fn op_create_user_pool(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
-    let pool_name = r.pool_name ?? ""
-    if pool_name.is_empty() {
-        return bad_req("InvalidParameterException", "PoolName is required.")
-    }
-    let now = caller.now_epoch_secs()
-    let pool_id = "${caller.aws_region}_${s.rng.next_alnum(9u64)}"
-    let arn = floci_core.build_arn(
-        caller.partition,
-        "cognito-idp",
-        caller.aws_region,
-        caller.account_id,
-        "userpool/$pool_id",
-    )
+priv fn op_create_user_pool(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolReq>(bytes)?
+    let name = r.pool_name ?? ""
+    if name.is_empty() { fail bad("InvalidParameterException", "PoolName is required.") }
+    let (now, pool_id) = (caller.now_epoch_secs(), "${caller.aws_region}_${s.rng.next_alnum(9u64)}")
+    let arn = floci_core.build_arn(caller.partition, "cognito-idp", caller.aws_region, caller.account_id, "userpool/$pool_id")
     let pool = UserPool {
-        id: pool_id.clone(),
-        name: pool_name,
-        arn,
-        account_id: caller.account_id.clone(),
-        aws_region: caller.aws_region.clone(),
-        creation_date: now,
-        last_modified_date: now,
-        mfa_configuration: r.mfa_configuration ?? "OFF",
-        sms_mfa_enabled: false,
-        software_token_mfa_enabled: .None,
-        auto_verified_attributes: r.auto_verified_attributes ?? [],
-        username_attributes: r.username_attributes ?? [],
-        alias_attributes: r.alias_attributes ?? [],
-        password_policy: apply_password_policy(r.policies, PasswordPolicy.default()),
-        lambda_config: match r.lambda_config {
-            .Some(lc) => lambda_config_from_req(lc),
-            .None => LambdaConfig.empty(),
-        },
-        custom_attributes: normalize_schema_attrs(r.schema),
-        tags: r.user_pool_tags ?? Map.new(),
-        signing_key_seed: s.rng.next_bytes(32u64),
-        signing_kid: "kid-${s.rng.next_hex(16u64)}",
-        domain: .None,
-        log_configurations: [],
-        federated_idps: Map.new(),
+        id: pool_id.clone(), name, arn, account_id: caller.account_id.clone(), aws_region: caller.aws_region.clone(),
+        creation_date: now, last_modified_date: now, mfa_configuration: r.mfa_configuration ?? "OFF",
+        auto_verified_attributes: r.auto_verified_attributes ?? [], username_attributes: r.username_attributes ?? [],
+        alias_attributes: r.alias_attributes ?? [], password_policy: apply_password_policy(r.policies, PasswordPolicy {}),
+        lambda_config: if r.lambda_config is .Some(lc) { lambda_config_from_req(lc) } else { LambdaConfig {} },
+        custom_attributes: normalize_schema_attrs(r.schema), tags: r.user_pool_tags ?? Map.new(),
+        signing_key_seed: floci_core.Base64Bytes.new(s.rng.next_bytes(32u64)), signing_kid: "kid-${s.rng.next_hex(16u64)}",
     }
     s.pools.insert(pool_id, pool.clone())
-    .Ok(floci_core.json_encode_str(UserPoolResp { user_pool: user_pool_wire(pool, 0u64) }))
+    floci_core.ok_amz11(UserPoolResp { user_pool: user_pool_wire(pool, 0u64) }, caller.request_id)
 }
 
-priv fn op_describe_user_pool(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
-    let pool = require_pool(s, r.user_pool_id ?? "")?
-    let n_users = count_pool_users(s, pool.id)
-    .Ok(floci_core.json_encode_str(UserPoolResp { user_pool: user_pool_wire(pool, n_users) }))
+priv fn op_describe_user_pool(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let pool = require_pool(s, floci_core.json_decode_body<UserPoolReq>(bytes)?.user_pool_id ?? "")?
+    floci_core.ok_amz11(UserPoolResp { user_pool: user_pool_wire(pool, count_pool_users(s, pool.id)) }, req_id)
 }
 
-priv fn op_list_user_pools(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
-    let limit = clamp_limit_opt(r.max_results, 60u64, 60u64)
-    let offset = parse_offset_opt(r.next_token)
-    let entries = s.pools.entries()
-    entries.sort_by({ a, b => a.0.cmp(b.0) })
-    let (end, next_token) = page_end_and_token(entries.len(), offset, limit)
+priv fn op_list_user_pools(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
+    let page = floci_core.paginate_vec<UserPool>(floci_core.sorted_map_values<UserPool>(s.pools), r.next_token, page_limit(r.max_results), 60u64, 60u64)
     let items: Vec<UserPoolSummaryWire> = []
-    for i in offset..end {
-        let p = entries[i].1
-        items.push(UserPoolSummaryWire {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            creation_date: p.creation_date,
-            last_modified_date: p.last_modified_date,
-            lambda_config: lambda_config_to_snap(p.lambda_config),
-        })
-    }
-    .Ok(floci_core.json_encode_str(ListUserPoolsResp { user_pools: move items, next_token }))
+    for p in page.items { items.push(UserPoolSummaryWire { id: p.id.clone(), name: p.name.clone(), creation_date: p.creation_date, last_modified_date: p.last_modified_date, lambda_config: p.lambda_config.clone() }) }
+    floci_core.ok_amz11(ListUserPoolsResp { user_pools: move items, next_token: page.next_token }, req_id)
 }
 
-priv fn op_update_user_pool(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
+priv fn op_update_user_pool(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolReq>(bytes)?
     let pool = require_pool(s, r.user_pool_id ?? "")?
     pool.password_policy = apply_password_policy(r.policies, pool.password_policy)
-    if r.lambda_config is .Some(lc) {
-        pool.lambda_config = lambda_config_from_req(lc)
-    }
-    if r.mfa_configuration is .Some(mfa) {
-        pool.mfa_configuration = mfa
-    }
-    if r.auto_verified_attributes is .Some(ava) {
-        pool.auto_verified_attributes = ava
-    }
-    if r.user_pool_tags is .Some(tags) {
-        pool.tags = tags
-    }
+    if r.lambda_config is .Some(lc) { pool.lambda_config = lambda_config_from_req(lc) }
+    if r.mfa_configuration is .Some(mfa) { pool.mfa_configuration = mfa }
+    if r.auto_verified_attributes is .Some(ava) { pool.auto_verified_attributes = ava }
+    if r.user_pool_tags is .Some(tags) { pool.tags = tags }
     pool.last_modified_date = caller.now_epoch_secs()
     s.pools.insert(pool.id.clone(), pool)
-    .Ok("{}")
+    floci_core.ok_amz11_empty(caller.request_id)
 }
 
-priv fn op_delete_user_pool(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
+priv fn op_delete_user_pool(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let pool_id = floci_core.json_decode_body<UserPoolReq>(bytes)?.user_pool_id ?? ""
     let pool = require_pool(s, pool_id)?
-    if pool.domain is .Some(dom) {
-        let _ = s.domains.remove(dom)
-    }
+    if pool.domain is .Some(dom) { let _ = s.domains.remove(dom) }
     let _ = s.pools.remove(pool_id)
-
     remove_matching(mut s.clients, { v => v.user_pool_id == pool_id })
     remove_matching(mut s.groups, { v => v.user_pool_id == pool_id })
     remove_matching(mut s.users, { v => v.user_pool_id == pool_id })
     remove_matching(mut s.resource_servers, { v => v.user_pool_id == pool_id })
     remove_matching(mut s.sessions, { v => v.user_pool_id == pool_id })
-
-    .Ok("{}")
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn op_get_user_pool_mfa_config(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
-    let pool = require_pool(s, r.user_pool_id ?? "")?
-    .Ok(floci_core.json_encode_str(mfa_config_resp(pool)))
+priv fn op_get_user_pool_mfa_config(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    floci_core.ok_amz11(mfa_config_resp(require_pool(s, floci_core.json_decode_body<UserPoolReq>(bytes)?.user_pool_id ?? "")?), req_id)
 }
 
-priv fn op_set_user_pool_mfa_config(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
+priv fn op_set_user_pool_mfa_config(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolReq>(bytes)?
     let pool = require_pool(s, r.user_pool_id ?? "")?
     if r.mfa_configuration is .Some(mfa) {
-        if mfa != "OFF" && mfa != "ON" && mfa != "OPTIONAL" {
-            return bad_req("InvalidParameterException", "Invalid MfaConfiguration value: $mfa")
-        }
+        if mfa != "OFF" && mfa != "ON" && mfa != "OPTIONAL" { fail bad("InvalidParameterException", "Invalid MfaConfiguration value: $mfa") }
         pool.mfa_configuration = mfa
     }
     pool.sms_mfa_enabled = r.sms_mfa_configuration is .Some(v) && !(v is .Null)
-    pool.software_token_mfa_enabled = match r.software_token_mfa_configuration {
-        .Some(st) => .Some(st.enabled),
-        .None => .None,
-    }
+    pool.software_token_mfa_enabled = if r.software_token_mfa_configuration is .Some(st) { .Some(st.enabled) } else { .None }
     pool.last_modified_date = caller.now_epoch_secs()
     s.pools.insert(pool.id.clone(), pool.clone())
-    .Ok(floci_core.json_encode_str(mfa_config_resp(pool)))
+    floci_core.ok_amz11(mfa_config_resp(pool), caller.request_id)
 }
 
-priv fn op_tag_resource(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<TagReq>(bytes)?
+priv fn op_pool_mutate_tags(mut s: CognitoState, bytes: [u8], req_id: str, untag: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<TagReq>(bytes)?
     let pool = find_pool_by_arn(s, r.resource_arn ?? "")?
-    if r.tags is .Some(new_tags) {
-        for pair in new_tags.entries() {
-            pool.tags.insert(pair.0.clone(), pair.1.clone())
-        }
-    }
+    if untag { floci_core.tags_remove_keys(mut pool.tags, r.tag_keys ?? []) } else { floci_core.tags_apply_map(mut pool.tags, r.tags ?? Map.new()) }
     s.pools.insert(pool.id.clone(), pool)
-    .Ok("{}")
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn op_untag_resource(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<TagReq>(bytes)?
-    let pool = find_pool_by_arn(s, r.resource_arn ?? "")?
-    if r.tag_keys is .Some(keys) {
-        for k in keys {
-            let _ = pool.tags.remove(k)
-        }
-    }
-    s.pools.insert(pool.id.clone(), pool)
-    .Ok("{}")
+priv fn op_list_tags_for_resource(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    floci_core.ok_amz11(ListTagsForResourceResp { tags: find_pool_by_arn(s, floci_core.json_decode_body<TagReq>(bytes)?.resource_arn ?? "")?.tags }, req_id)
 }
 
-priv fn op_list_tags_for_resource(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<TagReq>(bytes)?
-    let pool = find_pool_by_arn(s, r.resource_arn ?? "")?
-    .Ok(floci_core.json_encode_str(ListTagsForResourceResp { tags: pool.tags }))
-}
-
-priv fn op_add_custom_attributes(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
+priv fn op_add_custom_attributes(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolReq>(bytes)?
     let pool = require_pool(s, r.user_pool_id ?? "")?
     for attr in normalize_schema_attrs(r.custom_attributes) {
-        for existing in pool.custom_attributes {
-            if existing.name == attr.name {
-                return bad_req("InvalidParameterException", "Attribute name is not unique: ${attr.name}")
-            }
-        }
+        for existing in pool.custom_attributes { if existing.name == attr.name { fail bad("InvalidParameterException", "Attribute name is not unique: ${attr.name}") } }
         pool.custom_attributes.push(attr.clone())
     }
     s.pools.insert(pool.id.clone(), pool)
-    .Ok("{}")
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn op_get_log_delivery_configuration(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
-    let pool = require_pool(s, r.user_pool_id ?? "")?
-    .Ok(floci_core.json_encode_str(log_delivery_resp(pool.id, pool.log_configurations)))
+priv fn op_get_log_delivery_configuration(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let pool = require_pool(s, floci_core.json_decode_body<UserPoolReq>(bytes)?.user_pool_id ?? "")?
+    floci_core.ok_amz11(log_delivery_resp(pool.id, pool.log_configurations), req_id)
 }
 
-priv fn op_set_log_delivery_configuration(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolReq>(bytes)?
+priv fn op_set_log_delivery_configuration(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
     let pool = require_pool(s, pool_id)?
     let raw_items = r.log_configurations ?? []
     if raw_items.len() > 2u64 {
-        return bad_req("InvalidParameterException", "1 validation error detected: Value at 'logConfigurations' failed to satisfy constraint: Member must have length less than or equal to 2")
+        fail bad("InvalidParameterException", "1 validation error detected: Value at 'logConfigurations' failed to satisfy constraint: Member must have length less than or equal to 2")
     }
-    let parsed: Vec<LogConfiguration> = []
-    let seen_sources: Vec<str> = []
+    let (parsed, seen): (Vec<LogConfiguration>, Vec<str>) = ([], [])
     for item in raw_items {
-        let log_level = item.log_level.clone()
-        let event_source = item.event_source.clone()
-        if seen_sources.contains(event_source) {
-            return bad_req("InvalidParameterException", "EventSource $event_source cannot appear more then once in a request.")
-        }
-        let cw_arn: Option<str> = match item.cloud_watch_logs_configuration {
-            .Some(cw) => cw.log_group_arn.clone(),
-            .None => .None,
-        }
-        let s3_arn: Option<str> = match item.s3_configuration {
-            .Some(s3c) => s3c.bucket_arn.clone(),
-            .None => .None,
-        }
-        let fh_arn: Option<str> = match item.firehose_configuration {
-            .Some(fhc) => fhc.stream_arn.clone(),
-            .None => .None,
-        }
-        if cw_arn is .None && s3_arn is .None && fh_arn is .None {
-            return bad_req("InvalidParameterException", "Each LogConfiguration must specify a destination.")
-        }
-        seen_sources.push(event_source.clone())
-        parsed.push(LogConfiguration {
-            log_level,
-            event_source,
-            log_group_arn: cw_arn,
-            s3_bucket_arn: s3_arn,
-            firehose_stream_arn: fh_arn,
-        })
+        if seen.contains(item.event_source) { fail bad("InvalidParameterException", "EventSource ${item.event_source} cannot appear more then once in a request.") }
+        let cw: Option<str> = if item.cloud_watch_logs_configuration is .Some(x) { x.log_group_arn.clone() } else { .None }
+        let s3c: Option<str> = if item.s3_configuration is .Some(x) { x.bucket_arn.clone() } else { .None }
+        let fh: Option<str> = if item.firehose_configuration is .Some(x) { x.stream_arn.clone() } else { .None }
+        if cw is .None && s3c is .None && fh is .None { fail bad("InvalidParameterException", "Each LogConfiguration must specify a destination.") }
+        seen.push(item.event_source.clone())
+        parsed.push(LogConfiguration { log_level: item.log_level.clone(), event_source: item.event_source.clone(), log_group_arn: cw, s3_bucket_arn: s3c, firehose_stream_arn: fh })
     }
     pool.log_configurations = parsed.clone()
     s.pools.insert(pool.id.clone(), pool)
-    .Ok(floci_core.json_encode_str(log_delivery_resp(pool_id, parsed)))
+    floci_core.ok_amz11(log_delivery_resp(pool_id, parsed), req_id)
 }
 
-// ---------------------------------------------------------------------------
-// Federated Identity Providers on User Pool
-// ---------------------------------------------------------------------------
+// Federated Identity Providers
+priv fn is_valid_idp_type(t: str) -> bool { t == "SAML" || t == "Facebook" || t == "Google" || t == "LoginWithAmazon" || t == "SignInWithApple" || t == "OIDC" }
 
-priv fn is_valid_identity_provider_type(ptype: str) -> bool {
-    ptype == "SAML"
-        || ptype == "Facebook"
-        || ptype == "Google"
-        || ptype == "LoginWithAmazon"
-        || ptype == "SignInWithApple"
-        || ptype == "OIDC"
-}
-
-priv fn op_create_identity_provider(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<IdentityProviderReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let pool = require_pool(s, pool_id)?
-    let pname = r.provider_name ?? ""
-    let ptype = r.provider_type ?? ""
-    if pname.is_empty() {
-        return bad_req("InvalidParameterException", "ProviderName is required.")
-    }
-    if !is_valid_identity_provider_type(ptype) {
-        return bad_req("InvalidParameterException", "1 validation error detected: Value '$ptype' at 'providerType' failed to satisfy constraint: Member must satisfy enum value set: [Facebook, SAML, SignInWithApple, LoginWithAmazon, OIDC, Google]")
-    }
-    if pool.federated_idps.contains_str(pname) {
-        return bad_req("DuplicateProviderException", "$pname already exists for tenant $pool_id.")
-    }
-    let mapping = match r.attribute_mapping {
-        .Some(m) => m,
-        .None => {
-            let def_map: Map<str, str> = Map.new()
-            def_map.insert("username", "sub")
-            def_map
-        },
-    }
-    let has_ids = r.idp_identifiers is .Some(_)
-    let now = caller.now_epoch_secs()
-    let idp = FederatedIdp {
-        user_pool_id: pool_id.clone(),
-        provider_name: pname.clone(),
-        provider_type: ptype,
-        provider_details: r.provider_details ?? Map.new(),
-        attribute_mapping: mapping,
-        idp_identifiers: r.idp_identifiers ?? [],
-        idp_identifiers_set: has_ids,
-        creation_date: now,
-        last_modified_date: now,
-    }
-    save_and_encode_federated_idp(mut s, pool_id, move pool, pname, move idp, has_ids)
-}
-
-priv fn require_federated_idp(
-    s: CognitoState,
-    pool_id: str,
-    pname: str,
-) -> Result<(UserPool, FederatedIdp), floci_core.AwsError> {
-    let pool = require_pool(s, pool_id)?
-    let .Some(idp) = pool.federated_idps.lookup_str(pname) else {
-        return bad_req("ResourceNotFoundException", "Identity provider not found.")
-    }
-    .Ok((move pool, move idp))
-}
-
-priv fn save_and_encode_federated_idp(
-    mut s: CognitoState,
-    pool_id: str,
-    move pool: UserPool,
-    pname: str,
-    move idp: FederatedIdp,
-    include_ids: bool,
-) -> Result<str, floci_core.AwsError> {
-    pool.federated_idps.insert(pname.clone(), idp.clone())
+priv fn save_idp_resp(mut s: CognitoState, pool_id: str, move pool: UserPool, move idp: FederatedIdp, include_ids: bool, req_id: str) -> floci_core.AwsResponse {
+    if find_idp_idx(pool, idp.provider_name) is .Some(idx) { pool.federated_idps[idx] = idp.clone() } else { pool.federated_idps.push(idp.clone()) }
+    pool.federated_idps.sort_by({ a, b => a.provider_name.cmp(b.provider_name) })
     s.pools.insert(pool_id.clone(), move pool)
-    .Ok(floci_core.json_encode_str(IdentityProviderResp {
-        identity_provider: federated_idp_wire(idp, include_ids),
-    }))
+    floci_core.ok_amz11(IdentityProviderResp { identity_provider: federated_idp_wire(idp, include_ids) }, req_id)
 }
 
-priv fn op_describe_identity_provider(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<IdentityProviderReq>(bytes)?
+priv fn require_federated_idp(s: CognitoState, pool_id: str, pname: str) -> (UserPool, FederatedIdp) fails { floci_core.AwsError } {
+    let pool = require_pool(s, pool_id)?
+    let .Some(idx) = find_idp_idx(pool, pname) else { fail bad("ResourceNotFoundException", "Identity provider not found.") }
+    let idp = pool.federated_idps[idx].clone()
+    (move pool, move idp)
+}
+
+priv fn op_create_identity_provider(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<IdentityProviderReq>(bytes)?
+    let (pool_id, pname, ptype) = (r.user_pool_id ?? "", r.provider_name ?? "", r.provider_type ?? "")
+    let pool = require_pool(s, pool_id)?
+    if pname.is_empty() { fail bad("InvalidParameterException", "ProviderName is required.") }
+    if !is_valid_idp_type(ptype) {
+        fail bad("InvalidParameterException", "1 validation error detected: Value '$ptype' at 'providerType' failed to satisfy constraint: Member must satisfy enum value set: [Facebook, SAML, SignInWithApple, LoginWithAmazon, OIDC, Google]")
+    }
+    if find_idp_idx(pool, pname) is .Some(_) { fail bad("DuplicateProviderException", "$pname already exists for tenant $pool_id.") }
+    let mapping = if r.attribute_mapping is .Some(m) { m } else { let dm: Map<str, str> = Map.new(); dm.insert("username", "sub"); dm }
+    let (has_ids, now) = (r.idp_identifiers is .Some(_), caller.now_epoch_secs())
+    let idp = FederatedIdp {
+        user_pool_id: pool_id.clone(), provider_name: pname, provider_type: ptype,
+        provider_details: r.provider_details ?? Map.new(), attribute_mapping: mapping,
+        idp_identifiers: r.idp_identifiers ?? [], idp_identifiers_set: has_ids, creation_date: now, last_modified_date: now,
+    }
+    save_idp_resp(mut s, pool_id, move pool, move idp, has_ids, caller.request_id)
+}
+
+priv fn op_describe_identity_provider(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<IdentityProviderReq>(bytes)?
     let (_, idp) = require_federated_idp(s, r.user_pool_id ?? "", r.provider_name ?? "")?
-    .Ok(floci_core.json_encode_str(IdentityProviderResp {
-        identity_provider: federated_idp_wire(idp, true),
-    }))
+    floci_core.ok_amz11(IdentityProviderResp { identity_provider: federated_idp_wire(idp, true) }, req_id)
 }
 
-priv fn op_update_identity_provider(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<IdentityProviderReq>(bytes)?
+priv fn op_update_identity_provider(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<IdentityProviderReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
-    let pname = r.provider_name ?? ""
-    let (pool, idp) = require_federated_idp(s, pool_id, pname)?
-    if r.provider_details is .Some(pd) {
-        idp.provider_details = pd
-    }
-    if r.attribute_mapping is .Some(am) {
-        idp.attribute_mapping = am
-    }
+    let (pool, idp) = require_federated_idp(s, pool_id, r.provider_name ?? "")?
+    if r.provider_details is .Some(pd) { idp.provider_details = pd }
+    if r.attribute_mapping is .Some(am) { idp.attribute_mapping = am }
     let has_ids = r.idp_identifiers is .Some(_)
-    if r.idp_identifiers is .Some(ids) {
-        idp.idp_identifiers = ids
-        idp.idp_identifiers_set = true
-    }
+    if r.idp_identifiers is .Some(ids) { idp.idp_identifiers = ids; idp.idp_identifiers_set = true }
     idp.last_modified_date = caller.now_epoch_secs()
-    save_and_encode_federated_idp(mut s, pool_id, move pool, pname, move idp, has_ids)
+    save_idp_resp(mut s, pool_id, move pool, move idp, has_ids, caller.request_id)
 }
 
-priv fn op_list_identity_providers(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
+priv fn op_list_identity_providers(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
     let pool = require_pool(s, r.user_pool_id ?? "")?
-    let limit = clamp_limit_opt(r.max_results, 60u64, 60u64)
-    let offset = parse_offset_opt(r.next_token)
-    let entries = pool.federated_idps.entries()
-    entries.sort_by({ a, b => a.0.cmp(b.0) })
-    let (end, next_token) = page_end_and_token(entries.len(), offset, limit)
+    let all = pool.federated_idps.clone(); all.sort_by({ a, b => a.provider_name.cmp(b.provider_name) })
+    let page = floci_core.paginate_vec<FederatedIdp>(all, r.next_token, page_limit(r.max_results), 60u64, 60u64)
     let items: Vec<IdentityProviderSummaryWire> = []
-    for i in offset..end {
-        let idp = entries[i].1
-        items.push(IdentityProviderSummaryWire {
-            provider_name: idp.provider_name.clone(),
-            provider_type: idp.provider_type.clone(),
-            creation_date: idp.creation_date,
-            last_modified_date: idp.last_modified_date,
-        })
-    }
-    .Ok(floci_core.json_encode_str(ListIdentityProvidersResp { providers: move items, next_token }))
+    for idp in page.items { items.push(IdentityProviderSummaryWire { provider_name: idp.provider_name.clone(), provider_type: idp.provider_type.clone(), creation_date: idp.creation_date, last_modified_date: idp.last_modified_date }) }
+    floci_core.ok_amz11(ListIdentityProvidersResp { providers: move items, next_token: page.next_token }, req_id)
 }
 
-priv fn op_delete_identity_provider(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<IdentityProviderReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
+priv fn op_delete_identity_provider(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<IdentityProviderReq>(bytes)?
+    let (pool_id, pname) = (r.user_pool_id ?? "", r.provider_name ?? "")
     let pool = require_pool(s, pool_id)?
-    let pname = r.provider_name ?? ""
-    if pool.federated_idps.remove(pname) is .None {
-        return bad_req("ResourceNotFoundException", "Identity provider not found.")
-    }
+    if find_idp_idx(pool, pname) is .None { fail bad("ResourceNotFoundException", "Identity provider not found.") }
+    pool.federated_idps = pool.federated_idps.filter { idp => idp.provider_name != pname }
     s.pools.insert(pool_id, pool)
-    .Ok("{}")
+    floci_core.ok_amz11_empty(req_id)
 }
 
-// ---------------------------------------------------------------------------
 // App Client operations
-// ---------------------------------------------------------------------------
+priv fn apply_client_fields(mut c: UserPoolClient, move r: UserPoolClientReq, session_validity: i64, now: i64) {
+    c.auth_session_validity = session_validity
+    c.refresh_token_validity = r.refresh_token_validity ?? DEFAULT_REFRESH_TOKEN_VALIDITY_DAYS
+    c.access_token_validity = r.access_token_validity ?? DEFAULT_ACCESS_TOKEN_VALIDITY_HOURS
+    c.id_token_validity = r.id_token_validity ?? DEFAULT_ID_TOKEN_VALIDITY_HOURS
+    c.enable_token_revocation = r.enable_token_revocation ?? true
+    c.prevent_user_existence_errors = r.prevent_user_existence_errors ?? "ENABLED"
+    c.explicit_auth_flows = r.explicit_auth_flows ?? []
+    c.allowed_oauth_flows = r.allowed_oauth_flows ?? []
+    c.allowed_oauth_scopes = r.allowed_oauth_scopes ?? []
+    c.allowed_oauth_flows_user_pool_client = r.allowed_oauth_flows_user_pool_client ?? false
+    c.callback_urls = r.callback_urls ?? []
+    c.logout_urls = r.logout_urls ?? []
+    c.supported_identity_providers = r.supported_identity_providers ?? []
+    c.last_modified_date = now
+}
 
-priv fn op_create_user_pool_client(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolClientReq>(bytes)?
-    // Validate AuthSessionValidity ahead of pool lookup to match AWS SDK constraint tests.
+priv fn op_create_user_pool_client(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolClientReq>(bytes)?
     let session_validity = validate_auth_session_validity(r.auth_session_validity)?
+    let (pool_id, client_name) = ((r.user_pool_id ?? "").clone(), (r.client_name ?? "").clone())
+    let _ = require_pool(s, pool_id)?
+    if client_name.is_empty() { fail bad("InvalidParameterException", "ClientName is required.") }
+    let (client_id, now) = (s.rng.next_alnum(26u64), caller.now_epoch_secs())
+    let secret: Option<str> = if r.generate_secret ?? false { .Some(s.rng.next_alnum(48u64)) } else { .None }
+    let client = UserPoolClient { client_id: client_id.clone(), user_pool_id: pool_id, client_name, client_secret: secret, creation_date: now }
+    apply_client_fields(mut client, move r, session_validity, now)
+    s.clients.insert(client_id, client.clone())
+    floci_core.ok_amz11(UserPoolClientResp { user_pool_client: move client }, caller.request_id)
+}
+
+priv fn op_describe_user_pool_client(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolClientReq>(bytes)?
+    floci_core.ok_amz11(UserPoolClientResp { user_pool_client: require_client_in_pool(s, r.user_pool_id ?? "", r.client_id ?? "")? }, req_id)
+}
+
+priv fn op_list_user_pool_clients(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
     let _ = require_pool(s, pool_id)?
-    let client_name = r.client_name ?? ""
-    if client_name.is_empty() {
-        return bad_req("InvalidParameterException", "ClientName is required.")
-    }
-    let generate_secret = r.generate_secret ?? false
-    let client_id = s.rng.next_alnum(26u64)
-    let secret: Option<str> = if generate_secret { .Some(s.rng.next_alnum(48u64)) } else { .None }
-    let now = caller.now_epoch_secs()
-    let client = UserPoolClient {
-        client_id: client_id.clone(),
-        user_pool_id: pool_id,
-        client_name,
-        client_secret: secret,
-        explicit_auth_flows: r.explicit_auth_flows ?? [],
-        allowed_oauth_flows: r.allowed_oauth_flows ?? [],
-        allowed_oauth_scopes: r.allowed_oauth_scopes ?? [],
-        allowed_oauth_flows_user_pool_client: r.allowed_oauth_flows_user_pool_client ?? false,
-        callback_urls: r.callback_urls ?? [],
-        logout_urls: r.logout_urls ?? [],
-        supported_identity_providers: r.supported_identity_providers ?? [],
-        refresh_token_validity: r.refresh_token_validity ?? DEFAULT_REFRESH_TOKEN_VALIDITY_DAYS,
-        access_token_validity: r.access_token_validity ?? DEFAULT_ACCESS_TOKEN_VALIDITY_HOURS,
-        id_token_validity: r.id_token_validity ?? DEFAULT_ID_TOKEN_VALIDITY_HOURS,
-        auth_session_validity: session_validity,
-        enable_token_revocation: r.enable_token_revocation ?? true,
-        prevent_user_existence_errors: r.prevent_user_existence_errors ?? "ENABLED",
-        creation_date: now,
-        last_modified_date: now,
-    }
-    save_and_encode_user_pool_client(mut s, client_id, move client)
-}
-
-priv fn save_and_encode_user_pool_client(
-    mut s: CognitoState,
-    client_id: str,
-    move client: UserPoolClient,
-) -> Result<str, floci_core.AwsError> {
-    s.clients.insert(client_id.clone(), client.clone())
-    .Ok(floci_core.json_encode_str(UserPoolClientResp {
-        user_pool_client: user_pool_client_wire(client),
-    }))
-}
-
-priv fn op_describe_user_pool_client(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolClientReq>(bytes)?
-    let client = require_client_in_pool(s, r.user_pool_id ?? "", r.client_id ?? "")?
-    .Ok(floci_core.json_encode_str(UserPoolClientResp {
-        user_pool_client: user_pool_client_wire(client),
-    }))
-}
-
-priv fn op_list_user_pool_clients(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let limit = clamp_limit_opt(r.max_results, 60u64, 60u64)
-    let offset = parse_offset_opt(r.next_token)
     let matched: Vec<UserPoolClient> = []
-    for c in s.clients.values() {
-        if c.user_pool_id == pool_id {
-            matched.push(c.clone())
-        }
-    }
+    for c in s.clients.values() { if c.user_pool_id == pool_id { matched.push(c.clone()) } }
     matched.sort_by({ a, b => a.client_id.cmp(b.client_id) })
-    let (end, next_token) = page_end_and_token(matched.len(), offset, limit)
+    let page = floci_core.paginate_vec<UserPoolClient>(matched, r.next_token, page_limit(r.max_results), 60u64, 60u64)
     let items: Vec<UserPoolClientSummaryWire> = []
-    for i in offset..end {
-        let c = matched[i]
-        items.push(UserPoolClientSummaryWire {
-            client_id: c.client_id.clone(),
-            user_pool_id: c.user_pool_id.clone(),
-            client_name: c.client_name.clone(),
-        })
-    }
-    .Ok(floci_core.json_encode_str(ListUserPoolClientsResp { user_pool_clients: move items, next_token }))
+    for c in page.items { items.push(UserPoolClientSummaryWire { client_id: c.client_id.clone(), user_pool_id: c.user_pool_id.clone(), client_name: c.client_name.clone() }) }
+    floci_core.ok_amz11(ListUserPoolClientsResp { user_pool_clients: move items, next_token: page.next_token }, req_id)
 }
 
-priv fn op_update_user_pool_client(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolClientReq>(bytes)?
+priv fn op_update_user_pool_client(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolClientReq>(bytes)?
     let session_validity = validate_auth_session_validity(r.auth_session_validity)?
-    let client_id = r.client_id ?? ""
+    let client_id = (r.client_id ?? "").clone()
     let client = require_client_in_pool(s, r.user_pool_id ?? "", client_id)?
-    if r.client_name is .Some(n) {
-        client.client_name = n
-    }
-    // AWS UpdateUserPoolClient replaces optional fields with request values / defaults.
-    client.auth_session_validity = session_validity
-    client.refresh_token_validity = r.refresh_token_validity ?? DEFAULT_REFRESH_TOKEN_VALIDITY_DAYS
-    client.access_token_validity = r.access_token_validity ?? DEFAULT_ACCESS_TOKEN_VALIDITY_HOURS
-    client.id_token_validity = r.id_token_validity ?? DEFAULT_ID_TOKEN_VALIDITY_HOURS
-    client.enable_token_revocation = r.enable_token_revocation ?? true
-    client.prevent_user_existence_errors = r.prevent_user_existence_errors ?? "ENABLED"
-    client.explicit_auth_flows = r.explicit_auth_flows ?? []
-    client.allowed_oauth_flows = r.allowed_oauth_flows ?? []
-    client.allowed_oauth_scopes = r.allowed_oauth_scopes ?? []
-    client.allowed_oauth_flows_user_pool_client = r.allowed_oauth_flows_user_pool_client ?? false
-    client.callback_urls = r.callback_urls ?? []
-    client.logout_urls = r.logout_urls ?? []
-    client.supported_identity_providers = r.supported_identity_providers ?? []
-    client.last_modified_date = caller.now_epoch_secs()
-    save_and_encode_user_pool_client(mut s, client_id, move client)
+    if r.client_name is .Some(n) { client.client_name = n.clone() }
+    apply_client_fields(mut client, move r, session_validity, caller.now_epoch_secs())
+    s.clients.insert(client_id, client.clone())
+    floci_core.ok_amz11(UserPoolClientResp { user_pool_client: move client }, caller.request_id)
 }
 
-priv fn op_delete_user_pool_client(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<UserPoolClientReq>(bytes)?
+priv fn op_delete_user_pool_client(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserPoolClientReq>(bytes)?
     let client_id = r.client_id ?? ""
-    let _ = require_client_in_pool(s, r.user_pool_id ?? "", client_id)?
-    let _ = s.clients.remove(client_id)
-    .Ok("{}")
+    let _ = require_client_in_pool(s, r.user_pool_id ?? "", client_id)?; let _ = s.clients.remove(client_id)
+    floci_core.ok_amz11_empty(req_id)
 }
 
-// ---------------------------------------------------------------------------
 // Domains & Resource Servers
-// ---------------------------------------------------------------------------
-
-priv fn op_create_user_pool_domain(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<DomainReq>(bytes)?
-    let domain_name = r.domain ?? ""
-    let pool_id = r.user_pool_id ?? ""
-    if domain_name.is_empty() {
-        return bad_req("InvalidParameterException", "Domain is required.")
-    }
+priv fn op_create_user_pool_domain(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<DomainReq>(bytes)?
+    let (domain_name, pool_id) = (r.domain ?? "", r.user_pool_id ?? "")
+    if domain_name.is_empty() { fail bad("InvalidParameterException", "Domain is required.") }
     let pool = require_pool(s, pool_id)?
-    if s.domains.contains_str(domain_name) {
-        return bad_req("InvalidParameterException", "Domain already exists.")
-    }
-    if pool.domain is .Some(_) {
-        return bad_req("InvalidParameterException", "User pool already has a domain.")
-    }
-    let cert_arn: Option<str> = match r.custom_domain_config {
-        .Some(cdc) => cdc.certificate_arn,
-        .None => .None,
-    }
-    let dom = UserPoolDomain {
-        domain: domain_name.clone(),
-        user_pool_id: pool_id.clone(),
-        account_id: caller.account_id.clone(),
-        aws_region: pool.aws_region.clone(),
-        status: "ACTIVE",
-        version: "1",
-        custom_domain_cert_arn: cert_arn.clone(),
-    }
-    s.domains.insert(domain_name.clone(), dom)
-    pool.domain = .Some(domain_name.clone())
-    s.pools.insert(pool_id, pool)
-    let cf: Option<str> = if cert_arn is .Some(_) { .Some("${domain_name}.cloudfront.net") } else { .None }
-    .Ok(floci_core.json_encode_str(CreateUserPoolDomainResp { cloud_front_domain: cf }))
+    if s.domains.contains_str(domain_name) { fail bad("InvalidParameterException", "Domain already exists.") }
+    if pool.domain is .Some(_) { fail bad("InvalidParameterException", "User pool already has a domain.") }
+    let cert_arn: Option<str> = if r.custom_domain_config is .Some(cdc) { cdc.certificate_arn } else { .None }
+    s.domains.insert(domain_name.clone(), UserPoolDomain {
+        domain: domain_name.clone(), user_pool_id: pool_id.clone(), account_id: caller.account_id.clone(),
+        aws_region: caller.aws_region.clone(), custom_domain_cert_arn: cert_arn.clone(),
+    })
+    pool.domain = .Some(domain_name); s.pools.insert(pool_id, pool)
+    let cf: Option<str> = if cert_arn is .Some(_) { .Some("${s.rng.next_alnum(14u64)}.cloudfront.net") } else { .None }
+    floci_core.ok_amz11(CreateUserPoolDomainResp { cloud_front_domain: cf }, caller.request_id)
 }
 
-priv fn op_describe_user_pool_domain(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<DomainReq>(bytes)?
-    let desc = match s.domains.lookup_str(r.domain ?? "") {
-        .Some(dom) => DomainDescriptionWire {
-            user_pool_id: .Some(dom.user_pool_id),
-            aws_account_id: .Some(dom.account_id),
-            domain: .Some(dom.domain.clone()),
-            s3_bucket: .Some("aws-cognito-prod-${dom.aws_region}-assets"),
-            cloud_front_distribution: .Some("${dom.domain}.auth.${dom.aws_region}.amazoncognito.com"),
-            version: .Some(dom.version),
-            status: .Some(dom.status),
-            custom_domain_config: match dom.custom_domain_cert_arn {
-                .Some(cert) => .Some(CustomDomainConfigWire { certificate_arn: .Some(cert) }),
-                .None => .None,
-            },
+priv fn op_describe_user_pool_domain(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let desc = match s.domains.lookup_str(floci_core.json_decode_body<DomainReq>(bytes)?.domain ?? "") {
+        .Some(d) => DomainDescriptionWire {
+            user_pool_id: .Some(d.user_pool_id), aws_account_id: .Some(d.account_id), domain: .Some(d.domain.clone()),
+            s3_bucket: .Some("aws-cognito-prod-${d.aws_region}-assets"),
+            cloud_front_distribution: .Some("${d.domain}.auth.${d.aws_region}.amazoncognito.com"),
+            version: .Some(d.version), status: .Some(d.status),
+            custom_domain_config: if d.custom_domain_cert_arn is .Some(c) { .Some(CustomDomainConfigWire { certificate_arn: .Some(c) }) } else { .None },
         },
         .None => DomainDescriptionWire {},
     }
-    .Ok(floci_core.json_encode_str(DescribeUserPoolDomainResp { domain_description: move desc }))
+    floci_core.ok_amz11(DescribeUserPoolDomainResp { domain_description: move desc }, req_id)
 }
 
-priv fn op_delete_user_pool_domain(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<DomainReq>(bytes)?
-    let domain_name = r.domain ?? ""
-    let pool_id = r.user_pool_id ?? ""
+priv fn op_delete_user_pool_domain(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<DomainReq>(bytes)?
+    let (domain_name, pool_id) = (r.domain ?? "", r.user_pool_id ?? "")
     let pool = require_pool(s, pool_id)?
-    let .Some(dom) = s.domains.lookup_str(domain_name) else {
-        return bad_req("InvalidParameterException", "No such domain or user pool exists.")
-    }
-    if dom.user_pool_id != pool_id {
-        return bad_req("InvalidParameterException", "Domain does not belong to this user pool.")
-    }
-    let _ = s.domains.remove(domain_name)
-    pool.domain = .None
-    s.pools.insert(pool_id, pool)
-    .Ok("{}")
+    let .Some(dom) = s.domains.lookup_str(domain_name) else { fail bad("InvalidParameterException", "No such domain or user pool exists.") }
+    if dom.user_pool_id != pool_id { fail bad("InvalidParameterException", "Domain does not belong to this user pool.") }
+    let _ = s.domains.remove(domain_name); pool.domain = .None; s.pools.insert(pool_id, pool)
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn op_create_resource_server(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<ResourceServerReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let identifier = r.identifier ?? ""
-    let name = r.name ?? ""
-    if identifier.is_empty() || name.is_empty() {
-        return bad_req("InvalidParameterException", "Identifier and Name are required.")
-    }
-    let key = resource_server_storage_key(pool_id, identifier)
-    if s.resource_servers.contains_str(key) {
-        return bad_req("InvalidParameterException", "Resource server already exists.")
-    }
-    let rs = ResourceServer {
-        user_pool_id: pool_id,
-        identifier,
-        name,
-        scopes: normalize_scopes(r.scopes),
-    }
-    save_and_encode_resource_server(mut s, key, move rs)
-}
-
-priv fn require_resource_server(
-    s: CognitoState,
-    pool_id: str,
-    identifier: str,
-) -> Result<(str, ResourceServer), floci_core.AwsError> {
+priv fn require_resource_server(s: CognitoState, pool_id: str, identifier: str) -> (str, ResourceServer) fails { floci_core.AwsError } {
     let _ = require_pool(s, pool_id)?
     let key = resource_server_storage_key(pool_id, identifier)
-    let .Some(rs) = s.resource_servers.lookup_str(key) else {
-        return bad_req("ResourceNotFoundException", "Resource server $identifier does not exist.")
-    }
-    .Ok((move key, move rs))
+    let .Some(rs) = s.resource_servers.lookup_str(key) else { fail bad("ResourceNotFoundException", "Resource server $identifier does not exist.") }
+    (move key, move rs)
 }
 
-priv fn save_and_encode_resource_server(
-    mut s: CognitoState,
-    key: str,
-    move rs: ResourceServer,
-) -> Result<str, floci_core.AwsError> {
-    s.resource_servers.insert(key.clone(), rs.clone())
-    .Ok(floci_core.json_encode_str(ResourceServerResp { resource_server: move rs }))
+priv fn op_create_resource_server(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<ResourceServerReq>(bytes)?
+    let (pool_id, identifier, name) = (r.user_pool_id ?? "", r.identifier ?? "", r.name ?? "")
+    let _ = require_pool(s, pool_id)?
+    if identifier.is_empty() || name.is_empty() { fail bad("InvalidParameterException", "Identifier and Name are required.") }
+    let key = resource_server_storage_key(pool_id, identifier)
+    if s.resource_servers.contains_str(key) { fail bad("InvalidParameterException", "Resource server already exists.") }
+    let rs = ResourceServer { user_pool_id: pool_id, identifier, name, scopes: normalize_scopes(r.scopes) }
+    s.resource_servers.insert(key, rs.clone())
+    floci_core.ok_amz11(ResourceServerResp { resource_server: move rs }, req_id)
 }
 
-priv fn op_describe_resource_server(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<ResourceServerReq>(bytes)?
+priv fn op_describe_resource_server(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<ResourceServerReq>(bytes)?
     let (_, rs) = require_resource_server(s, r.user_pool_id ?? "", r.identifier ?? "")?
-    .Ok(floci_core.json_encode_str(ResourceServerResp { resource_server: move rs }))
+    floci_core.ok_amz11(ResourceServerResp { resource_server: move rs }, req_id)
 }
 
-priv fn op_list_resource_servers(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
+priv fn op_list_resource_servers(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
     let _ = require_pool(s, pool_id)?
-    let limit = clamp_limit_opt(r.max_results, 50u64, 50u64)
-    let offset = parse_offset_opt(r.next_token)
     let matched: Vec<ResourceServer> = []
-    for rs in s.resource_servers.values() {
-        if rs.user_pool_id == pool_id {
-            matched.push(rs.clone())
-        }
-    }
+    for rs in s.resource_servers.values() { if rs.user_pool_id == pool_id { matched.push(rs.clone()) } }
     matched.sort_by({ a, b => a.identifier.cmp(b.identifier) })
-    let (end, next_token) = page_end_and_token(matched.len(), offset, limit)
-    let page: Vec<ResourceServer> = []
-    for i in offset..end { page.push(matched[i].clone()) }
-    .Ok(floci_core.json_encode_str(ListResourceServersResp { resource_servers: move page, next_token }))
+    let page = floci_core.paginate_vec<ResourceServer>(matched, r.next_token, page_limit(r.max_results), 50u64, 50u64)
+    floci_core.ok_amz11(ListResourceServersResp { resource_servers: page.items, next_token: page.next_token }, req_id)
 }
 
-priv fn op_update_resource_server(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<ResourceServerReq>(bytes)?
+priv fn op_update_resource_server(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<ResourceServerReq>(bytes)?
     let (key, rs) = require_resource_server(s, r.user_pool_id ?? "", r.identifier ?? "")?
-    if r.name is .Some(n) {
-        rs.name = n
-    }
-    if r.scopes is .Some(sc) {
-        rs.scopes = normalize_scopes(.Some(sc))
-    }
-    save_and_encode_resource_server(mut s, key, move rs)
+    if r.name is .Some(n) { rs.name = n }
+    if r.scopes is .Some(sc) { rs.scopes = normalize_scopes(.Some(sc)) }
+    s.resource_servers.insert(key, rs.clone())
+    floci_core.ok_amz11(ResourceServerResp { resource_server: move rs }, req_id)
 }
 
-priv fn op_delete_resource_server(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<ResourceServerReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let identifier = r.identifier ?? ""
-    let key = resource_server_storage_key(pool_id, identifier)
-    if s.resource_servers.remove(key) is .None {
-        return bad_req("ResourceNotFoundException", "Resource server $identifier does not exist.")
-    }
-    .Ok("{}")
+priv fn op_delete_resource_server(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<ResourceServerReq>(bytes)?
+    let (key, _) = require_resource_server(s, r.user_pool_id ?? "", r.identifier ?? "")?
+    let _ = s.resource_servers.remove(key)
+    floci_core.ok_amz11_empty(req_id)
 }
 
-// ---------------------------------------------------------------------------
 // Group operations
-// ---------------------------------------------------------------------------
-
-priv fn op_create_group(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
+priv fn require_group(s: CognitoState, pool_id: str, group_name: str) -> (str, CognitoGroup) fails { floci_core.AwsError } {
     let _ = require_pool(s, pool_id)?
-    let group_name = r.group_name ?? ""
-    if group_name.is_empty() {
-        return bad_req("InvalidParameterException", "GroupName is required.")
-    }
     let key = group_storage_key(pool_id, group_name)
-    if s.groups.contains_str(key) {
-        return bad_req("GroupExistsException", "A group with the name already exists.")
-    }
+    let .Some(grp) = s.groups.lookup_str(key) else { fail bad("ResourceNotFoundException", "Group not found.") }
+    (move key, move grp)
+}
+
+priv fn op_create_group(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
+    let (pool_id, group_name) = (r.user_pool_id ?? "", r.group_name ?? "")
+    let _ = require_pool(s, pool_id)?
+    if group_name.is_empty() { fail bad("InvalidParameterException", "GroupName is required.") }
+    let key = group_storage_key(pool_id, group_name)
+    if s.groups.contains_str(key) { fail bad("GroupExistsException", "A group with the name already exists.") }
     let now = caller.now_epoch_secs()
-    let grp = CognitoGroup {
-        group_name,
-        user_pool_id: pool_id,
-        description: r.description,
-        role_arn: r.role_arn,
-        precedence: r.precedence,
-        creation_date: now,
-        last_modified_date: now,
-    }
-    save_and_encode_group(mut s, key, move grp)
+    let grp = CognitoGroup { group_name, user_pool_id: pool_id, description: r.description, role_arn: r.role_arn, precedence: r.precedence, creation_date: now, last_modified_date: now }
+    s.groups.insert(key, grp.clone())
+    floci_core.ok_amz11(GroupResp { group: move grp }, caller.request_id)
 }
 
-priv fn require_group(
-    s: CognitoState,
-    pool_id: str,
-    group_name: str,
-) -> Result<(str, CognitoGroup), floci_core.AwsError> {
-    let _ = require_pool(s, pool_id)?
-    let key = group_storage_key(pool_id, group_name)
-    let .Some(grp) = s.groups.lookup_str(key) else {
-        return bad_req("ResourceNotFoundException", "Group not found.")
-    }
-    .Ok((move key, move grp))
-}
-
-priv fn save_and_encode_group(
-    mut s: CognitoState,
-    key: str,
-    move grp: CognitoGroup,
-) -> Result<str, floci_core.AwsError> {
-    s.groups.insert(key.clone(), grp.clone())
-    .Ok(floci_core.json_encode_str(GroupResp { group: group_wire(grp) }))
-}
-
-priv fn op_get_group(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
+priv fn op_get_group(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
     let (_, grp) = require_group(s, r.user_pool_id ?? "", r.group_name ?? "")?
-    .Ok(floci_core.json_encode_str(GroupResp { group: group_wire(grp) }))
+    floci_core.ok_amz11(GroupResp { group: move grp }, req_id)
 }
 
-priv fn op_list_groups(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
+priv fn op_list_groups(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
     let _ = require_pool(s, pool_id)?
-    let limit = clamp_limit_opt(r.limit, 60u64, 60u64)
-    let offset = parse_offset_opt(r.next_token)
     let matched: Vec<CognitoGroup> = []
-    for g in s.groups.values() {
-        if g.user_pool_id == pool_id {
-            matched.push(g.clone())
-        }
-    }
+    for g in s.groups.values() { if g.user_pool_id == pool_id { matched.push(g.clone()) } }
     matched.sort_by({ a, b => a.group_name.cmp(b.group_name) })
-    let (end, next_token) = page_end_and_token(matched.len(), offset, limit)
-    let items: Vec<GroupWire> = []
-    for i in offset..end { items.push(group_wire(matched[i])) }
-    .Ok(floci_core.json_encode_str(ListGroupsResp { groups: move items, next_token }))
+    let page = floci_core.paginate_vec<CognitoGroup>(matched, r.next_token, page_limit(r.limit), 60u64, 60u64)
+    floci_core.ok_amz11(ListGroupsResp { groups: page.items, next_token: page.next_token }, req_id)
 }
 
-priv fn op_update_group(
-    mut s: CognitoState,
-    bytes: [u8],
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
+priv fn op_update_group(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
     let (key, grp) = require_group(s, r.user_pool_id ?? "", r.group_name ?? "")?
     if r.description is .Some(d) { grp.description = .Some(d) }
     if r.role_arn is .Some(arn) { grp.role_arn = .Some(arn) }
     if r.precedence is .Some(p) { grp.precedence = .Some(p) }
     grp.last_modified_date = caller.now_epoch_secs()
-    save_and_encode_group(mut s, key, move grp)
+    s.groups.insert(key, grp.clone())
+    floci_core.ok_amz11(GroupResp { group: move grp }, caller.request_id)
 }
 
-priv fn op_delete_group(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let group_name = r.group_name ?? ""
-    let key = group_storage_key(pool_id, group_name)
-    if s.groups.remove(key) is .None {
-        return bad_req("ResourceNotFoundException", "Group not found.")
-    }
-    let updated_users: Vec<(str, CognitoUser)> = []
+priv fn op_delete_group(mut s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
+    let (pool_id, group_name) = (r.user_pool_id ?? "", r.group_name ?? "")
+    let (key, _) = require_group(s, pool_id, group_name)?
+    let _ = s.groups.remove(key)
+    let updated: Vec<(str, CognitoUser)> = []
     for pair in s.users.entries() {
         let u = pair.1
         if u.user_pool_id == pool_id && u.groups.contains(group_name) {
-            let kept: Vec<str> = []
-            for gn in u.groups {
-                if gn != group_name { kept.push(gn.clone()) }
-            }
-            let u_copy = u.clone()
-            u_copy.groups = kept
-            updated_users.push((pair.0.clone(), u_copy))
+            let uc = u.clone(); uc.groups = u.groups.filter { gn => gn != group_name }; updated.push((pair.0.clone(), uc))
         }
     }
-    for pair in updated_users {
-        s.users.insert(pair.0.clone(), pair.1.clone())
-    }
-    .Ok("{}")
+    for pair in updated { s.users.insert(pair.0.clone(), pair.1.clone()) }
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn require_group_and_user(
-    s: CognitoState,
-    bytes: [u8],
-) -> Result<(str, str, CognitoUser), floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let group_name = r.group_name ?? ""
-    let username = r.username ?? ""
-    if !s.groups.contains_str(group_storage_key(pool_id, group_name)) {
-        return bad_req("ResourceNotFoundException", "Group not found.")
-    }
+priv fn op_admin_group_membership(mut s: CognitoState, bytes: [u8], req_id: str, add: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
+    let (pool_id, group_name, username) = (r.user_pool_id ?? "", r.group_name ?? "", r.username ?? "")
+    let _ = require_group(s, pool_id, group_name)?
     let ukey = user_storage_key(pool_id, username)
-    let .Some(user) = s.users.lookup_str(ukey) else {
-        return bad_req("UserNotFoundException", "User does not exist.")
-    }
-    .Ok((move group_name, move ukey, move user))
+    let .Some(user) = s.users.lookup_str(ukey) else { fail bad("UserNotFoundException", "User does not exist.") }
+    if add { if !user.groups.contains(group_name) { user.groups.push(group_name); s.users.insert(ukey, user) } }
+    else { user.groups = user.groups.filter { g => g != group_name }; s.users.insert(ukey, user) }
+    floci_core.ok_amz11_empty(req_id)
 }
 
-priv fn op_admin_add_user_to_group(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let (group_name, ukey, user) = require_group_and_user(s, bytes)?
-    if !user.groups.contains(group_name) {
-        user.groups.push(group_name)
-        s.users.insert(ukey, user)
-    }
-    .Ok("{}")
-}
-
-priv fn op_admin_remove_user_from_group(mut s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let (group_name, ukey, user) = require_group_and_user(s, bytes)?
-    let kept: Vec<str> = []
-    for g in user.groups {
-        if g != group_name { kept.push(g.clone()) }
-    }
-    user.groups = kept
-    s.users.insert(ukey, user)
-    .Ok("{}")
-}
-
-priv fn op_admin_list_groups_for_user(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<GroupReq>(bytes)?
+priv fn op_admin_list_groups_for_user(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<GroupReq>(bytes)?
     let pool_id = r.user_pool_id ?? ""
     let _ = require_pool(s, pool_id)?
-    let username = r.username ?? ""
-    let .Some(user) = s.users.lookup_str(user_storage_key(pool_id, username)) else {
-        return bad_req("UserNotFoundException", "User does not exist.")
-    }
+    let .Some(user) = s.users.lookup_str(user_storage_key(pool_id, r.username ?? "")) else { fail bad("UserNotFoundException", "User does not exist.") }
     let matched: Vec<CognitoGroup> = []
-    for gname in user.groups {
-        if s.groups.lookup_str(group_storage_key(pool_id, gname)) is .Some(g) {
-            matched.push(g.clone())
-        }
-    }
+    for gname in user.groups { if s.groups.lookup_str(group_storage_key(pool_id, gname)) is .Some(g) { matched.push(g.clone()) } }
     matched.sort_by({ a, b => a.group_name.cmp(b.group_name) })
-    let items: Vec<GroupWire> = []
-    for g in matched {
-        items.push(group_wire(g))
-    }
-    .Ok(floci_core.json_encode_str(ListGroupsResp { groups: move items, next_token: .None }))
+    floci_core.ok_amz11(ListGroupsResp { groups: move matched, next_token: .None }, req_id)
 }
 
-priv fn op_list_users_in_group(s: CognitoState, bytes: [u8]) -> Result<str, floci_core.AwsError> {
-    let r = decode_req<PoolListReq>(bytes)?
-    let pool_id = r.user_pool_id ?? ""
-    let _ = require_pool(s, pool_id)?
-    let group_name = r.group_name ?? ""
-    if !s.groups.contains_str(group_storage_key(pool_id, group_name)) {
-        return bad_req("ResourceNotFoundException", "Group not found.")
-    }
-    let limit = clamp_limit_opt(r.limit, 60u64, 60u64)
-    let offset = parse_offset_opt(r.next_token)
+priv fn op_list_users_in_group(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
+    let (pool_id, group_name) = (r.user_pool_id ?? "", r.group_name ?? "")
+    let _ = require_group(s, pool_id, group_name)?
     let matched: Vec<CognitoUser> = []
-    for u in s.users.values() {
-        if u.user_pool_id == pool_id && u.groups.contains(group_name) {
-            matched.push(u.clone())
-        }
-    }
-    .Ok(encode_paginated_users_response(move matched, offset, limit, false))
+    for u in s.users.values() { if u.user_pool_id == pool_id && u.groups.contains(group_name) { matched.push(u.clone()) } }
+    encode_paginated_users_response(move matched, r.next_token, r.limit, false, req_id)
 }
 
 priv fn encode_paginated_users_response(
-    move matched: Vec<CognitoUser>,
-    offset: u64,
-    limit: u64,
-    use_pagination_token: bool,
-) -> str {
+    move matched: Vec<CognitoUser>, tok: Option<str>, lim: Option<i64>, use_pagination_token: bool, req_id: str,
+) -> floci_core.AwsResponse {
     matched.sort_by({ a, b => a.username.cmp(b.username) })
-    let (end, tok) = page_end_and_token(matched.len(), offset, limit)
+    let page = floci_core.paginate_vec<CognitoUser>(matched, tok, page_limit(lim), 60u64, 60u64)
     let items: Vec<UserRecordWire> = []
-    for i in offset..end { items.push(user_record_wire(matched[i])) }
-    floci_core.json_encode_str(PaginatedUsersResp {
+    for u in page.items { items.push(user_record_wire(u)) }
+    floci_core.ok_amz11(PaginatedUsersResp {
         users: move items,
-        pagination_token: if use_pagination_token { tok.clone() } else { .None },
-        next_token: if use_pagination_token { .None } else { tok },
-    })
+        pagination_token: if use_pagination_token { page.next_token.clone() } else { .None },
+        next_token: if use_pagination_token { .None } else { page.next_token },
+    }, req_id)
 }
