@@ -1,0 +1,78 @@
+# blood-floci Roadmap
+
+`0.x` tracks AWS service parity, multi-SDK compatibility, container backends, and deep Blood `0.0.28` architectural alignment. **`1.0.0`** is reserved for sharded concurrency, per-entity crash-safe persistence, 100% cross-SDK parity, and audited TLS/crypto.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) and the [Bloody documentation site](docs/) for the current 27-package design, capability map, and known architectural constraints.
+
+---
+
+## Completed Milestones (`v0.1.0` – `v0.3.2`)
+
+- [x] **v0.1.0 (Pure-Blood Local AWS Emulator):** Single zero-`unsafe`/zero-FFI binary covering 152 AWS services (10,186 operations via botocore-compiled `pkg/universal`), 6 AWS wire protocols, embedded MQTT 3.1.1/5.0 broker, native TLS 1.3 with local P-256 CA, `kv.KvDb` LSM WAL persistence, IAM enforcement, native/Docker Lambda, `mise` + SHA-256 installer + Sigstore provenance + multi-arch GHCR images.
+- [x] **v0.2.0 (Dual-Backend RDS/PostGIS, S3 Tables/Iceberg & Full DynamoDB Parity):** Pure-Blood `pkg/docker` (Docker + rootless Podman `AF_UNIX`/TCP), PostgreSQL v3 TLS 1.3 auth-intercepting proxy (`rds.force_ssl`, SigV4 `rds-db`, `rds_iam`, RFC 7677 SCRAM-SHA-256) supporting both embedded `bsqlite` and live PostGIS/PostgreSQL containers; `pkg/s3tables` + Apache Iceberg REST Catalog; DynamoDB PartiQL, PITR, S3 Import/Export, Streams, Global Tables, Resource Policies, Vector Search; `263/263` Java parity wave + `15/15` Java live Postgres + `718/718` Python + `117/117` Node v0.2.0 wave.
+- [x] **v0.3.0 (Multi-Service Opt-In Container Backends & Lock-Free Lambda Callbacks):** Umbrella `--docker-backends native|docker|auto` and per-service overrides across Lambda (warm RIE pool + Runtime Interface API + `http.WorkerPool` lock-free callbacks), RDS/Aurora/DocDB/Neptune, ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, and Athena with startup orphan reconciliation and deterministic teardown.
+- [x] **v0.3.1 (Formal Verification, Fuzzing & Pure-Blood `floci-bench`):** Wired `pkg/verify` into 13 packages (35+ properties, 6 stateful `Model`/`Sut` explorers, 19 `verify.breaks` mutation gates, 18 `@budget` contracts, 12 VM fuzz roots); Memory-vs-WAL gateway differential testing on `MemFs`; upgraded native tests to fake capability layers + linear `TempDir` + fast/`@tag("slow")` split; replaced Python benchmarks with `pkg/bench` (`floci-bench`) + 20 `-O3` microbenchmarks.
+- [x] **v0.3.2 (Complete Go SDK Parity):** Added Kinesis `SubscribeToShard` CRC32 binary event-stream framing (`pkg/streaming`) and RDS Data API Go SDK fixes (`pkg/rds`), reaching **39/39 (100%)** on `sdk-test-go` and **367/367** workspace tests (`283` VM + `84` native).
+
+---
+
+## Wave 1 — Blood `0.0.28` Safety, Security & Resource Ergonomics (`v0.4.0`)
+
+### Track B1 — HashDoS Resistance, Linear Ownership & Contracts
+- [ ] **HashDoS hardening with `std.SecureMap`:** Migrate maps keyed by untrusted HTTP/AWS input (HTTP headers, query params, S3 buckets/keys, DynamoDB tables/attributes, SQS queues/attributes, SNS topics, API Gateway routes, Universal resource tables) from unseeded `std.Map` to `std.SecureMap` (SipHash-1-3). Preserve `caps: []` VM determinism by accepting an explicit key/seed from `FlociGateway` (or fixed test key in VM suites).
+- [ ] **Complete `linear struct` & `errdefer` coverage for container/runtime resources:** Convert `ContainerBackendManager` and `*Slot` structs (`pkg/gateway/docker_containers.blood`), `LambdaWarmPool`/`WarmLambdaSlot` (`pkg/lambda/docker_runtime.blood`), and `DockerPgSlot` (`pkg/rds/docker_backend.blood`) to `linear struct`s so leaked containers or sockets become compile-time errors. Replace manual rollback `close()` ladders in `pkg/gateway/orchestrator.blood` and `server.blood` with `errdefer`.
+- [ ] **Eliminate hardcoded `/tmp` paths:** Replace `"/tmp/floci-ca-$instance_id.pem"` in `pkg/gateway/orchestrator.blood` with a path inside the configured `--data-dir` or a linear `std.r#test.TempDir` / runtime temp directory cleaned up on `FlociGateway.close()`.
+- [ ] **Scoped scratch arenas (`provide { std.mem.Arena }`):** Run transient per-request parsing/serialization (HTTP wire normalization, XML/JSON/CBOR/Query codecs, SigV4 canonicalization, PartiQL/ASL evaluation) inside scoped `std.mem.Arena` regions to cut heap churn with compile-time escape checking.
+- [ ] **Design-by-Contract (`requires` / `ensures`):** Add checked contracts on wire framing bounds (PostgreSQL v3 message lengths, MQTT remaining-length varints, Kinesis binary event-stream CRC32 envelopes, SigV4 credential scopes), ARN/ID builders (`pkg/core/ids.blood`), and storage/queue state invariants.
+- [ ] **Custom `service`/`layer` seams for testability:** Introduce a `DockerEngine` service (eliminating the need for mock sockets in unit tests of `pkg/lambda`/`pkg/rds`/`pkg/gateway`) and evaluate a pure `Time` / `IdGen` service to clean up repeated `now_ms: i64` parameter plumbing across all 21 service packages.
+
+---
+
+## Wave 2 — Concurrency, Granular Persistence & Performance (`v0.5.0`)
+
+### Track B2 — Sharded Concurrency & Structured Tasks
+- [ ] **Shard the global `FlociGateway` mutex:** Replace the single `Shared<Mutex<FlociGateway>>` in `pkg/gateway/server.blood` with per-service `RwLock`/`Mutex` state holders so concurrent reads/writes across S3, DynamoDB, SQS, SNS, RDS, and KMS execute in parallel without blocking unrelated services.
+- [ ] **Structured concurrency for auxiliary protocol servers:** Migrate `pkg/gateway/pg_server.blood` and `pkg/gateway/mqtt_server.blood` from raw `std.sys.Threads` + `Atomic<bool>` stop loops to `std.tasks.scope` / `CancelToken` / `Channel` under `PoolTasks`, enabling clean cooperative cancellation and VM-deterministic protocol tests (`Tasks.Deterministic` + `SimClock`).
+- [ ] **Remove the 12-segment HTTP router workaround:** Replace the 12×7 wildcard route registration in `pkg/gateway/server.blood` with a prefix/catch-all handler (tracking upstream `pkg/http` catch-all routing) so arbitrarily deep S3 object keys work without depth limits.
+
+### Track B3 — Fine-Grained Persistence & Blood Performance Idioms
+- [ ] **Per-entity KV persistence & external S3 blob store:** Replace full-service `_snap/<service>` JSON rewrites with per-entity keys (`<service>/<account>/<region>/<id>`) in `kv.KvDb` and binary blob files (or chunked KV values) for S3 object bodies. Implement distinct semantics for `--storage memory | wal | hybrid | persistent` instead of aliasing all three persistent modes to full snapshots.
+- [ ] **Hot/cold splitting, `@derive(std.SoA)` & `blood profile` budgets:**
+  - Annotate XML/JSON error builders, rare protocol branches, and validation failure arms with `@cold`.
+  - Benchmark `@derive(std.SoA)` on hot columnar scans (CloudWatch metric datapoints, DynamoDB scan/index metadata, `floci_bench` latency sample buffers).
+  - Add `mise run profile` (`blood profile --alloc --heap-live --static --prove` + `--save`/`--compare` CI ratchet) and expand `blood bench` + `@budget` contracts to `pkg/gateway`, `pkg/rds`, `pkg/apigateway`, and `pkg/universal`.
+  - Refresh head-to-head benchmarks (`assets/benchmarks.svg` and `README.md`) against current upstream Floci on `v0.4+` binaries.
+
+---
+
+## Wave 3 — Code Consolidation, Upstream `.Blood` Adoption & Verification (`v0.6.0`)
+
+### Track B4 — Deduplication & Monolith Decomposition
+- [ ] **Unify ~3.5k LOC of duplicated asymmetric/X.509 crypto:** Extract shared pure-Blood ASN.1 DER / RSA / ECDSA / X.509 primitives out of `pkg/kms/asym.blood` (1,258L), `pkg/edge/crypto_x509.blood` (1,528L), and `pkg/cognito/jwt.blood` (758L) into a dedicated pure `pkg/crypto_prim` package (or adopt upstream Blood `pkg/jwt`, `pkg/secp256k1`, and `std.crypto` additions as they mature), keeping Bandage peer-service isolation intact.
+- [ ] **Adopt upstream Blood `.Blood` packages where they net-reduce code:** Evaluate official Blood packages `pkg/pg` (PG v3 wire protocol), `pkg/jwt` (Cognito RS256/JWKS), `pkg/secp256k1` (KMS), `pkg/log` & `pkg/metrics` (structured logging + Prometheus `/_floci/metrics`), and `pkg/pool` (container/upstream DB connection pooling). Consolidate the two hand-rolled HTTP/1.1 clients in `pkg/docker` and `pkg/bench`.
+- [ ] **Split monolithic files (>2k LOC) & tidy test layout:**
+  - Decompose `pkg/lambda/web_functions.blood` (3.8kL), `pkg/rds/control_plane.blood` (3.8kL) & `sql_engine.blood` (3.7kL), `pkg/platform/iot_s3ext.blood` (3.8kL), `pkg/ec2/ec2_network.blood` (3.3kL) & `ec2_compute.blood` (3.0kL), `pkg/apigateway/v1.blood`/`v2.blood`, and `pkg/gateway/orchestrator.blood` & `integrations.blood`.
+  - Move the inline `test` block out of `pkg/gateway/pg_server.blood:1064` into `pkg/gateway/gateway_unit_tests.blood`.
+  - Tighten `bandage.toml`: complete peer `deny` coverage for `floci_s3tables` and `floci_rds` (or adopt Bandage `layers`), lower duplication threshold `4.0` → `2.0`, and promote `new-access` from `warn` to `error`.
+- [ ] **Single source of truth for service catalog metadata:** Reconcile the `152` (`pkg/universal`) vs `153` (`pkg/core/catalog.blood`) vs stale `150` docstring references by generating catalog metadata from one source (and consider migrating `tools/gen_universal_catalog.py` to a pure-Blood generator).
+
+### Track B5 — Verification & Sanitizer Expansion
+- [ ] **Expand `pkg/verify` to all 27 packages:** Add `verify_tests.blood` (properties, state machines, `verify.breaks` mutation gates, and VM fuzz roots) to the 14 currently uncovered packages — prioritizing `pkg/rds`, `pkg/s3tables`, `pkg/lambda`, `pkg/apigateway`, `pkg/cognito`, `pkg/cloudformation`, `pkg/streaming`, `pkg/universal`, and `pkg/docker`.
+- [ ] **Add `verify.refine` refinement checks:** Prove refinement between simplified specifications and real implementations for `pkg/rds` (`bsqlite` SQL translator / transaction semantics), `pkg/s3tables` (Iceberg atomic commits), `pkg/stepfunctions` (ASL state machine execution), and `pkg/universal` vs specialized service handlers.
+- [ ] **Sanitizer & determinism CI gates:** Add periodic/PR CI jobs running `blood test --guard`, `--asan`, `--tsan`, and longer VM `--fuzz` sweeps on native and pure suites.
+
+---
+
+## Wave 4 — AWS Ecosystem & Compatibility Parity (`v0.7` → `v1.0`)
+
+- [ ] **100% Node.js SDK parity:** Close the remaining gaps on the full upstream `sdk-test-node` HTTP/1.1 & `--tls` suite (`459/490` → `490/490`) and wire automated Python/Go/Java/Node smoke suites into nightly CI.
+- [ ] **Expanded container-backed parity tests:** Add automated Podman/Docker compatibility tests for MySQL, MariaDB, DocumentDB, Neptune, ElastiCache (Redis/Valkey), OpenSearch, MSK, and ECR alongside the existing PostgreSQL/PostGIS and Lambda/ECS/Batch/CodeBuild suites.
+- [ ] **Terraform & AWS CDK E2E fixture suite:** Maintain a reproducible IaC smoke suite (`terraform apply`/`destroy`, CDK bootstrap + deploy) exercising CloudFormation, IAM, S3, DynamoDB, Lambda, API Gateway, SQS/SNS/EventBridge, and RDS together.
+
+---
+
+## Upstream Blood Platform Tracking
+
+- **Audited TLS & Crypto:** Blood `pkg/tls` security audit + TLS 1.2/1.3 hardening and upstream RSA/ECDSA/X.509 primitives in `std.crypto`.
+- **HTTP Server Routing & HTTP/2:** Catch-all wildcard path routing (retiring the 12-segment route table in `pkg/gateway/server.blood`) and HTTP/2 server support for gRPC/event-stream AWS APIs.
+- **Compiler & Tooling:** `blood profile` CI regression gates, `BLOOD_DAEMON` incremental compile speedups for 27-package workspaces, and Bandage layer/group rules to replace repetitive per-package `deny` blocks.

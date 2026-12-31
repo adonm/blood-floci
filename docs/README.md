@@ -1,0 +1,14 @@
+# blood-floci Documentation
+
+In-repo documentation site built with [Bloody](https://bloodydocs.com).
+
+```sh
+cd docs
+bloody dev           # live preview at http://localhost:3000
+bloody check --strict
+bloody build         # writes static site + search index + llms.txt to out/
+```
+
+You can also run `mise run docs-check` and `mise run docs-build` from the repository root.
+
+Pages live in `content/docs/`, static diagrams in `public/assets/`, and site settings in `bloody.json`.

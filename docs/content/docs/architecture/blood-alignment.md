@@ -1,0 +1,32 @@
+---
+title: Blood 0.0.28 Alignment
+description: How blood-floci uses Blood 0.0.28 capabilities, linear ownership, effect layers, and verification today — plus Wave 1–3 targets.
+icon: code
+---
+
+`blood-floci` is built specifically to showcase Blood's compile-time capability safety, linear resource ownership, effect injection, and built-in formal verification on a real 200k+ LOC distributed systems codebase.
+
+## Blood `0.0.28` Adoption Matrix
+
+| Blood `0.0.28` Feature / Idiom | Current Adoption in `blood-floci` | Upcoming Wave Target |
+| --- | --- | --- |
+| Zero `unsafe` & zero FFI | **100%** (`0` `unsafe`, `0` `extern` across all 27 packages & 273 files) | Maintain strict zero-unsafe / zero-FFI invariant |
+| Manifest `caps` & `Grant { source: .Blood }` | `21/27` packages strictly `caps: []`; `4` I/O adapters + `2` binaries; explicit `Grant { source: .Blood }` in `workspace.blood` | Keep service packages pure; promote Bandage `new-access` from `warn` to `error` |
+| `service` / `layer` / `provide` | `std.sys.*` host & fake layers (`MemFs`, `Clock.Test`, `Process.Test`, `Random.Fixed`, `Env.Test`, `Stdio.Capture`), `std.tasks.PoolTasks`, `http.Exchange`/`WorkerHandler`/`WorkerLane`, explicit `tls.Tls` (`tls.Unaudited`) | Introduce `DockerEngine` service seam (replacing mock sockets) and evaluate pure `Time`/`IdGen` services |
+| `linear` types + `defer` / `errdefer` | `21` production `linear struct`s + `1` `linear enum` (`PgTlsState`), linear `std.r#test.TempDir`, extensive `defer` cleanup | Convert `ContainerBackendManager`, `LambdaWarmPool`, and `DockerPgSlot` to `linear struct`s; replace manual rollback ladders with `errdefer` |
+| `blood lint` (`lexicon: true`) & Bandage | `blood-lint.json` (`allow: []`, `lexicon: true`): `0` errors, `0` warnings (including `0.0.28` `Err`-suffix naming & `unwired_export` checks); `bandage.toml`: `0` baseline suppressions | Tighten duplication threshold `4.0` → `2.0`; adopt Bandage layers when available |
+| `pkg/verify` + VM fuzzing + `@budget` | `13/27` packages with `verify_tests.blood` (35+ properties, 6 stateful `Model`/`Sut` explorers, 19 `verify.breaks` mutation gates, 18 `@budget` contracts, 12 VM fuzz roots) | Expand `verify_tests.blood` to all `27` packages; add `verify.refine` checks for RDS SQL, Iceberg, ASL, and `universal` |
+| `std.SecureMap` (HashDoS defense) | `0` uses today (all maps currently unseeded `std.Map`) | Wave 1: migrate untrusted HTTP/AWS key maps to seeded `std.SecureMap` while preserving VM determinism |
+| Scoped `provide { std.mem.Arena }` | `0` uses today | Wave 1: scope per-request codec/wire parsing and PartiQL/ASL evaluation in `std.mem.Arena` |
+| `requires` / `ensures` contracts | `0` uses today | Wave 1: add checked contracts on PG v3, MQTT, Kinesis event-stream framing, ARN/ID builders, and queue invariants |
+| Structured concurrency (`std.tasks.scope`) | Used in `http.WorkerPool` (`pkg/gateway/server.blood`); `pg_server.blood` & `mqtt_server.blood` use raw `std.sys.Threads` | Wave 2: migrate PG/MQTT listeners to `std.tasks.scope` / `CancelToken` / `Channel` for deterministic VM protocol tests |
+| `@cold`, `@derive(std.SoA)`, `blood profile` | `20` `blood bench -O3` microbenchmarks across 7 packages; `0` `@cold`/`SoA` annotations yet | Wave 2: hot/cold error paths, SoA columnar scans, and `mise run profile` CI allocation ratchets |
+
+## Highlights from the Blood `0.0.28` Migration
+
+Upgrading from Blood `0.0.26` to `0.0.28` exercised several key compiler and standard-library improvements:
+
+- **Explicit `Grant { source: .Blood }` provenance:** Transitive capability grants in `workspace.blood` now explicitly declare `source: .Blood`.
+- **Explicit `tls.Tls` service wiring:** `http.BoundServer.run_tls` and `run_tls_on_signals` now take an opaque `tls.Server` minted via `tls.Tls.open_server` and require `tls.Tls` in `needs`, with `tls.Unaudited` provided explicitly at the binary and test roots.
+- **`bsqlite` `.Random` capability accounting:** `bsqlite` `0.0.28` surfaces its `.Random` requirement for SQL `random()`/`randomblob()` in `pkg/rds/package.blood` and `pkg/gateway/package.blood`.
+- **Stricter ownership settling & `lexicon: true` linting:** String-interpolation locals now settle as owned `str` (resolved cleanly in `pkg/rds/data_api.blood`), `banned_knob_name` covers private `Err`-suffixed types (`CliParseError`, `BatchSecretError`), and `unwired_export` caught two test-only helpers that were removed.

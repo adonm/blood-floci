@@ -1,0 +1,76 @@
+---
+title: Development Guide
+description: Build blood-floci from source on Blood 0.0.28, run fast VM and native test loops, and build OCI images.
+icon: code
+---
+
+`blood-floci` pins **Blood `0.0.28`** in `workspace.blood` and `mise.toml`, and uses [Bandage](https://github.com/anomalyco/bandage) for architecture boundary enforcement and [Bloody](https://bloodydocs.com) for this documentation site.
+
+## Prerequisites
+
+:::steps
+### Install Blood `0.0.28`
+
+Use `mise` (reads `mise.toml` automatically) or `blood toolchain install 0.0.28`:
+
+```sh
+blood --version
+# blood 0.0.28 (...)
+```
+
+### Fetch locked packages
+
+`package.lock` pins all 13 official `.Blood` packages for `0.0.28`:
+
+```sh
+blood pkg fetch
+```
+
+### Run the verification gate
+
+```sh
+mise run check       # blood check --all-errors
+mise run lint        # blood lint (0 warnings/errors)
+mise run audit       # bandage audit (0 new findings)
+mise run test-fast   # 283 pure VM tests + 69 fast native tests (--skip-tag slow)
+```
+:::
+
+## `mise` Task Reference
+
+| Task | Command / Purpose |
+| --- | --- |
+| `mise run check` | `blood check --all-errors` across all 27 workspace packages |
+| `mise run lint` | `blood lint` with `allow: []` and `lexicon: true` (0 errors, 0 warnings) |
+| `mise run audit` | `bandage audit` boundary & static quality checks (0 new findings) |
+| `mise run test-vm` | All `21` pure `caps: []` packages on the Blood VM lane (`283` tests) |
+| `mise run test-native-fast` | Fast native I/O & fake-layer tests (`69` tests, `--skip-tag slow`) |
+| `mise run test-native` | All `6` native packages including `@tag("slow")` live TCP/Podman suites (`85` tests) |
+| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `352` tests) |
+| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `368` tests) |
+| `mise run test-fuzz` | `12` VM fuzz roots (`--seeds 16` + `--fuzz 2s`) |
+| `mise run bench-micro` | `20` Blood `-O3` microbenchmarks across `7` packages |
+| `mise run build` | Build release `build/blood-floci` binary |
+| `mise run build-dev` | Build fast development `build-dev/blood-floci` binary |
+| `mise run build-bench` | Build standalone pure-Blood `build/floci-bench` runner |
+| `mise run bench` | Run `floci-bench` head-to-head benchmark suite |
+| `mise run oci` / `oci-minimal` | Build runtime or minimal (~52 MiB) OCI image with `bpack` (no Docker daemon) |
+| `mise run docs-check` | Run `bloody check --strict` inside `docs/` |
+| `mise run docs-build` | Build static Bloody site into `docs/out/` |
+
+## Inner-Loop Tips
+
+- **Fast pure-package iteration:** Target a single pure package on the VM lane to skip native linking:
+
+```sh
+BLOOD_TEST_VM=1 blood test pkg/s3
+```
+
+- **Focused native test:** Run one test by name on the native engine:
+
+```sh
+blood test 'floci_gateway.sdk compat 7' --engine native
+```
+
+- **Separate dev vs release outputs:** Always keep development builds under `build-dev/` and release builds under `build/`.
+- **Adding a new service dependency:** Never import one AWS service package from another — `bandage audit` will reject peer-service edges. Route cross-service orchestration through `pkg/gateway/orchestrator.blood` and `pkg/gateway/integrations.blood`.

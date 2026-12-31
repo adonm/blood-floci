@@ -1,0 +1,66 @@
+---
+title: Roadmap
+description: Completed v0.1.0–v0.3.2 milestones and Waves 1–4 toward v1.0.0.
+icon: list
+---
+
+`0.x` tracks AWS service parity, multi-SDK compatibility, container backends, and deep Blood `0.0.28` architectural alignment. **`1.0.0`** is reserved for sharded concurrency, per-entity crash-safe persistence, 100% cross-SDK parity, and audited TLS/crypto.
+
+## Completed Milestones (`v0.1.0` – `v0.3.2`)
+
+- **v0.1.0 (Pure-Blood Local AWS Emulator):** Single zero-`unsafe`/zero-FFI binary covering 152 AWS services (10,186 operations via botocore-compiled `pkg/universal`), 6 AWS wire protocols, embedded MQTT 3.1.1/5.0 broker, native TLS 1.3 with local P-256 CA, `kv.KvDb` LSM WAL persistence, IAM enforcement, native/Docker Lambda, `mise` + SHA-256 installer + Sigstore provenance + multi-arch GHCR images.
+- **v0.2.0 (Dual-Backend RDS/PostGIS, S3 Tables/Iceberg & Full DynamoDB Parity):** Pure-Blood `pkg/docker` (Docker + rootless Podman `AF_UNIX`/TCP), PostgreSQL v3 TLS 1.3 auth-intercepting proxy (`rds.force_ssl`, SigV4 `rds-db`, `rds_iam`, RFC 7677 SCRAM-SHA-256) supporting both embedded `bsqlite` and live PostGIS/PostgreSQL containers; `pkg/s3tables` + Apache Iceberg REST Catalog; DynamoDB PartiQL, PITR, S3 Import/Export, Streams, Global Tables, Resource Policies, Vector Search.
+- **v0.3.0 (Multi-Service Opt-In Container Backends & Lock-Free Lambda Callbacks):** Umbrella `--docker-backends native|docker|auto` and per-service overrides across Lambda (warm RIE pool + Runtime Interface API + `http.WorkerPool` lock-free callbacks), RDS/Aurora/DocDB/Neptune, ElastiCache, ECR, OpenSearch, MSK, MQ, ECS, Batch, CodeBuild, and Athena with startup orphan reconciliation and deterministic teardown.
+- **v0.3.1 (Formal Verification, Fuzzing & Pure-Blood `floci-bench`):** Wired `pkg/verify` into 13 packages (35+ properties, 6 stateful `Model`/`Sut` explorers, 19 `verify.breaks` mutation gates, 18 `@budget` contracts, 12 VM fuzz roots); Memory-vs-WAL gateway differential testing on `MemFs`; fake capability layers + linear `TempDir` + fast/`@tag("slow")` split; pure-Blood `pkg/bench` (`floci-bench`) + 20 `-O3` microbenchmarks.
+- **v0.3.2 (Complete Go SDK Parity & Blood `0.0.28` Upgrade):** Added Kinesis `SubscribeToShard` CRC32 binary event-stream framing (`pkg/streaming`) and RDS Data API Go SDK fixes (`pkg/rds`), reaching **39/39 (100%)** on `sdk-test-go`, upgraded workspace and toolchain to **Blood `0.0.28`** (**368/368** workspace tests: `283` VM + `85` native), and added this Bloody documentation site.
+
+## Wave 1 — Blood `0.0.28` Safety, Security & Resource Ergonomics (`v0.4.0`)
+
+### Track B1 — HashDoS Resistance, Linear Ownership & Contracts
+
+- **HashDoS hardening with `std.SecureMap`:** Migrate maps keyed by untrusted HTTP/AWS input (headers, query params, S3 buckets/keys, DynamoDB tables/attributes, SQS queues, SNS topics, API Gateway routes, Universal tables) from unseeded `std.Map` to `std.SecureMap` (SipHash-1-3) while preserving `caps: []` VM determinism via explicit seeds.
+- **Complete `linear struct` & `errdefer` coverage:** Convert `ContainerBackendManager`, `LambdaWarmPool`/`WarmLambdaSlot`, and `DockerPgSlot` to `linear struct`s and replace manual rollback `close()` ladders in `orchestrator.blood` and `server.blood` with `errdefer`.
+- **Eliminate hardcoded `/tmp` paths:** Replace `/tmp/floci-ca-$instance_id.pem` with a path inside `--data-dir` or a linear runtime temp directory cleaned up on `FlociGateway.close()`.
+- **Scoped scratch arenas (`provide { std.mem.Arena }`):** Run transient per-request parsing/serialization (HTTP wire normalization, XML/JSON/CBOR/Query codecs, SigV4 canonicalization, PartiQL/ASL evaluation) inside scoped arenas.
+- **Design-by-Contract (`requires` / `ensures`):** Add checked contracts on wire framing bounds (PostgreSQL v3 lengths, MQTT remaining-length varints, Kinesis CRC32 envelopes, SigV4 scopes), ARN/ID builders, and storage/queue invariants.
+- **Custom `service`/`layer` seams:** Introduce a `DockerEngine` service (eliminating mock sockets in unit tests) and evaluate a pure `Time`/`IdGen` service.
+
+## Wave 2 — Concurrency, Granular Persistence & Performance (`v0.5.0`)
+
+### Track B2 — Sharded Concurrency & Structured Tasks
+
+- **Shard the global `FlociGateway` mutex:** Replace the single `Shared<Mutex<FlociGateway>>` with per-service `RwLock`/`Mutex` state holders so concurrent reads/writes across S3, DynamoDB, SQS, SNS, RDS, and KMS run in parallel.
+- **Structured concurrency for auxiliary protocol servers:** Migrate `pg_server.blood` and `mqtt_server.blood` from raw `std.sys.Threads` stop loops to `std.tasks.scope` / `CancelToken` / `Channel` under `PoolTasks`.
+- **Remove the 12-segment HTTP router workaround:** Replace the 12×7 wildcard route registration in `pkg/gateway/server.blood` with catch-all prefix routing once available in upstream `pkg/http`.
+
+### Track B3 — Fine-Grained Persistence & Blood Performance Idioms
+
+- **Per-entity KV persistence & external S3 blob store:** Replace full-service `_snap/<service>` JSON rewrites with per-entity keys (`<service>/<account>/<region>/<id>`) in `kv.KvDb` and binary blob files for S3 bodies, giving distinct semantics to `memory | wal | hybrid | persistent`.
+- **Hot/cold splitting, `@derive(std.SoA)` & `blood profile` budgets:** Mark error paths `@cold`, benchmark `@derive(std.SoA)` on columnar scans, add `mise run profile` CI ratchets, and refresh head-to-head benchmarks on `v0.4+` binaries.
+
+## Wave 3 — Code Consolidation, Upstream `.Blood` Adoption & Verification (`v0.6.0`)
+
+### Track B4 — Deduplication & Monolith Decomposition
+
+- **Unify ~3.5k LOC of duplicated asymmetric/X.509 crypto:** Extract shared ASN.1 DER / RSA / ECDSA / X.509 primitives from `pkg/kms`, `pkg/edge`, and `pkg/cognito` into a pure shared package (or adopt upstream `pkg/jwt`, `pkg/secp256k1`, and `std.crypto` additions).
+- **Adopt upstream Blood `.Blood` packages:** Evaluate `pkg/pg`, `pkg/jwt`, `pkg/secp256k1`, `pkg/log`, `pkg/metrics` (Prometheus `/_floci/metrics`), and `pkg/pool`; consolidate the hand-rolled HTTP/1.1 clients in `pkg/docker` and `pkg/bench`.
+- **Split monolithic files (>2k LOC) & tighten Bandage:** Decompose large modules in `lambda`, `rds`, `platform`, `ec2`, `apigateway`, and `gateway`; move the inline test block out of `pkg/gateway/pg_server.blood`; lower Bandage duplication threshold `4.0` → `2.0` and promote `new-access` to `error`.
+- **Single source of truth for service catalog metadata:** Reconcile catalog counts from one generator.
+
+### Track B5 — Verification & Sanitizer Expansion
+
+- **Expand `pkg/verify` to all 27 packages:** Add `verify_tests.blood` to the 14 currently uncovered packages.
+- **Add `verify.refine` refinement checks:** Prove refinement for RDS SQL translation, Iceberg atomic commits, ASL execution, and `universal` vs specialized handlers.
+- **Sanitizer & determinism CI gates:** Add periodic/PR CI jobs running `blood test --guard`, `--asan`, `--tsan`, and longer VM `--fuzz` sweeps.
+
+## Wave 4 — AWS Ecosystem & Compatibility Parity (`v0.7` → `v1.0`)
+
+- **100% Node.js SDK parity:** Close remaining gaps on the full `sdk-test-node` HTTP/1.1 & `--tls` suite (`459/490` → `490/490`) and wire automated Python/Go/Java/Node smoke suites into nightly CI.
+- **Expanded container-backed parity tests:** Add automated Podman/Docker compatibility tests for MySQL, MariaDB, DocumentDB, Neptune, ElastiCache, OpenSearch, MSK, and ECR.
+- **Terraform & AWS CDK E2E fixture suite:** Maintain a reproducible IaC smoke suite (`terraform apply`/`destroy`, CDK bootstrap + deploy) exercising CloudFormation, IAM, S3, DynamoDB, Lambda, API Gateway, SQS/SNS/EventBridge, and RDS together.
+
+## Upstream Blood Platform Tracking
+
+- **Audited TLS & Crypto:** Blood `pkg/tls` security audit + TLS 1.2/1.3 hardening and upstream RSA/ECDSA/X.509 primitives in `std.crypto`.
+- **HTTP Server Routing & HTTP/2:** Catch-all wildcard path routing and HTTP/2 server support for gRPC/event-stream AWS APIs.
+- **Compiler & Tooling:** `blood profile` CI regression gates, `BLOOD_DAEMON` incremental compile speedups, and Bandage layer/group rules.
