@@ -39,10 +39,10 @@ Tracked directly on the [Roadmap](../reference/roadmap.md):
 
 1. **Coarse-grained global gateway mutex:** `FlociGateway` sits behind a single `Shared<Mutex<FlociGateway>>`; only synchronous Lambda execution releases the lock during user code execution.
 2. **Whole-service snapshot write amplification:** `_snap/<service>` re-serializes an entire service's JSON state per persistence flush, and `persistent`/`hybrid`/`wal` currently share identical `KvDb` snapshot behavior.
-3. **Unseeded `Map` on untrusted inputs:** `0` `std.SecureMap` usages exist today; migrating untrusted web/AWS key maps to `std.SecureMap` is planned in Wave 1.
+3. **Remaining unseeded `Map`s on lower-traffic services:** Wave 1 migrated untrusted HTTP/AWS hot-path maps (`pkg/core`, `pkg/s3`, `pkg/dynamodb`, `pkg/sqs`, `pkg/sns`, `pkg/apigateway`, `pkg/universal`) to SipHash-1-3 `std.SecureMap` seeded from `std.sys.Random`; lower-traffic services remain follow-up targets.
 4. **Duplicated hand-rolled crypto & HTTP clients:** ~3.5k LOC of pure-Blood RSA/ECDSA/DER/X.509 primitives is duplicated across `pkg/kms`, `pkg/edge`, and `pkg/cognito` due to peer-service isolation; `pkg/docker` and `pkg/bench` maintain separate HTTP/1.1 clients.
 5. **Monolithic files & hub concentration:** Several service modules exceed 2,500–3,800 LOC (`pkg/lambda/web_functions.blood`, `pkg/rds/control_plane.blood`, `pkg/rds/sql_engine.blood`, `pkg/platform/iot_s3ext.blood`, `pkg/ec2/*`, `pkg/apigateway/*`, `pkg/gateway/orchestrator.blood` & `integrations.blood`).
-6. **Remaining Blood `0.0.28` idiom gaps:** `0` `provide { std.mem.Arena }` scratch regions, `0` `requires`/`ensures` contracts, `0` `@cold` / `@derive(std.SoA)` annotations, non-linear container pool structs (`ContainerBackendManager`, `LambdaWarmPool`, `DockerPgSlot`), raw `std.sys.Threads` in `pg_server.blood`/`mqtt_server.blood`, hardcoded `/tmp/floci-ca-$id.pem` path, 12-segment wildcard router cap, and `14/27` packages without `verify_tests.blood` yet.
+6. **Remaining Blood `0.0.28` idiom gaps (Wave 2–3):** Wave 1 completed `std.SecureMap`, linear container/runtime ownership + `errdefer` + linear `RuntimeTempDir`, scoped `provide { std.mem.Arena }`, `requires`/`ensures` contracts, and `DockerEngine` / `FlociClock` / `IdGen` seams. Remaining Wave 2–3 targets: `@cold` / `@derive(std.SoA)`, structured concurrency in `pg_server.blood`/`mqtt_server.blood`, 12-segment wildcard router cap, and `14/27` packages without `verify_tests.blood` yet.
 
 ## Deep Dives
 

@@ -16,14 +16,14 @@ icon: list
 
 ## Wave 1 — Blood `0.0.28` Safety, Security & Resource Ergonomics (`v0.4.0`)
 
-### Track B1 — HashDoS Resistance, Linear Ownership & Contracts
+### Track B1 — HashDoS Resistance, Linear Ownership & Contracts (Completed)
 
-- **HashDoS hardening with `std.SecureMap`:** Migrate maps keyed by untrusted HTTP/AWS input (headers, query params, S3 buckets/keys, DynamoDB tables/attributes, SQS queues, SNS topics, API Gateway routes, Universal tables) from unseeded `std.Map` to `std.SecureMap` (SipHash-1-3) while preserving `caps: []` VM determinism via explicit seeds.
-- **Complete `linear struct` & `errdefer` coverage:** Convert `ContainerBackendManager`, `LambdaWarmPool`/`WarmLambdaSlot`, and `DockerPgSlot` to `linear struct`s and replace manual rollback `close()` ladders in `orchestrator.blood` and `server.blood` with `errdefer`.
-- **Eliminate hardcoded `/tmp` paths:** Replace `/tmp/floci-ca-$instance_id.pem` with a path inside `--data-dir` or a linear runtime temp directory cleaned up on `FlociGateway.close()`.
+- **HashDoS hardening with `std.SecureMap` (Done):** Migrated untrusted HTTP/AWS maps across `pkg/core`, `pkg/s3`, `pkg/dynamodb`, `pkg/sqs`, `pkg/sns`, `pkg/apigateway`, and `pkg/universal` to SipHash-1-3 `std.SecureMap`, seeded from `std.sys.Random` at gateway startup with deterministic `sip_key_from_seed` for `caps: []` VM tests.
+- **Complete `linear struct` & `errdefer` coverage (Done):** Converted `ContainerBackendManager` + all 6 `*Slot` structs, `LambdaWarmPool`/`WarmLambdaSlot`/`PreparedLambdaInvoke`/`LambdaState`, and `DockerPgSlot` to linear types with `Vec.new_linear`/`drain_with`; replaced manual rollback ladders in `orchestrator.blood` and `server.blood` with `errdefer`.
+- **Eliminate hardcoded `/tmp` paths (Done):** Replaced all host-side `/tmp/floci-*` paths in `orchestrator.blood`, `docker_compute.blood`, and `pkg/lambda/executor.blood` with a linear `RuntimeTempDir` rooted in `--data-dir` or the platform/XDG runtime temp base and cleaned up on `FlociGateway.close()`.
 - **Scoped scratch arenas (`provide { std.mem.Arena }`):** Run transient per-request parsing/serialization (HTTP wire normalization, XML/JSON/CBOR/Query codecs, SigV4 canonicalization, PartiQL/ASL evaluation) inside scoped arenas.
 - **Design-by-Contract (`requires` / `ensures`):** Add checked contracts on wire framing bounds (PostgreSQL v3 lengths, MQTT remaining-length varints, Kinesis CRC32 envelopes, SigV4 scopes), ARN/ID builders, and storage/queue invariants.
-- **Custom `service`/`layer` seams:** Introduce a `DockerEngine` service (eliminating mock sockets in unit tests) and evaluate a pure `Time`/`IdGen` service.
+- **Custom `service`/`layer` seams (Done):** Added `floci_docker.DockerEngine` (`Live` + in-memory `Fake` layer) wired into `pkg/docker`, `pkg/lambda`, `pkg/rds`, and `pkg/gateway`, plus pure `caps: []` `floci_core.FlociClock` and `IdGen` services.
 
 ## Wave 2 — Concurrency, Granular Persistence & Performance (`v0.5.0`)
 
