@@ -2,6 +2,24 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.4.0] - 2027-01-01
+
+### Added
+- **Blood 0.0.28 & Architecture Waves 1–4**:
+  - **Track B1 (Safety & Seams)**: Adopted `std.SecureMap`, linear runtime ownership, request arenas, formal `requires`/`ensures` contracts, and service seams.
+  - **Track B2 (Concurrency & Routing)**: Sharded gateway locks, structured tasks for PostgreSQL/MQTT servers, and removed the 12-segment router limit.
+  - **Track B3 (Storage & Performance)**: Added per-entity KV persistence, external S3 blob storage, `@cold` paths, `@derive(std.SoA)`, and `blood profile` allocation ratchets.
+  - **Track B5 (Verification & Sanitizers)**: Expanded `verify.Model`/`Sut` refinement proofs (`Spec.refine_out`), mutation gates, and `--guard`/`--asan`/`--tsan` sanitizer CI gates across all packages.
+  - **Wave 4 (Multi-SDK & Ecosystem Parity)**: Reached **100%** `sdk-test-node` parity across HTTP/1.1, HTTP/2, WebSockets, and TLS; added container parity, multi-SDK smoke (Node, Python, Go, Java, AWS CLI), Terraform/CDK IaC E2E suites, and nightly compat CI.
+- **Compile-Time AWS Protocol Derives (`pkg/core`)**: Added `@derive(floci_core.AwsXml)`, `@derive(floci_core.AwsQuery)`, and `@derive(floci_core.AwsCbor)` plus unified `floci_core` pagination, tag CRUD, wire-response, snapshot, and test helpers.
+
+### Changed
+- **Ecosystem Library Unification**: Replaced local crypto, Docker, MQTT, JSONPath, Iceberg REST, SQL dialect, PG wire, and AWS emulator shims with shared pure-Blood ecosystem packages (`blood-crypto`, `blood-net/pkg/docker`, `blood-net/mqtt`, `blood-data/jsonpath`, `blood-data/iceberg_rest`, `blood-aws-sdk/aws.emulator`, `blood-sql/sql_dialect`), streamlining the workspace from 28 to 26 packages.
+- **Codebase Halving (-54.2% LOC)**: Refactored all 26 workspace packages from **207,661 → 95,165 LOC (-112,496 LOC)** via compile-time protocol derives, direct `@derive(std.Json, std.Draw)` snapshots, effectful `fails { floci_core.AwsError }` + `?` propagation, and shared helpers while preserving all **485/485** VM & native tests, 22 VM fuzzers, formal models, mutation gates, and `@budget` contracts.
+
+### Fixed
+- Updated CI, Release, and `mise.toml` test targets to drop removed `pkg/docker` and `pkg/crypto_prim` packages and restored zero-warning `blood lint` cleanliness.
+
 ## [v0.3.2] - 2026-12-30
 
 ### Added
