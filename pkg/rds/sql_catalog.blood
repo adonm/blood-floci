@@ -1,226 +1,83 @@
 /// SQL statement splitting, special PostgreSQL/Aurora catalog handlers, and bsqlite execution.
 namespace floci_rds
 
-/// Returns true iff a SQL statement may mutate database state.
+priv fn empty_sql_result(tag: str, affected: i64 = 0i64, last_id: i64 = 0i64) -> SqlQueryResult {
+    SqlQueryResult { columns: [], rows: [], rows_affected: affected, last_insert_rowid: last_id, command_tag: tag.clone(), returns_rows: false }
+}
+
+priv fn select_rows_result(cols: Vec<SqlColMeta>, rows: Vec<Vec<SqlValue>>, tag_override: str = "") -> SqlQueryResult {
+    let count = rows.len().to_i64()
+    SqlQueryResult { columns: cols.clone(), rows: rows.clone(), rows_affected: count, last_insert_rowid: 0i64, command_tag: if tag_override.is_empty() { "SELECT $count" } else { tag_override.clone() }, returns_rows: true }
+}
+
+priv fn single_text_result(col_name: str, val: str) -> SqlQueryResult {
+    select_rows_result([SqlColMeta.simple(col_name, .Text)], [[.Text(val.clone())]])
+}
+
 pub fn is_mutating_sql(sql: str) -> bool {
-    let w = floci_core.ascii_upper(first_sql_word(strip_leading_comments(sql).trim()))
-    w == "INSERT" || w == "UPDATE" || w == "DELETE" || w == "CREATE" || w == "DROP"
-        || w == "ALTER" || w == "REPLACE" || w == "TRUNCATE" || w == "MERGE"
+    match floci_core.ascii_upper(first_sql_word(strip_leading_comments(sql).trim())) {
+        "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "DROP" | "ALTER" | "REPLACE" | "TRUNCATE" | "MERGE" => true, _ => false,
+    }
 }
 
 /// Splits a multi-statement SQL script on top-level `;` respecting quotes, dollar-quotes, and comments.
 pub fn split_sql_statements(script: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = script.len()
-    let i: u64 = 0u64
-    let start: u64 = 0u64
-    let in_sq = false
-    let in_dq = false
-    let in_bt = false
-    let in_line_comment = false
-    let in_block_comment = false
-    let dollar_tag = ""
-
+    let (out, n, i, start): (Vec<str>, u64, u64, u64) = ([], script.len(), 0u64, 0u64)
+    let sink = std.bytes.Bytes.new()
     while i < n {
-        let b = script.byte(i)
-        let next_b = if i + 1u64 < n { script.byte(i + 1u64) } else { 0u8 }
-
-        if in_line_comment {
-            if b == '\n' {
-                in_line_comment = false
-            }
-            i += 1u64
-            continue
-        }
-        if in_block_comment {
-            if b == '*' && next_b == '/' {
-                in_block_comment = false
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-        if !dollar_tag.is_empty() {
-            if b == '$' && script[i..n].starts_with(dollar_tag) {
-                i += dollar_tag.len()
-                dollar_tag = ""
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-        if in_sq {
-            if b == '\'' {
-                if next_b == '\'' {
-                    i += 2u64
-                } else {
-                    in_sq = false
-                    i += 1u64
-                }
-            } else if b == '\\' && i + 1u64 < n {
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-        if in_dq {
-            if b == '"' {
-                if next_b == '"' {
-                    i += 2u64
-                } else {
-                    in_dq = false
-                    i += 1u64
-                }
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-        if in_bt {
-            if b == '`' {
-                in_bt = false
-            }
-            i += 1u64
-            continue
-        }
-
-        if b == '-' && next_b == '-' {
-            in_line_comment = true
-            i += 2u64
-            continue
-        }
-        if b == '/' && next_b == '*' {
-            in_block_comment = true
-            i += 2u64
-            continue
-        }
-        if b == '\'' {
-            in_sq = true
-            i += 1u64
-            continue
-        }
-        if b == '"' {
-            in_dq = true
-            i += 1u64
-            continue
-        }
-        if b == '`' {
-            in_bt = true
-            i += 1u64
-            continue
-        }
-        if b == '$' {
-            if try_read_dollar_tag(script, i) is .Some(tag) {
-                dollar_tag = tag
-                i += dollar_tag.len()
-                continue
-            }
-        }
-        if b == ';' {
+        let next = skip_sql_literal_or_comment(script, i, mut sink)
+        if next > i { sink.clear(); i = next; continue }
+        if script.byte(i) == ';' {
             let stmt = script[start..i].trim()
-            if !stmt.is_empty() {
-                out.push(stmt)
-            }
+            if !stmt.is_empty() { out.push(stmt) }
             start = i + 1u64
         }
         i += 1u64
     }
-    if start < n {
-        let tail = script[start..n].trim()
-        if !tail.is_empty() {
-            out.push(tail)
-        }
-    }
+    if start < n { let tail = script[start..n].trim(); if !tail.is_empty() { out.push(tail) } }
     out
 }
 
-/// Checks if `s` starting at `pos` begins a PostgreSQL dollar-quote tag (`$$` or `$ident$`).
 pub fn try_read_dollar_tag(s: str, pos: u64) -> Option<str> {
     let n = s.len()
-    if pos >= n || s.byte(pos) != '$' {
-        return .None
-    }
+    if pos >= n || s.byte(pos) != '$' { return .None }
     let j = pos + 1u64
-    if j < n && s.byte(j) == '$' {
-        return .Some("$$$$")
-    }
-    if j >= n || !is_sql_ident_start(s.byte(j)) {
-        return .None
-    }
-    while j < n && is_sql_ident_char(s.byte(j)) {
-        j += 1u64
-    }
-    if j < n && s.byte(j) == '$' {
-        return .Some(s[pos..(j + 1u64)].clone())
-    }
-    .None
+    if j < n && s.byte(j) == '$' { return .Some("$$$$") }
+    if j >= n || !is_sql_ident_start(s.byte(j)) { return .None }
+    while j < n && is_sql_ident_char(s.byte(j)) { j += 1u64 }
+    if j < n && s.byte(j) == '$' { .Some(s[pos..(j + 1u64)].clone()) } else { .None }
 }
 
-pub fn is_sql_ident_start(b: u8) -> bool {
-    std.text.is_ascii_alpha(b) || b == '_'
-}
-
-pub fn is_sql_ident_char(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_'
-}
-
-priv fn is_space(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
+pub fn is_sql_ident_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+pub fn is_sql_ident_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
 
 priv fn strip_leading_comments(sql: str) -> str {
-    let n = sql.len()
-    let i: u64 = 0u64
+    let (n, i) = (sql.len(), 0u64)
     while i < n {
-        while i < n && is_space(sql.byte(i)) {
-            i += 1u64
-        }
+        while i < n && is_space(sql.byte(i)) { i += 1u64 }
         if i + 1u64 < n && sql.byte(i) == '-' && sql.byte(i + 1u64) == '-' {
-            i += 2u64
-            while i < n && sql.byte(i) != '\n' {
-                i += 1u64
-            }
-            continue
+            i += 2u64; while i < n && sql.byte(i) != '\n' { i += 1u64 }; continue
         }
         if i + 1u64 < n && sql.byte(i) == '/' && sql.byte(i + 1u64) == '*' {
-            i += 2u64
-            while i + 1u64 < n && !(sql.byte(i) == '*' && sql.byte(i + 1u64) == '/') {
-                i += 1u64
-            }
-            if i + 1u64 < n {
-                i += 2u64
-            }
-            continue
+            i += 2u64; while i + 1u64 < n && !(sql.byte(i) == '*' && sql.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 }; continue
         }
         break
     }
     sql[i..n]
 }
 
-pub fn first_sql_word(s: str) -> str {
-    nth_word(s, 0u64)
-}
+pub fn first_sql_word(s: str) -> str { nth_word(s, 0u64) }
 
 priv fn nth_word(s: str, target_idx: u64) -> str {
-    let n = s.len()
-    let i: u64 = 0u64
-    let cur: u64 = 0u64
+    let (n, i, cur) = (s.len(), 0u64, 0u64)
     while i < n {
-        while i < n && (is_space(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '(') {
-            i += 1u64
-        }
-        if i >= n {
-            break
-        }
+        while i < n && (is_space(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '(') { i += 1u64 }
+        if i >= n { break }
         let start = i
-        while i < n && !is_space(s.byte(i)) && s.byte(i) != ';' && s.byte(i) != '(' && s.byte(i) != ')' && s.byte(i) != ',' {
-            i += 1u64
-        }
-        if cur == target_idx {
-            return s[start..i]
-        }
+        while i < n && !is_space(s.byte(i)) && s.byte(i) != ';' && s.byte(i) != '(' && s.byte(i) != ')' && s.byte(i) != ',' { i += 1u64 }
+        if cur == target_idx { return s[start..i] }
         cur += 1u64
     }
     ""
@@ -229,1034 +86,371 @@ priv fn nth_word(s: str, target_idx: u64) -> str {
 priv fn unquote_ident(s: str) -> str {
     let t = s.trim()
     if t.len() >= 2u64 {
-        let first = t.byte(0u64)
-        let last = t.byte(t.len() - 1u64)
-        if (first == '"' && last == '"') || (first == '`' && last == '`') || (first == '\'' && last == '\'') {
-            return t[1u64..(t.len() - 1u64)].clone()
-        }
+        let (f, l) = (t.byte(0u64), t.byte(t.len() - 1u64))
+        if (f == '"' && l == '"') || (f == '`' && l == '`') || (f == '\'' && l == '\'') { return t[1u64..(t.len() - 1u64)].clone() }
     }
     t
 }
 
 /// Handles role/auth/DO/SHOW/SET/Aurora/pg_catalog commands directly against the slot.
-priv fn try_handle_slot_special_sql(
-    mut slot: SqlDbSlot,
-    sql: str,
-    session_user: str,
-    session_db: str,
-    is_reader: bool,
-) -> Option<Result<SqlQueryResult, SqlExecError>> {
+priv fn try_handle_slot_special_sql(mut slot: SqlDbSlot, sql: str, session_user: str, session_db: str, is_reader: bool) -> Option<Result<SqlQueryResult, SqlExecError>> {
     let cleaned = sql.trim()
-    let w0 = floci_core.ascii_upper(first_sql_word(cleaned))
-    let w1 = floci_core.ascii_upper(nth_word(cleaned, 1u64))
-
-    // DO $$ ... $$ block (used by AWS Advanced JDBC Wrapper & tests for idempotent CREATE ROLE)
-    if w0 == "DO" {
-        return .Some(handle_do_block(mut slot, cleaned))
+    let (w0, w1) = (floci_core.ascii_upper(first_sql_word(cleaned)), floci_core.ascii_upper(nth_word(cleaned, 1u64)))
+    if w0 == "DO" { return .Some(handle_do_block(mut slot, cleaned)) }
+    if w0 == "CREATE" && (w1 == "ROLE" || w1 == "USER") { return .Some(handle_create_role(mut slot, cleaned, false)) }
+    if w0 == "ALTER" && (w1 == "ROLE" || w1 == "USER") { return .Some(handle_alter_role(mut slot, cleaned)) }
+    if w0 == "DROP" && (w1 == "ROLE" || w1 == "USER") { return .Some(handle_drop_role(mut slot, cleaned)) }
+    if w0 == "GRANT" { return .Some(handle_grant_stmt(mut slot, cleaned)) }
+    if w0 == "REVOKE" { return .Some(handle_revoke_stmt(mut slot, cleaned)) }
+    if w0 == "SET" || w0 == "RESET" || w0 == "DISCARD" { return .Some(.Ok(empty_sql_result(w0))) }
+    if w0 == "SHOW" { return .Some(.Ok(handle_show_stmt(slot, cleaned, is_reader))) }
+    if w0 != "SELECT" { return .None }
+    let lower = floci_core.ascii_lower(cleaned)
+    if lower.contains("aurora_replica_status") { return .Some(.Ok(build_aurora_replica_status(slot))) }
+    if lower.contains("aurora_db_instance_identifier") { return .Some(.Ok(single_text_result("aurora_db_instance_identifier", slot.writer_instance_id))) }
+    if lower.contains("aurora_version") { return .Some(.Ok(single_text_result("aurora_version", "16.3.0"))) }
+    if lower.contains("pg_is_in_recovery") { return .Some(.Ok(select_rows_result([SqlColMeta.simple("pg_is_in_recovery", .Bool)], [[.Bool(is_reader)]]))) }
+    if lower == "select version()" || lower == "select version();" || lower.starts_with("select version() ") {
+        return .Some(.Ok(single_text_result("version", if is_mysql_engine(slot.engine) { "8.0.36-blood-floci" } else { "PostgreSQL 16.3 on x86_64-pc-linux-gnu (blood-floci)" })))
     }
-
-    // CREATE ROLE / CREATE USER
-    if w0 == "CREATE" && (w1 == "ROLE" || w1 == "USER") {
-        return .Some(handle_create_role(mut slot, cleaned, false))
+    if lower == "select current_database()" || lower == "select current_database();" || lower == "select database()" || lower == "select database();" {
+        return .Some(.Ok(single_text_result("current_database", or_default(session_db, slot.db_name))))
     }
-    // ALTER ROLE / ALTER USER
-    if w0 == "ALTER" && (w1 == "ROLE" || w1 == "USER") {
-        return .Some(handle_alter_role(mut slot, cleaned))
+    if lower == "select current_user" || lower == "select current_user;" || lower == "select session_user" || lower == "select session_user;" || lower == "select user()" {
+        return .Some(.Ok(single_text_result(if lower.contains("session_user") { "session_user" } else { "current_user" }, or_default(session_user, slot.master_user))))
     }
-    // DROP ROLE / DROP USER
-    if w0 == "DROP" && (w1 == "ROLE" || w1 == "USER") {
-        return .Some(handle_drop_role(mut slot, cleaned))
-    }
-    // GRANT ... / REVOKE ...
-    if w0 == "GRANT" {
-        return .Some(handle_grant_stmt(mut slot, cleaned))
-    }
-    if w0 == "REVOKE" {
-        return .Some(handle_revoke_stmt(mut slot, cleaned))
-    }
-    // SET ... / RESET ... / DISCARD ...
-    if w0 == "SET" || w0 == "RESET" || w0 == "DISCARD" {
-        return .Some(.Ok(SqlQueryResult {
-            columns: [],
-            rows: [],
-            rows_affected: 0i64,
-            last_insert_rowid: 0i64,
-            command_tag: w0,
-            returns_rows: false,
-        }))
-    }
-    // SHOW <param>
-    if w0 == "SHOW" {
-        return .Some(.Ok(handle_show_stmt(slot, cleaned, is_reader)))
-    }
-    // PostgreSQL / Aurora / pg_catalog introspection SELECTs
-    if w0 == "SELECT" {
-        let lower = floci_core.ascii_lower(cleaned)
-        if lower.contains("aurora_replica_status") {
-            return .Some(.Ok(build_aurora_replica_status(slot)))
-        }
-        if lower.contains("aurora_db_instance_identifier") {
-            return .Some(.Ok(single_text_result("aurora_db_instance_identifier", slot.writer_instance_id)))
-        }
-        if lower.contains("aurora_version") {
-            return .Some(.Ok(single_text_result("aurora_version", "16.3.0")))
-        }
-        if lower.contains("pg_is_in_recovery") {
-            return .Some(.Ok(SqlQueryResult {
-                columns: [SqlColMeta.simple("pg_is_in_recovery", .Bool)],
-                rows: [[.Bool(is_reader)]],
-                rows_affected: 1i64,
-                last_insert_rowid: 0i64,
-                command_tag: "SELECT 1",
-                returns_rows: true,
-            }))
-        }
-        if lower == "select version()" || lower == "select version();" || lower.starts_with("select version() ") {
-            let ver = if is_mysql_engine(slot.engine) {
-                "8.0.36-blood-floci"
-            } else {
-                "PostgreSQL 16.3 on x86_64-pc-linux-gnu (blood-floci)"
-            }
-            return .Some(.Ok(single_text_result("version", ver)))
-        }
-        if lower == "select current_database()" || lower == "select current_database();" || lower == "select database()" || lower == "select database();" {
-            let dbn = if session_db.is_empty() { slot.db_name.clone() } else { session_db.clone() }
-            return .Some(.Ok(single_text_result("current_database", dbn)))
-        }
-        if lower == "select current_user" || lower == "select current_user;" || lower == "select session_user" || lower == "select session_user;" || lower == "select user()" {
-            let usr = if session_user.is_empty() { slot.master_user.clone() } else { session_user.clone() }
-            let col = if lower.contains("session_user") { "session_user" } else { "current_user" }
-            return .Some(.Ok(single_text_result(col, usr)))
-        }
-        if lower == "select current_schema()" || lower == "select current_schema();" {
-            return .Some(.Ok(single_text_result("current_schema", "public")))
-        }
-        if lower.contains("pg_roles") || lower.contains("pg_catalog.pg_roles") {
-            return .Some(.Ok(build_pg_roles_result(slot)))
-        }
-        if lower.contains("pg_auth_members") {
-            return .Some(.Ok(build_pg_auth_members_result(slot)))
-        }
-        if lower.contains("pg_database") {
-            return .Some(.Ok(build_pg_database_result(slot)))
-        }
-        if lower.contains("pg_namespace") {
-            return .Some(.Ok(build_pg_namespace_result()))
-        }
-        if lower.contains("pg_stat_replication") {
-            return .Some(.Ok(SqlQueryResult {
-                columns: [
-                    SqlColMeta.simple("pid", .Int4),
-                    SqlColMeta.simple("usename", .Text),
-                    SqlColMeta.simple("state", .Text),
-                ],
-                rows: [],
-                rows_affected: 0i64,
-                last_insert_rowid: 0i64,
-                command_tag: "SELECT 0",
-                returns_rows: true,
-            }))
-        }
-        if lower.contains("information_schema.tables") {
-            return .Some(.Ok(build_info_schema_tables(slot)))
-        }
-        if lower.contains("information_schema.columns") {
-            return .Some(.Ok(build_info_schema_columns(slot)))
-        }
-    }
-
+    if lower == "select current_schema()" || lower == "select current_schema();" { return .Some(.Ok(single_text_result("current_schema", "public"))) }
+    if lower.contains("pg_roles") { return .Some(.Ok(build_pg_roles_result(slot))) }
+    if lower.contains("pg_auth_members") { return .Some(.Ok(build_pg_auth_members_result(slot))) }
+    if lower.contains("pg_database") { return .Some(.Ok(select_rows_result([SqlColMeta.simple("oid", .Int4), SqlColMeta.simple("datname", .Text)], [[.Int(1i64), .Text("postgres")], [.Int(16384i64), .Text(slot.db_name.clone())]]))) }
+    if lower.contains("pg_namespace") { return .Some(.Ok(select_rows_result([SqlColMeta.simple("oid", .Int4), SqlColMeta.simple("nspname", .Text)], [[.Int(11i64), .Text("pg_catalog")], [.Int(2200i64), .Text("public")], [.Int(13000i64), .Text("information_schema")]]))) }
+    if lower.contains("pg_stat_replication") { return .Some(.Ok(select_rows_result([SqlColMeta.simple("pid", .Int4), SqlColMeta.simple("usename", .Text), SqlColMeta.simple("state", .Text)], []))) }
+    if lower.contains("information_schema.tables") { return .Some(.Ok(build_info_schema_tables(slot))) }
+    if lower.contains("information_schema.columns") { return .Some(.Ok(build_info_schema_columns(slot))) }
     .None
-}
-
-priv fn single_text_result(col_name: str, val: str) -> SqlQueryResult {
-    SqlQueryResult {
-        columns: [SqlColMeta.simple(col_name, .Text)],
-        rows: [[.Text(val.clone())]],
-        rows_affected: 1i64,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT 1",
-        returns_rows: true,
-    }
 }
 
 priv fn handle_do_block(mut slot: SqlDbSlot, sql: str) -> Result<SqlQueryResult, SqlExecError> {
     let ignore_dup = floci_core.ascii_lower(sql).contains("duplicate_object")
-    // Extract body between first $$ and closing $$ (or single quotes).
     let body = ""
     let d1 = sql.find("$$") catch { std.NotFound { .. } => sql.len() }
     if d1 < sql.len() {
         let rest = sql[(d1 + 2u64)..sql.len()]
-        let d2 = rest.find("$$") catch { std.NotFound { .. } => rest.len() }
-        body = rest[0u64..d2].clone()
+        body = rest[0u64..(rest.find("$$") catch { std.NotFound { .. } => rest.len() })].clone()
     } else {
         let q1 = sql.find("'") catch { std.NotFound { .. } => sql.len() }
         if q1 < sql.len() {
             let rest = sql[(q1 + 1u64)..sql.len()]
-            let q2 = rest.find("'") catch { std.NotFound { .. } => rest.len() }
-            body = rest[0u64..q2].clone()
+            body = rest[0u64..(rest.find("'") catch { std.NotFound { .. } => rest.len() })].clone()
         }
     }
-    let stmts = split_sql_statements(body)
-    for st in stmts {
-        let cleaned = strip_block_prefix(st).trim()
-        let w0 = floci_core.ascii_upper(first_sql_word(cleaned))
-        let w1 = floci_core.ascii_upper(nth_word(cleaned, 1u64))
+    for st in split_sql_statements(body) {
+        let t = st.trim()
+        let up_t = floci_core.ascii_upper(t)
+        let cleaned = if up_t.starts_with("BEGIN ") || up_t.starts_with("BEGIN\n") || up_t.starts_with("BEGIN\t") { t[5u64..t.len()].trim() } else { t }
+        let (w0, w1) = (floci_core.ascii_upper(first_sql_word(cleaned)), floci_core.ascii_upper(nth_word(cleaned, 1u64)))
         if w0 == "CREATE" && (w1 == "ROLE" || w1 == "USER") {
-            let res = handle_create_role(mut slot, cleaned, ignore_dup)
-            if res is .Err(e) && !ignore_dup {
-                return .Err(e)
-            }
-        } else if w0 == "ALTER" && (w1 == "ROLE" || w1 == "USER") {
-            let _ = handle_alter_role(mut slot, cleaned)
-        } else if w0 == "GRANT" {
-            let _ = handle_grant_stmt(mut slot, cleaned)
-        } else if w0 == "REVOKE" {
-            let _ = handle_revoke_stmt(mut slot, cleaned)
-        }
+            if handle_create_role(mut slot, cleaned, ignore_dup) is .Err(e) && !ignore_dup { return .Err(e) }
+        } else if w0 == "ALTER" && (w1 == "ROLE" || w1 == "USER") { let _ = handle_alter_role(mut slot, cleaned) }
+        else if w0 == "GRANT" { let _ = handle_grant_stmt(mut slot, cleaned) }
+        else if w0 == "REVOKE" { let _ = handle_revoke_stmt(mut slot, cleaned) }
     }
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "DO",
-        returns_rows: false,
-    })
-}
-
-priv fn strip_block_prefix(s: str) -> str {
-    let t = s.trim()
-    let up = floci_core.ascii_upper(t)
-    if up.starts_with("BEGIN ") || up.starts_with("BEGIN\n") || up.starts_with("BEGIN\t") {
-        return t[5u64..t.len()].trim()
-    }
-    t
+    .Ok(empty_sql_result("DO"))
 }
 
 priv fn extract_single_quoted_after(sql: str, keyword: str) -> Option<str> {
-    let lower = floci_core.ascii_lower(sql)
-    let kw_lower = floci_core.ascii_lower(keyword)
-    let pos = lower.find(kw_lower) catch { std.NotFound { .. } => return .None }
-    let i = pos + kw_lower.len()
-    let n = sql.len()
-    while i < n && is_space(sql.byte(i)) {
-        i += 1u64
-    }
-    if i >= n || sql.byte(i) != '\'' {
-        return .None
-    }
+    let kw_l = floci_core.ascii_lower(keyword)
+    let pos = floci_core.ascii_lower(sql).find(kw_l) catch { std.NotFound { .. } => return .None }
+    let (i, n) = (pos + kw_l.len(), sql.len())
+    while i < n && is_space(sql.byte(i)) { i += 1u64 }
+    if i >= n || sql.byte(i) != '\'' { return .None }
     i += 1u64
     let out = std.bytes.Bytes.new()
     while i < n {
         let b = sql.byte(i)
         if b == '\'' {
-            if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
-                out.push_byte('\'')
-                i += 2u64
-                continue
-            }
+            if i + 1u64 < n && sql.byte(i + 1u64) == '\'' { out.push_byte('\''); i += 2u64; continue }
             return .Some(std.bytes.Bytes.into_str_lossy(move out))
         }
-        out.push_byte(b)
-        i += 1u64
+        out.push_byte(b); i += 1u64
     }
     .Some(std.bytes.Bytes.into_str_lossy(move out))
 }
 
 priv fn handle_create_role(mut slot: SqlDbSlot, sql: str, ignore_exists: bool) -> Result<SqlQueryResult, SqlExecError> {
-    let w1 = floci_core.ascii_upper(nth_word(sql, 1u64))
-    let is_user_kw = w1 == "USER"
-    let idx: u64 = 2u64
-    let if_not_exists = ignore_exists
-    if floci_core.ascii_upper(nth_word(sql, 2u64)) == "IF"
-        && floci_core.ascii_upper(nth_word(sql, 3u64)) == "NOT"
-        && floci_core.ascii_upper(nth_word(sql, 4u64)) == "EXISTS" {
-        if_not_exists = true
-        idx = 5u64
-    }
-    let raw_name = unquote_ident(nth_word(sql, idx))
-    if raw_name.is_empty() {
-        return .Err(SqlExecError { sqlstate: "42601", message: "syntax error in CREATE ROLE" })
-    }
-    // Strip MySQL `'user'@'%'` host suffix if present
+    let is_user_kw = floci_core.ascii_upper(nth_word(sql, 1u64)) == "USER"
+    let has_ine = floci_core.ascii_upper(nth_word(sql, 2u64)) == "IF" && floci_core.ascii_upper(nth_word(sql, 3u64)) == "NOT" && floci_core.ascii_upper(nth_word(sql, 4u64)) == "EXISTS"
+    let raw_name = unquote_ident(nth_word(sql, if has_ine { 5u64 } else { 2u64 }))
+    if raw_name.is_empty() { return .Err(SqlExecError { sqlstate: "42601", message: "syntax error in CREATE ROLE" }) }
     let at_pos = raw_name.find("@") catch { std.NotFound { .. } => raw_name.len() }
     let clean_name = unquote_ident(raw_name[0u64..at_pos])
     let lower_name = floci_core.ascii_lower(clean_name)
-
     if slot.roles.contains(lower_name) {
-        if if_not_exists {
-            return .Ok(SqlQueryResult {
-                columns: [],
-                rows: [],
-                rows_affected: 0i64,
-                last_insert_rowid: 0i64,
-                command_tag: "CREATE ROLE",
-                returns_rows: false,
-            })
-        }
-        return .Err(SqlExecError { sqlstate: "42710", message: "role \"$clean_name\" already exists" })
+        return if ignore_exists || has_ine { .Ok(empty_sql_result("CREATE ROLE")) } else { .Err(SqlExecError { sqlstate: "42710", message: "role \"$clean_name\" already exists" }) }
     }
-
     let up = floci_core.ascii_upper(sql)
-    let can_login = is_user_kw || up.contains(" LOGIN") || up.ends_with("LOGIN")
-    if up.contains("NOLOGIN") {
-        can_login = false
-    }
-    let is_super = up.contains("SUPERUSER") && !up.contains("NOSUPERUSER")
-    let has_repl = up.contains("REPLICATION") && !up.contains("NOREPLICATION")
-    let pwd_opt = extract_single_quoted_after(sql, "password")
-    if pwd_opt is .None {
-        pwd_opt = extract_single_quoted_after(sql, "identified by")
-    }
-    let (has_password, password) = match pwd_opt {
-        .Some(p) => (true, p),
-        .None => (false, ""),
-    }
+    let p1 = extract_single_quoted_after(sql, "password")
+    let pwd_opt = if p1 is .Some(_) { p1 } else { extract_single_quoted_after(sql, "identified by") }
     slot.roles.insert(lower_name, SqlRoleInfo {
-        name: clean_name,
-        can_login,
-        is_superuser: is_super,
-        has_replication: has_repl,
-        has_password,
-        password,
+        name: clean_name, can_login: (is_user_kw || up.contains(" LOGIN") || up.ends_with("LOGIN")) && !up.contains("NOLOGIN"),
+        is_superuser: up.contains("SUPERUSER") && !up.contains("NOSUPERUSER"),
+        has_replication: up.contains("REPLICATION") && !up.contains("NOREPLICATION"),
+        has_password: pwd_opt is .Some(_), password: pwd_opt ?? "",
     })
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "CREATE ROLE",
-        returns_rows: false,
-    })
+    .Ok(empty_sql_result("CREATE ROLE"))
 }
 
 priv fn handle_alter_role(mut slot: SqlDbSlot, sql: str) -> Result<SqlQueryResult, SqlExecError> {
     let raw_name = unquote_ident(nth_word(sql, 2u64))
     let lower_name = floci_core.ascii_lower(raw_name)
-    let role = slot.roles.get_cloned(lower_name) ?? SqlRoleInfo {
-        name: raw_name.clone(),
-        can_login: true,
-        is_superuser: false,
-        has_replication: false,
-        has_password: false,
-        password: "",
-    }
+    let role = slot.roles.get_cloned(lower_name) ?? SqlRoleInfo { name: raw_name, can_login: true, is_superuser: false, has_replication: false, has_password: false, password: "" }
     let up = floci_core.ascii_upper(sql)
-    if up.contains("NOLOGIN") {
-        role.can_login = false
-    } else if up.contains(" LOGIN") {
-        role.can_login = true
-    }
-    if up.contains("NOREPLICATION") {
-        role.has_replication = false
-    } else if up.contains("REPLICATION") {
-        role.has_replication = true
-    }
-    if extract_single_quoted_after(sql, "password") is .Some(p) {
-        role.has_password = true
-        role.password = p
-    }
+    if up.contains("NOLOGIN") { role.can_login = false } else if up.contains(" LOGIN") { role.can_login = true }
+    if up.contains("NOREPLICATION") { role.has_replication = false } else if up.contains("REPLICATION") { role.has_replication = true }
+    if extract_single_quoted_after(sql, "password") is .Some(p) { role.has_password = true; role.password = p }
     slot.roles.insert(lower_name, role)
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "ALTER ROLE",
-        returns_rows: false,
-    })
+    .Ok(empty_sql_result("ALTER ROLE"))
 }
 
 priv fn handle_drop_role(mut slot: SqlDbSlot, sql: str) -> Result<SqlQueryResult, SqlExecError> {
-    let idx: u64 = 2u64
-    let if_exists = false
-    if floci_core.ascii_upper(nth_word(sql, 2u64)) == "IF"
-        && floci_core.ascii_upper(nth_word(sql, 3u64)) == "EXISTS" {
-        if_exists = true
-        idx = 4u64
-    }
-    let raw_name = unquote_ident(nth_word(sql, idx))
+    let if_exists = floci_core.ascii_upper(nth_word(sql, 2u64)) == "IF" && floci_core.ascii_upper(nth_word(sql, 3u64)) == "EXISTS"
+    let raw_name = unquote_ident(nth_word(sql, if if_exists { 4u64 } else { 2u64 }))
     let lower_name = floci_core.ascii_lower(raw_name)
-    if !slot.roles.contains(lower_name) && !if_exists {
-        return .Err(SqlExecError { sqlstate: "42704", message: "role \"$raw_name\" does not exist" })
-    }
-    let _ = slot.roles.remove(lower_name)
-    let _ = slot.iam_roles.remove(lower_name)
-    let _ = slot.replication_roles.remove(lower_name)
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "DROP ROLE",
-        returns_rows: false,
-    })
+    if !slot.roles.contains(lower_name) && !if_exists { return .Err(SqlExecError { sqlstate: "42704", message: "role \"$raw_name\" does not exist" }) }
+    let _ = slot.roles.remove(lower_name); let _ = slot.iam_roles.remove(lower_name); let _ = slot.replication_roles.remove(lower_name)
+    .Ok(empty_sql_result("DROP ROLE"))
 }
 
 priv fn handle_grant_stmt(mut slot: SqlDbSlot, sql: str) -> Result<SqlQueryResult, SqlExecError> {
-    let role_granted = floci_core.ascii_lower(unquote_ident(nth_word(sql, 1u64)))
-    let w2 = floci_core.ascii_upper(nth_word(sql, 2u64))
-    if w2 == "TO" {
+    let role = floci_core.ascii_lower(unquote_ident(nth_word(sql, 1u64)))
+    if floci_core.ascii_upper(nth_word(sql, 2u64)) == "TO" {
         let target = floci_core.ascii_lower(unquote_ident(nth_word(sql, 3u64)))
         if !target.is_empty() {
-            if role_granted == "rds_iam" {
+            if role == "rds_iam" {
                 slot.iam_roles.insert(target.clone(), true)
-                if !slot.roles.contains(target) {
-                    slot.roles.insert(target.clone(), SqlRoleInfo {
-                        name: target,
-                        can_login: true,
-                        is_superuser: false,
-                        has_replication: false,
-                        has_password: false,
-                        password: "",
-                    })
-                }
-            } else if role_granted == "rds_replication" {
-                slot.replication_roles.insert(target, true)
-            }
+                if !slot.roles.contains(target) { slot.roles.insert(target.clone(), SqlRoleInfo { name: target, can_login: true, is_superuser: false, has_replication: false, has_password: false, password: "" }) }
+            } else if role == "rds_replication" { slot.replication_roles.insert(target, true) }
         }
     }
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "GRANT",
-        returns_rows: false,
-    })
+    .Ok(empty_sql_result("GRANT"))
 }
 
 priv fn handle_revoke_stmt(mut slot: SqlDbSlot, sql: str) -> Result<SqlQueryResult, SqlExecError> {
-    let role_revoked = floci_core.ascii_lower(unquote_ident(nth_word(sql, 1u64)))
-    let w2 = floci_core.ascii_upper(nth_word(sql, 2u64))
-    if w2 == "FROM" {
+    let role = floci_core.ascii_lower(unquote_ident(nth_word(sql, 1u64)))
+    if floci_core.ascii_upper(nth_word(sql, 2u64)) == "FROM" {
         let target = floci_core.ascii_lower(unquote_ident(nth_word(sql, 3u64)))
-        if role_revoked == "rds_iam" {
-            let _ = slot.iam_roles.remove(target)
-        } else if role_revoked == "rds_replication" {
-            let _ = slot.replication_roles.remove(target)
-        }
+        if role == "rds_iam" { let _ = slot.iam_roles.remove(target) }
+        else if role == "rds_replication" { let _ = slot.replication_roles.remove(target) }
     }
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: 0i64,
-        last_insert_rowid: 0i64,
-        command_tag: "REVOKE",
-        returns_rows: false,
-    })
+    .Ok(empty_sql_result("REVOKE"))
 }
 
 priv fn handle_show_stmt(slot: SqlDbSlot, sql: str, is_reader: bool) -> SqlQueryResult {
     let param = floci_core.ascii_lower(unquote_ident(nth_word(sql, 1u64)))
-    let val = if param == "wal_level" {
-        if slot.logical_replication { "logical" } else { "replica" }
-    } else if param == "server_version" {
-        "16.3"
-    } else if param == "server_version_num" {
-        "160003"
-    } else if param == "transaction_read_only" {
-        if is_reader { "on" } else { "off" }
-    } else if param == "standard_conforming_strings" {
-        "on"
-    } else if param == "client_encoding" || param == "server_encoding" {
-        "UTF8"
-    } else if param == "datestyle" {
-        "ISO, MDY"
-    } else if param == "timezone" {
-        "UTC"
-    } else if param == "max_identifier_length" {
-        "63"
-    } else if param == "is_superuser" {
-        "on"
-    } else if param == "search_path" {
-        "\"$$user\", public"
-    } else {
-        ""
+    let val = match param {
+        "wal_level" => if slot.logical_replication { "logical" } else { "replica" },
+        "server_version" => "16.3", "server_version_num" => "160003",
+        "transaction_read_only" => if is_reader { "on" } else { "off" },
+        "standard_conforming_strings" | "is_superuser" => "on",
+        "client_encoding" | "server_encoding" => "UTF8", "datestyle" => "ISO, MDY",
+        "timezone" => "UTC", "max_identifier_length" => "63", "search_path" => "\"$$user\", public",
+        _ => "",
     }
-    SqlQueryResult {
-        columns: [SqlColMeta.simple(param, .Text)],
-        rows: [[.Text(val.clone())]],
-        rows_affected: 1i64,
-        last_insert_rowid: 0i64,
-        command_tag: "SHOW",
-        returns_rows: true,
-    }
+    select_rows_result([SqlColMeta.simple(param, .Text)], [[.Text(val)]], "SHOW")
 }
 
 priv fn build_aurora_replica_status(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("server_id", .Text),
-        SqlColMeta.simple("session_id", .Text),
-        SqlColMeta.simple("replica_lag_in_msec", .Float8),
-        SqlColMeta.simple("cpu", .Float8),
-        SqlColMeta.simple("is_writer", .Bool),
-    ]
+    let cols: Vec<SqlColMeta> = [SqlColMeta.simple("server_id", .Text), SqlColMeta.simple("session_id", .Text), SqlColMeta.simple("replica_lag_in_msec", .Float8), SqlColMeta.simple("cpu", .Float8), SqlColMeta.simple("is_writer", .Bool)]
     let rows: Vec<Vec<SqlValue>> = []
     if slot.cluster_members.is_empty() {
-        rows.push([
-            .Text(slot.writer_instance_id.clone()),
-            .Text("MASTER_SESSION_ID"),
-            .Float(0.0),
-            .Float(5.0),
-            .Bool(true),
-        ])
+        rows.push([.Text(slot.writer_instance_id.clone()), .Text("MASTER_SESSION_ID"), .Float(0.0), .Float(5.0), .Bool(true)])
     } else {
         for m in slot.cluster_members {
             let is_w = m == slot.writer_instance_id
-            rows.push([
-                .Text(m.clone()),
-                .Text(if is_w { "MASTER_SESSION_ID" } else { "REPLICA_SESSION_ID" }),
-                .Float(0.0),
-                .Float(5.0),
-                .Bool(is_w),
-            ])
+            rows.push([.Text(m.clone()), .Text(if is_w { "MASTER_SESSION_ID" } else { "REPLICA_SESSION_ID" }), .Float(0.0), .Float(5.0), .Bool(is_w)])
         }
     }
-    let count = rows.len().to_i64()
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: count,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT $count",
-        returns_rows: true,
-    }
+    select_rows_result(cols, rows)
 }
 
 priv fn build_pg_roles_result(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("oid", .Int4),
-        SqlColMeta.simple("rolname", .Text),
-        SqlColMeta.simple("rolsuper", .Bool),
-        SqlColMeta.simple("rolcanlogin", .Bool),
-        SqlColMeta.simple("rolreplication", .Bool),
-    ]
-    let rows: Vec<Vec<SqlValue>> = []
-    rows.push([.Int(100i64), .Text("rds_iam"), .Bool(false), .Bool(false), .Bool(false)])
-    rows.push([.Int(101i64), .Text("rds_replication"), .Bool(false), .Bool(false), .Bool(true)])
-    let next_oid: i64 = 16384i64
-    for r in slot.roles.values() {
-        rows.push([
-            .Int(next_oid),
-            .Text(r.name.clone()),
-            .Bool(r.is_superuser),
-            .Bool(r.can_login),
-            .Bool(r.has_replication),
-        ])
-        next_oid += 1i64
-    }
-    let count = rows.len().to_i64()
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: count,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT $count",
-        returns_rows: true,
-    }
+    let cols: Vec<SqlColMeta> = [SqlColMeta.simple("oid", .Int4), SqlColMeta.simple("rolname", .Text), SqlColMeta.simple("rolsuper", .Bool), SqlColMeta.simple("rolcanlogin", .Bool), SqlColMeta.simple("rolreplication", .Bool)]
+    let rows: Vec<Vec<SqlValue>> = [[.Int(100i64), .Text("rds_iam"), .Bool(false), .Bool(false), .Bool(false)], [.Int(101i64), .Text("rds_replication"), .Bool(false), .Bool(false), .Bool(true)]]
+    let oid = 16384i64
+    for r in slot.roles.values() { rows.push([.Int(oid), .Text(r.name.clone()), .Bool(r.is_superuser), .Bool(r.can_login), .Bool(r.has_replication)]); oid += 1i64 }
+    select_rows_result(cols, rows)
 }
 
 priv fn build_pg_auth_members_result(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("roleid", .Int4),
-        SqlColMeta.simple("member", .Text),
-        SqlColMeta.simple("grantor", .Text),
-    ]
+    let cols: Vec<SqlColMeta> = [SqlColMeta.simple("roleid", .Int4), SqlColMeta.simple("member", .Text), SqlColMeta.simple("grantor", .Text)]
     let rows: Vec<Vec<SqlValue>> = []
-    for member in slot.iam_roles.keys() {
-        if slot.iam_roles.get_cloned(member) ?? false {
-            rows.push([.Int(100i64), .Text(member.clone()), .Text(slot.master_user.clone())])
-        }
-    }
-    for member in slot.replication_roles.keys() {
-        if slot.replication_roles.get_cloned(member) ?? false {
-            rows.push([.Int(101i64), .Text(member.clone()), .Text(slot.master_user.clone())])
-        }
-    }
-    let count = rows.len().to_i64()
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: count,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT $count",
-        returns_rows: true,
-    }
-}
-
-priv fn build_pg_database_result(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("oid", .Int4),
-        SqlColMeta.simple("datname", .Text),
-    ]
-    let rows: Vec<Vec<SqlValue>> = [
-        [.Int(1i64), .Text("postgres")],
-        [.Int(16384i64), .Text(slot.db_name.clone())],
-    ]
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: 2i64,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT 2",
-        returns_rows: true,
-    }
-}
-
-priv fn build_pg_namespace_result() -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("oid", .Int4),
-        SqlColMeta.simple("nspname", .Text),
-    ]
-    let rows: Vec<Vec<SqlValue>> = [
-        [.Int(11i64), .Text("pg_catalog")],
-        [.Int(2200i64), .Text("public")],
-        [.Int(13000i64), .Text("information_schema")],
-    ]
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: 3i64,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT 3",
-        returns_rows: true,
-    }
+    for m in slot.iam_roles.keys() { if slot.iam_roles.get_cloned(m) ?? false { rows.push([.Int(100i64), .Text(m.clone()), .Text(slot.master_user.clone())]) } }
+    for m in slot.replication_roles.keys() { if slot.replication_roles.get_cloned(m) ?? false { rows.push([.Int(101i64), .Text(m.clone()), .Text(slot.master_user.clone())]) } }
+    select_rows_result(cols, rows)
 }
 
 priv fn build_info_schema_tables(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("table_schema", .Text),
-        SqlColMeta.simple("table_name", .Text),
-        SqlColMeta.simple("table_type", .Text),
-    ]
     let rows: Vec<Vec<SqlValue>> = []
-    for tbl in slot.tables.keys() {
-        rows.push([.Text("public"), .Text(tbl.clone()), .Text("BASE TABLE")])
-    }
-    let count = rows.len().to_i64()
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: count,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT $count",
-        returns_rows: true,
-    }
+    for tbl in slot.tables.keys() { rows.push([.Text("public"), .Text(tbl.clone()), .Text("BASE TABLE")]) }
+    select_rows_result([SqlColMeta.simple("table_schema", .Text), SqlColMeta.simple("table_name", .Text), SqlColMeta.simple("table_type", .Text)], rows)
 }
 
 priv fn build_info_schema_columns(slot: SqlDbSlot) -> SqlQueryResult {
-    let cols: Vec<SqlColMeta> = [
-        SqlColMeta.simple("table_schema", .Text),
-        SqlColMeta.simple("table_name", .Text),
-        SqlColMeta.simple("column_name", .Text),
-        SqlColMeta.simple("data_type", .Text),
-    ]
     let rows: Vec<Vec<SqlValue>> = []
-    let mysql_mode = is_mysql_engine(slot.engine)
+    let mysql = is_mysql_engine(slot.engine)
     for tbl in slot.tables.keys() {
         if slot.tables.get_cloned(tbl) is .Some(cmap) {
-            for cmeta in cmap.values() {
-                rows.push([
-                    .Text("public"),
-                    .Text(tbl.clone()),
-                    .Text(cmeta.name.clone()),
-                    .Text(cmeta.col_type.type_name(mysql_mode)),
-                ])
-            }
+            for c in cmap.values() { rows.push([.Text("public"), .Text(tbl.clone()), .Text(c.name.clone()), .Text(c.col_type.type_name(mysql))]) }
         }
     }
-    let count = rows.len().to_i64()
-    SqlQueryResult {
-        columns: cols,
-        rows,
-        rows_affected: count,
-        last_insert_rowid: 0i64,
-        command_tag: "SELECT $count",
-        returns_rows: true,
-    }
+    select_rows_result([SqlColMeta.simple("table_schema", .Text), SqlColMeta.simple("table_name", .Text), SqlColMeta.simple("column_name", .Text), SqlColMeta.simple("data_type", .Text)], rows)
 }
 
 /// Core execution routine against a `bsqlite.Database` with full PG/MySQL dialect translation.
-priv fn execute_on_raw_db(
-    mut db: bsqlite.Database,
-    mut tables: Map<str, Map<str, SqlColMeta>>,
-    engine: str,
-    sql: str,
-    params: Vec<SqlValue>,
-    session_user: str,
-    session_db: str,
-    is_reader: bool,
-    logical_replication: bool,
-    writer_instance_id: str,
-    cluster_members: Vec<str>,
-) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs } {
-    let _ = session_user
-    let _ = session_db
-    let _ = is_reader
-    let _ = logical_replication
-    let _ = writer_instance_id
-    let _ = cluster_members
+priv fn execute_on_raw_db(mut db: bsqlite.Database, mut tables: Map<str, Map<str, SqlColMeta>>, sql: str, params: Vec<SqlValue>) -> Result<SqlQueryResult, SqlExecError> needs { std.sys.Fs } {
     let cleaned = strip_leading_comments(sql).trim()
-    if cleaned.is_empty() {
-        return .Ok(SqlQueryResult {
-            columns: [],
-            rows: [],
-            rows_affected: 0i64,
-            last_insert_rowid: 0i64,
-            command_tag: "",
-            returns_rows: false,
-        })
-    }
-
-    let w0 = floci_core.ascii_upper(first_sql_word(cleaned))
-    let w1 = floci_core.ascii_upper(nth_word(cleaned, 1u64))
-
-    // Translate DDL / DML / Query from PostgreSQL & MySQL dialects to SQLite.
-    let translated = if w0 == "CREATE" && w1 == "TABLE" {
-        translate_create_table(cleaned, mut tables)
-    } else if w0 == "DROP" && w1 == "TABLE" {
-        record_drop_table(cleaned, mut tables)
-        translate_dml_or_query(cleaned)
-    } else if w0 == "ALTER" && w1 == "TABLE" {
-        record_alter_table(cleaned, mut tables)
-        translate_dml_or_query(cleaned)
-    } else if w0 == "TRUNCATE" {
-        translate_truncate(cleaned)
-    } else {
-        translate_dml_or_query(cleaned)
-    }
-
+    if cleaned.is_empty() { return .Ok(empty_sql_result("")) }
+    let (w0, w1) = (floci_core.ascii_upper(first_sql_word(cleaned)), floci_core.ascii_upper(nth_word(cleaned, 1u64)))
+    let translated = if w0 == "CREATE" && w1 == "TABLE" { translate_create_table(cleaned, mut tables) }
+        else if w0 == "DROP" && w1 == "TABLE" { record_drop_table(cleaned, mut tables); translate_dml_or_query(cleaned) }
+        else if w0 == "ALTER" && w1 == "TABLE" { record_alter_table(cleaned, mut tables); translate_dml_or_query(cleaned) }
+        else if w0 == "TRUNCATE" { translate_truncate(cleaned) }
+        else { translate_dml_or_query(cleaned) }
     let bparams: Vec<bsqlite.OwnedVal> = []
-    for p in params {
-        bparams.push(sql_value_to_bsqlite(p))
-    }
-
-    let has_returning = has_top_level_keyword(translated, "RETURNING")
+    for p in params { bparams.push(sql_value_to_bsqlite(p)) }
     let is_query = w0 == "SELECT" || w0 == "WITH" || w0 == "VALUES" || w0 == "PRAGMA" || w0 == "EXPLAIN"
-
     if is_query {
-        let rs = if bparams.is_empty() {
-            db.query(translated) catch {
-                err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-            }
-        } else {
-            db.query_params(translated, bparams) catch {
-                err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-            }
-        }
-        return .Ok(rowset_to_result(rs, cleaned, tables, engine, "SELECT"))
+        let rs = if bparams.is_empty() { db.query(translated) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) } }
+            else { db.query_params(translated, bparams) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) } }
+        return .Ok(rowset_to_result(rs, cleaned, tables, "SELECT"))
     }
-
-    if has_returning {
-        let rs = if bparams.is_empty() {
-            db.returning(translated) catch {
-                err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-            }
-        } else {
-            db.returning_params(translated, bparams) catch {
-                err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-            }
-        }
-        let tag = command_tag_for(w0, w1, rs.rows.len().to_i64())
-        let res = rowset_to_result(rs, cleaned, tables, engine, w0)
-        res.command_tag = tag
-        res.last_insert_rowid = db.last_insert_rowid()
-        return .Ok(res)
+    if has_top_level_keyword(translated, "RETURNING") {
+        let rs = if bparams.is_empty() { db.returning(translated) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) } }
+            else { db.returning_params(translated, bparams) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) } }
+        return .Ok(rowset_to_result(rs, cleaned, tables, w0))
     }
-
-    let changes: i64 = if bparams.is_empty() {
-        let outcome = db.exec(translated) catch {
-            err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-        }
-        outcome.changes
+    let changes = if bparams.is_empty() {
+        (db.exec(translated) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) }).changes
     } else {
-        db.exec_params(translated, bparams) catch {
-            err => return .Err(map_bsqlite_error(err, db.last_constraint_kind()))
-        }
+        db.exec_params(translated, bparams) catch { err => return .Err(map_bsqlite_error(err, db.last_constraint_kind())) }
     }
-    let last_id = if w0 == "INSERT" || w0 == "REPLACE" { db.last_insert_rowid() } else { 0i64 }
-    let tag = command_tag_for(w0, w1, changes)
-    .Ok(SqlQueryResult {
-        columns: [],
-        rows: [],
-        rows_affected: changes,
-        last_insert_rowid: last_id,
-        command_tag: tag,
-        returns_rows: false,
-    })
+    .Ok(empty_sql_result(command_tag_for(w0, w1, changes), changes, if w0 == "INSERT" || w0 == "REPLACE" { db.last_insert_rowid() } else { 0i64 }))
 }
 
 priv fn command_tag_for(w0: str, w1: str, count: i64) -> str {
-    if w0 == "INSERT" {
-        "INSERT 0 $count"
-    } else if w0 == "UPDATE" {
-        "UPDATE $count"
-    } else if w0 == "DELETE" {
-        "DELETE $count"
-    } else if w0 == "SELECT" {
-        "SELECT $count"
-    } else if w0 == "CREATE" || w0 == "DROP" || w0 == "ALTER" {
-        if !w1.is_empty() { "$w0 $w1" } else { w0.clone() }
-    } else if w0 == "TRUNCATE" {
-        "TRUNCATE TABLE"
-    } else {
-        w0.clone()
+    match w0 {
+        "INSERT" => "INSERT 0 $count", "UPDATE" => "UPDATE $count", "DELETE" => "DELETE $count",
+        "SELECT" => "SELECT $count", "TRUNCATE" => "TRUNCATE TABLE",
+        "CREATE" | "DROP" | "ALTER" => if !w1.is_empty() { "$w0 $w1" } else { w0.clone() },
+        _ => w0.clone(),
     }
 }
 
 priv fn map_bsqlite_error(err: bsqlite.Error, ckind: Option<bsqlite.ConstraintKind>) -> SqlExecError {
-    let text = bsqlite.error_text(err)
     let state = match err {
-        .Constraint => {
-            match ckind {
-                .Some(.Unique) => "23505",
-                .Some(.PrimaryKey) => "23505",
-                .Some(.NotNull) => "23502",
-                .Some(.ForeignKey) => "23503",
-                .Some(.Check) => "23514",
-                _ => "23000",
-            }
-        },
-        .Sql { .. } => "42601",
-        .NotFound => "42P01",
-        .Mismatch => "42804",
-        .Transaction => "25P02",
-        .IntegerOverflow => "22003",
-        _ => "XX000",
+        .Constraint => match ckind { .Some(.Unique) | .Some(.PrimaryKey) => "23505", .Some(.NotNull) => "23502", .Some(.ForeignKey) => "23503", .Some(.Check) => "23514", _ => "23000" },
+        .Sql { .. } => "42601", .NotFound => "42P01", .Mismatch => "42804", .Transaction => "25P02", .IntegerOverflow => "22003", _ => "XX000",
     }
-    SqlExecError { sqlstate: state, message: text }
+    SqlExecError { sqlstate: state, message: bsqlite.error_text(err) }
 }
 
 priv fn sql_value_to_bsqlite(v: SqlValue) -> bsqlite.OwnedVal {
     match v {
-        .Null => .Null,
-        .Bool(b) => .Int(if b { 1i64 } else { 0i64 }),
-        .Int(n) => .Int(n),
-        .Float(f) => .Real(f),
-        .Text(s) => .Text(std.bytes.of_str(s)),
-        .Blob(bs) => .Blob(bs.clone()),
-        .Array(items) => {
-            let encoded = encode_sql_array_json(items)
-            .Text(std.bytes.of_str(encoded))
-        },
+        .Null => .Null, .Bool(b) => .Int(if b { 1i64 } else { 0i64 }), .Int(n) => .Int(n), .Float(f) => .Real(f),
+        .Text(s) => .Text(std.bytes.of_str(s)), .Blob(bs) => .Blob(bs.clone()),
+        .Array(items) => { let w = std.json.Writer.new(); w.begin_array(); for it in items { write_sql_value_json(mut w, it) }; w.end_array(); .Text(std.bytes.of_str(w.finish())) },
         .Unsupported(t) => .Text(std.bytes.of_str("__SQL_UNSUPPORTED_TYPE__:$t")),
     }
 }
 
-priv fn encode_sql_array_json(items: Vec<SqlValue>) -> str {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    for item in items {
-        write_sql_value_json(mut w, item)
-    }
-    w.end_array()
-    w.finish()
-}
-
 priv fn write_sql_value_json(mut w: std.json.Writer, item: SqlValue) {
     match item {
-        .Null => w.null(),
-        .Bool(b) => w.bool(b),
-        .Int(n) => w.i64(n),
-        .Float(f) => w.f64(f),
-        .Text(s) => w.str(s),
-        .Blob(bs) => w.str(std.enc.base64_str(bs, .Standard)),
-        .Array(sub) => {
-            w.begin_array()
-            for x in sub {
-                write_sql_value_json(mut w, x)
-            }
-            w.end_array()
-        },
+        .Null => w.null(), .Bool(b) => w.bool(b), .Int(n) => w.i64(n), .Float(f) => w.f64(f),
+        .Text(s) => w.str(s), .Blob(bs) => w.str(std.enc.base64_str(bs, .Standard)),
+        .Array(sub) => { w.begin_array(); for x in sub { write_sql_value_json(mut w, x) }; w.end_array() },
         .Unsupported(t) => w.str(t),
     }
 }
 
 priv fn parse_json_array_to_sql_values(s: str, col_type: SqlColumnType) -> Option<Vec<SqlValue>> {
-    let parsed = std.json.Value.parse(s) catch {
-        std.json.Bad { .. } => return .None
-    }
-    if !parsed.is_array() {
-        return .None
-    }
+    let parsed = std.json.Value.parse(s) catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_array() { return .None }
     let out: Vec<SqlValue> = []
-    let len = parsed.len()
-    for i in 0u64..len {
-        if parsed.at_view(i) is .Some(elem) {
-            out.push(json_view_to_sql_value(elem, col_type))
-        }
-    }
+    for i in 0u64..parsed.len() { if parsed.at_view(i) is .Some(elem) { out.push(json_view_to_sql_value(elem, col_type)) } }
     .Some(out)
 }
 
 priv fn json_view_to_sql_value(v: view std.json.Value, parent_type: SqlColumnType) -> SqlValue {
-    if v.is_null() {
-        return .Null
-    }
-    if v.is_bool() {
-        return .Bool(v.as_bool() ?? false)
-    }
+    if v.is_null() { return .Null }
+    if v.is_bool() { return .Bool(v.as_bool() ?? false) }
     if v.is_number() {
-        if parent_type == .ArrayFloat {
-            return .Float(v.as_f64() ?? 0.0)
-        }
-        if v.as_i64() is .Some(n) {
-            return .Int(n)
-        }
-        return .Float(v.as_f64() ?? 0.0)
+        if parent_type == .ArrayFloat { return .Float(v.as_f64() ?? 0.0) }
+        return if v.as_i64() is .Some(n) { .Int(n) } else { .Float(v.as_f64() ?? 0.0) }
     }
-    if v.is_str() {
-        return .Text(v.as_str() ?? "")
-    }
+    if v.is_str() { return .Text(v.as_str() ?? "") }
     if v.is_array() {
         let sub: Vec<SqlValue> = []
-        for i in 0u64..v.len() {
-            if v.at_view(i) is .Some(e) {
-                sub.push(json_view_to_sql_value(e, parent_type))
-            }
-        }
+        for i in 0u64..v.len() { if v.at_view(i) is .Some(e) { sub.push(json_view_to_sql_value(e, parent_type)) } }
         return .Array(sub)
     }
     .Text(v.encode())
 }
 
-/// Converts a `bsqlite.RowSet` into a typed `SqlQueryResult` using stored table schema metadata.
-priv fn rowset_to_result(
-    rs: bsqlite.RowSet,
-    orig_sql: str,
-    tables: Map<str, Map<str, SqlColMeta>>,
-    engine: str,
-    verb: str,
-) -> SqlQueryResult {
-    let _ = engine
+priv fn rowset_to_result(rs: bsqlite.RowSet, orig_sql: str, tables: Map<str, Map<str, SqlColMeta>>, verb: str) -> SqlQueryResult {
     let target_table = extract_primary_table_name(orig_sql)
-    let tbl_cols_opt: Option<Map<str, SqlColMeta>> = if !target_table.is_empty() {
-        tables.get_cloned(floci_core.ascii_lower(target_table))
-    } else {
-        .None
-    }
-
+    let tbl_cols_opt: Option<Map<str, SqlColMeta>> = if !target_table.is_empty() { tables.get_cloned(floci_core.ascii_lower(target_table)) } else { .None }
     let columns: Vec<SqlColMeta> = []
     for cspec in rs.columns {
-        let col_name = cspec.name.clone()
-        let col_lower = floci_core.ascii_lower(col_name)
+        let (col_name, col_lower) = (cspec.name.clone(), floci_core.ascii_lower(cspec.name))
         let meta = SqlColMeta.simple(col_name, SqlColumnType.from_decl(cspec.decl))
-        if tbl_cols_opt is .Some(ref_map) {
-            if ref_map.get_cloned(col_lower) is .Some(stored) {
-                meta = stored
-                meta.label = col_name.clone()
-            }
-        }
-        // Fallback: check across all known tables if exact table wasn't matched (e.g. JOIN)
+        if tbl_cols_opt is .Some(ref_map) { if ref_map.get_cloned(col_lower) is .Some(st) { meta = st; meta.label = col_name.clone() } }
         if meta.col_type == .Unknown {
             let dot = col_name.find(".") catch { std.NotFound { .. } => col_name.len() }
-            let bare = if dot < col_name.len() { col_name[(dot + 1u64)..col_name.len()].clone() } else { col_name.clone() }
-            let bare_lower = floci_core.ascii_lower(bare)
-            for tmap in tables.values() {
-                if tmap.get_cloned(bare_lower) is .Some(stored) {
-                    meta = stored
-                    meta.label = col_name.clone()
-                    break
-                }
-            }
+            let bare_l = floci_core.ascii_lower(if dot < col_name.len() { col_name[(dot + 1u64)..col_name.len()].clone() } else { col_name.clone() })
+            for tmap in tables.values() { if tmap.get_cloned(bare_l) is .Some(st) { meta = st; meta.label = col_name.clone(); break } }
         }
-        if meta.col_type == .Unknown {
-            if col_lower.starts_with("count(") || col_lower == "count" {
-                meta.col_type = .Int8
-                meta.is_signed = true
-            }
-        }
+        if meta.col_type == .Unknown && (col_lower.starts_with("count(") || col_lower == "count") { meta.col_type = .Int8; meta.is_signed = true }
         columns.push(meta)
     }
-
     let rows: Vec<Vec<SqlValue>> = []
     for r in rs.rows {
         let row_vals: Vec<SqlValue> = []
         for ci in 0u64..r.vals.len() {
             let ctype: SqlColumnType = if ci < columns.len() { columns[ci].col_type } else { .Unknown }
             let cell = bsqlite_val_to_sql(r.vals[ci], ctype)
-            // Infer column type from first non-null runtime value if still Unknown.
             if ci < columns.len() && columns[ci].col_type == .Unknown {
                 match cell {
-                    .Int(_) => {
-                        columns[ci].col_type = .Int8
-                        columns[ci].is_signed = true
-                    },
-                    .Float(_) => {
-                        columns[ci].col_type = .Float8
-                        columns[ci].is_signed = true
-                    },
-                    .Bool(_) => {
-                        columns[ci].col_type = .Bool
-                    },
-                    .Blob(_) => {
-                        columns[ci].col_type = .Bytea
-                    },
-                    .Text(_) => {
-                        columns[ci].col_type = .Text
-                    },
-                    .Array(_) => {
-                        columns[ci].col_type = .ArrayText
-                    },
-                    _ => (),
+                    .Int(_) => { columns[ci].col_type = .Int8; columns[ci].is_signed = true },
+                    .Float(_) => { columns[ci].col_type = .Float8; columns[ci].is_signed = true },
+                    .Bool(_) => columns[ci].col_type = .Bool, .Blob(_) => columns[ci].col_type = .Bytea,
+                    .Text(_) => columns[ci].col_type = .Text, .Array(_) => columns[ci].col_type = .ArrayText, _ => (),
                 }
             }
             row_vals.push(cell)
         }
         rows.push(row_vals)
     }
-
-    let row_count = rows.len().to_i64()
-    SqlQueryResult {
-        columns,
-        rows,
-        rows_affected: row_count,
-        last_insert_rowid: 0i64,
-        command_tag: "$verb $row_count",
-        returns_rows: true,
-    }
+    let n = rows.len().to_i64()
+    select_rows_result(columns, rows, "$verb $n")
 }
 
 priv fn bsqlite_val_to_sql(val: bsqlite.OwnedVal, col_type: SqlColumnType) -> SqlValue {
     match val {
-        .Null => .Null,
-        .Int(n) => {
-            if col_type == .Bool {
-                .Bool(n != 0i64)
-            } else {
-                .Int(n)
-            }
-        },
-        .Real(f) => .Float(f),
-        .Blob(bs) => .Blob(bs.clone()),
+        .Null => .Null, .Int(n) => if col_type == .Bool { .Bool(n != 0i64) } else { .Int(n) },
+        .Real(f) => .Float(f), .Blob(bs) => .Blob(bs.clone()),
         .Text(bs) => {
             let s = std.text.from_utf8_lossy(bs)
-            let unsup_pfx = "__SQL_UNSUPPORTED_TYPE__:"
-            if s.starts_with(unsup_pfx) {
-                let tname = s[unsup_pfx.len()..s.len()].clone()
-                return .Unsupported(tname)
-            }
-            let arr_pfx = "__SQL_ARRAY__:"
-            if s.starts_with(arr_pfx) {
-                let json_part = s[arr_pfx.len()..s.len()]
-                if parse_json_array_to_sql_values(json_part, col_type) is .Some(arr) {
-                    return .Array(arr)
-                }
-            }
+            let upfx = "__SQL_UNSUPPORTED_TYPE__:"
+            if s.starts_with(upfx) { return .Unsupported(s[upfx.len()..s.len()].clone()) }
+            let apfx = "__SQL_ARRAY__:"
+            if s.starts_with(apfx) { if parse_json_array_to_sql_values(s[apfx.len()..s.len()], col_type) is .Some(a) { return .Array(a) } }
             if col_type == .ArrayInt || col_type == .ArrayText || col_type == .ArrayBool || col_type == .ArrayFloat {
-                if parse_json_array_to_sql_values(s, col_type) is .Some(arr) {
-                    return .Array(arr)
-                }
+                if parse_json_array_to_sql_values(s, col_type) is .Some(a) { return .Array(a) }
             }
             if col_type == .Bool {
-                let low = floci_core.ascii_lower(s.trim())
-                if low == "true" || low == "t" || low == "1" {
-                    return .Bool(true)
-                }
-                if low == "false" || low == "f" || low == "0" {
-                    return .Bool(false)
-                }
+                let l = floci_core.ascii_lower(s.trim())
+                if l == "true" || l == "t" || l == "1" { return .Bool(true) }
+                if l == "false" || l == "f" || l == "0" { return .Bool(false) }
             }
             .Text(s)
         },

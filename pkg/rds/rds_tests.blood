@@ -1,294 +1,120 @@
-/// Comprehensive unit & integration tests for `floci_rds` covering Control Plane,
-/// live `bsqlite` SQL Engine, RDS Data API, PostgreSQL v3 Wire Protocol,
-/// AWS SigV4 RDS IAM Token validation, and JSON persistence round-trips.
+/// Comprehensive unit and integration tests for `floci_rds`:
+/// Control Plane, Data API, Live SQL Engine, PG Wire Protocol, SigV4 IAM Auth, Persistence, & @budget.
 namespace floci_rds
 
-// ── Test Harness Helpers ─────────────────────────────────────────────────────
-
-priv fn make_query_req(
-    form_body: str,
-    aws_region: str = "us-east-1",
-    signing_service: str = "rds",
-) -> floci_core.AwsRequest {
-    let caller = floci_core.CallerContext.default()
-        .with_region(aws_region)
-        .with_now(1_767_052_800_000i64)
-    caller.signing_service = signing_service.clone()
-    floci_core.AwsRequest.new(.Post, "/")
-        .with_header("content-type", "application/x-www-form-urlencoded")
-        .with_body_str(form_body)
-        .with_caller(move caller)
+priv fn make_query_req(form: str, svc: str = "rds") -> floci_core.AwsRequest {
+    let req = floci_core.test_req_query(form)
+    req.headers.push(floci_core.Header { name: "authorization", value: "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/$svc/aws4_request, SignedHeaders=host, Signature=deadbeef" })
+    req
 }
 
-priv fn make_data_api_req(path: str, json_body: str, aws_region: str = "us-east-1") -> floci_core.AwsRequest {
-    let caller = floci_core.CallerContext.default()
-        .with_region(aws_region)
-        .with_now(1_767_052_800_000i64)
-    caller.signing_service = "rds-data"
-    floci_core.AwsRequest.new(.Post, path)
-        .with_header("content-type", "application/json")
-        .with_body_str(json_body)
-        .with_caller(move caller)
+priv fn q_call(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, form: str, svc: str = "rds") -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    s.handle(mut rt, make_query_req(form, svc), ctx)
 }
 
-priv fn resp_text(res: RdsDispatchResult) -> str {
-    std.text.from_utf8_lossy(res.response.body)
+priv fn q_ok(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, form: str, svc: str = "rds") -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let res = q_call(mut s, mut rt, ctx, form, svc)
+    assert res.handled
+    floci_core.test_expect_body(res.response, 200u16)
+}
+
+priv fn q_err(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, form: str, expect: str, svc: str = "rds") needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let body = floci_core.test_expect_body(q_call(mut s, mut rt, ctx, form, svc).response, 400u16)
+    if !expect.is_empty() { assert body.contains(expect) }
+}
+
+priv fn da_call(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, path: str, body: str) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let req = floci_core.test_req_rest(.Post, path, "", body)
+    req.headers.push(floci_core.Header { name: "authorization", value: "AWS4-HMAC-SHA256 Credential=test/20261230/us-east-1/rds-data/aws4_request, SignedHeaders=host, Signature=deadbeef" })
+    handle_rds_data(mut s, mut rt, req, ctx)
+}
+
+priv fn da_ok(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, path: str, body: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    floci_core.test_expect_body(da_call(mut s, mut rt, ctx, path, body).response, 200u16)
 }
 
 priv fn xml_tag_value(xml: str, tag: str) -> str {
     let open = "<$tag>"
-    let close = "</$tag>"
     let start = xml.find(open) catch { std.NotFound { .. } => return "" }
-    let val_start = start + open.len()
-    let end = xml.find_from(close, val_start) catch { std.NotFound { .. } => return "" }
-    xml[val_start..end].clone()
+    let rest = xml[(start + open.len())..xml.len()]
+    let end = rest.find("</$tag>") catch { std.NotFound { .. } => return "" }
+    rest[0u64..end].clone()
 }
 
 priv fn build_pg_ssl_request() -> Vec<u8> {
-    let b: Vec<u8> = []
-    b.push_u32_be(8u32)
-    b.push_u32_be(80877103u32)
-    b
-}
-
-priv fn build_pg_startup(user: str, database: str, replication: str = "") -> Vec<u8> {
-    let body: Vec<u8> = []
-    body.push_u32_be(196608u32)
-    body.push_str("user")
-    body.push_byte(0u8)
-    body.push_str(user)
-    body.push_byte(0u8)
-    body.push_str("database")
-    body.push_byte(0u8)
-    body.push_str(database)
-    body.push_byte(0u8)
-    if !replication.is_empty() {
-        body.push_str("replication")
-        body.push_byte(0u8)
-        body.push_str(replication)
-        body.push_byte(0u8)
-    }
-    body.push_byte(0u8)
     let out: Vec<u8> = []
-    out.push_u32_be(4u32 + body.len().to_u32())
-    for i in 0u64..body.len() {
-        out.push_byte(body[i])
-    }
+    out.push_u32_be(8u32); out.push_u32_be(80877103u32)
     out
 }
 
-priv fn build_pg_password(pwd: str) -> Vec<u8> {
+priv fn build_pg_ext_select(stmt: str, portal: str, sql: str, oid: u32, param: str) -> Vec<u8> {
+    let p_body: Vec<u8> = []
+    p_body.push_str(stmt); p_body.push_byte(0u8); p_body.push_str(sql); p_body.push_byte(0u8)
+    p_body.push_u16_be(1u16); p_body.push_u32_be(oid)
+    let b_body: Vec<u8> = []
+    b_body.push_str(portal); b_body.push_byte(0u8); b_body.push_str(stmt); b_body.push_byte(0u8)
+    b_body.push_u16_be(0u16); b_body.push_u16_be(1u16); b_body.push_u32_be(param.len().to_u32()); b_body.push_str(param); b_body.push_u16_be(0u16)
     let out: Vec<u8> = []
-    out.push_byte('p')
-    out.push_u32_be(4u32 + pwd.len().to_u32() + 1u32)
-    out.push_str(pwd)
-    out.push_byte(0u8)
+    out.push_byte('P'); out.push_u32_be(4u32 + p_body.len().to_u32()); out.push_bytes(p_body)
+    out.push_byte('B'); out.push_u32_be(4u32 + b_body.len().to_u32()); out.push_bytes(b_body)
+    out.push_byte('D'); out.push_u32_be(6u32 + portal.len().to_u32()); out.push_byte('P'); out.push_str(portal); out.push_byte(0u8)
+    out.push_byte('E'); out.push_u32_be(9u32 + portal.len().to_u32()); out.push_str(portal); out.push_byte(0u8); out.push_u32_be(0u32)
+    out.push_byte('S'); out.push_u32_be(4u32)
     out
 }
 
-priv fn build_pg_query(sql: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_byte('Q')
-    out.push_u32_be(4u32 + sql.len().to_u32() + 1u32)
-    out.push_str(sql)
-    out.push_byte(0u8)
-    out
-}
-
-priv fn build_pg_parse(stmt_name: str, sql: str, param_oids: Vec<u32>) -> Vec<u8> {
-    let body: Vec<u8> = []
-    body.push_str(stmt_name)
-    body.push_byte(0u8)
-    body.push_str(sql)
-    body.push_byte(0u8)
-    body.push_u16_be(param_oids.len().to_u16())
-    for oid in param_oids {
-        body.push_u32_be(oid)
-    }
-    let out: Vec<u8> = []
-    out.push_byte('P')
-    out.push_u32_be(4u32 + body.len().to_u32())
-    for i in 0u64..body.len() {
-        out.push_byte(body[i])
-    }
-    out
-}
-
-priv fn build_pg_bind(portal_name: str, stmt_name: str, text_params: Vec<str>) -> Vec<u8> {
-    let body: Vec<u8> = []
-    body.push_str(portal_name)
-    body.push_byte(0u8)
-    body.push_str(stmt_name)
-    body.push_byte(0u8)
-    body.push_u16_be(0u16) // default text format for all params
-    body.push_u16_be(text_params.len().to_u16())
-    for p in text_params {
-        body.push_u32_be(p.len().to_u32())
-        body.push_str(p)
-    }
-    body.push_u16_be(0u16) // default text format for all results
-    let out: Vec<u8> = []
-    out.push_byte('B')
-    out.push_u32_be(4u32 + body.len().to_u32())
-    for i in 0u64..body.len() {
-        out.push_byte(body[i])
-    }
-    out
-}
-
-priv fn build_pg_describe(kind: u8, name: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_byte('D')
-    out.push_u32_be(4u32 + 1u32 + name.len().to_u32() + 1u32)
-    out.push_byte(kind)
-    out.push_str(name)
-    out.push_byte(0u8)
-    out
-}
-
-priv fn build_pg_execute(portal_name: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_byte('E')
-    out.push_u32_be(4u32 + portal_name.len().to_u32() + 1u32 + 4u32)
-    out.push_str(portal_name)
-    out.push_byte(0u8)
-    out.push_u32_be(0u32)
-    out
-}
-
-priv fn build_pg_sync() -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_byte('S')
-    out.push_u32_be(4u32)
-    out
-}
-
-priv fn build_pg_terminate() -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_byte('X')
-    out.push_u32_be(4u32)
-    out
-}
-
-priv fn parse_pg_wire_messages(bytes: [u8]) -> Vec<(u8, str)> needs { std.sys.Unix } {
-    let msgs: Vec<(u8, str)> = []
-    let i: u64 = 0u64
-    let n = bytes.len()
+priv fn parse_pg_wire_messages(bytes: Vec<u8>) -> Vec<(u8, str)> needs { std.sys.Unix } {
+    let (msgs, i, n): (Vec<(u8, str)>, u64, u64) = ([], 0u64, bytes.len())
     while i + 5u64 <= n {
-        let tag = bytes[i]
-        let len = (((bytes[i + 1u64].to_u32()) << 24u32)
-            | ((bytes[i + 2u64].to_u32()) << 16u32)
-            | ((bytes[i + 3u64].to_u32()) << 8u32)
-            | (bytes[i + 4u64].to_u32())).to_u64()
-        if len < 4u64 || i + 1u64 + len > n {
-            break
-        }
-        let body: Vec<u8> = []
-        for j in (i + 5u64)..(i + 1u64 + len) {
-            body.push(bytes[j])
-        }
-        msgs.push((tag, std.text.from_utf8_lossy(body)))
+        let len = read_u32_be(bytes, i + 1u64).to_u64()
+        if len < 4u64 || i + 1u64 + len > n { break }
+        msgs.push((bytes[i], std.text.from_utf8_lossy(copy_slice(bytes, i + 5u64, i + 1u64 + len))))
         i += 1u64 + len
     }
     msgs
+}
+
+priv fn pg_try_login(listener: PgListenerConfig, mut rt: RdsSqlRuntime, creds: Map<str, str>, now_ms: i64, user: str, db: str, pwd: str, repl: str = "") -> (PgConnState, PgStepResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let c = PgConnState.new(listener)
+    let extra: Vec<(str, str)> = if repl.is_empty() { [] } else { [("replication", repl.clone())] }
+    let _ = c.process_bytes(encode_pg_startup_message(user, db, extra), mut rt, creds, now_ms)
+    let res = c.process_bytes(encode_pg_password_msg(pwd), mut rt, creds, now_ms)
+    (c, res)
 }
 
 // ── Test 1: Aurora Serverless v2, Cluster Members, Credentials & IAM Propagation ─
 
 test "aurora cluster lifecycle, serverless v2, members, managed secret, and IAM propagation" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(42u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(42u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
 
-        // Create Aurora Serverless v2 cluster with deletion protection and managed master password.
-        let r1 = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=My-Aurora&Engine=aurora-postgresql&MasterUsername=clusteradmin&ManageMasterUserPassword=true&DeletionProtection=true&EnableIAMDatabaseAuthentication=false&ServerlessV2ScalingConfiguration.MinCapacity=0.5&ServerlessV2ScalingConfiguration.MaxCapacity=8&ServerlessV2ScalingConfiguration.SecondsUntilAutoPause=300&Tags.Tag.1.Key=env&Tags.Tag.1.Value=prod"),
-            ctx,
-        )
+        let r1 = q_call(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=My-Aurora&Engine=aurora-postgresql&MasterUsername=clusteradmin&ManageMasterUserPassword=true&DeletionProtection=true&EnableIAMDatabaseAuthentication=false&ServerlessV2ScalingConfiguration.MinCapacity=0.5&ServerlessV2ScalingConfiguration.MaxCapacity=8&ServerlessV2ScalingConfiguration.SecondsUntilAutoPause=300&Tags.Tag.1.Key=env&Tags.Tag.1.Value=prod")
         assert r1.handled
-        assert r1.response.status == 200u16
-        let xml1 = resp_text(r1)
-        assert xml_tag_value(xml1, "DBClusterIdentifier") == "my-aurora"
-        assert xml_tag_value(xml1, "Status") == "creating"
-        assert xml_tag_value(xml1, "HostedZoneId") == "Z2R2ITUGPM61AM"
-        assert xml_tag_value(xml1, "MinCapacity") == "0.5"
-        assert xml_tag_value(xml1, "SecondsUntilAutoPause") == "300"
-        assert xml1.contains("<MasterUserSecret>")
-        assert xml1.contains("<Key>env</Key><Value>prod</Value>")
-        // Emitted CreateManagedSecret + PublishEvent side effects!
-        let has_secret_effect = for eff in r1.side_effects {
-            if eff is .CreateManagedSecret { .. } { break true }
-        } else { false }
-        assert has_secret_effect
+        let xml1 = floci_core.test_expect_body(r1.response, 200u16)
+        assert xml_tag_value(xml1, "DBClusterIdentifier") == "my-aurora" && xml_tag_value(xml1, "Status") == "creating"
+        assert xml_tag_value(xml1, "HostedZoneId") == "Z2R2ITUGPM61AM" && xml_tag_value(xml1, "MinCapacity") == "0.5" && xml_tag_value(xml1, "SecondsUntilAutoPause") == "300"
+        assert xml1.contains("<MasterUserSecret>") && xml1.contains("<Key>env</Key><Value>prod</Value>")
+        assert (for eff in r1.side_effects { if eff is .CreateManagedSecret { .. } { break true } } else { false })
 
-        // Case-insensitive Describe settles status to "available".
-        let r2 = s.handle(mut rt, make_query_req("Action=DescribeDBClusters&DBClusterIdentifier=MY-AURORA"), ctx)
-        assert r2.response.status == 200u16
-        assert xml_tag_value(resp_text(r2), "Status") == "available"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=DescribeDBClusters&DBClusterIdentifier=MY-AURORA"), "Status") == "available"
+        q_err(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=mem-1&DBClusterIdentifier=my-aurora&Engine=aurora-postgresql&DBInstanceClass=db.serverless&MasterUsername=other&MasterUserPassword=OtherPass!", "InvalidParameterCombination")
 
-        // Cluster member with conflicting MasterUsername/MasterUserPassword is rejected!
-        let bad_mem = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=mem-1&DBClusterIdentifier=my-aurora&Engine=aurora-postgresql&DBInstanceClass=db.serverless&MasterUsername=other&MasterUserPassword=OtherPass!"),
-            ctx,
-        )
-        assert bad_mem.response.status == 400u16
-        assert resp_text(bad_mem).contains("InvalidParameterCombination")
+        let mem_xml = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=mem-1&DBClusterIdentifier=my-aurora&Engine=aurora-postgresql&DBInstanceClass=db.serverless&ManageMasterUserPassword=true")
+        assert xml_tag_value(mem_xml, "MasterUsername") == "clusteradmin" && !mem_xml.contains("<MasterUserSecret>") && xml_tag_value(mem_xml, "IAMDatabaseAuthenticationEnabled") == "false"
 
-        // Valid cluster member inherits cluster MasterUsername and NEVER creates its own managed secret.
-        let ok_mem = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=mem-1&DBClusterIdentifier=my-aurora&Engine=aurora-postgresql&DBInstanceClass=db.serverless&ManageMasterUserPassword=true"),
-            ctx,
-        )
-        assert ok_mem.response.status == 200u16
-        let mem_xml = resp_text(ok_mem)
-        assert xml_tag_value(mem_xml, "MasterUsername") == "clusteradmin"
-        assert !mem_xml.contains("<MasterUserSecret>")
-        assert xml_tag_value(mem_xml, "IAMDatabaseAuthenticationEnabled") == "false"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=ModifyDBCluster&DBClusterIdentifier=my-aurora&EnableIAMDatabaseAuthentication=true&ApplyImmediately=true"), "IAMDatabaseAuthenticationEnabled") == "true"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=DescribeDBInstances&DBInstanceIdentifier=mem-1"), "IAMDatabaseAuthenticationEnabled") == "true"
 
-        // ModifyDBCluster enabling IAM auth propagates immediately to existing member!
-        let mod_c = s.handle(
-            mut rt,
-            make_query_req("Action=ModifyDBCluster&DBClusterIdentifier=my-aurora&EnableIAMDatabaseAuthentication=true&ApplyImmediately=true"),
-            ctx,
-        )
-        assert mod_c.response.status == 200u16
-        assert xml_tag_value(resp_text(mod_c), "IAMDatabaseAuthenticationEnabled") == "true"
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBClusterEndpoint&DBClusterIdentifier=my-aurora&DBClusterEndpointIdentifier=analytics&EndpointType=READER&StaticMembers.member.1=mem-1")
+        let deps_xml = q_ok(mut s, mut rt, ctx, "Action=DescribeDBClusterEndpoints&DBClusterIdentifier=my-aurora")
+        for t in ["WRITER", "READER", "CUSTOM"] { assert deps_xml.contains("<EndpointType>$t</EndpointType>") }
 
-        let desc_mem = s.handle(mut rt, make_query_req("Action=DescribeDBInstances&DBInstanceIdentifier=mem-1"), ctx)
-        assert xml_tag_value(resp_text(desc_mem), "IAMDatabaseAuthenticationEnabled") == "true"
-
-        // Custom cluster endpoint + Describe returns WRITER, READER, and CUSTOM.
-        let cep = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBClusterEndpoint&DBClusterIdentifier=my-aurora&DBClusterEndpointIdentifier=analytics&EndpointType=READER&StaticMembers.member.1=mem-1"),
-            ctx,
-        )
-        assert cep.response.status == 200u16
-        let deps = s.handle(mut rt, make_query_req("Action=DescribeDBClusterEndpoints&DBClusterIdentifier=my-aurora"), ctx)
-        let deps_xml = resp_text(deps)
-        assert deps_xml.contains("<EndpointType>WRITER</EndpointType>")
-        assert deps_xml.contains("<EndpointType>READER</EndpointType>")
-        assert deps_xml.contains("<EndpointType>CUSTOM</EndpointType>")
-
-        // DeletionProtection blocks DeleteDBCluster until disabled!
-        let del_blocked = s.handle(mut rt, make_query_req("Action=DeleteDBCluster&DBClusterIdentifier=my-aurora&SkipFinalSnapshot=true"), ctx)
-        assert del_blocked.response.status == 400u16
-        assert resp_text(del_blocked).contains("InvalidDBClusterStateFault")
-
-        let _ = s.handle(mut rt, make_query_req("Action=ModifyDBCluster&DBClusterIdentifier=my-aurora&DeletionProtection=false"), ctx)
-        let _ = s.handle(mut rt, make_query_req("Action=DeleteDBInstance&DBInstanceIdentifier=mem-1&SkipFinalSnapshot=true"), ctx)
-        let del_ok = s.handle(mut rt, make_query_req("Action=DeleteDBCluster&DBClusterIdentifier=my-aurora&SkipFinalSnapshot=true"), ctx)
+        q_err(mut s, mut rt, ctx, "Action=DeleteDBCluster&DBClusterIdentifier=my-aurora&SkipFinalSnapshot=true", "InvalidDBClusterStateFault")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=ModifyDBCluster&DBClusterIdentifier=my-aurora&DeletionProtection=false")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=DeleteDBInstance&DBInstanceIdentifier=mem-1&SkipFinalSnapshot=true")
+        let del_ok = q_call(mut s, mut rt, ctx, "Action=DeleteDBCluster&DBClusterIdentifier=my-aurora&SkipFinalSnapshot=true")
         assert del_ok.response.status == 200u16
-        let has_del_sec = for eff in del_ok.side_effects {
-            if eff is .DeleteManagedSecret { .. } { break true }
-        } else { false }
-        assert has_del_sec
-
-        RdsSqlRuntime.close(move rt)
+        assert (for eff in del_ok.side_effects { if eff is .DeleteManagedSecret { .. } { break true } } else { false })
     }
 }
 
@@ -296,936 +122,320 @@ test "aurora cluster lifecycle, serverless v2, members, managed secret, and IAM 
 
 test "instance autoscaling minimum, storage type allowlist, upgrades, and KMS validation" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(7u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(7u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
         ctx.kms_keys.insert("alias/my-rds", "arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555")
 
-        // Reject unsupported StorageType on Create.
-        let bad_st = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&DBInstanceClass=db.t3.micro&AllocatedStorage=20&StorageType=not-a-storage-type"),
-            ctx,
-        )
-        assert bad_st.response.status == 400u16
-        assert resp_text(bad_st).contains("StorageTypeNotSupported")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&DBInstanceClass=db.t3.micro&AllocatedStorage=20&StorageType=not-a-storage-type", "StorageTypeNotSupported")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&AllocatedStorage=20&StorageEncrypted=false&KmsKeyId=alias/my-rds", "InvalidParameterCombination")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&AllocatedStorage=20&StorageEncrypted=true&KmsKeyId=alias/missing", "KMSKeyNotAccessibleFault")
 
-        // Reject KmsKeyId when StorageEncrypted=false.
-        let bad_kms_enc = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&AllocatedStorage=20&StorageEncrypted=false&KmsKeyId=alias/my-rds"),
-            ctx,
-        )
-        assert bad_kms_enc.response.status == 400u16
-        assert resp_text(bad_kms_enc).contains("InvalidParameterCombination")
+        let cr_xml = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&EngineVersion=16.3&DBInstanceClass=db.t4g.small&AllocatedStorage=20&MaxAllocatedStorage=100&StorageType=gp3&StorageEncrypted=true&KmsKeyId=alias/my-rds&BackupRetentionPeriod=7")
+        assert xml_tag_value(cr_xml, "KmsKeyId") == "arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555" && xml_tag_value(cr_xml, "OptionGroupName") == "default:postgres-16"
 
-        // Reject unknown KMS key.
-        let bad_kms = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&AllocatedStorage=20&StorageEncrypted=true&KmsKeyId=alias/missing"),
-            ctx,
-        )
-        assert bad_kms.response.status == 400u16
-        assert resp_text(bad_kms).contains("KMSKeyNotAccessibleFault")
+        let bad_auto = floci_core.test_expect_body(q_call(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&MaxAllocatedStorage=21&BackupRetentionPeriod=2").response, 400u16)
+        assert bad_auto.contains("InvalidParameterCombination") && bad_auto.contains("Invalid max storage size for postgres")
+        let check1 = q_ok(mut s, mut rt, ctx, "Action=DescribeDBInstances&DBInstanceIdentifier=pg-1")
+        assert xml_tag_value(check1, "BackupRetentionPeriod") == "7" && xml_tag_value(check1, "MaxAllocatedStorage") == "100"
 
-        // Create valid postgres instance resolving alias -> canonical KMS ARN.
-        let cr = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=pg-1&Engine=postgres&EngineVersion=16.3&DBInstanceClass=db.t4g.small&AllocatedStorage=20&MaxAllocatedStorage=100&StorageType=gp3&StorageEncrypted=true&KmsKeyId=alias/my-rds&BackupRetentionPeriod=7"),
-            ctx,
-        )
-        assert cr.response.status == 200u16
-        let cr_xml = resp_text(cr)
-        assert xml_tag_value(cr_xml, "KmsKeyId") == "arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555"
-        assert xml_tag_value(cr_xml, "OptionGroupName") == "default:postgres-16"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&MaxAllocatedStorage=22&BackupRetentionPeriod=2"), "MaxAllocatedStorage") == "22"
+        let grow = q_ok(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&AllocatedStorage=21&MaxAllocatedStorage=24")
+        assert xml_tag_value(grow, "AllocatedStorage") == "22" && xml_tag_value(grow, "MaxAllocatedStorage") == "24"
 
-        // MaxAllocatedStorage < 10% headroom (20 -> 21) rejected atomically without mutating BackupRetentionPeriod!
-        let bad_auto = s.handle(
-            mut rt,
-            make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&MaxAllocatedStorage=21&BackupRetentionPeriod=2"),
-            ctx,
-        )
-        assert bad_auto.response.status == 400u16
-        assert resp_text(bad_auto).contains("InvalidParameterCombination")
-        assert resp_text(bad_auto).contains("Invalid max storage size for postgres")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=16.14"), "EngineVersion") == "16.14"
+        q_err(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=17.4", "InvalidParameterCombination")
+        q_err(mut s, mut rt, ctx, "Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=17.4&AllowMajorVersionUpgrade=true", "InvalidParameterCombination")
 
-        let check1 = s.handle(mut rt, make_query_req("Action=DescribeDBInstances&DBInstanceIdentifier=pg-1"), ctx)
-        assert xml_tag_value(resp_text(check1), "BackupRetentionPeriod") == "7"
-        assert xml_tag_value(resp_text(check1), "MaxAllocatedStorage") == "100"
-
-        // Valid 10% headroom (20 -> 22) accepted.
-        let ok_auto = s.handle(
-            mut rt,
-            make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&MaxAllocatedStorage=22&BackupRetentionPeriod=2"),
-            ctx,
-        )
-        assert ok_auto.response.status == 200u16
-        assert xml_tag_value(resp_text(ok_auto), "MaxAllocatedStorage") == "22"
-
-        // Simultaneous growth: 20 -> requested 21 rounds up to 22; max=24 accepted.
-        let grow = s.handle(
-            mut rt,
-            make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&AllocatedStorage=21&MaxAllocatedStorage=24"),
-            ctx,
-        )
-        assert grow.response.status == 200u16
-        assert xml_tag_value(resp_text(grow), "AllocatedStorage") == "22"
-        assert xml_tag_value(resp_text(grow), "MaxAllocatedStorage") == "24"
-
-        // Minor upgrade 16.3 -> 16.14 succeeds; major upgrade 16.14 -> 17.4 requires AllowMajorVersionUpgrade=true.
-        let minor = s.handle(mut rt, make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=16.14"), ctx)
-        assert minor.response.status == 200u16
-        assert xml_tag_value(resp_text(minor), "EngineVersion") == "16.14"
-
-        let major_no = s.handle(mut rt, make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=17.4"), ctx)
-        assert major_no.response.status == 400u16
-        assert resp_text(major_no).contains("InvalidParameterCombination")
-
-        let major_yes = s.handle(mut rt, make_query_req("Action=ModifyDBInstance&DBInstanceIdentifier=pg-1&EngineVersion=17.4&AllowMajorVersionUpgrade=true"), ctx)
-        assert major_yes.response.status == 400u16
-        assert resp_text(major_yes).contains("InvalidParameterCombination")
-
-        // DescribeValidDBInstanceModifications lists gp2, gp3, io1, io2.
-        let vmod = s.handle(mut rt, make_query_req("Action=DescribeValidDBInstanceModifications&DBInstanceIdentifier=pg-1"), ctx)
-        let vxml = resp_text(vmod)
-        assert vxml.contains("<StorageType>gp2</StorageType>")
-        assert vxml.contains("<StorageType>gp3</StorageType>")
-        assert vxml.contains("<StorageType>io1</StorageType>")
-        assert vxml.contains("<StorageType>io2</StorageType>")
-
-        RdsSqlRuntime.close(move rt)
+        let vxml = q_ok(mut s, mut rt, ctx, "Action=DescribeValidDBInstanceModifications&DBInstanceIdentifier=pg-1")
+        for st in ["gp2", "gp3", "io1", "io2"] { assert vxml.contains("<StorageType>$st</StorageType>") }
     }
 }
 
-// ── Test 3: Option Groups, Parameter Groups (force_ssl + logical_replication), Proxies, Certs, Integrations ─
+// ── Test 3: Option Groups, Parameter Groups, Proxies, Certs, Integrations ───────
 
 test "option groups, parameter groups, DB proxies VPC/IPv6 validation, certificates, and zero-ETL integrations" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(99u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
-        // Dual-stack VPC-1 + IPv4-only VPC-2
+        let s = create_rds_state(99u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
         ctx.subnets.insert("sub-1a", Ec2SubnetInfo { subnet_id: "sub-1a", vpc_id: "vpc-1", availability_zone: "us-east-1a", has_ipv6_cidr: true })
         ctx.subnets.insert("sub-1b", Ec2SubnetInfo { subnet_id: "sub-1b", vpc_id: "vpc-1", availability_zone: "us-east-1b", has_ipv6_cidr: true })
         ctx.subnets.insert("sub-2a", Ec2SubnetInfo { subnet_id: "sub-2a", vpc_id: "vpc-2", availability_zone: "us-east-1a", has_ipv6_cidr: false })
-        ctx.vpc_has_ipv6.insert("vpc-1", true)
-        ctx.vpc_has_ipv6.insert("vpc-2", false)
+        ctx.vpc_has_ipv6.insert("vpc-1", true); ctx.vpc_has_ipv6.insert("vpc-2", false)
 
-        // Custom option group attached to instance cannot be deleted!
-        let _ = s.handle(mut rt, make_query_req("Action=CreateOptionGroup&OptionGroupName=custom-pg16&EngineName=postgres&MajorEngineVersion=16&OptionGroupDescription=custom"), ctx)
-        let _ = s.handle(mut rt, make_query_req("Action=CreateDBParameterGroup&DBParameterGroupName=my-pg&DBParameterGroupFamily=postgres16&Description=test"), ctx)
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=inst-param&Engine=postgres&EngineVersion=16.3&DBParameterGroupName=my-pg&OptionGroupName=custom-pg16&MasterUsername=admin&MasterUserPassword=secret"),
-            ctx,
-        )
-        let del_og_fail = s.handle(mut rt, make_query_req("Action=DeleteOptionGroup&OptionGroupName=custom-pg16"), ctx)
-        assert del_og_fail.response.status == 400u16
-        assert resp_text(del_og_fail).contains("InvalidOptionGroupStateFault")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateOptionGroup&OptionGroupName=custom-pg16&EngineName=postgres&MajorEngineVersion=16&OptionGroupDescription=custom")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBParameterGroup&DBParameterGroupName=my-pg&DBParameterGroupFamily=postgres16&Description=test")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=inst-param&Engine=postgres&EngineVersion=16.3&DBParameterGroupName=my-pg&OptionGroupName=custom-pg16&MasterUsername=admin&MasterUserPassword=secret")
+        q_err(mut s, mut rt, ctx, "Action=DeleteOptionGroup&OptionGroupName=custom-pg16", "InvalidOptionGroupStateFault")
 
-        // ModifyDBParameterGroup: rds.force_ssl=1 applies immediately; rds.logical_replication=1 applies ONLY after RebootDBInstance!
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=ModifyDBParameterGroup&DBParameterGroupName=my-pg&Parameters.Parameter.1.ParameterName=rds.force_ssl&Parameters.Parameter.1.ParameterValue=1&Parameters.Parameter.1.ApplyMethod=immediate&Parameters.Parameter.2.ParameterName=rds.logical_replication&Parameters.Parameter.2.ParameterValue=1&Parameters.Parameter.2.ApplyMethod=pending-reboot"),
-            ctx,
-        )
-        let inst_key = scoped_key("000000000000", "us-east-1", "inst-param")
-        let .Some(inst_port) = s.instances.get_cloned(inst_key) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        let .Some(listener_before) = rt.get_listener(inst_port.port) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        assert listener_before.force_ssl == true
-        assert listener_before.logical_replication == false
+        let _ = q_ok(mut s, mut rt, ctx, "Action=ModifyDBParameterGroup&DBParameterGroupName=my-pg&Parameters.Parameter.1.ParameterName=rds.force_ssl&Parameters.Parameter.1.ParameterValue=1&Parameters.Parameter.1.ApplyMethod=immediate&Parameters.Parameter.2.ParameterName=rds.logical_replication&Parameters.Parameter.2.ParameterValue=1&Parameters.Parameter.2.ApplyMethod=pending-reboot")
+        let .Some(inst_port) = s.instances.get_cloned(scoped_key("000000000000", "us-east-1", "inst-param")) else { assert false; return }
+        let .Some(lb) = rt.get_listener(inst_port.port) else { assert false; return }
+        assert lb.force_ssl && !lb.logical_replication
+        assert rt.execute_sql(inst_port.db_key, "SHOW wal_level", [], "admin", "postgres", false) is .Ok(r) && r.rows[0][0] == .Text("replica")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=RebootDBInstance&DBInstanceIdentifier=inst-param")
+        assert rt.execute_sql(inst_port.db_key, "SHOW wal_level", [], "admin", "postgres", false) is .Ok(r) && r.rows[0][0] == .Text("logical")
 
-        // SHOW wal_level returns "replica" before reboot, then "logical" after RebootDBInstance!
-        let wl_before = rt.execute_sql(inst_port.db_key, "SHOW wal_level", [], "admin", "postgres", false)
-        assert wl_before is .Ok(r) && r.rows[0][0] == .Text("replica")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBProxy&DBProxyName=mixed-prx&EngineFamily=POSTGRESQL&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-1a&VpcSubnetIds.member.2=sub-2a", "VpcSubnetIds must belong to one VPC.")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBProxy&DBProxyName=v4-prx&EngineFamily=POSTGRESQL&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-2a&EndpointNetworkType=DUAL", "<Code>InvalidSubnet</Code>")
+        let ok_proxy = q_ok(mut s, mut rt, ctx, "Action=CreateDBProxy&DBProxyName=good-prx&EngineFamily=POSTGRESQL&DefaultAuthScheme=IAM_AUTH&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-1a&VpcSubnetIds.member.2=sub-1b&EndpointNetworkType=DUAL&TargetConnectionNetworkType=IPV6")
+        assert xml_tag_value(ok_proxy, "EndpointNetworkType") == "DUAL" && xml_tag_value(ok_proxy, "TargetConnectionNetworkType") == "IPV6"
+        let _ = q_ok(mut s, mut rt, ctx, "Action=RegisterDBProxyTargets&DBProxyName=good-prx&DBInstanceIdentifiers.member.1=inst-param")
 
-        let _ = s.handle(mut rt, make_query_req("Action=RebootDBInstance&DBInstanceIdentifier=inst-param"), ctx)
-        let wl_after = rt.execute_sql(inst_port.db_key, "SHOW wal_level", [], "admin", "postgres", false)
-        assert wl_after is .Ok(r) && r.rows[0][0] == .Text("logical")
+        let certs = q_ok(mut s, mut rt, ctx, "Action=DescribeCertificates")
+        assert certs.contains("rds-ca-rsa2048-g1") && certs.contains("rds-ca-ecc384-g1")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=ModifyCertificates&CertificateIdentifier=rds-ca-ecc384-g1"), "CustomerOverride") == "true"
 
-        // DB Proxy rejects mixed-VPC subnets!
-        let bad_proxy_vpc = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBProxy&DBProxyName=mixed-prx&EngineFamily=POSTGRESQL&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-1a&VpcSubnetIds.member.2=sub-2a"),
-            ctx,
-        )
-        assert bad_proxy_vpc.response.status == 400u16
-        assert resp_text(bad_proxy_vpc).contains("VpcSubnetIds must belong to one VPC.")
+        let src_arn = xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=zetl-src&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret"), "DBClusterArn")
+        let icr = q_ok(mut s, mut rt, ctx, "Action=CreateIntegration&IntegrationName=orders-sync&SourceArn=$src_arn&TargetArn=arn:aws:redshift-serverless:us-east-1:000000000000:namespace/ns1&DataFilter=include:orders.*.*")
+        let integ_arn = xml_tag_value(icr, "IntegrationArn")
+        assert xml_tag_value(icr, "Status") == "creating" && xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=DescribeIntegrations&IntegrationIdentifier=$integ_arn"), "Status") == "active"
 
-        // DB Proxy rejects DUAL network type on IPv4-only subnet!
-        let bad_proxy_v6 = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBProxy&DBProxyName=v4-prx&EngineFamily=POSTGRESQL&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-2a&EndpointNetworkType=DUAL"),
-            ctx,
-        )
-        assert bad_proxy_v6.response.status == 400u16
-        assert resp_text(bad_proxy_v6).contains("<Code>InvalidSubnet</Code>")
-
-        // DB Proxy succeeds with DUAL + IPV6 on dual-stack subnets and registers instance target!
-        let ok_proxy = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBProxy&DBProxyName=good-prx&EngineFamily=POSTGRESQL&DefaultAuthScheme=IAM_AUTH&RoleArn=arn:aws:iam::000000000000:role/r&VpcSubnetIds.member.1=sub-1a&VpcSubnetIds.member.2=sub-1b&EndpointNetworkType=DUAL&TargetConnectionNetworkType=IPV6"),
-            ctx,
-        )
-        assert ok_proxy.response.status == 200u16
-        assert xml_tag_value(resp_text(ok_proxy), "EndpointNetworkType") == "DUAL"
-        assert xml_tag_value(resp_text(ok_proxy), "TargetConnectionNetworkType") == "IPV6"
-        let reg = s.handle(mut rt, make_query_req("Action=RegisterDBProxyTargets&DBProxyName=good-prx&DBInstanceIdentifiers.member.1=inst-param"), ctx)
-        assert reg.response.status == 200u16
-
-        // Certificates: describe + override + remove override.
-        let certs = s.handle(mut rt, make_query_req("Action=DescribeCertificates"), ctx)
-        assert resp_text(certs).contains("rds-ca-rsa2048-g1")
-        assert resp_text(certs).contains("rds-ca-ecc384-g1")
-        let mod_cert = s.handle(mut rt, make_query_req("Action=ModifyCertificates&CertificateIdentifier=rds-ca-ecc384-g1"), ctx)
-        assert xml_tag_value(resp_text(mod_cert), "CustomerOverride") == "true"
-
-        // Zero-ETL Integration lifecycle + DocDB AZ rejection.
-        let c_res = s.handle(mut rt, make_query_req("Action=CreateDBCluster&DBClusterIdentifier=zetl-src&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret"), ctx)
-        let src_arn = xml_tag_value(resp_text(c_res), "DBClusterArn")
-        let integ_cr = s.handle(
-            mut rt,
-            make_query_req("Action=CreateIntegration&IntegrationName=orders-sync&SourceArn=$src_arn&TargetArn=arn:aws:redshift-serverless:us-east-1:000000000000:namespace/ns1&DataFilter=include:orders.*.*"),
-            ctx,
-        )
-        assert integ_cr.response.status == 200u16
-        let integ_arn = xml_tag_value(resp_text(integ_cr), "IntegrationArn")
-        assert xml_tag_value(resp_text(integ_cr), "Status") == "creating"
-        let integ_desc = s.handle(mut rt, make_query_req("Action=DescribeIntegrations&IntegrationIdentifier=$integ_arn"), ctx)
-        assert xml_tag_value(resp_text(integ_desc), "Status") == "active"
-
-        // DocDB foreign region AZ rejected with InvalidVPCNetworkStateFault.
-        let bad_docdb = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=doc-bad&Engine=docdb&AvailabilityZones.AvailabilityZone.1=eu-west-1a", "us-east-1", "docdb"),
-            ctx,
-        )
-        assert bad_docdb.response.status == 400u16
-        assert resp_text(bad_docdb).contains("InvalidVPCNetworkStateFault")
-
-        // Engine catalog orderable Graviton options + port/storage helpers.
-        let ord = s.handle(mut rt, make_query_req("Action=DescribeOrderableDBInstanceOptions&Engine=postgres&EngineVersion=16.3"), ctx)
-        assert resp_text(ord).contains("db.t4g.small")
-        assert default_engine_port("postgres") == 5432u16
-        assert default_engine_port("mysql") == 3306u16
-        assert default_engine_port("docdb") == 27017u16
-        assert default_engine_port("neptune") == 8182u16
-        assert is_valid_storage_type("aurora-postgresql", "aurora")
-        assert is_valid_storage_type("postgres", "gp3")
-        assert !is_valid_storage_type("postgres", "bogus")
-
-        RdsSqlRuntime.close(move rt)
+        q_err(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=doc-bad&Engine=docdb&AvailabilityZones.AvailabilityZone.1=eu-west-1a", "InvalidVPCNetworkStateFault", "docdb")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeOrderableDBInstanceOptions&Engine=postgres&EngineVersion=16.3").contains("db.t4g.small")
+        assert default_engine_port("postgres") == 5432u16 && default_engine_port("mysql") == 3306u16 && default_engine_port("docdb") == 27017u16 && default_engine_port("neptune") == 8182u16
+        assert is_valid_storage_type("aurora-postgresql", "aurora") && is_valid_storage_type("postgres", "gp3") && !is_valid_storage_type("postgres", "bogus")
     }
 }
 
-// ── Test 4: Live bsqlite SQL Engine (PG + MySQL dialects, Roles, Snapshot + Restore) ─
+// ── Test 4: Live bsqlite SQL Engine (PG + MySQL dialects, Snapshot + Restore) ──
 
 test "live bsqlite SQL engine dialects, roles, aurora topology, and snapshot restore" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(11u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(11u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=src-db&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret&DBName=appdb&StorageType=gp3&BackupRetentionPeriod=3")
+        let .Some(src_inst) = s.instances.get_cloned(scoped_key("000000000000", "us-east-1", "src-db")) else { assert false; return }
+        let k = src_inst.db_key
 
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=src-db&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret&DBName=appdb&StorageType=gp3&BackupRetentionPeriod=3"),
-            ctx,
-        )
-        let src_key = scoped_key("000000000000", "us-east-1", "src-db")
-        let .Some(src_inst) = s.instances.get_cloned(src_key) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        let src_db_key = src_inst.db_key
+        assert rt.execute_sql(k, "CREATE TABLE items (id SERIAL PRIMARY KEY, title VARCHAR(100) NOT NULL, active BOOLEAN, payload BYTEA, meta JSONB)", [], "admin", "appdb", false) is .Ok(_)
+        assert rt.execute_sql(k, "INSERT INTO items (title, active, payload, meta) VALUES ($1::text, true, decode('0A0B', 'hex'), '{\"k\":1}'::jsonb) RETURNING id, title", [.Text("alpha")], "admin", "appdb", false) is .Ok(r) && r.rows.len() == 1u64 && r.rows[0][0] == .Int(1i64) && r.rows[0][1] == .Text("alpha")
 
-        // PG DDL + INSERT RETURNING + decode hex + casts + DO $$ role creation.
-        let ddl = rt.execute_sql(
-            src_db_key,
-            "CREATE TABLE items (id SERIAL PRIMARY KEY, title VARCHAR(100) NOT NULL, active BOOLEAN, payload BYTEA, meta JSONB)",
-            [],
-            "admin",
-            "appdb",
-            false,
-        )
-        assert ddl is .Ok(_)
+        assert rt.execute_sql(k, "CREATE TABLE `kv` (`k` VARCHAR(32) PRIMARY KEY, `v` INT, `raw` BLOB) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", [], "admin", "appdb", false) is .Ok(_)
+        let _ = rt.execute_sql(k, "INSERT INTO `kv` (`k`, `v`, `raw`) VALUES ('a', 1, UNHEX('CAFE'))", [], "admin", "appdb", false)
+        assert rt.execute_sql(k, "INSERT INTO `kv` (`k`, `v`, `raw`) VALUES ('a', 42, UNHEX('BEEF')) ON DUPLICATE KEY UPDATE v = VALUES(v), raw = VALUES(raw)", [], "admin", "appdb", false) is .Ok(_)
+        assert rt.execute_sql(k, "SELECT v FROM kv WHERE k = 'a'", [], "admin", "appdb", false) is .Ok(r) && r.rows[0][0] == .Int(42i64)
+        assert rt.execute_sql(k, "SELECT point(1, 2)::text", [], "admin", "appdb", false) is .Ok(r) && r.rows[0][0] == .Text("(1,2)")
+        assert rt.execute_sql(k, "SELECT point(1, 2)", [], "admin", "appdb", false) is .Ok(r) && r.rows[0][0] == .Unsupported("point")
 
-        let ins = rt.execute_sql(
-            src_db_key,
-            "INSERT INTO items (title, active, payload, meta) VALUES ($1::text, true, decode('0A0B', 'hex'), '{\"k\":1}'::jsonb) RETURNING id, title",
-            [.Text("alpha")],
-            "admin",
-            "appdb",
-            false,
-        )
-        assert ins is .Ok(r) && r.rows.len() == 1u64 && r.rows[0][0] == .Int(1i64) && r.rows[0][1] == .Text("alpha")
+        assert q_ok(mut s, mut rt, ctx, "Action=CreateDBSnapshot&DBInstanceIdentifier=src-db&DBSnapshotIdentifier=snap-1&Tags.Tag.1.Key=owner&Tags.Tag.1.Value=platform").contains("<Key>owner</Key><Value>platform</Value>")
+        let rest_xml = q_ok(mut s, mut rt, ctx, "Action=RestoreDBInstanceFromDBSnapshot&DBInstanceIdentifier=restored-db&DBSnapshotIdentifier=snap-1&StorageType=gp2")
+        assert xml_tag_value(rest_xml, "StorageType") == "gp2" && xml_tag_value(rest_xml, "IAMDatabaseAuthenticationEnabled") == "false"
 
-        // MySQL ON DUPLICATE KEY UPDATE & UNHEX
-        let ddl2 = rt.execute_sql(
-            src_db_key,
-            "CREATE TABLE `kv` (`k` VARCHAR(32) PRIMARY KEY, `v` INT, `raw` BLOB) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-            [],
-            "admin",
-            "appdb",
-            false,
-        )
-        assert ddl2 is .Ok(_)
-        let _ = rt.execute_sql(src_db_key, "INSERT INTO `kv` (`k`, `v`, `raw`) VALUES ('a', 1, UNHEX('CAFE'))", [], "admin", "appdb", false)
-        let upsert = rt.execute_sql(
-            src_db_key,
-            "INSERT INTO `kv` (`k`, `v`, `raw`) VALUES ('a', 42, UNHEX('BEEF')) ON DUPLICATE KEY UPDATE v = VALUES(v), raw = VALUES(raw)",
-            [],
-            "admin",
-            "appdb",
-            false,
-        )
-        assert upsert is .Ok(_)
-        let sel_kv = rt.execute_sql(src_db_key, "SELECT v FROM kv WHERE k = 'a'", [], "admin", "appdb", false)
-        assert sel_kv is .Ok(r) && r.rows[0][0] == .Int(42i64)
+        let .Some(rest_inst) = s.instances.get_cloned(scoped_key("000000000000", "us-east-1", "restored-db")) else { assert false; return }
+        assert rt.execute_sql(rest_inst.db_key, "SELECT title, active FROM items WHERE id = 1", [], "admin", "appdb", false) is .Ok(r) && r.rows.len() == 1u64 && r.rows[0][0] == .Text("alpha") && r.rows[0][1] == .Bool(true)
 
-        // point(1,2)::text vs raw point(1,2)
-        let pt_txt = rt.execute_sql(src_db_key, "SELECT point(1, 2)::text", [], "admin", "appdb", false)
-        assert pt_txt is .Ok(r) && r.rows[0][0] == .Text("(1,2)")
-        let pt_raw = rt.execute_sql(src_db_key, "SELECT point(1, 2)", [], "admin", "appdb", false)
-        assert pt_raw is .Ok(r) && r.rows[0][0] == .Unsupported("point")
-
-        // Snapshot + Restore copies real SQL tables and rows into a brand-new instance!
-        let snap_res = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBSnapshot&DBInstanceIdentifier=src-db&DBSnapshotIdentifier=snap-1&Tags.Tag.1.Key=owner&Tags.Tag.1.Value=platform"),
-            ctx,
-        )
-        assert snap_res.response.status == 200u16
-        assert resp_text(snap_res).contains("<Key>owner</Key><Value>platform</Value>")
-
-        let rest_res = s.handle(
-            mut rt,
-            make_query_req("Action=RestoreDBInstanceFromDBSnapshot&DBInstanceIdentifier=restored-db&DBSnapshotIdentifier=snap-1&StorageType=gp2"),
-            ctx,
-        )
-        assert rest_res.response.status == 200u16
-        assert xml_tag_value(resp_text(rest_res), "StorageType") == "gp2"
-        assert xml_tag_value(resp_text(rest_res), "IAMDatabaseAuthenticationEnabled") == "false"
-
-        let rest_key = scoped_key("000000000000", "us-east-1", "restored-db")
-        let .Some(rest_inst) = s.instances.get_cloned(rest_key) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        let rest_db_key = rest_inst.db_key
-        let check_rows = rt.execute_sql(rest_db_key, "SELECT title, active FROM items WHERE id = 1", [], "admin", "appdb", false)
-        assert check_rows is .Ok(r) && r.rows.len() == 1u64 && r.rows[0][0] == .Text("alpha") && r.rows[0][1] == .Bool(true)
-
-        // Delete source instance with retention > 0 retains automated backup!
-        let _ = s.handle(mut rt, make_query_req("Action=DeleteDBInstance&DBInstanceIdentifier=src-db&SkipFinalSnapshot=true"), ctx)
-        let abs = s.handle(mut rt, make_query_req("Action=DescribeDBInstanceAutomatedBackups&DBInstanceIdentifier=src-db"), ctx)
-        assert resp_text(abs).contains("<Status>retained</Status>")
-
-        RdsSqlRuntime.close(move rt)
+        let _ = q_ok(mut s, mut rt, ctx, "Action=DeleteDBInstance&DBInstanceIdentifier=src-db&SkipFinalSnapshot=true")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeDBInstanceAutomatedBackups&DBInstanceIdentifier=src-db").contains("<Status>retained</Status>")
     }
 }
 
-// ── Test 5: Full RDS Data API (Execute, BatchExecute, Transactions, Types, JSON, Unsupported) ─
+// ── Test 5: Full RDS Data API (Execute, Batch, Transactions, Types, JSON) ─────
 
 test "RDS Data API execute, named params, typeHint, JSON format, batch, transactions, and errors" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(19u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
-        let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:aurora-cred-123456"
-        ctx.secrets.insert(secret_arn.clone(), ManagedSecretInfo {
-            secret_arn: secret_arn.clone(),
-            username: "admin",
-            password: "secret",
-            owning_service: "rds",
-        })
+        let s = create_rds_state(19u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let sec = "arn:aws:secretsmanager:us-east-1:000000000000:secret:aurora-cred-123456"
+        ctx.secrets.insert(sec.clone(), ManagedSecretInfo { secret_arn: sec.clone(), username: "admin", password: "secret", owning_service: "rds" })
+        let arn = xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=data-cluster&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret&DatabaseName=appdb"), "DBClusterArn")
+        let base = "\"resourceArn\":\"$arn\",\"secretArn\":\"$sec\""
 
-        // Create Aurora cluster (HttpEndpointEnabled=false initially)
-        let cr = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=data-cluster&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret&DatabaseName=appdb"),
-            ctx,
-        )
-        let cluster_arn = xml_tag_value(resp_text(cr), "DBClusterArn")
+        let _ = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT 1\"}")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=EnableHttpEndpoint&ResourceArn=$arn"), "HttpEndpointEnabled") == "true"
+        assert da_call(mut s, mut rt, ctx, "/ExecuteSql", "{}").response.status == 400u16
 
-        // Data API is usable regardless of the metadata HttpEndpointEnabled flag
-        // (upstream Floci parity; EnableHttpEndpoint only toggles the reported cluster flag).
-        let early = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT 1\"}"),
-            ctx,
-        )
-        assert early.response.status == 200u16
+        let _ = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"database\":\"appdb\",\"sql\":\"CREATE TABLE records (id SERIAL PRIMARY KEY, title TEXT, score BIGINT, ratio DOUBLE PRECISION, active BOOLEAN, due_date DATE, payload BYTEA, doc JSONB, tags TEXT[])\"}")
+        let ins_txt = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"database\":\"appdb\",\"sql\":\"INSERT INTO records (title, score, ratio, active, due_date, payload, doc, tags) VALUES (:title::text, :score, :ratio, :active, :due, :blob, :doc::jsonb, :tags)\",\"parameters\":[{\"name\":\"title\",\"value\":{\"stringValue\":\"hello\"}},{\"name\":\"score\",\"value\":{\"longValue\":77}},{\"name\":\"ratio\",\"value\":{\"doubleValue\":3.5}},{\"name\":\"active\",\"value\":{\"booleanValue\":true}},{\"name\":\"due\",\"typeHint\":\"DATE\",\"value\":{\"stringValue\":\"2026-12-30\"}},{\"name\":\"blob\",\"value\":{\"blobValue\":\"Cgs=\"}},{\"name\":\"doc\",\"typeHint\":\"JSON\",\"value\":{\"stringValue\":\"{\\\"a\\\":1}\"}},{\"name\":\"tags\",\"value\":{\"arrayValue\":{\"stringValues\":[\"x\",\"y\"]}}}]}")
+        assert ins_txt.contains("\"numberOfRecordsUpdated\":1") && ins_txt.contains("\"longValue\":1")
 
-        // EnableHttpEndpoint!
-        let en = s.handle(mut rt, make_query_req("Action=EnableHttpEndpoint&ResourceArn=$cluster_arn"), ctx)
-        assert en.response.status == 200u16
-        assert xml_tag_value(resp_text(en), "HttpEndpointEnabled") == "true"
+        let sel_txt = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"database\":\"appdb\",\"includeResultMetadata\":true,\"sql\":\"SELECT title, score, ratio, active, payload, tags, NULL AS nothing FROM records WHERE id = :id\",\"parameters\":[{\"name\":\"id\",\"value\":{\"longValue\":1}}]}")
+        for tok in ["\"columnMetadata\"", "\"stringValue\":\"hello\"", "\"longValue\":77", "\"booleanValue\":true", "\"blobValue\":\"Cgs=\"", "\"stringValues\":[\"x\",\"y\"]", "\"isNull\":true"] { assert sel_txt.contains(tok) }
 
-        // Deprecated /ExecuteSql returns 400 BadRequestException.
-        let dep = handle_rds_data(mut s, mut rt, make_data_api_req("/ExecuteSql", "{}"), ctx)
-        assert dep.response.status == 400u16
+        let sj_txt = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"database\":\"appdb\",\"formatRecordsAs\":\"JSON\",\"sql\":\"SELECT title, score, active, doc FROM records WHERE id = 1\"}")
+        assert sj_txt.contains("\"formattedRecords\"") && sj_txt.contains("\\\"score\\\":77") && sj_txt.contains("\\\"active\\\":true")
 
-        // Create table + insert with :named parameters, ::cast, typeHint, blobValue, arrayValue!
-        let ctbl = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"appdb\",\"sql\":\"CREATE TABLE records (id SERIAL PRIMARY KEY, title TEXT, score BIGINT, ratio DOUBLE PRECISION, active BOOLEAN, due_date DATE, payload BYTEA, doc JSONB, tags TEXT[])\"}"),
-            ctx,
-        )
-        assert ctbl.response.status == 200u16
+        let bad_pt = da_call(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT point(1, 2)\"}")
+        assert bad_pt.response.status == 400u16 && bad_pt.response.header("x-amzn-errortype") == .Some("UnsupportedResultException")
+        assert da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT point(1, 2)::text AS p\"}").contains("(1,2)")
+        assert da_call(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT :d\",\"parameters\":[{\"name\":\"d\",\"typeHint\":\"UUID\",\"value\":{\"stringValue\":\"not-a-uuid\"}}]}").response.status == 400u16
 
-        let ins = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"appdb\",\"sql\":\"INSERT INTO records (title, score, ratio, active, due_date, payload, doc, tags) VALUES (:title::text, :score, :ratio, :active, :due, :blob, :doc::jsonb, :tags)\",\"parameters\":[{\"name\":\"title\",\"value\":{\"stringValue\":\"hello\"}},{\"name\":\"score\",\"value\":{\"longValue\":77}},{\"name\":\"ratio\",\"value\":{\"doubleValue\":3.5}},{\"name\":\"active\",\"value\":{\"booleanValue\":true}},{\"name\":\"due\",\"typeHint\":\"DATE\",\"value\":{\"stringValue\":\"2026-12-30\"}},{\"name\":\"blob\",\"value\":{\"blobValue\":\"Cgs=\"}},{\"name\":\"doc\",\"typeHint\":\"JSON\",\"value\":{\"stringValue\":\"{\\\"a\\\":1}\"}},{\"name\":\"tags\",\"value\":{\"arrayValue\":{\"stringValues\":[\"x\",\"y\"]}}}]}"),
-            ctx,
-        )
-        assert ins.response.status == 200u16
-        let ins_txt = resp_text(ins)
-        assert ins_txt.contains("\"numberOfRecordsUpdated\":1")
-        assert ins_txt.contains("\"longValue\":1")
+        assert da_ok(mut s, mut rt, ctx, "/BatchExecute", "{$base,\"sql\":\"INSERT INTO records (title, score) VALUES (:t, :s)\",\"parameterSets\":[[{\"name\":\"t\",\"value\":{\"stringValue\":\"b1\"}},{\"name\":\"s\",\"value\":{\"longValue\":10}}],[{\"name\":\"t\",\"value\":{\"stringValue\":\"b2\"}},{\"name\":\"s\",\"value\":{\"longValue\":20}}]]}").contains("\"updateResults\"")
 
-        // SELECT with includeResultMetadata=true
-        let sel = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"appdb\",\"includeResultMetadata\":true,\"sql\":\"SELECT title, score, ratio, active, payload, tags, NULL AS nothing FROM records WHERE id = :id\",\"parameters\":[{\"name\":\"id\",\"value\":{\"longValue\":1}}]}"),
-            ctx,
-        )
-        assert sel.response.status == 200u16
-        let sel_txt = resp_text(sel)
-        assert sel_txt.contains("\"columnMetadata\"")
-        assert sel_txt.contains("\"stringValue\":\"hello\"")
-        assert sel_txt.contains("\"longValue\":77")
-        assert sel_txt.contains("\"booleanValue\":true")
-        assert sel_txt.contains("\"blobValue\":\"Cgs=\"")
-        assert sel_txt.contains("\"stringValues\":[\"x\",\"y\"]")
-        assert sel_txt.contains("\"isNull\":true")
-
-        // SELECT with formatRecordsAs="JSON"
-        let sel_json = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"database\":\"appdb\",\"formatRecordsAs\":\"JSON\",\"sql\":\"SELECT title, score, active, doc FROM records WHERE id = 1\"}"),
-            ctx,
-        )
-        assert sel_json.response.status == 200u16
-        let sj_txt = resp_text(sel_json)
-        assert sj_txt.contains("\"formattedRecords\"")
-        assert sj_txt.contains("\\\"score\\\":77")
-        assert sj_txt.contains("\\\"active\\\":true")
-
-        // UnsupportedResultException on raw point(1, 2), OK on point(1, 2)::text
-        let bad_pt = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT point(1, 2)\"}"),
-            ctx,
-        )
-        assert bad_pt.response.status == 400u16
-        assert bad_pt.response.header("x-amzn-errortype") == .Some("UnsupportedResultException")
-
-        let ok_pt = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT point(1, 2)::text AS p\"}"),
-            ctx,
-        )
-        assert ok_pt.response.status == 200u16
-        assert resp_text(ok_pt).contains("(1,2)")
-
-        // Invalid typeHint rejected with BadRequestException
-        let bad_hint = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT :d\",\"parameters\":[{\"name\":\"d\",\"typeHint\":\"UUID\",\"value\":{\"stringValue\":\"not-a-uuid\"}}]}"),
-            ctx,
-        )
-        assert bad_hint.response.status == 400u16
-
-        // BatchExecuteStatement
-        let batch = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/BatchExecute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"INSERT INTO records (title, score) VALUES (:t, :s)\",\"parameterSets\":[[{\"name\":\"t\",\"value\":{\"stringValue\":\"b1\"}},{\"name\":\"s\",\"value\":{\"longValue\":10}}],[{\"name\":\"t\",\"value\":{\"stringValue\":\"b2\"}},{\"name\":\"s\",\"value\":{\"longValue\":20}}]]}"),
-            ctx,
-        )
-        assert batch.response.status == 200u16
-        assert resp_text(batch).contains("\"updateResults\"")
-
-        // Isolated Transactions: Begin -> Insert -> Invisible outside -> Commit -> Visible outside; Rollback discards!
-        let bg = handle_rds_data(mut s, mut rt, make_data_api_req("/BeginTransaction", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\"}"), ctx)
-        assert bg.response.status == 200u16
-        let bg_json = std.json.Value.parse(resp_text(bg)) catch {
-            std.json.Bad { .. } => {
-                RdsSqlRuntime.close(move rt)
-                assert false
-                return
-            }
-        }
+        let bg_json = floci_core.test_expect_json(da_call(mut s, mut rt, ctx, "/BeginTransaction", "{$base}").response)
         let tx_id = floci_core.json_str(bg_json, "transactionId") ?? ""
         assert !tx_id.is_empty()
+        let _ = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"transactionId\":\"$tx_id\",\"sql\":\"INSERT INTO records (title, score) VALUES ('tx-row', 999)\"}")
+        assert da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT count(*) FROM records WHERE title = 'tx-row'\"}").contains("\"longValue\":0")
+        let _ = da_ok(mut s, mut rt, ctx, "/CommitTransaction", "{$base,\"transactionId\":\"$tx_id\"}")
+        assert da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT count(*) FROM records WHERE title = 'tx-row'\"}").contains("\"longValue\":1")
 
-        let tx_ins = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"transactionId\":\"$tx_id\",\"sql\":\"INSERT INTO records (title, score) VALUES ('tx-row', 999)\"}"),
-            ctx,
-        )
-        assert tx_ins.response.status == 200u16
+        let stale = da_call(mut s, mut rt, ctx, "/Execute", "{$base,\"transactionId\":\"$tx_id\",\"sql\":\"SELECT 1\"}")
+        assert stale.response.status == 404u16 && stale.response.header("x-amzn-errortype") == .Some("TransactionNotFoundException")
 
-        // Outside tx sees 0 rows!
-        let outside_before = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT count(*) FROM records WHERE title = 'tx-row'\"}"),
-            ctx,
-        )
-        assert resp_text(outside_before).contains("\"longValue\":0")
-
-        // Commit tx -> now outside sees 1!
-        let com = handle_rds_data(mut s, mut rt, make_data_api_req("/CommitTransaction", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"transactionId\":\"$tx_id\"}"), ctx)
-        assert com.response.status == 200u16
-        let outside_after = handle_rds_data(
-            mut s,
-            mut rt,
-            make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT count(*) FROM records WHERE title = 'tx-row'\"}"),
-            ctx,
-        )
-        assert resp_text(outside_after).contains("\"longValue\":1")
-
-        // Reusing committed tx returns 404 TransactionNotFoundException!
-        let stale_tx = handle_rds_data(mut s, mut rt, make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"transactionId\":\"$tx_id\",\"sql\":\"SELECT 1\"}"), ctx)
-        assert stale_tx.response.status == 404u16
-        assert stale_tx.response.header("x-amzn-errortype") == .Some("TransactionNotFoundException")
-
-        // Rollback discards uncommitted writes!
-        let bg2 = handle_rds_data(mut s, mut rt, make_data_api_req("/BeginTransaction", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\"}"), ctx)
-        let bg2_json = std.json.Value.parse(resp_text(bg2)) catch {
-            std.json.Bad { .. } => {
-                RdsSqlRuntime.close(move rt)
-                assert false
-                return
-            }
-        }
-        let tx2 = floci_core.json_str(bg2_json, "transactionId") ?? ""
-        let _ = handle_rds_data(mut s, mut rt, make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"transactionId\":\"$tx2\",\"sql\":\"INSERT INTO records (title, score) VALUES ('rolled-back', 1)\"}"), ctx)
-        let rb = handle_rds_data(mut s, mut rt, make_data_api_req("/RollbackTransaction", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"transactionId\":\"$tx2\"}"), ctx)
-        assert rb.response.status == 200u16
-        let rb_chk = handle_rds_data(mut s, mut rt, make_data_api_req("/Execute", "{\"resourceArn\":\"$cluster_arn\",\"secretArn\":\"$secret_arn\",\"sql\":\"SELECT count(*) FROM records WHERE title = 'rolled-back'\"}"), ctx)
-        assert resp_text(rb_chk).contains("\"longValue\":0")
-
-        RdsSqlRuntime.close(move rt)
+        let tx2 = floci_core.json_str(floci_core.test_expect_json(da_call(mut s, mut rt, ctx, "/BeginTransaction", "{$base}").response), "transactionId") ?? ""
+        let _ = da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"transactionId\":\"$tx2\",\"sql\":\"INSERT INTO records (title, score) VALUES ('rolled-back', 1)\"}")
+        let _ = da_ok(mut s, mut rt, ctx, "/RollbackTransaction", "{$base,\"transactionId\":\"$tx2\"}")
+        assert da_ok(mut s, mut rt, ctx, "/Execute", "{$base,\"sql\":\"SELECT count(*) FROM records WHERE title = 'rolled-back'\"}").contains("\"longValue\":0")
     }
 }
 
-// ── Test 6: PostgreSQL v3 Wire Protocol, SSLRequest, force_ssl, SigV4 IAM Auth & Extended Query ─
+// ── Test 6: PostgreSQL v3 Wire Protocol, SSLRequest, force_ssl, SigV4 IAM ─────
 
 test "PostgreSQL v3 wire protocol: SSL, force_ssl, SigV4 IAM token, PAM error, Simple & Extended query" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(77u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
-        let now_ms = 1_767_052_800_000i64 // 2025-12-30T00:00:00Z
-        let amz_date = "20251230T000000Z"
+        let s = create_rds_state(77u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let (now_ms, amz_date) = (1_767_052_800_000i64, "20251230T000000Z")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=pg-wire&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret-pass&DBName=appdb&EnableIAMDatabaseAuthentication=true")
+        let .Some(inst) = s.instances.get_cloned(scoped_key("000000000000", "us-east-1", "pg-wire")) else { assert false; return }
+        let .Some(listener) = rt.get_listener(inst.port) else { assert false; return }
 
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=pg-wire&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret-pass&DBName=appdb&EnableIAMDatabaseAuthentication=true"),
-            ctx,
-        )
-        let ikey = scoped_key("000000000000", "us-east-1", "pg-wire")
-        let .Some(inst) = s.instances.get_cloned(ikey) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        let .Some(listener) = rt.get_listener(inst.port) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-
-        // 1. Master password login + Simple Query creating iam_user & granting rds_iam + rds_replication.
         let c1 = PgConnState.new(listener)
-        let step1 = c1.process_bytes(build_pg_startup("admin", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        assert !step1.close_conn
-        assert parse_pg_wire_messages(step1.out_bytes)[0].0 == 'R'
+        let step1 = c1.process_bytes(encode_pg_startup_message("admin", "appdb", []), mut rt, ctx.iam_credentials, now_ms)
+        assert !step1.close_conn && parse_pg_wire_messages(step1.out_bytes)[0].0 == 'R'
+        let step2 = c1.process_bytes(encode_pg_password_msg("secret-pass"), mut rt, ctx.iam_credentials, now_ms)
+        assert !step2.close_conn && c1.phase == .Ready
 
-        let step2 = c1.process_bytes(build_pg_password("secret-pass"), mut rt, ctx.iam_credentials, now_ms)
-        assert !step2.close_conn
-        assert c1.phase == .Ready
-
-        let setup_q = c1.process_bytes(
-            build_pg_query("CREATE ROLE iam_user LOGIN PASSWORD 'user-pass'; GRANT rds_iam TO iam_user; GRANT rds_replication TO iam_user; CREATE TABLE users (id INT PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'alice')"),
-            mut rt,
-            ctx.iam_credentials,
-            now_ms,
-        )
-        let setup_msgs = parse_pg_wire_messages(setup_q.out_bytes)
+        let setup_msgs = parse_pg_wire_messages(c1.process_bytes(encode_pg_query_msg("CREATE ROLE iam_user LOGIN PASSWORD 'user-pass'; GRANT rds_iam TO iam_user; GRANT rds_replication TO iam_user; CREATE TABLE users (id INT PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'alice')"), mut rt, ctx.iam_credentials, now_ms).out_bytes)
         assert setup_msgs[setup_msgs.len() - 1u64].0 == 'Z'
+        assert std.text.from_utf8_lossy(c1.process_bytes(encode_pg_query_msg("INSERT INTO users VALUES (1, 'dup')"), mut rt, ctx.iam_credentials, now_ms).out_bytes).contains("23505")
 
-        // Duplicate PK returns SQLSTATE 23505!
-        let dup_q = c1.process_bytes(build_pg_query("INSERT INTO users VALUES (1, 'dup')"), mut rt, ctx.iam_credentials, now_ms)
-        let dup_txt = std.text.from_utf8_lossy(dup_q.out_bytes)
-        assert dup_txt.contains("23505")
-
-        // Extended Query: Parse -> Bind($1='1') -> Describe Portal -> Execute -> Sync!
-        let ext_bytes: Vec<u8> = []
-        let p_msg = build_pg_parse("s1", "SELECT name FROM users WHERE id = $1", [23u32])
-        let b_msg = build_pg_bind("p1", "s1", ["1"])
-        let d_msg = build_pg_describe('P', "p1")
-        let e_msg = build_pg_execute("p1")
-        let s_msg = build_pg_sync()
-        for x in p_msg { ext_bytes.push(x) }
-        for x in b_msg { ext_bytes.push(x) }
-        for x in d_msg { ext_bytes.push(x) }
-        for x in e_msg { ext_bytes.push(x) }
-        for x in s_msg { ext_bytes.push(x) }
-        let ext_res = c1.process_bytes(ext_bytes, mut rt, ctx.iam_credentials, now_ms)
-        let ext_msgs = parse_pg_wire_messages(ext_res.out_bytes)
-        let saw_parse = false
-        let saw_bind = false
-        let saw_row_desc = false
-        let saw_alice = false
+        let ext_msgs = parse_pg_wire_messages(c1.process_bytes(build_pg_ext_select("s1", "p1", "SELECT name FROM users WHERE id = $1", 23u32, "1"), mut rt, ctx.iam_credentials, now_ms).out_bytes)
+        let (saw_p, saw_b, saw_t, saw_d) = (false, false, false, false)
         for m in ext_msgs {
-            if m.0 == '1' { saw_parse = true }
-            if m.0 == '2' { saw_bind = true }
-            if m.0 == 'T' { saw_row_desc = true }
-            if m.0 == 'D' && m.1.contains("alice") { saw_alice = true }
+            if m.0 == '1' { saw_p = true }; if m.0 == '2' { saw_b = true }; if m.0 == 'T' { saw_t = true }
+            if m.0 == 'D' && m.1.contains("alice") { saw_d = true }
         }
-        assert saw_parse && saw_bind && saw_row_desc && saw_alice
+        assert saw_p && saw_b && saw_t && saw_d
+        assert c1.process_bytes(encode_pg_terminate_msg(), mut rt, ctx.iam_credentials, now_ms).close_conn
 
-        let term_res = c1.process_bytes(build_pg_terminate(), mut rt, ctx.iam_credentials, now_ms)
-        assert term_res.close_conn
+        let valid_token = sign_rds_iam_token(RdsIamTokenSpec { host: "127.0.0.1", port: inst.port, db_user: "iam_user", aws_region: "us-east-1", access_key_id: "test", secret_access_key: "test", amz_date: amz_date.clone(), expires_seconds: 900i64, unsigned_payload: false })
+        let (c_iam, iam_auth) = pg_try_login(listener, mut rt, ctx.iam_credentials, now_ms, "iam_user", "appdb", valid_token, "database")
+        assert !iam_auth.close_conn && c_iam.phase == .Ready
 
-        // 2. Real SigV4 RDS IAM Token login for iam_user (with replication=database)!
-        let valid_token = sign_rds_iam_token(RdsIamTokenSpec {
-            host: "127.0.0.1",
-            port: inst.port,
-            db_user: "iam_user",
-            aws_region: "us-east-1",
-            access_key_id: "test",
-            secret_access_key: "test",
-            amz_date: amz_date.clone(),
-            expires_seconds: 900i64,
-            unsigned_payload: false,
-        })
-        let c_iam = PgConnState.new(listener)
-        let _ = c_iam.process_bytes(build_pg_startup("iam_user", "appdb", "database"), mut rt, ctx.iam_credentials, now_ms)
-        let iam_auth = c_iam.process_bytes(build_pg_password(valid_token), mut rt, ctx.iam_credentials, now_ms)
-        assert !iam_auth.close_conn
-        assert c_iam.phase == .Ready
-
-        // 3. Plain password for rds_iam user while iam_enabled=true -> SQLSTATE 28000 PAM error!
-        let c_pam = PgConnState.new(listener)
-        let _ = c_pam.process_bytes(build_pg_startup("iam_user", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        let pam_res = c_pam.process_bytes(build_pg_password("user-pass"), mut rt, ctx.iam_credentials, now_ms)
-        assert pam_res.close_conn
+        let (_, pam_res) = pg_try_login(listener, mut rt, ctx.iam_credentials, now_ms, "iam_user", "appdb", "user-pass")
         let pam_txt = std.text.from_utf8_lossy(pam_res.out_bytes)
-        assert pam_txt.contains("28000")
-        assert pam_txt.contains("PAM authentication failed for user \"iam_user\"")
+        assert pam_res.close_conn && pam_txt.contains("28000") && pam_txt.contains("PAM authentication failed for user \"iam_user\"")
 
-        // 4. Tampered IAM token & wrong-host IAM token rejected with 28P01!
         let tampered = "${valid_token[0u64..(valid_token.len() - 1u64)].clone()}0"
-        let c_tamp = PgConnState.new(listener)
-        let _ = c_tamp.process_bytes(build_pg_startup("iam_user", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        let tamp_res = c_tamp.process_bytes(build_pg_password(tampered), mut rt, ctx.iam_credentials, now_ms)
-        assert tamp_res.close_conn
-        assert std.text.from_utf8_lossy(tamp_res.out_bytes).contains("28P01")
+        let (_, tamp_res) = pg_try_login(listener, mut rt, ctx.iam_credentials, now_ms, "iam_user", "appdb", tampered)
+        assert tamp_res.close_conn && std.text.from_utf8_lossy(tamp_res.out_bytes).contains("28P01")
 
-        let wrong_host_token = sign_rds_iam_token(RdsIamTokenSpec {
-            host: "evil.example.com",
-            port: inst.port,
-            db_user: "iam_user",
-            aws_region: "us-east-1",
-            access_key_id: "test",
-            secret_access_key: "test",
-            amz_date,
-            expires_seconds: 900i64,
-            unsigned_payload: false,
-        })
-        let c_host = PgConnState.new(listener)
-        let _ = c_host.process_bytes(build_pg_startup("iam_user", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        let host_res = c_host.process_bytes(build_pg_password(wrong_host_token), mut rt, ctx.iam_credentials, now_ms)
-        assert host_res.close_conn
-        assert std.text.from_utf8_lossy(host_res.out_bytes).contains("28P01")
+        let wrong_host_token = sign_rds_iam_token(RdsIamTokenSpec { host: "evil.example.com", port: inst.port, db_user: "iam_user", aws_region: "us-east-1", access_key_id: "test", secret_access_key: "test", amz_date, expires_seconds: 900i64, unsigned_payload: false })
+        let (_, host_res) = pg_try_login(listener, mut rt, ctx.iam_credentials, now_ms, "iam_user", "appdb", wrong_host_token)
+        assert host_res.close_conn && std.text.from_utf8_lossy(host_res.out_bytes).contains("28P01")
 
-        // 5. rds.force_ssl=1 rejects plaintext with 28000 no pg_hba.conf, accepts after SSLRequest!
-        let ssl_listener = listener.clone()
-        ssl_listener.force_ssl = true
-        rt.set_listener(ssl_listener)
-
+        let ssl_listener = listener.clone(); ssl_listener.force_ssl = true; rt.set_listener(ssl_listener)
         let c_plain = PgConnState.new(ssl_listener)
-        let plain_res = c_plain.process_bytes(build_pg_startup("admin", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        assert plain_res.close_conn
+        let plain_res = c_plain.process_bytes(encode_pg_startup_message("admin", "appdb", []), mut rt, ctx.iam_credentials, now_ms)
         let plain_txt = std.text.from_utf8_lossy(plain_res.out_bytes)
-        assert plain_txt.contains("28000")
-        assert plain_txt.contains("no pg_hba.conf entry")
+        assert plain_res.close_conn && plain_txt.contains("28000") && plain_txt.contains("no pg_hba.conf entry")
 
         let c_tls = PgConnState.new(ssl_listener)
         let ssl_res = c_tls.process_bytes(build_pg_ssl_request(), mut rt, ctx.iam_credentials, now_ms)
-        assert ssl_res.upgrade_tls
-        assert ssl_res.out_bytes.len() == 1u64 && ssl_res.out_bytes[0] == 'S'
-        let tls_startup = c_tls.process_bytes(build_pg_startup("admin", "appdb"), mut rt, ctx.iam_credentials, now_ms)
-        assert !tls_startup.close_conn
-        let tls_auth = c_tls.process_bytes(build_pg_password("secret-pass"), mut rt, ctx.iam_credentials, now_ms)
+        assert ssl_res.upgrade_tls && ssl_res.out_bytes.len() == 1u64 && ssl_res.out_bytes[0] == 'S'
+        assert !c_tls.process_bytes(encode_pg_startup_message("admin", "appdb", []), mut rt, ctx.iam_credentials, now_ms).close_conn
+        let tls_auth = c_tls.process_bytes(encode_pg_password_msg("secret-pass"), mut rt, ctx.iam_credentials, now_ms)
         assert !tls_auth.close_conn && c_tls.phase == .Ready
-
-        RdsSqlRuntime.close(move rt)
     }
 }
 
-// ── Test 7: JSON Persistence Round-Trip & Runtime Re-Hydration ───────────────
+// ── Test 7: JSON Persistence Round-Trip & Runtime Re-Hydration ────────────────
 
 test "RdsState JSON persistence round-trip and runtime re-hydration" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(123u64)
-        let rt1 = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(123u64); let rt1 = RdsSqlRuntime.new(); let ctx = RdsContext.default()
+        let _ = q_ok(mut s, mut rt1, ctx, "Action=CreateDBCluster&DBClusterIdentifier=persisted-cl&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=pw123&EnableHttpEndpoint=true&ServerlessV2ScalingConfiguration.MinCapacity=1&ServerlessV2ScalingConfiguration.MaxCapacity=4")
+        let _ = q_ok(mut s, mut rt1, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=persisted-inst&Engine=postgres&MasterUsername=admin&MasterUserPassword=pw123&StorageType=gp3&AllocatedStorage=30&MaxAllocatedStorage=60&Tags.Tag.1.Key=team&Tags.Tag.1.Value=core")
+        let _ = q_ok(mut s, mut rt1, ctx, "Action=ModifyCertificates&CertificateIdentifier=rds-ca-rsa4096-g1")
+        let saved = s.save_json(); rt1.close()
 
-        let _ = s.handle(
-            mut rt1,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=persisted-cl&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=pw123&EnableHttpEndpoint=true&ServerlessV2ScalingConfiguration.MinCapacity=1&ServerlessV2ScalingConfiguration.MaxCapacity=4"),
-            ctx,
-        )
-        let _ = s.handle(
-            mut rt1,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=persisted-inst&Engine=postgres&MasterUsername=admin&MasterUserPassword=pw123&StorageType=gp3&AllocatedStorage=30&MaxAllocatedStorage=60&Tags.Tag.1.Key=team&Tags.Tag.1.Value=core"),
-            ctx,
-        )
-        let _ = s.handle(mut rt1, make_query_req("Action=ModifyCertificates&CertificateIdentifier=rds-ca-rsa4096-g1"), ctx)
-
-        let saved = s.save_json()
-        RdsSqlRuntime.close(move rt1)
-
-        let .Ok(loaded) = RdsState.load_json(saved) else {
-            assert false
-            return
-        }
-        let rt2 = RdsSqlRuntime.new()
-        loaded.sync_runtime(mut rt2)
-
-        let desc_c = loaded.handle(mut rt2, make_query_req("Action=DescribeDBClusters&DBClusterIdentifier=persisted-cl"), ctx)
-        assert desc_c.response.status == 200u16
-        assert xml_tag_value(resp_text(desc_c), "HttpEndpointEnabled") == "true"
-        assert xml_tag_value(resp_text(desc_c), "MaxCapacity") == "4.0"
-
-        let desc_i = loaded.handle(mut rt2, make_query_req("Action=DescribeDBInstances&DBInstanceIdentifier=persisted-inst"), ctx)
-        assert desc_i.response.status == 200u16
-        assert xml_tag_value(resp_text(desc_i), "StorageType") == "gp3"
-        assert xml_tag_value(resp_text(desc_i), "MaxAllocatedStorage") == "60"
-        assert resp_text(desc_i).contains("<Key>team</Key><Value>core</Value>")
-
-        let ikey = scoped_key("000000000000", "us-east-1", "persisted-inst")
-        let .Some(inst) = loaded.instances.get_cloned(ikey) else {
-            RdsSqlRuntime.close(move rt2)
-            assert false
-            return
-        }
-        assert rt2.has_db(inst.db_key)
-        assert rt2.get_listener(inst.port) is .Some(_)
-
-        RdsSqlRuntime.close(move rt2)
+        let .Ok(loaded) = RdsState.load_json(saved) else { assert false; return }
+        let rt2 = RdsSqlRuntime.new(); defer rt2.close(); loaded.sync_runtime(mut rt2)
+        let desc_c = q_ok(mut loaded, mut rt2, ctx, "Action=DescribeDBClusters&DBClusterIdentifier=persisted-cl")
+        assert xml_tag_value(desc_c, "HttpEndpointEnabled") == "true" && xml_tag_value(desc_c, "MaxCapacity") == "4.0"
+        let desc_i = q_ok(mut loaded, mut rt2, ctx, "Action=DescribeDBInstances&DBInstanceIdentifier=persisted-inst")
+        assert xml_tag_value(desc_i, "StorageType") == "gp3" && xml_tag_value(desc_i, "MaxAllocatedStorage") == "60" && desc_i.contains("<Key>team</Key><Value>core</Value>")
+        let .Some(inst) = loaded.instances.get_cloned(scoped_key("000000000000", "us-east-1", "persisted-inst")) else { assert false; return }
+        assert rt2.has_db(inst.db_key) && rt2.get_listener(inst.port) is .Some(_)
     }
 }
-// ── Test 8: Global Clusters, Blue/Green, Events, Logs, Exports, Roles, Tags, DocDB/Neptune ─
+
+// ── Test 8: Global Clusters, Blue/Green, Events, Logs, Exports, Roles, Tags ───
 
 test "global clusters, blue/green, events, logs, exports, IAM roles, tagging, and DocDB/Neptune" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(303u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(303u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
 
-        // Global Cluster CRUD + member attachment + failover + delete
-        let gc = s.handle(
-            mut rt,
-            make_query_req("Action=CreateGlobalCluster&GlobalClusterIdentifier=my-global&Engine=aurora-postgresql&DatabaseName=gdb"),
-            ctx,
-        )
-        assert gc.response.status == 200u16
-        let c1 = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=g-primary&Engine=aurora-postgresql&GlobalClusterIdentifier=my-global&MasterUsername=admin&MasterUserPassword=secret"),
-            ctx,
-        )
-        let c1_arn = xml_tag_value(resp_text(c1), "DBClusterArn")
-        let gc_desc = s.handle(mut rt, make_query_req("Action=DescribeGlobalClusters&GlobalClusterIdentifier=my-global"), ctx)
-        assert resp_text(gc_desc).contains(c1_arn)
-        let _ = s.handle(mut rt, make_query_req("Action=RemoveFromGlobalCluster&GlobalClusterIdentifier=my-global&DbClusterIdentifier=$c1_arn"), ctx)
-        let gc_del = s.handle(mut rt, make_query_req("Action=DeleteGlobalCluster&GlobalClusterIdentifier=my-global"), ctx)
-        assert gc_del.response.status == 200u16
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateGlobalCluster&GlobalClusterIdentifier=my-global&Engine=aurora-postgresql&DatabaseName=gdb")
+        let c1_arn = xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=g-primary&Engine=aurora-postgresql&GlobalClusterIdentifier=my-global&MasterUsername=admin&MasterUserPassword=secret"), "DBClusterArn")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeGlobalClusters&GlobalClusterIdentifier=my-global").contains(c1_arn)
+        let _ = q_ok(mut s, mut rt, ctx, "Action=RemoveFromGlobalCluster&GlobalClusterIdentifier=my-global&DbClusterIdentifier=$c1_arn")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=DeleteGlobalCluster&GlobalClusterIdentifier=my-global")
 
-        // Blue/Green Deployment lifecycle
-        let bg = s.handle(mut rt, make_query_req("Action=CreateBlueGreenDeployment&BlueGreenDeploymentName=bg-upgrade&Source=$c1_arn"), ctx)
-        assert bg.response.status == 200u16
-        let bg_id = xml_tag_value(resp_text(bg), "BlueGreenDeploymentIdentifier")
-        let sw = s.handle(mut rt, make_query_req("Action=SwitchoverBlueGreenDeployment&BlueGreenDeploymentIdentifier=$bg_id"), ctx)
-        assert xml_tag_value(resp_text(sw), "Status") == "SWITCHOVER_COMPLETED"
-        let bg_del = s.handle(mut rt, make_query_req("Action=DeleteBlueGreenDeployment&BlueGreenDeploymentIdentifier=$bg_id"), ctx)
-        assert bg_del.response.status == 200u16
+        let bg_id = xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateBlueGreenDeployment&BlueGreenDeploymentName=bg-upgrade&Source=$c1_arn"), "BlueGreenDeploymentIdentifier")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=SwitchoverBlueGreenDeployment&BlueGreenDeploymentIdentifier=$bg_id"), "Status") == "SWITCHOVER_COMPLETED"
+        let _ = q_ok(mut s, mut rt, ctx, "Action=DeleteBlueGreenDeployment&BlueGreenDeploymentIdentifier=$bg_id")
 
-        // Role associations on cluster & instance
-        let add_cr = s.handle(mut rt, make_query_req("Action=AddRoleToDBCluster&DBClusterIdentifier=g-primary&RoleArn=arn:aws:iam::000000000000:role/s3-import&FeatureName=s3Import"), ctx)
-        assert add_cr.response.status == 200u16
-        let desc_c = s.handle(mut rt, make_query_req("Action=DescribeDBClusters&DBClusterIdentifier=g-primary"), ctx)
-        assert resp_text(desc_c).contains("<FeatureName>s3Import</FeatureName>")
-        assert resp_text(desc_c).contains("<Status>ACTIVE</Status>")
-        let rem_cr = s.handle(mut rt, make_query_req("Action=RemoveRoleFromDBCluster&DBClusterIdentifier=g-primary&RoleArn=arn:aws:iam::000000000000:role/s3-import&FeatureName=s3Import"), ctx)
-        assert rem_cr.response.status == 200u16
+        let _ = q_ok(mut s, mut rt, ctx, "Action=AddRoleToDBCluster&DBClusterIdentifier=g-primary&RoleArn=arn:aws:iam::000000000000:role/s3-import&FeatureName=s3Import")
+        let desc_c = q_ok(mut s, mut rt, ctx, "Action=DescribeDBClusters&DBClusterIdentifier=g-primary")
+        assert desc_c.contains("<FeatureName>s3Import</FeatureName>") && desc_c.contains("<Status>ACTIVE</Status>")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=RemoveRoleFromDBCluster&DBClusterIdentifier=g-primary&RoleArn=arn:aws:iam::000000000000:role/s3-import&FeatureName=s3Import")
 
-        // Instance logs, roles, events & subscriptions, export tasks
-        let inst_r = s.handle(mut rt, make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=log-db&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret"), ctx)
-        let inst_arn = xml_tag_value(resp_text(inst_r), "DBInstanceArn")
-        let _ = s.handle(mut rt, make_query_req("Action=AddRoleToDBInstance&DBInstanceIdentifier=log-db&RoleArn=arn:aws:iam::000000000000:role/s3-exp&FeatureName=s3Export"), ctx)
-        let logs = s.handle(mut rt, make_query_req("Action=DescribeDBLogFiles&DBInstanceIdentifier=log-db"), ctx)
-        assert resp_text(logs).contains("error/postgresql.log")
-        let log_dl = s.handle(mut rt, make_query_req("Action=DownloadDBLogFilePortion&DBInstanceIdentifier=log-db&LogFileName=error/postgresql.log.2026-12-30-01"), ctx)
-        assert resp_text(log_dl).contains("database system is ready to accept connections")
+        let inst_arn = xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=log-db&Engine=postgres&MasterUsername=admin&MasterUserPassword=secret"), "DBInstanceArn")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=AddRoleToDBInstance&DBInstanceIdentifier=log-db&RoleArn=arn:aws:iam::000000000000:role/s3-exp&FeatureName=s3Export")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeDBLogFiles&DBInstanceIdentifier=log-db").contains("error/postgresql.log")
+        assert q_ok(mut s, mut rt, ctx, "Action=DownloadDBLogFilePortion&DBInstanceIdentifier=log-db&LogFileName=error/postgresql.log.2026-12-30-01").contains("database system is ready to accept connections")
 
-        let sub = s.handle(mut rt, make_query_req("Action=CreateEventSubscription&SubscriptionName=rds-alerts&SnsTopicArn=arn:aws:sns:us-east-1:000000000000:alerts&SourceType=db-instance&SourceIds.SourceId.1=log-db"), ctx)
-        assert sub.response.status == 200u16
-        let evs = s.handle(mut rt, make_query_req("Action=DescribeEvents&SourceIdentifier=log-db"), ctx)
-        assert resp_text(evs).contains("DB instance created")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateEventSubscription&SubscriptionName=rds-alerts&SnsTopicArn=arn:aws:sns:us-east-1:000000000000:alerts&SourceType=db-instance&SourceIds.SourceId.1=log-db")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeEvents&SourceIdentifier=log-db").contains("DB instance created")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=StartExportTask&ExportTaskIdentifier=exp-1&SourceArn=$c1_arn&S3BucketName=my-exports&IamRoleArn=arn:aws:iam::000000000000:role/exp"), "Status") == "COMPLETE"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CancelExportTask&ExportTaskIdentifier=exp-1"), "Status") == "CANCELED"
 
-        let exp = s.handle(mut rt, make_query_req("Action=StartExportTask&ExportTaskIdentifier=exp-1&SourceArn=$c1_arn&S3BucketName=my-exports&IamRoleArn=arn:aws:iam::000000000000:role/exp"), ctx)
-        assert xml_tag_value(resp_text(exp), "Status") == "COMPLETE"
-        let exp_cancel = s.handle(mut rt, make_query_req("Action=CancelExportTask&ExportTaskIdentifier=exp-1"), ctx)
-        assert xml_tag_value(resp_text(exp_cancel), "Status") == "CANCELED"
+        let _ = q_ok(mut s, mut rt, ctx, "Action=AddTagsToResource&ResourceName=$inst_arn&Tags.Tag.1.Key=cost&Tags.Tag.1.Value=eng")
+        assert q_ok(mut s, mut rt, ctx, "Action=ListTagsForResource&ResourceName=$inst_arn").contains("<Key>cost</Key><Value>eng</Value>")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=RemoveTagsFromResource&ResourceName=$inst_arn&TagKeys.member.1=cost")
+        assert !q_ok(mut s, mut rt, ctx, "Action=ListTagsForResource&ResourceName=$inst_arn").contains("<Key>cost</Key>")
+        q_err(mut s, mut rt, ctx, "Action=AddTagsToResource&ResourceName=arn:aws:rds:us-east-1:000000000000:og:default:postgres-16&Tags.Tag.1.Key=a&Tags.Tag.1.Value=b", "InvalidOptionGroupStateFault")
 
-        // Resource tagging & refusal on default option group
-        let _ = s.handle(mut rt, make_query_req("Action=AddTagsToResource&ResourceName=$inst_arn&Tags.Tag.1.Key=cost&Tags.Tag.1.Value=eng"), ctx)
-        let tlist = s.handle(mut rt, make_query_req("Action=ListTagsForResource&ResourceName=$inst_arn"), ctx)
-        assert resp_text(tlist).contains("<Key>cost</Key><Value>eng</Value>")
-        let _ = s.handle(mut rt, make_query_req("Action=RemoveTagsFromResource&ResourceName=$inst_arn&TagKeys.member.1=cost"), ctx)
-        let tlist2 = s.handle(mut rt, make_query_req("Action=ListTagsForResource&ResourceName=$inst_arn"), ctx)
-        assert !resp_text(tlist2).contains("<Key>cost</Key>")
-
-        let bad_og_tag = s.handle(mut rt, make_query_req("Action=AddTagsToResource&ResourceName=arn:aws:rds:us-east-1:000000000000:og:default:postgres-16&Tags.Tag.1.Key=a&Tags.Tag.1.Value=b"), ctx)
-        assert bad_og_tag.response.status == 400u16
-        assert resp_text(bad_og_tag).contains("InvalidOptionGroupStateFault")
-
-        // DocDB cluster preserves arn:aws:docdb:... and is visible on BOTH docdb and rds DescribeDBClusters!
-        let doc = s.handle(mut rt, make_query_req("Action=CreateDBCluster&DBClusterIdentifier=my-docdb&Engine=docdb&MasterUsername=docadmin&MasterUserPassword=secret", "us-east-1", "docdb"), ctx)
-        assert doc.response.status == 200u16
-        assert xml_tag_value(resp_text(doc), "DBClusterArn").starts_with("arn:aws:docdb:")
-        let rds_list = s.handle(mut rt, make_query_req("Action=DescribeDBClusters", "us-east-1", "rds"), ctx)
-        assert resp_text(rds_list).contains("my-docdb")
-
-        // Neptune cluster + MariaDB 16-char username limit enforcement
-        let nep = s.handle(mut rt, make_query_req("Action=CreateDBCluster&DBClusterIdentifier=my-neptune&Engine=neptune", "us-east-1", "neptune"), ctx)
-        assert nep.response.status == 200u16
-        let bad_maria = s.handle(mut rt, make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=maria-1&Engine=mariadb&MasterUsername=abcdefghijklmnopq"), ctx)
-        assert bad_maria.response.status == 400u16
-
-        RdsSqlRuntime.close(move rt)
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=my-docdb&Engine=docdb&MasterUsername=docadmin&MasterUserPassword=secret", "docdb"), "DBClusterArn").starts_with("arn:aws:docdb:")
+        assert q_ok(mut s, mut rt, ctx, "Action=DescribeDBClusters").contains("my-docdb")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=my-neptune&Engine=neptune", "neptune")
+        q_err(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=maria-1&Engine=mariadb&MasterUsername=abcdefghijklmnopq", "")
     }
 }
 
-// ── Test 9: Cluster Snapshot / PITR IAM Defaults & SQL Introspection + Read Replica ─
+// ── Test 9: Cluster Snapshot / PITR IAM Defaults & Aurora SQL Introspection ───
 
 test "cluster snapshot and PITR IAM defaults, read replicas, and Aurora SQL introspection" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
-        let s = create_rds_state(505u64)
-        let rt = RdsSqlRuntime.new()
-        let ctx = RdsContext.default()
+        let s = create_rds_state(505u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBCluster&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret&EnableIAMDatabaseAuthentication=true")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=iam-src-writer&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&DBInstanceClass=db.r6g.large")
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=iam-src-reader&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&DBInstanceClass=db.r6g.large")
 
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBCluster&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&MasterUsername=admin&MasterUserPassword=secret&EnableIAMDatabaseAuthentication=true"),
-            ctx,
-        )
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=iam-src-writer&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&DBInstanceClass=db.r6g.large"),
-            ctx,
-        )
-        let _ = s.handle(
-            mut rt,
-            make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=iam-src-reader&DBClusterIdentifier=iam-src&Engine=aurora-postgresql&DBInstanceClass=db.r6g.large"),
-            ctx,
-        )
+        let .Some(cl) = s.clusters.get_cloned(scoped_key("000000000000", "us-east-1", "iam-src")) else { assert false; return }
+        let do_sql = "DO $$ BEGIN CREATE ROLE wrapper_iam LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;"
+        assert rt.execute_sql(cl.db_key, do_sql, [], "admin", "postgres", false) is .Ok(_)
+        assert rt.execute_sql(cl.db_key, do_sql, [], "admin", "postgres", false) is .Ok(_)
+        assert rt.execute_sql(cl.db_key, "SELECT * FROM aurora_replica_status()", [], "admin", "postgres", false) is .Ok(r) && r.rows.len() == 2u64
+        assert rt.execute_sql(cl.db_key, "SELECT version()", [], "admin", "postgres", false) is .Ok(r) && r.rows.len() == 1u64
+        assert rt.execute_sql(cl.db_key, "SELECT * FROM pg_roles", [], "admin", "postgres", false) is .Ok(r) && r.rows.len() >= 3u64
 
-        // SQL introspection: DO $$ idempotent CREATE ROLE, aurora_replica_status(), version(), pg_roles, information_schema.tables!
-        let ckey = scoped_key("000000000000", "us-east-1", "iam-src")
-        let .Some(cluster_rec) = s.clusters.get_cloned(ckey) else {
-            RdsSqlRuntime.close(move rt)
-            assert false
-            return
-        }
-        let do_res = rt.execute_sql(
-            cluster_rec.db_key,
-            "DO $$ BEGIN CREATE ROLE wrapper_iam LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
-            [],
-            "admin",
-            "postgres",
-            false,
-        )
-        assert do_res is .Ok(_)
-        // Running DO $$ a second time succeeds idempotently!
-        let do_res2 = rt.execute_sql(
-            cluster_rec.db_key,
-            "DO $$ BEGIN CREATE ROLE wrapper_iam LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
-            [],
-            "admin",
-            "postgres",
-            false,
-        )
-        assert do_res2 is .Ok(_)
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBClusterSnapshot&DBClusterIdentifier=iam-src&DBClusterSnapshotIdentifier=csnap-1")
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=RestoreDBClusterFromSnapshot&DBClusterIdentifier=rest-def&SnapshotIdentifier=csnap-1&Engine=aurora-postgresql"), "IAMDatabaseAuthenticationEnabled") == "false"
+        assert xml_tag_value(q_ok(mut s, mut rt, ctx, "Action=RestoreDBClusterToPointInTime&DBClusterIdentifier=rest-pitr&SourceDBClusterIdentifier=iam-src&UseLatestRestorableTime=true&EnableIAMDatabaseAuthentication=true"), "IAMDatabaseAuthenticationEnabled") == "true"
 
-        let rep_stat = rt.execute_sql(cluster_rec.db_key, "SELECT * FROM aurora_replica_status()", [], "admin", "postgres", false)
-        assert rep_stat is .Ok(r) && r.rows.len() == 2u64
-        let ver_res = rt.execute_sql(cluster_rec.db_key, "SELECT version()", [], "admin", "postgres", false)
-        assert ver_res is .Ok(r) && r.rows.len() == 1u64
-        let roles_res = rt.execute_sql(cluster_rec.db_key, "SELECT * FROM pg_roles", [], "admin", "postgres", false)
-        assert roles_res is .Ok(r) && r.rows.len() >= 3u64
-
-        // Create cluster snapshot & restore: IAM defaults to false when omitted, true when requested!
-        let _ = s.handle(mut rt, make_query_req("Action=CreateDBClusterSnapshot&DBClusterIdentifier=iam-src&DBClusterSnapshotIdentifier=csnap-1"), ctx)
-        let r_def = s.handle(mut rt, make_query_req("Action=RestoreDBClusterFromSnapshot&DBClusterIdentifier=rest-def&SnapshotIdentifier=csnap-1&Engine=aurora-postgresql"), ctx)
-        assert xml_tag_value(resp_text(r_def), "IAMDatabaseAuthenticationEnabled") == "false"
-
-        let r_on = s.handle(mut rt, make_query_req("Action=RestoreDBClusterToPointInTime&DBClusterIdentifier=rest-pitr&SourceDBClusterIdentifier=iam-src&UseLatestRestorableTime=true&EnableIAMDatabaseAuthentication=true"), ctx)
-        assert xml_tag_value(resp_text(r_on), "IAMDatabaseAuthenticationEnabled") == "true"
-
-        // Read replica with StorageType override + PromoteReadReplica
-        let _ = s.handle(mut rt, make_query_req("Action=CreateDBInstance&DBInstanceIdentifier=primary-1&Engine=postgres&StorageType=gp3&MasterUsername=admin&MasterUserPassword=secret"), ctx)
-        let rep = s.handle(mut rt, make_query_req("Action=CreateDBInstanceReadReplica&DBInstanceIdentifier=replica-1&SourceDBInstanceIdentifier=primary-1&StorageType=gp2"), ctx)
-        assert rep.response.status == 200u16
-        assert xml_tag_value(resp_text(rep), "StorageType") == "gp2"
-        assert xml_tag_value(resp_text(rep), "ReadReplicaSourceDBInstanceIdentifier") == "primary-1"
-        let prom = s.handle(mut rt, make_query_req("Action=PromoteReadReplica&DBInstanceIdentifier=replica-1"), ctx)
-        assert prom.response.status == 200u16
-        assert !resp_text(prom).contains("ReadReplicaSourceDBInstanceIdentifier")
-
-        RdsSqlRuntime.close(move rt)
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstance&DBInstanceIdentifier=primary-1&Engine=postgres&StorageType=gp3&MasterUsername=admin&MasterUserPassword=secret")
+        let rep = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstanceReadReplica&DBInstanceIdentifier=replica-1&SourceDBInstanceIdentifier=primary-1&StorageType=gp2")
+        assert xml_tag_value(rep, "StorageType") == "gp2" && xml_tag_value(rep, "ReadReplicaSourceDBInstanceIdentifier") == "primary-1"
+        assert !q_ok(mut s, mut rt, ctx, "Action=PromoteReadReplica&DBInstanceIdentifier=replica-1").contains("ReadReplicaSourceDBInstanceIdentifier")
     }
 }
 
 // @budget bounded-allocation contracts (Track B3)
 @budget(max_heap_allocs: 0)
-priv fn budget_rds_col_type_oid(decl: str) -> u32 {
-    SqlColumnType.from_decl(decl).pg_oid()
-}
+priv fn budget_rds_col_type_oid(decl: str) -> u32 { SqlColumnType.from_decl(decl).pg_oid() }
 
 @budget(max_heap_allocs: 24)
-priv fn budget_rds_parse_named_sql(sql: str) -> u64 {
-    parse_named_sql_params(sql).parameter_order.len()
-}
+priv fn budget_rds_parse_named_sql(sql: str) -> u64 { parse_named_sql_params(sql).parameter_order.len() }
 
 test "budget: RDS SQL column type resolution and named param parsing stay within bounds" {
-    assert budget_rds_col_type_oid("BIGINT") > 0u32
-    assert budget_rds_col_type_oid("BOOLEAN") > 0u32
+    assert budget_rds_col_type_oid("BIGINT") > 0u32 && budget_rds_col_type_oid("BOOLEAN") > 0u32
     assert budget_rds_parse_named_sql("SELECT * FROM t WHERE a = :a AND b = :b") == 2u64
 }
