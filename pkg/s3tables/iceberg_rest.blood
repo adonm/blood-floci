@@ -4,285 +4,90 @@ namespace floci_s3tables
 priv const SINGLE_LEVEL_NS_MSG: str = "Amazon S3 Tables supports single-level namespaces only"
 priv const NO_STAGED_CREATE_MSG: str = "Amazon S3 Tables does not support staged table creation (stage-create): create the table, then commit to it"
 
-// =============================================================================
-// Path, Prefix, and Vended-Credentials Helpers
-// =============================================================================
+// ── Error & Request Helpers ───────────────────────────────────────────────────
 
-priv fn is_iceberg_rest_path(path: str) -> bool {
-    path == "/iceberg/v1" || path.starts_with("/iceberg/v1/")
+priv fn ice_err(status: u16, error_type: str, message: str) -> iceberg_rest.Error {
+    iceberg_rest.Error { status, error_type: error_type.clone(), message: message.clone() }
+}
+priv fn ice_bad(msg: str) -> iceberg_rest.Error { ice_err(400u16, "BadRequestException", msg) }
+priv fn no_such_ns_err(ns: str) -> iceberg_rest.Error { ice_err(404u16, "NoSuchNamespaceException", "Namespace does not exist: $ns") }
+priv fn no_such_table_err() -> iceberg_rest.Error { ice_err(404u16, "no_such_table", "The specified table does not exist.") }
+priv fn already_exists_err(msg: str) -> iceberg_rest.Error { ice_err(409u16, "AlreadyExistsException", msg) }
+priv fn ice_try<T>(move r: std.Result<T, iceberg_rest.Error>) -> T fails { iceberg_rest.Error } {
+    match r { .Ok(v) => v, .Err(e) => fail e }
 }
 
-priv fn contains_unit_sep(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) == 0x1Fu8 {
-            return true
-        }
+priv fn resolve_iceberg_prefix_bucket(s: S3TablesState, raw_prefix: str, acct: str, reg: str) -> TableBucketRecord fails { iceberg_rest.Error } {
+    let .Some(decoded) = iceberg_rest.percent_decode_strict(raw_prefix) else { fail ice_bad("Invalid table bucket ARN: $raw_prefix") }
+    if parse_table_bucket_arn(decoded) is .None { fail ice_bad("Invalid table bucket ARN: $decoded") }
+    let .Some(bucket) = find_bucket(s, acct, reg, decoded) else {
+        fail ice_err(404u16, "NoSuchWarehouseException", "Table bucket does not exist: $decoded")
     }
-    false
+    bucket
 }
 
-/// Validates that a decoded Iceberg namespace segment is single-level (no `0x1F` separator).
-priv fn validate_iceberg_ns_segment(ns: str) -> std.Result<str, IcebergMetaError> {
-    if contains_unit_sep(ns) {
-        return .Err(iceberg_meta_bad("$SINGLE_LEVEL_NS_MSG: $ns"))
-    }
-    if ns.trim().is_empty() {
-        return .Err(iceberg_meta_bad("Namespace name is required"))
-    }
-    .Ok(ns.clone())
+priv fn format_load_table_res(meta_loc: str, meta: std.json.Value, wh_loc: str, req: floci_core.AwsRequest, s3_endpoint: str) -> str {
+    let vended = floci_core.ascii_lower(req.header("x-iceberg-access-delegation") ?? "").contains("vended-credentials")
+    let sess: Option<str> = if req.caller.session_token is .Some(t) { .Some(t.clone()) } else if vended { .Some("floci-s3tables-session-token") } else { .None }
+    let cfg = iceberg_rest.build_table_s3_config(req.caller.aws_region, req.caller.access_key_id, sess, s3_endpoint, vended)
+    iceberg_rest.format_load_table_result(meta_loc, meta, wh_loc, cfg, vended)
 }
 
-/// Decodes and validates a `{prefix}` path segment as a table bucket ARN in the caller's `(account, region)`.
-priv fn resolve_iceberg_prefix_bucket(
-    s: S3TablesState,
-    raw_prefix: str,
-    acct: str,
-    aws_region: str,
-) -> std.Result<TableBucketRecord, IcebergMetaError> {
-    let .Some(decoded) = strict_percent_decode(raw_prefix) else {
-        return .Err(iceberg_meta_bad("Invalid table bucket ARN: $raw_prefix"))
+priv fn read_existing_metadata(existing_s3_objects: Map<str, str>, meta_loc: str) -> std.json.Value fails { iceberg_rest.Error } {
+    let .Some(raw) = existing_s3_objects.get_cloned_str(meta_loc) else {
+        fail ice_bad("Cannot read table metadata $meta_loc: object not found")
     }
-    if parse_table_bucket_arn(decoded) is .None {
-        return .Err(iceberg_meta_bad("Invalid table bucket ARN: $decoded"))
+    let .Some(parsed) = floci_core.parse_json_str(raw) else {
+        fail ice_bad("Cannot read table metadata $meta_loc: invalid JSON")
     }
-    let .Some(bucket) = find_bucket(s, acct, aws_region, decoded) else {
-        return .Err(IcebergMetaError {
-            status: 404u16,
-            error_type: "NoSuchWarehouseException",
-            message: "Table bucket does not exist: $decoded",
-        })
-    }
-    .Ok(move bucket)
+    if !parsed.is_object() { fail ice_bad("Cannot read table metadata $meta_loc: not a JSON object") }
+    parsed
 }
 
-priv fn parse_iceberg_body(req: floci_core.AwsRequest) -> std.Result<std.json.Value, IcebergMetaError> {
-    if req.body.is_empty() {
-        return .Err(iceberg_meta_bad("A request body is required"))
-    }
-    let .Some(parsed) = floci_core.parse_json(req.body) else {
-        return .Err(iceberg_meta_bad("Invalid JSON request body"))
-    }
-    if !parsed.is_object() {
-        return .Err(iceberg_meta_bad("Request body must be a JSON object"))
-    }
-    .Ok(move parsed)
+priv fn require_ice_ns(s: S3TablesState, sc: BucketScope, ns: str) -> NamespaceRecord fails { iceberg_rest.Error } {
+    let .Some(r) = find_namespace(s, sc, ns) else { fail no_such_ns_err(ns) }
+    r
 }
 
-priv fn build_table_s3_config(
-    req: floci_core.AwsRequest,
-    s3_endpoint: str,
-    vended: bool,
-) -> std.json.Value {
-    let b = std.json.object()
-    if s3_endpoint.is_empty() && !vended {
-        return b.finish()
-    }
-    b.push("client.region", dom_str(req.caller.aws_region))
-    if !s3_endpoint.is_empty() {
-        b.push("s3.endpoint", dom_str(s3_endpoint))
-        b.push("s3.path-style-access", dom_str("true"))
-    }
-    let akid = if req.caller.access_key_id.is_empty() { "test" } else { req.caller.access_key_id }
-    b.push("s3.access-key-id", dom_str(akid))
-    b.push("s3.secret-access-key", dom_str("test"))
-    if req.caller.session_token is .Some(tok) {
-        b.push("s3.session-token", dom_str(tok))
-    } else if vended {
-        b.push("s3.session-token", dom_str("floci-s3tables-session-token"))
-    }
-    b.finish()
-}
-
-priv fn format_load_table_result(
-    meta_location: str,
-    meta: std.json.Value,
-    warehouse_location: str,
-    req: floci_core.AwsRequest,
-    s3_endpoint: str,
-) -> str {
-    let deleg = req.header("x-iceberg-access-delegation") ?? ""
-    let vended = floci_core.ascii_lower(deleg).contains("vended-credentials")
-    let cfg = build_table_s3_config(req, s3_endpoint, vended)
-    let b = std.json.object()
-    b.push("metadata-location", dom_str(meta_location))
-    b.push("metadata", meta)
-    b.push("config", cfg)
-    if vended {
-        let cred = std.json.object()
-        cred.push("prefix", dom_str(warehouse_location))
-        cred.push("config", cfg)
-        b.push("storage-credentials", dom_list([cred.finish()]))
-    }
-    b.finish().encode()
-}
-
-priv fn format_commit_table_result(meta_location: str, meta: std.json.Value) -> str {
-    let b = std.json.object()
-    b.push("metadata-location", dom_str(meta_location))
-    b.push("metadata", meta)
-    b.finish().encode()
-}
-
-priv fn iceberg_meta_err_result(e: IcebergMetaError, is_head: bool, req_id: str) -> S3TablesResult {
-    if is_head {
-        return iceberg_head_error(e.status, req_id)
-    }
-    iceberg_error_result(e.status, e.error_type, e.message, req_id)
-}
-
-priv fn no_such_ns_err(ns: str) -> IcebergMetaError {
-    IcebergMetaError {
-        status: 404u16,
-        error_type: "NoSuchNamespaceException",
-        message: "Namespace does not exist: $ns",
-    }
-}
-
-priv fn no_such_table_err() -> IcebergMetaError {
-    IcebergMetaError {
-        status: 404u16,
-        error_type: "no_such_table",
-        message: "The specified table does not exist.",
-    }
-}
-
-priv fn already_exists_err(message: str) -> IcebergMetaError {
-    IcebergMetaError {
-        status: 409u16,
-        error_type: "AlreadyExistsException",
-        message: message.clone(),
-    }
-}
-
-priv fn read_existing_metadata(
-    existing_s3_objects: Map<str, str>,
-    meta_location: str,
-) -> std.Result<std.json.Value, IcebergMetaError> {
-    let .Some(raw_json) = existing_s3_objects.get_cloned_str(meta_location) else {
-        return .Err(iceberg_meta_bad("Cannot read table metadata $meta_location: object not found"))
-    }
-    let .Some(parsed) = floci_core.parse_json_str(raw_json) else {
-        return .Err(iceberg_meta_bad("Cannot read table metadata $meta_location: invalid JSON"))
-    }
-    if !parsed.is_object() {
-        return .Err(iceberg_meta_bad("Cannot read table metadata $meta_location: not a JSON object"))
-    }
-    .Ok(move parsed)
-}
-
-priv fn parse_iceberg_table_identifier(
-    container: std.json.Value,
-    field_name: str,
-) -> std.Result<(str, str), IcebergMetaError> {
-    let .Some(ident) = dom_obj_get(container, field_name) else {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    if !ident.is_object() {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    let .Some(ns_v) = dom_obj_get(ident, "namespace") else {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    if !ns_v.is_array() {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    let ns_items = dom_list_items(ns_v)
-    if ns_items.len() > 1u64 {
-        return .Err(iceberg_meta_bad(SINGLE_LEVEL_NS_MSG))
-    }
-    if ns_items.len() != 1u64 {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    let .Some(ns_raw) = ns_items[0].as_str() else {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    let .Some(name) = dom_obj_str(ident, "name") else {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    if ns_raw.trim().is_empty() || name.trim().is_empty() {
-        return .Err(iceberg_meta_bad("Invalid $field_name table: a namespace and a name are required"))
-    }
-    let ns = match validate_iceberg_ns_segment(ns_raw) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    .Ok((ns, name))
-}
-
-// =============================================================================
-// Collect Needed Metadata Locations (for Gateway Pre-Read from `S3State`)
-// =============================================================================
+// ── Gateway Pre-Read Location Collector ───────────────────────────────────────
 
 priv fn push_unique_s3_loc(mut out: Vec<(str, str)>, meta_loc: str) {
-    if meta_loc.is_empty() {
-        return
-    }
-    let .Some((bucket, key)) = parse_s3_uri(meta_loc) else { return }
-    for item in out {
-        if item.0 == bucket && item.1 == key {
-            return
-        }
-    }
-    out.push((bucket, key))
+    if meta_loc.is_empty() { return }
+    let .Some((b, k)) = iceberg_rest.parse_s3_uri(meta_loc) else { return }
+    for item in out { if item.0 == b && item.1 == k { return } }
+    out.push((b, k))
 }
 
 priv fn collect_iceberg_needed_locations(s: S3TablesState, req: floci_core.AwsRequest) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if !is_iceberg_rest_path(req.path) {
-        return out
-    }
+    if !iceberg_rest.is_rest_path(req.path) { return out }
     let raw_segs = floci_core.raw_path_segments(req.path)
-    // Minimum: /iceberg/v1/{prefix}/...
-    if raw_segs.len() < 4u64 {
-        return out
-    }
-    let acct = req.caller.account_id
-    let aws_region = req.caller.aws_region
-    let bucket = match resolve_iceberg_prefix_bucket(s, raw_segs[2], acct, aws_region) {
-        .Ok(b) => move b,
-        .Err(_) => return out,
-    }
+    if raw_segs.len() < 4u64 { return out }
+    let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let bucket = resolve_iceberg_prefix_bucket(s, raw_segs[2], acct, reg) catch { iceberg_rest.Error { .. } => return out }
+    let sc = bucket_scope(acct, reg, bucket.arn)
 
-    // GET or POST /iceberg/v1/{prefix}/namespaces/{ns}/tables/{table}
-    if raw_segs.len() == 7u64 && raw_segs[3] == "namespaces" && raw_segs[5] == "tables" {
-        if (req.method is .Get) || (req.method is .Post) {
-            let ns = floci_core.percent_decode_str(raw_segs[4])
-            let tbl_name = floci_core.percent_decode_str(raw_segs[6])
-            if find_table(s, bucket_scope(acct, aws_region, bucket.arn), ns, tbl_name) is .Some(t) {
-                push_unique_s3_loc(mut out, t.metadata_location)
-            }
+    if raw_segs.len() == 7u64 && raw_segs[3] == "namespaces" && raw_segs[5] == "tables" && ((req.method is .Get) || (req.method is .Post)) {
+        if find_table(s, sc, floci_core.percent_decode_str(raw_segs[4]), floci_core.percent_decode_str(raw_segs[6])) is .Some(t) {
+            push_unique_s3_loc(mut out, t.metadata_location)
         }
-        return out
-    }
-
-    // POST /iceberg/v1/{prefix}/transactions/commit
-    if raw_segs.len() == 5u64 && raw_segs[3] == "transactions" && raw_segs[4] == "commit" && (req.method is .Post) {
-        let .Some(body) = floci_core.parse_json(req.body) else { return out }
-        for change in floci_core.json_list(body, "table-changes") {
-            if parse_iceberg_table_identifier(change, "identifier") is .Ok((ns, tbl_name)) {
-                if find_table(s, bucket_scope(acct, aws_region, bucket.arn), ns, tbl_name) is .Some(t) {
-                    push_unique_s3_loc(mut out, t.metadata_location)
+    } else if raw_segs.len() == 5u64 && raw_segs[3] == "transactions" && raw_segs[4] == "commit" && (req.method is .Post) {
+        if floci_core.parse_json(req.body) is .Some(body) {
+            for change in floci_core.json_list(body, "table-changes") {
+                if iceberg_rest.parse_table_identifier(change, "identifier") is .Ok((ns, tbl)) {
+                    if find_table(s, sc, ns, tbl) is .Some(t) { push_unique_s3_loc(mut out, t.metadata_location) }
                 }
             }
         }
-        return out
-    }
-
-    // POST /iceberg/v1/{prefix}/namespaces/{ns}/register
-    if raw_segs.len() == 6u64 && raw_segs[3] == "namespaces" && raw_segs[5] == "register" && (req.method is .Post) {
-        let .Some(body) = floci_core.parse_json(req.body) else { return out }
-        if dom_obj_str(body, "metadata-location") is .Some(loc) {
-            push_unique_s3_loc(mut out, loc)
+    } else if raw_segs.len() == 6u64 && raw_segs[3] == "namespaces" && raw_segs[5] == "register" && (req.method is .Post) {
+        if floci_core.parse_json(req.body) is .Some(body) {
+            if floci_core.json_str(body, "metadata-location") is .Some(loc) { push_unique_s3_loc(mut out, loc) }
         }
-        return out
     }
-
     out
 }
 
-// =============================================================================
-// Single-Table & Multi-Table Commit Helpers
-// =============================================================================
+// ── Single-Table & Multi-Table Commit Helpers ─────────────────────────────────
 
 @derive(Eq, Show)
 priv struct StagedTableCommit {
@@ -295,969 +100,347 @@ priv struct StagedTableCommit {
 }
 
 priv fn prepare_table_commit(
-    mut rng: floci_core.Rng64,
-    bucket: TableBucketRecord,
-    ns: str,
-    table_name: str,
-    existing_opt: Option<TableRecord>,
-    body: std.json.Value,
-    existing_s3_objects: Map<str, str>,
-    in_flight_meta: Map<str, std.json.Value>,
-    acct: str,
-    aws_region: str,
-    now_ms: i64,
-) -> std.Result<StagedTableCommit, IcebergMetaError> {
-    let reqs = floci_core.json_list(body, "requirements")
-    let updates = floci_core.json_list(body, "updates")
+    mut rng: floci_core.Rng64, bucket: TableBucketRecord, ns: str, table_name: str, existing_opt: Option<TableRecord>,
+    body: std.json.Value, existing_s3: Map<str, str>, in_flight: Map<str, std.json.Value>,
+    acct: str, reg: str, now_ms: i64,
+) -> StagedTableCommit fails { iceberg_rest.Error } {
+    let (reqs, updates) = (floci_core.json_list(body, "requirements"), floci_core.json_list(body, "updates"))
     let creating = false
-    for r in reqs {
-        if dom_obj_str_or(r, "type", "") == "assert-create" {
-            creating = true
-        }
-    }
-
-    let .Some(table) = existing_opt else {
-        if creating {
-            return .Err(iceberg_meta_bad(NO_STAGED_CREATE_MSG))
-        }
-        return .Err(no_such_table_err())
-    }
-
-    let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns, table_name)
+    for r in reqs { if floci_core.json_str_or(r, "type", "") == "assert-create" { creating = true } }
+    let .Some(table) = existing_opt else { fail if creating { ice_bad(NO_STAGED_CREATE_MSG) } else { no_such_table_err() } }
+    let tkey = table_map_key(bucket_scope(acct, reg, bucket.arn), ns, table_name)
     let has_meta = !table.metadata_location.is_empty()
-    if !has_meta && !creating {
-        return .Err(no_such_table_err())
-    }
+    if !has_meta && !creating { fail no_such_table_err() }
 
     let base_opt: Option<std.json.Value> = if has_meta {
-        if in_flight_meta.get_cloned_str(tkey) is .Some(in_flight) {
-            .Some(move in_flight)
-        } else {
-            let loaded = match read_existing_metadata(existing_s3_objects, table.metadata_location) {
-                .Ok(m) => move m,
-                .Err(e) => return .Err(e),
-            }
-            .Some(move loaded)
-        }
-    } else {
-        .None
-    }
+        if in_flight.get_cloned_str(tkey) is .Some(m) { .Some(move m) }
+        else { .Some(read_existing_metadata(existing_s3, table.metadata_location)?) }
+    } else { .None }
 
-    if iceberg_check_requirements(base_opt, reqs) is .Err(e) {
-        return .Err(e)
-    }
+    ice_try(iceberg_rest.check_requirements(base_opt, dom_list(reqs)))?
+    let working = match base_opt { .Some(m) => m.clone(), .None => iceberg_rest.empty_metadata(table.table_id, now_ms) }
+    let next_meta = ice_try(iceberg_rest.apply_updates(working, dom_list(updates), now_ms))?
 
-    let working = match base_opt {
-        .Some(ref_meta) => ref_meta.clone(),
-        .None => iceberg_empty_metadata(table.table_id, now_ms),
-    }
-    let next_meta = match iceberg_apply_updates(working, updates, now_ms) {
-        .Ok(m) => move m,
-        .Err(e) => return .Err(e),
-    }
-
-    // S3 Tables manages table warehouse locations: forbid moving location elsewhere.
     let managed_loc = floci_core.trim_trailing_slashes(table.warehouse_location)
     if dom_obj_has_non_null(next_meta, "location") {
-        let meta_loc_field = floci_core.trim_trailing_slashes(dom_obj_str_or(next_meta, "location", ""))
-        if meta_loc_field != managed_loc {
-            return .Err(iceberg_meta_bad(
-                "S3 Tables decides where a table lives: location must remain $managed_loc",
-            ))
+        if floci_core.trim_trailing_slashes(floci_core.json_str_or(next_meta, "location", "")) != managed_loc {
+            fail ice_bad("S3 Tables decides where a table lives: location must remain $managed_loc")
         }
-    } else {
-        next_meta = dom_obj_set(next_meta, "location", dom_str(managed_loc))
-    }
+    } else { next_meta = dom_obj_set(next_meta, "location", dom_str(managed_loc)) }
 
-    // Append previous metadata entry to `metadata-log` when evolving an existing table.
-    let next_ver: i64 = 0i64
+    let next_ver = 0i64
     if base_opt is .Some(prev_meta) {
-        let prev_ts = dom_obj_i64_or(prev_meta, "last-updated-ms", 0i64)
         let log_entry = std.json.object()
-        log_entry.push("timestamp-ms", dom_i64(prev_ts))
+        log_entry.push("timestamp-ms", dom_i64(dom_obj_i64_or(prev_meta, "last-updated-ms", 0i64)))
         log_entry.push("metadata-file", dom_str(table.metadata_location))
-        let mlog = dom_list_push(dom_obj_get(next_meta, "metadata-log") ?? dom_empty_list(), log_entry.finish())
+        let mlog = dom_list_push(floci_core.json_get(next_meta, "metadata-log") ?? dom_empty_list(), log_entry.finish())
         next_meta = dom_obj_set(next_meta, "metadata-log", move mlog)
-        let cur_v = iceberg_metadata_version(table.metadata_location)
+        let cur_v = iceberg_rest.metadata_version(table.metadata_location)
         next_ver = if cur_v >= 0i64 { cur_v + 1i64 } else { 0i64 }
     }
 
-    let ver_pfx = format_metadata_version_prefix(next_ver)
-    let file_uuid = rng.next_uuid()
-    let new_meta_key = "metadata/$ver_pfx-$file_uuid.metadata.json"
+    let new_meta_key = "metadata/${iceberg_rest.format_metadata_version_prefix(next_ver)}-${rng.next_uuid()}.metadata.json"
     let new_meta_location = "$managed_loc/$new_meta_key"
-    let new_meta_json = next_meta.encode()
-
     let updated = table.clone()
     updated.metadata_location = new_meta_location.clone()
     updated.version_token = rng.next_uuid()
     updated.modified_at = floci_core.format_iso8601_millis(now_ms)
     updated.modified_by = acct.clone()
+    StagedTableCommit {
+        table_key: tkey, updated_table: move updated, new_meta_location, new_meta_key,
+        new_meta_json: next_meta.encode(), new_meta_dom: move next_meta,
+    }
+}
 
-    .Ok(StagedTableCommit {
-        table_key: tkey,
-        updated_table: move updated,
-        new_meta_location,
-        new_meta_key,
-        new_meta_json,
-        new_meta_dom: move next_meta,
+priv fn apply_staged_commit(mut s: S3TablesState, mut ops: Vec<WarehouseOp>, acct: str, st: StagedTableCommit) {
+    ops.push(.PutObject {
+        account_id: acct.clone(), bucket: st.updated_table.warehouse_bucket.clone(),
+        key: st.new_meta_key.clone(), content_type: "application/json", body: st.new_meta_json.clone(),
     })
+    let _ = s.tables.put(st.table_key.clone(), st.updated_table.clone())
 }
 
-// =============================================================================
-// Iceberg REST Endpoints Dispatcher
-// =============================================================================
+// ── Endpoint Handlers ─────────────────────────────────────────────────────────
 
-priv fn handle_iceberg_config(
-    s: S3TablesState,
-    req: floci_core.AwsRequest,
-    qp: floci_core.QueryParams,
-) -> S3TablesResult {
-    let req_id = req.caller.request_id
-    let acct = req.caller.account_id
-    let aws_region = req.caller.aws_region
-
+priv fn handle_iceberg_config(s: S3TablesState, req: floci_core.AwsRequest, qp: floci_core.QueryParams) -> S3TablesResult fails { iceberg_rest.Error } {
+    let acct = req.caller.account_id; let reg = req.caller.aws_region
     let warehouse = qp.get("warehouse") ?? ""
-    if warehouse.trim().is_empty() {
-        return iceberg_error_result(
-            400u16,
-            "BadRequestException",
-            "The warehouse is required: the ARN of a table bucket",
-            req_id,
-        )
-    }
-
-    let resolved_arn = ""
-    if warehouse.starts_with("arn:") {
-        if parse_table_bucket_arn(warehouse) is .None {
-            return iceberg_error_result(
-                400u16,
-                "BadRequestException",
-                "Invalid table bucket ARN: $warehouse",
-                req_id,
-            )
+    if warehouse.trim().is_empty() { fail ice_bad("The warehouse is required: the ARN of a table bucket") }
+    let resolved_arn = if warehouse.starts_with("arn:") {
+        if parse_table_bucket_arn(warehouse) is .None { fail ice_bad("Invalid table bucket ARN: $warehouse") }
+        let .Some(b) = find_bucket(s, acct, reg, warehouse) else {
+            fail ice_err(404u16, "NoSuchWarehouseException", "Table bucket does not exist: $warehouse")
         }
-        let .Some(bucket) = find_bucket(s, acct, aws_region, warehouse) else {
-            return iceberg_error_result(
-                404u16,
-                "NoSuchWarehouseException",
-                "Table bucket does not exist: $warehouse",
-                req_id,
-            )
-        }
-        resolved_arn = bucket.arn
+        b.arn
     } else {
-        // Fallback: allow existing bucket name in the caller's (account, region).
-        let candidate_arn = floci_core.build_arn(
-            req.caller.partition,
-            "s3tables",
-            aws_region,
-            acct,
-            "bucket/$warehouse",
-        )
-        let .Some(bucket) = find_bucket(s, acct, aws_region, candidate_arn) else {
-            return iceberg_error_result(
-                400u16,
-                "BadRequestException",
-                "Invalid table bucket ARN: $warehouse",
-                req_id,
-            )
-        }
-        resolved_arn = bucket.arn
+        let cand = floci_core.build_arn(req.caller.partition, "s3tables", reg, acct, "bucket/$warehouse")
+        let .Some(b) = find_bucket(s, acct, reg, cand) else { fail ice_bad("Invalid table bucket ARN: $warehouse") }
+        b.arn
     }
-
-    let encoded_prefix = floci_core.percent_encode_uri(resolved_arn, true)
-    let endpoints: Vec<str> = [
-        "GET /v1/{prefix}/namespaces",
-        "POST /v1/{prefix}/namespaces",
-        "GET /v1/{prefix}/namespaces/{namespace}",
-        "HEAD /v1/{prefix}/namespaces/{namespace}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}",
-        "GET /v1/{prefix}/namespaces/{namespace}/tables",
-        "POST /v1/{prefix}/namespaces/{namespace}/tables",
-        "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "POST /v1/{prefix}/tables/rename",
-        "POST /v1/{prefix}/transactions/commit",
-        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/metrics",
-        "POST /v1/{prefix}/namespaces/{namespace}/register",
-    ]
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("defaults")
-    w.begin_object()
-    w.end_object()
-    w.key("overrides")
-    w.begin_object()
-    w.field_str("prefix", encoded_prefix)
-    w.end_object()
-    w.key("endpoints")
-    floci_core.write_str_list(mut w, endpoints)
-    w.end_object()
-    rest_json_ok(200u16, w.finish(), req_id)
+    rest_json_ok(200u16, iceberg_rest.format_config_response(floci_core.percent_encode_uri(resolved_arn, true)), req.caller.request_id)
 }
 
-priv fn handle_iceberg_create_table(
-    mut s: S3TablesState,
-    bucket: TableBucketRecord,
-    ns_name: str,
-    req: floci_core.AwsRequest,
-    s3_endpoint: str,
-) -> S3TablesResult {
-    let req_id = req.caller.request_id
-    let acct = req.caller.account_id
-    let aws_region = req.caller.aws_region
-    let now_ms = req.caller.now_epoch_ms
-    let now_iso = floci_core.format_iso8601_millis(now_ms)
+priv fn handle_iceberg_create_table(mut s: S3TablesState, bucket: TableBucketRecord, ns_name: str, req: floci_core.AwsRequest, s3_endpoint: str) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region; let now_ms = req.caller.now_epoch_ms
+    let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+    ice_try(iceberg_rest.validate_stage_create(body))?
+    let name = floci_core.json_str_or(body, "name", "")
+    if name.trim().is_empty() { fail ice_bad("Table name is required") }
+    ice_try(iceberg_rest.validate_create(body))?
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    let ns = require_ice_ns(s, sc, ns_name)?
+    if dom_obj_has_non_null(body, "location") { fail ice_bad("S3 Tables decides where a table lives: a create names no location") }
 
-    let body = match parse_iceberg_body(req) {
-        .Ok(b) => move b,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-
-    // stage-create handling: refuse explicit null, non-bool, or true; allow false or omitted.
-    if dom_obj_has(body, "stage-create") {
-        let .Some(sc_val) = dom_obj_get(body, "stage-create") else {
-            return iceberg_error_result(
-                400u16,
-                "required_field_is_null",
-                "stage-create is a required field and cannot be null",
-                req_id,
-            )
-        }
-        if sc_val.is_null() {
-            return iceberg_error_result(
-                400u16,
-                "required_field_is_null",
-                "stage-create is a required field and cannot be null",
-                req_id,
-            )
-        }
-        let .Some(staged) = sc_val.as_bool() else {
-            return iceberg_error_result(
-                400u16,
-                "BadRequestException",
-                "Cannot parse to a boolean value: stage-create: ${sc_val.encode()}",
-                req_id,
-            )
-        }
-        if staged {
-            return iceberg_error_result(400u16, "BadRequestException", NO_STAGED_CREATE_MSG, req_id)
-        }
-    }
-
-    let name = dom_obj_str_or(body, "name", "")
-    if name.trim().is_empty() {
-        return iceberg_error_result(400u16, "BadRequestException", "Table name is required", req_id)
-    }
-    if iceberg_validate_create(body) is .Err(e) {
-        return iceberg_meta_err_result(e, false, req_id)
-    }
-    let .Some(ns) = find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) else {
-        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-    }
-    if dom_obj_has_non_null(body, "location") {
-        return iceberg_error_result(
-            400u16,
-            "BadRequestException",
-            "S3 Tables decides where a table lives: a create names no location",
-            req_id,
-        )
-    }
-
-    let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name, name)
+    let tkey = table_map_key(sc, ns_name, name)
     let existing_opt = s.tables.get_cloned_str(tkey)
     let reusing_bare = false
     if existing_opt is .Some(ex) {
-        if !ex.metadata_location.is_empty() {
-            return iceberg_meta_err_result(
-                already_exists_err("Table already exists: $ns_name.$name"),
-                false,
-                req_id,
-            )
-        }
+        if !ex.metadata_location.is_empty() { fail already_exists_err("Table already exists: $ns_name.$name") }
         reusing_bare = true
     }
-
-    let table_id = if reusing_bare {
-        match existing_opt {
-            .Some(ex) => ex.table_id.clone(),
-            .None => s.rng.next_uuid(),
-        }
-    } else {
-        s.rng.next_uuid()
-    }
-    let warehouse_bucket = if reusing_bare {
-        match existing_opt {
-            .Some(ex) => ex.warehouse_bucket.clone(),
-            .None => "$table_id--table-s3",
-        }
-    } else {
-        "$table_id--table-s3"
-    }
+    let table_id = if reusing_bare && existing_opt is .Some(ex) { ex.table_id.clone() } else { s.rng.next_uuid() }
+    let warehouse_bucket = if reusing_bare && existing_opt is .Some(ex) { ex.warehouse_bucket.clone() } else { "$table_id--table-s3" }
     let warehouse_location = "s3://$warehouse_bucket"
 
-    let meta = match iceberg_for_create(body, warehouse_location, table_id, now_ms) {
-        .Ok(m) => move m,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-    let meta_uuid = s.rng.next_uuid()
-    let meta_key = "metadata/00000-$meta_uuid.metadata.json"
+    let meta = ice_try(iceberg_rest.metadata_for_create(body, warehouse_location, table_id, now_ms))?
+    let meta_key = "metadata/00000-${s.rng.next_uuid()}.metadata.json"
     let meta_location = "$warehouse_location/$meta_key"
-    let meta_json = meta.encode()
-
+    let now_iso = floci_core.format_iso8601_millis(now_ms)
     let ops: Vec<WarehouseOp> = []
-    if reusing_bare {
-        if existing_opt is .Some(ex) {
-            ex.metadata_location = meta_location.clone()
-            ex.version_token = s.rng.next_uuid()
-            ex.modified_at = now_iso
-            ex.modified_by = acct.clone()
-            let _ = s.tables.put(tkey, move ex)
-        }
+    if reusing_bare && existing_opt is .Some(ex) {
+        ex.metadata_location = meta_location.clone(); ex.version_token = s.rng.next_uuid()
+        ex.modified_at = now_iso; ex.modified_by = acct.clone()
+        let _ = s.tables.put(tkey, move ex)
     } else {
-        let empty_tags: Map<str, str> = Map.new()
-        let rec = new_table_record(
-            acct,
-            aws_region,
-            bucket,
-            ns,
-            name,
-            table_id,
-            s.rng.next_uuid(),
-            "ICEBERG",
-            meta_location,
-            warehouse_location,
-            warehouse_bucket,
-            move empty_tags,
-            .None,
-            .None,
-            now_iso,
-        )
+        let rec = new_table_record(req, bucket, ns, TableInit { name, table_id, version_token: s.rng.next_uuid(), format: "ICEBERG", meta_location: meta_location.clone(), warehouse_location: warehouse_location.clone(), warehouse_bucket: warehouse_bucket.clone(), tags: Map.new(), encryption: .None, storage_class: .None })
         let _ = s.tables.put(tkey, move rec)
-        ops.push(.CreateBucket {
-            account_id: acct.clone(),
-            aws_region: aws_region.clone(),
-            bucket: warehouse_bucket.clone(),
-        })
+        ops.push(.CreateBucket { account_id: acct.clone(), aws_region: reg.clone(), bucket: warehouse_bucket.clone() })
     }
-    ops.push(.PutObject {
-        account_id: acct.clone(),
-        bucket: warehouse_bucket,
-        key: meta_key,
-        content_type: "application/json",
-        body: meta_json,
-    })
-
-    let resp_body = format_load_table_result(meta_location, meta, warehouse_location, req, s3_endpoint)
+    ops.push(.PutObject { account_id: acct.clone(), bucket: warehouse_bucket, key: meta_key, content_type: "application/json", body: meta.encode() })
+    let resp_body = format_load_table_res(meta_location, meta, warehouse_location, req, s3_endpoint)
     ok_result_with_ops(floci_core.AwsResponse.json(200u16, resp_body).with_request_id(req_id), move ops)
 }
 
-priv fn parse_iceberg_caller_and_body(
-    req: floci_core.AwsRequest,
-) -> std.Result<(str, str, str, str, std.json.Value), S3TablesResult> {
-    let req_id = req.caller.request_id.clone()
-    let acct = req.caller.account_id.clone()
-    let aws_region = req.caller.aws_region.clone()
-    let now_iso = floci_core.format_iso8601_millis(req.caller.now_epoch_ms)
-    let body = match parse_iceberg_body(req) {
-        .Ok(b) => move b,
-        .Err(e) => return .Err(iceberg_meta_err_result(e, false, req_id)),
-    }
-    .Ok((move req_id, move acct, move aws_region, move now_iso, move body))
-}
-
-priv fn iceberg_namespace_ok(ns_name: str, req_id: str) -> S3TablesResult {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("namespace")
-    floci_core.write_str_list(mut w, [ns_name.clone()])
-    w.key("properties")
-    w.begin_object()
-    w.end_object()
-    w.end_object()
-    rest_json_ok(200u16, w.finish(), req_id)
-}
-
-priv fn iceberg_page_bounds(total: u64, page_size_opt: Option<u64>) -> (u64, bool) {
-    let limit = page_size_opt ?? total
-    let take = if limit < total { limit } else { total }
-    (take, total > take)
-}
-
-priv fn handle_iceberg_rename(
-    mut s: S3TablesState,
-    bucket: TableBucketRecord,
-    req: floci_core.AwsRequest,
-) -> S3TablesResult {
-    let (req_id, acct, aws_region, now_iso, body) = match parse_iceberg_caller_and_body(req) {
-        .Ok(r) => r,
-        .Err(er) => return er,
-    }
-    let (src_ns, src_name) = match parse_iceberg_table_identifier(body, "source") {
-        .Ok(p) => p,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-    let (dst_ns, dst_name) = match parse_iceberg_table_identifier(body, "destination") {
-        .Ok(p) => p,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), src_ns) is .None {
-        return iceberg_meta_err_result(no_such_table_err(), false, req_id)
-    }
-    let src_key = table_map_key(bucket_scope(acct, aws_region, bucket.arn), src_ns, src_name)
-    let .Some(table) = s.tables.get_cloned_str(src_key) else {
-        return iceberg_meta_err_result(no_such_table_err(), false, req_id)
-    }
-    let .Some(dest_ns_rec) = find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), dst_ns) else {
-        return iceberg_meta_err_result(no_such_ns_err(dst_ns), false, req_id)
-    }
-    let dst_key = table_map_key(bucket_scope(acct, aws_region, bucket.arn), dst_ns, dst_name)
+priv fn handle_iceberg_rename(mut s: S3TablesState, bucket: TableBucketRecord, req: floci_core.AwsRequest) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+    let (src_ns, src_name) = ice_try(iceberg_rest.parse_table_identifier(body, "source"))?
+    let (dst_ns, dst_name) = ice_try(iceberg_rest.parse_table_identifier(body, "destination"))?
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    if find_namespace(s, sc, src_ns) is .None { fail no_such_table_err() }
+    let src_key = table_map_key(sc, src_ns, src_name)
+    let .Some(table) = s.tables.get_cloned_str(src_key) else { fail no_such_table_err() }
+    let dest_ns_rec = require_ice_ns(s, sc, dst_ns)?
+    let dst_key = table_map_key(sc, dst_ns, dst_name)
     if (src_ns != dst_ns || src_name != dst_name) && s.tables.contains_str(dst_key) {
-        return iceberg_meta_err_result(
-            already_exists_err("Table already exists: $dst_ns.$dst_name"),
-            false,
-            req_id,
-        )
+        fail already_exists_err("Table already exists: $dst_ns.$dst_name")
     }
     let _ = s.tables.remove(src_key)
-    table.ns_name = dst_ns
-    table.namespace_id = dest_ns_rec.namespace_id
-    table.name = dst_name
-    table.version_token = s.rng.next_uuid()
-    table.modified_at = now_iso
-    table.modified_by = acct.clone()
+    table.ns_name = dst_ns; table.namespace_id = dest_ns_rec.namespace_id; table.name = dst_name
+    table.version_token = s.rng.next_uuid(); table.modified_at = floci_core.format_iso8601_millis(req.caller.now_epoch_ms); table.modified_by = acct.clone()
     let _ = s.tables.put(dst_key, move table)
     rest_json_empty(204u16, req_id)
 }
 
-priv fn handle_iceberg_commit_transaction(
-    mut s: S3TablesState,
-    bucket: TableBucketRecord,
-    req: floci_core.AwsRequest,
-    existing_s3_objects: Map<str, str>,
-) -> S3TablesResult {
-    let req_id = req.caller.request_id
-    let acct = req.caller.account_id
-    let aws_region = req.caller.aws_region
-    let now_ms = req.caller.now_epoch_ms
+priv fn handle_iceberg_commit_transaction(mut s: S3TablesState, bucket: TableBucketRecord, req: floci_core.AwsRequest, existing_s3: Map<str, str>) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region; let now_ms = req.caller.now_epoch_ms
+    let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+    let .Some(changes_v) = floci_core.json_get(body, "table-changes") else { fail ice_bad("table-changes is required") }
+    if !changes_v.is_array() { fail ice_bad("table-changes must be an array") }
+    let sc = bucket_scope(acct, reg, bucket.arn)
 
-    let body = match parse_iceberg_body(req) {
-        .Ok(b) => move b,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-    let .Some(changes_v) = dom_obj_get(body, "table-changes") else {
-        return iceberg_error_result(400u16, "BadRequestException", "table-changes is required", req_id)
-    }
-    if !changes_v.is_array() {
-        return iceberg_error_result(400u16, "BadRequestException", "table-changes must be an array", req_id)
-    }
-    let changes = dom_list_items(changes_v)
-
-    // Phase 1: validate and stage all table commits on an isolated PRNG copy without mutating `s`.
     let temp_rng = s.rng
     let in_flight_tables: Map<str, TableRecord> = Map.new()
     let in_flight_meta: Map<str, std.json.Value> = Map.new()
     let staged_list: Vec<StagedTableCommit> = []
-
-    for change in changes {
-        let (ns, name) = match parse_iceberg_table_identifier(change, "identifier") {
-            .Ok(p) => p,
-            .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-        }
-        if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns) is .None {
-            return iceberg_meta_err_result(no_such_ns_err(ns), false, req_id)
-        }
-        let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns, name)
-        let cur_tbl: Option<TableRecord> = if in_flight_tables.get_cloned_str(tkey) is .Some(t) {
-            .Some(move t)
-        } else {
-            s.tables.get_cloned_str(tkey)
-        }
-        let staged = match prepare_table_commit(
-            mut temp_rng,
-            bucket,
-            ns,
-            name,
-            cur_tbl,
-            change,
-            existing_s3_objects,
-            in_flight_meta,
-            acct,
-            aws_region,
-            now_ms,
-        ) {
-            .Ok(st) => move st,
-            .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-        }
-        let _ = in_flight_tables.put(staged.table_key.clone(), staged.updated_table.clone())
-        let _ = in_flight_meta.put(staged.table_key.clone(), staged.new_meta_dom.clone())
-        staged_list.push(move staged)
+    for change in dom_list_items(changes_v) {
+        let (ns, name) = ice_try(iceberg_rest.parse_table_identifier(change, "identifier"))?
+        let _ = require_ice_ns(s, sc, ns)?
+        let tkey = table_map_key(sc, ns, name)
+        let cur_tbl: Option<TableRecord> = if in_flight_tables.get_cloned_str(tkey) is .Some(t) { .Some(t) } else { s.tables.get_cloned_str(tkey) }
+        let st = prepare_table_commit(mut temp_rng, bucket, ns, name, cur_tbl, change, existing_s3, in_flight_meta, acct, reg, now_ms)?
+        let _ = in_flight_tables.put(st.table_key.clone(), st.updated_table.clone())
+        let _ = in_flight_meta.put(st.table_key.clone(), st.new_meta_dom.clone())
+        staged_list.push(move st)
     }
 
-    // Phase 2: commit all staged updates atomically.
     s.rng = temp_rng
     let ops: Vec<WarehouseOp> = []
-    for st in staged_list {
-        ops.push(.PutObject {
-            account_id: acct.clone(),
-            bucket: st.updated_table.warehouse_bucket.clone(),
-            key: st.new_meta_key.clone(),
-            content_type: "application/json",
-            body: st.new_meta_json.clone(),
-        })
-        let _ = s.tables.put(st.table_key.clone(), st.updated_table.clone())
-    }
+    for st in staged_list { apply_staged_commit(mut s, mut ops, acct, st) }
     ok_result_with_ops(floci_core.AwsResponse.empty(204u16).with_request_id(req_id), move ops)
 }
 
-priv fn handle_iceberg_register_table(
-    mut s: S3TablesState,
-    bucket: TableBucketRecord,
-    ns_name: str,
-    req: floci_core.AwsRequest,
-    existing_s3_objects: Map<str, str>,
-    s3_endpoint: str,
-) -> S3TablesResult {
-    let (req_id, acct, aws_region, now_iso, body) = match parse_iceberg_caller_and_body(req) {
-        .Ok(r) => r,
-        .Err(er) => return er,
-    }
-    let .Some(ns) = find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) else {
-        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-    }
-    let name = dom_obj_str_or(body, "name", "")
-    let meta_location = dom_obj_str_or(body, "metadata-location", "")
-    if name.trim().is_empty() {
-        return iceberg_error_result(400u16, "BadRequestException", "Table name is required", req_id)
-    }
-    if meta_location.trim().is_empty() {
-        return iceberg_error_result(400u16, "BadRequestException", "metadata-location is required", req_id)
-    }
-    let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name, name)
-    if s.tables.contains_str(tkey) {
-        return iceberg_meta_err_result(
-            already_exists_err("Table already exists: $ns_name.$name"),
-            false,
-            req_id,
-        )
-    }
-    let meta = match read_existing_metadata(existing_s3_objects, meta_location) {
-        .Ok(m) => move m,
-        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-    }
-    let (s3_bkt, _) = match parse_s3_uri(meta_location) {
-        .Some(p) => p,
-        .None => return iceberg_error_result(
-            400u16,
-            "BadRequestException",
-            "Invalid S3 metadata-location: $meta_location",
-            req_id,
-        ),
-    }
-    let warehouse_location = dom_obj_str(meta, "location") ?? "s3://$s3_bkt"
-    let table_id = dom_obj_str(meta, "table-uuid") ?? s.rng.next_uuid()
-    let empty_tags: Map<str, str> = Map.new()
-    let rec = new_table_record(
-        acct,
-        aws_region,
-        bucket,
-        ns,
-        name,
-        table_id,
-        s.rng.next_uuid(),
-        "ICEBERG",
-        meta_location,
-        warehouse_location,
-        s3_bkt,
-        move empty_tags,
-        .None,
-        .None,
-        now_iso,
-    )
+priv fn handle_iceberg_register_table(mut s: S3TablesState, bucket: TableBucketRecord, ns_name: str, req: floci_core.AwsRequest, existing_s3: Map<str, str>, s3_endpoint: str) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    let ns = require_ice_ns(s, sc, ns_name)?
+    let (name, meta_loc) = (floci_core.json_str_or(body, "name", ""), floci_core.json_str_or(body, "metadata-location", ""))
+    if name.trim().is_empty() { fail ice_bad("Table name is required") }
+    if meta_loc.trim().is_empty() { fail ice_bad("metadata-location is required") }
+    let tkey = table_map_key(sc, ns_name, name)
+    if s.tables.contains_str(tkey) { fail already_exists_err("Table already exists: $ns_name.$name") }
+    let meta = read_existing_metadata(existing_s3, meta_loc)?
+    let .Some((s3_bkt, _)) = iceberg_rest.parse_s3_uri(meta_loc) else { fail ice_bad("Invalid S3 metadata-location: $meta_loc") }
+    let wh_loc = floci_core.json_str(meta, "location") ?? "s3://$s3_bkt"
+    let table_id = floci_core.json_str(meta, "table-uuid") ?? s.rng.next_uuid()
+    let rec = new_table_record(req, bucket, ns, TableInit { name, table_id, version_token: s.rng.next_uuid(), format: "ICEBERG", meta_location: meta_loc.clone(), warehouse_location: wh_loc.clone(), warehouse_bucket: s3_bkt, tags: Map.new(), encryption: .None, storage_class: .None })
     let _ = s.tables.put(tkey, move rec)
-    let resp_body = format_load_table_result(meta_location, meta, warehouse_location, req, s3_endpoint)
-    rest_json_ok(200u16, resp_body, req_id)
+    rest_json_ok(200u16, format_load_table_res(meta_loc, meta, wh_loc, req, s3_endpoint), req_id)
 }
 
-priv fn handle_iceberg_rest(
-    mut s: S3TablesState,
-    req: floci_core.AwsRequest,
-    existing_s3_objects: Map<str, str>,
-    s3_endpoint: str,
-) -> S3TablesResult {
-    let req_id = req.caller.request_id
-    let acct = req.caller.account_id
-    let aws_region = req.caller.aws_region
-    let is_head = req.method is .Head
+priv fn handle_iceberg_ns_collection(mut s: S3TablesState, bucket: TableBucketRecord, req: floci_core.AwsRequest, qp: floci_core.QueryParams) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    if req.method is .Get {
+        if qp.get("parent") is .Some(parent_raw) && !parent_raw.trim().is_empty() {
+            let parent = ice_try(iceberg_rest.validate_namespace_segment(parent_raw))?
+            let _ = require_ice_ns(s, sc, parent)?
+            return rest_json_ok(200u16, "{\"namespaces\":[]}", req_id)
+        }
+        let names: Vec<str> = []
+        for pair in s.namespaces.entries() {
+            let n = pair.1
+            if n.account_id == acct && n.aws_region == reg && n.bucket_arn == bucket.arn { names.push(n.name.clone()) }
+        }
+        return rest_json_ok(200u16, ice_try(iceberg_rest.format_namespaces_page(names, qp.get("pageToken"), qp.get_u64("pageSize")))?, req_id)
+    }
+    if req.method is .Post {
+        let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+        let levels = floci_core.json_list(body, "namespace")
+        if levels.len() != 1u64 { fail ice_bad(SINGLE_LEVEL_NS_MSG) }
+        let .Some(raw_ns) = levels[0].as_str() else { fail ice_bad(SINGLE_LEVEL_NS_MSG) }
+        let ns_name = ice_try(iceberg_rest.validate_namespace_segment(raw_ns))?
+        if dom_obj_has_non_null(body, "properties") {
+            let .Some(pv) = floci_core.json_get(body, "properties") else { fail ice_bad("Invalid properties") }
+            for pair in floci_core.json_entries(pv) {
+                if pair.0 != "owner" { fail ice_bad("Amazon S3 Tables does not support namespace property: ${pair.0}") }
+            }
+        }
+        let nkey = ns_map_key(sc, ns_name)
+        if s.namespaces.contains_str(nkey) { fail already_exists_err("Namespace already exists: $ns_name") }
+        let rec = new_namespace_record(req, bucket, ns_name, s.rng.next_uuid())
+        let _ = s.namespaces.put(nkey, move rec)
+        return rest_json_ok(200u16, iceberg_rest.format_namespace_response(ns_name), req_id)
+    }
+    fail ice_err(405u16, "MethodNotAllowedException", "Method not allowed")
+}
+
+priv fn handle_iceberg_table_item(
+    mut s: S3TablesState, bucket: TableBucketRecord, ns_name: str, table_name: str,
+    req: floci_core.AwsRequest, qp: floci_core.QueryParams, existing_s3: Map<str, str>, s3_endpoint: str,
+) -> S3TablesResult fails { iceberg_rest.Error } {
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    match req.method {
+        .Get => {
+            let _ = require_ice_ns(s, sc, ns_name)?
+            let .Some(table) = find_table(s, sc, ns_name, table_name) else { fail no_such_table_err() }
+            if table.metadata_location.is_empty() {
+                fail ice_err(400u16, "invalid_metadata_location", "The specified metadata location is not valid.")
+            }
+            let meta = read_existing_metadata(existing_s3, table.metadata_location)?
+            if (qp.get("snapshots") ?? "") == "refs" { meta = iceberg_rest.filter_referenced_snapshots(meta) }
+            rest_json_ok(200u16, format_load_table_res(table.metadata_location, meta, table.warehouse_location, req, s3_endpoint), req_id)
+        },
+        .Head => {
+            let _ = require_ice_ns(s, sc, ns_name)?
+            let .Some(table) = find_table(s, sc, ns_name, table_name) else { fail no_such_table_err() }
+            if table.metadata_location.is_empty() { fail no_such_table_err() }
+            rest_json_empty(204u16, req_id)
+        },
+        .Post => {
+            let body = ice_try(iceberg_rest.parse_request_body(req.body_str()))?
+            let _ = require_ice_ns(s, sc, ns_name)?
+            let tkey = table_map_key(sc, ns_name, table_name)
+            let temp_rng = s.rng
+            let st = prepare_table_commit(mut temp_rng, bucket, ns_name, table_name, s.tables.get_cloned_str(tkey), body, existing_s3, Map.new(), acct, reg, req.caller.now_epoch_ms)?
+            s.rng = temp_rng
+            let ops: Vec<WarehouseOp> = []
+            let resp_body = iceberg_rest.format_commit_table_result(st.new_meta_location, st.new_meta_dom)
+            apply_staged_commit(mut s, mut ops, acct, st)
+            ok_result_with_ops(floci_core.AwsResponse.json(200u16, resp_body).with_request_id(req_id), move ops)
+        },
+        .Delete => {
+            if !(qp.get_bool("purgeRequested") ?? false) {
+                fail ice_bad("Amazon S3 Tables deletes a table's data with the table: drop it with purgeRequested=true")
+            }
+            let _ = require_ice_ns(s, sc, ns_name)?
+            let tkey = table_map_key(sc, ns_name, table_name)
+            let .Some(table) = s.tables.get_cloned_str(tkey) else { fail no_such_table_err() }
+            delete_table_and_warehouse(mut s, acct, tkey, table, req_id)
+        },
+        _ => fail ice_err(405u16, "MethodNotAllowedException", "Method not allowed"),
+    }
+}
+
+priv fn handle_iceberg_namespaces_routes(
+    mut s: S3TablesState, bucket: TableBucketRecord, raw_segs: Vec<str>,
+    req: floci_core.AwsRequest, qp: floci_core.QueryParams, existing_s3: Map<str, str>, s3_endpoint: str,
+) -> S3TablesResult fails { iceberg_rest.Error } {
+    if raw_segs.len() == 4u64 { return handle_iceberg_ns_collection(mut s, bucket, req, qp)? }
+    let req_id = req.caller.request_id; let acct = req.caller.account_id; let reg = req.caller.aws_region
+    let sc = bucket_scope(acct, reg, bucket.arn)
+    let ns_name = ice_try(iceberg_rest.validate_namespace_segment(floci_core.percent_decode_str(raw_segs[4])))?
+
+    if raw_segs.len() == 5u64 {
+        let nkey = ns_map_key(sc, ns_name)
+        if !s.namespaces.contains_str(nkey) { fail no_such_ns_err(ns_name) }
+        return match req.method {
+            .Head => rest_json_empty(204u16, req_id),
+            .Get => rest_json_ok(200u16, iceberg_rest.format_namespace_response(ns_name), req_id),
+            .Delete => {
+                if namespace_has_tables(s, sc, ns_name) { fail ice_err(409u16, "NamespaceNotEmptyException", "Namespace $ns_name is not empty") }
+                let _ = s.namespaces.remove(nkey); rest_json_empty(204u16, req_id)
+            },
+            _ => fail ice_err(405u16, "MethodNotAllowedException", "Method not allowed"),
+        }
+    }
+    if raw_segs.len() == 6u64 && raw_segs[5] == "register" && (req.method is .Post) {
+        return handle_iceberg_register_table(mut s, bucket, ns_name, req, existing_s3, s3_endpoint)?
+    }
+    if raw_segs[5] == "tables" {
+        if raw_segs.len() == 6u64 {
+            if req.method is .Get {
+                let _ = require_ice_ns(s, sc, ns_name)?
+                let names: Vec<str> = []
+                for pair in s.tables.entries() {
+                    let t = pair.1
+                    if t.account_id == acct && t.aws_region == reg && t.bucket_arn == bucket.arn && t.ns_name == ns_name { names.push(t.name.clone()) }
+                }
+                return rest_json_ok(200u16, ice_try(iceberg_rest.format_identifiers_page(ns_name, names, qp.get("pageToken"), qp.get_u64("pageSize")))?, req_id)
+            }
+            if req.method is .Post { return handle_iceberg_create_table(mut s, bucket, ns_name, req, s3_endpoint)? }
+            fail ice_err(405u16, "MethodNotAllowedException", "Method not allowed")
+        }
+        let table_name = floci_core.percent_decode_str(raw_segs[6])
+        if raw_segs.len() == 7u64 { return handle_iceberg_table_item(mut s, bucket, ns_name, table_name, req, qp, existing_s3, s3_endpoint)? }
+        if raw_segs.len() == 8u64 && raw_segs[7] == "metrics" && (req.method is .Post) {
+            let _ = require_ice_ns(s, sc, ns_name)?
+            if find_table(s, sc, ns_name, table_name) is .None { fail no_such_table_err() }
+            return rest_json_empty(204u16, req_id)
+        }
+    }
+    fail ice_err(404u16, "NotFoundException", "Unknown Iceberg REST endpoint")
+}
+
+priv fn dispatch_iceberg_rest(mut s: S3TablesState, req: floci_core.AwsRequest, existing_s3: Map<str, str>, s3_endpoint: str) -> S3TablesResult fails { iceberg_rest.Error } {
     let qp = req.query_params()
     let raw_segs = floci_core.raw_path_segments(req.path)
-
-    // GET /iceberg/v1/config
-    if raw_segs.len() == 3u64 && raw_segs[2] == "config" && (req.method is .Get) {
-        return handle_iceberg_config(s, req, qp)
+    if raw_segs.len() == 3u64 && raw_segs[2] == "config" && (req.method is .Get) { return handle_iceberg_config(s, req, qp)? }
+    if raw_segs.len() < 4u64 { fail ice_err(404u16, "NotFoundException", "Unknown Iceberg REST endpoint") }
+    let bucket = resolve_iceberg_prefix_bucket(s, raw_segs[2], req.caller.account_id, req.caller.aws_region)?
+    match raw_segs[3] {
+        "namespaces" => handle_iceberg_namespaces_routes(mut s, bucket, raw_segs, req, qp, existing_s3, s3_endpoint)?,
+        "tables" if raw_segs.len() == 5u64 && raw_segs[4] == "rename" && (req.method is .Post) => handle_iceberg_rename(mut s, bucket, req)?,
+        "transactions" if raw_segs.len() == 5u64 && raw_segs[4] == "commit" && (req.method is .Post) => handle_iceberg_commit_transaction(mut s, bucket, req, existing_s3)?,
+        _ => fail ice_err(404u16, "NotFoundException", "Unknown Iceberg REST endpoint"),
     }
+}
 
-    if raw_segs.len() < 4u64 {
-        return iceberg_error_result(404u16, "NotFoundException", "Unknown Iceberg REST endpoint", req_id)
+priv fn handle_iceberg_rest(mut s: S3TablesState, req: floci_core.AwsRequest, existing_s3: Map<str, str>, s3_endpoint: str) -> S3TablesResult {
+    let is_head = req.method is .Head; let req_id = req.caller.request_id
+    dispatch_iceberg_rest(mut s, req, existing_s3, s3_endpoint) catch {
+        e => if is_head { rest_json_empty(e.status, req_id) } else { iceberg_err_result(e, req_id) }
     }
-
-    let bucket = match resolve_iceberg_prefix_bucket(s, raw_segs[2], acct, aws_region) {
-        .Ok(b) => move b,
-        .Err(e) => return iceberg_meta_err_result(e, is_head, req_id),
-    }
-
-    let section = raw_segs[3]
-
-    // /iceberg/v1/{prefix}/namespaces...
-    if section == "namespaces" {
-        // GET / POST /iceberg/v1/{prefix}/namespaces
-        if raw_segs.len() == 4u64 {
-            if req.method is .Get {
-                if qp.get("parent") is .Some(parent_raw) {
-                    if !parent_raw.trim().is_empty() {
-                        let parent = match validate_iceberg_ns_segment(parent_raw) {
-                            .Ok(v) => v,
-                            .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                        }
-                        if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), parent) is .None {
-                            return iceberg_meta_err_result(no_such_ns_err(parent), false, req_id)
-                        }
-                        return rest_json_ok(200u16, "{\"namespaces\":[]}", req_id)
-                    }
-                }
-                let page_size_opt = qp.get_u64("pageSize")
-                let page_token = qp.get("pageToken")
-                let matched: Vec<str> = []
-                for pair in s.namespaces.entries() {
-                    let n = pair.1
-                    if n.account_id == acct && n.aws_region == aws_region && n.bucket_arn == bucket.arn {
-                        matched.push(n.name.clone())
-                    }
-                }
-                matched.sort()
-                let filtered: Vec<str> = []
-                if page_token is .Some(tok) {
-                    let .Some(after) = decode_cursor(tok) else {
-                        return iceberg_error_result(400u16, "BadRequestException", "Invalid pageToken", req_id)
-                    }
-                    for name in matched {
-                        if name.cmp(after) is .Greater {
-                            filtered.push(name.clone())
-                        }
-                    }
-                } else {
-                    filtered = move matched
-                }
-                let (take, has_more) = iceberg_page_bounds(filtered.len(), page_size_opt)
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.key("namespaces")
-                w.begin_array()
-                let last_name = ""
-                for i in 0..take {
-                    last_name = filtered[i].clone()
-                    floci_core.write_str_list(mut w, [filtered[i].clone()])
-                }
-                w.end_array()
-                if has_more && !last_name.is_empty() {
-                    w.field_str("next-page-token", encode_cursor(last_name))
-                }
-                w.end_object()
-                return rest_json_ok(200u16, w.finish(), req_id)
-            }
-            if req.method is .Post {
-                let body = match parse_iceberg_body(req) {
-                    .Ok(b) => move b,
-                    .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                }
-                let .Some(levels_v) = dom_obj_get(body, "namespace") else {
-                    return iceberg_error_result(400u16, "BadRequestException", SINGLE_LEVEL_NS_MSG, req_id)
-                }
-                if !levels_v.is_array() {
-                    return iceberg_error_result(400u16, "BadRequestException", SINGLE_LEVEL_NS_MSG, req_id)
-                }
-                let levels = dom_list_items(levels_v)
-                if levels.len() != 1u64 {
-                    return iceberg_error_result(400u16, "BadRequestException", SINGLE_LEVEL_NS_MSG, req_id)
-                }
-                let .Some(raw_ns) = levels[0].as_str() else {
-                    return iceberg_error_result(400u16, "BadRequestException", SINGLE_LEVEL_NS_MSG, req_id)
-                }
-                let ns_name = match validate_iceberg_ns_segment(raw_ns) {
-                    .Ok(v) => v,
-                    .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                }
-                // Ignore `owner` property (sent by Spark); refuse unsupported namespace properties.
-                if dom_obj_has_non_null(body, "properties") {
-                    let .Some(props_v) = dom_obj_get(body, "properties") else {
-                        return iceberg_error_result(400u16, "BadRequestException", "Invalid properties", req_id)
-                    }
-                    for pair in floci_core.json_entries(props_v) {
-                        if pair.0 != "owner" {
-                            return iceberg_error_result(
-                                400u16,
-                                "BadRequestException",
-                                "Amazon S3 Tables does not support namespace property: ${pair.0}",
-                                req_id,
-                            )
-                        }
-                    }
-                }
-                let nkey = ns_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name)
-                if s.namespaces.contains_str(nkey) {
-                    return iceberg_meta_err_result(
-                        already_exists_err("Namespace already exists: $ns_name"),
-                        false,
-                        req_id,
-                    )
-                }
-                let now_iso = floci_core.format_iso8601_millis(req.caller.now_epoch_ms)
-                let rec = new_namespace_record(acct, aws_region, bucket, ns_name, s.rng.next_uuid(), now_iso)
-                let _ = s.namespaces.put(nkey, move rec)
-                return iceberg_namespace_ok(ns_name, req_id)
-            }
-            return iceberg_error_result(405u16, "MethodNotAllowedException", "Method not allowed", req_id)
-        }
-
-        let ns_decoded = floci_core.percent_decode_str(raw_segs[4])
-        let ns_name = match validate_iceberg_ns_segment(ns_decoded) {
-            .Ok(v) => v,
-            .Err(e) => return iceberg_meta_err_result(e, is_head, req_id),
-        }
-
-        // GET / HEAD / DELETE /iceberg/v1/{prefix}/namespaces/{namespace}
-        if raw_segs.len() == 5u64 {
-            let nkey = ns_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name)
-            if !s.namespaces.contains_str(nkey) {
-                return iceberg_meta_err_result(no_such_ns_err(ns_name), is_head, req_id)
-            }
-            if req.method is .Head {
-                return rest_json_empty(204u16, req_id)
-            }
-            if req.method is .Get {
-                return iceberg_namespace_ok(ns_name, req_id)
-            }
-            if req.method is .Delete {
-                if namespace_has_tables(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) {
-                    return iceberg_error_result(
-                        409u16,
-                        "NamespaceNotEmptyException",
-                        "Namespace $ns_name is not empty",
-                        req_id,
-                    )
-                }
-                let _ = s.namespaces.remove(nkey)
-                return rest_json_empty(204u16, req_id)
-            }
-            return iceberg_error_result(405u16, "MethodNotAllowedException", "Method not allowed", req_id)
-        }
-
-        // POST /iceberg/v1/{prefix}/namespaces/{namespace}/register
-        if raw_segs.len() == 6u64 && raw_segs[5] == "register" && (req.method is .Post) {
-            return handle_iceberg_register_table(mut s, bucket, ns_name, req, existing_s3_objects, s3_endpoint)
-        }
-
-        // /iceberg/v1/{prefix}/namespaces/{namespace}/tables...
-        if raw_segs[5] == "tables" {
-            // GET / POST /iceberg/v1/{prefix}/namespaces/{namespace}/tables
-            if raw_segs.len() == 6u64 {
-                if req.method is .Get {
-                    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-                    }
-                    let page_size_opt = qp.get_u64("pageSize")
-                    let page_token = qp.get("pageToken")
-                    let names: Vec<str> = []
-                    for pair in s.tables.entries() {
-                        let t = pair.1
-                        if t.account_id == acct
-                            && t.aws_region == aws_region
-                            && t.bucket_arn == bucket.arn
-                            && t.ns_name == ns_name
-                        {
-                            names.push(t.name.clone())
-                        }
-                    }
-                    names.sort()
-                    let filtered: Vec<str> = []
-                    if page_token is .Some(tok) {
-                        let .Some(after) = decode_cursor(tok) else {
-                            return iceberg_error_result(400u16, "BadRequestException", "Invalid pageToken", req_id)
-                        }
-                        for n in names {
-                            if n.cmp(after) is .Greater {
-                                filtered.push(n.clone())
-                            }
-                        }
-                    } else {
-                        filtered = move names
-                    }
-                    let (take, has_more) = iceberg_page_bounds(filtered.len(), page_size_opt)
-                    let w = std.json.Writer.new()
-                    w.begin_object()
-                    w.key("identifiers")
-                    w.begin_array()
-                    let last_name = ""
-                    for i in 0..take {
-                        last_name = filtered[i].clone()
-                        w.begin_object()
-                        w.key("namespace")
-                        floci_core.write_str_list(mut w, [ns_name.clone()])
-                        w.field_str("name", filtered[i])
-                        w.end_object()
-                    }
-                    w.end_array()
-                    if has_more && !last_name.is_empty() {
-                        w.field_str("next-page-token", encode_cursor(last_name))
-                    }
-                    w.end_object()
-                    return rest_json_ok(200u16, w.finish(), req_id)
-                }
-                if req.method is .Post {
-                    return handle_iceberg_create_table(mut s, bucket, ns_name, req, s3_endpoint)
-                }
-                return iceberg_error_result(405u16, "MethodNotAllowedException", "Method not allowed", req_id)
-            }
-
-            let table_name = floci_core.percent_decode_str(raw_segs[6])
-
-            // GET / HEAD / POST / DELETE /iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}
-            if raw_segs.len() == 7u64 {
-                if req.method is .Get {
-                    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-                    }
-                    let .Some(table) = find_table(s, bucket_scope(acct, aws_region, bucket.arn), ns_name, table_name) else {
-                        return iceberg_meta_err_result(no_such_table_err(), false, req_id)
-                    }
-                    if table.metadata_location.is_empty() {
-                        return iceberg_error_result(
-                            400u16,
-                            "invalid_metadata_location",
-                            "The specified metadata location is not valid.",
-                            req_id,
-                        )
-                    }
-                    let meta = match read_existing_metadata(existing_s3_objects, table.metadata_location) {
-                        .Ok(m) => move m,
-                        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                    }
-                    if (qp.get("snapshots") ?? "") == "refs" {
-                        meta = iceberg_filter_referenced_snapshots(meta)
-                    }
-                    let resp_body = format_load_table_result(
-                        table.metadata_location,
-                        meta,
-                        table.warehouse_location,
-                        req,
-                        s3_endpoint,
-                    )
-                    return rest_json_ok(200u16, resp_body, req_id)
-                }
-                if req.method is .Head {
-                    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                        return iceberg_head_error(404u16, req_id)
-                    }
-                    let .Some(table) = find_table(s, bucket_scope(acct, aws_region, bucket.arn), ns_name, table_name) else {
-                        return iceberg_head_error(404u16, req_id)
-                    }
-                    if table.metadata_location.is_empty() {
-                        return iceberg_head_error(404u16, req_id)
-                    }
-                    return rest_json_empty(204u16, req_id)
-                }
-                if req.method is .Post {
-                    let body = match parse_iceberg_body(req) {
-                        .Ok(b) => move b,
-                        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                    }
-                    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-                    }
-                    let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name, table_name)
-                    let cur_tbl = s.tables.get_cloned_str(tkey)
-                    let temp_rng = s.rng
-                    let staged = match prepare_table_commit(
-                        mut temp_rng,
-                        bucket,
-                        ns_name,
-                        table_name,
-                        cur_tbl,
-                        body,
-                        existing_s3_objects,
-                        Map.new(),
-                        acct,
-                        aws_region,
-                        req.caller.now_epoch_ms,
-                    ) {
-                        .Ok(st) => move st,
-                        .Err(e) => return iceberg_meta_err_result(e, false, req_id),
-                    }
-                    s.rng = temp_rng
-                    let ops: Vec<WarehouseOp> = []
-                    ops.push(.PutObject {
-                        account_id: acct.clone(),
-                        bucket: staged.updated_table.warehouse_bucket.clone(),
-                        key: staged.new_meta_key,
-                        content_type: "application/json",
-                        body: staged.new_meta_json,
-                    })
-                    let resp_body = format_commit_table_result(staged.new_meta_location, staged.new_meta_dom)
-                    let _ = s.tables.put(staged.table_key, move staged.updated_table)
-                    return ok_result_with_ops(
-                        floci_core.AwsResponse.json(200u16, resp_body).with_request_id(req_id),
-                        move ops,
-                    )
-                }
-                if req.method is .Delete {
-                    let purge = qp.get_bool("purgeRequested") ?? false
-                    if !purge {
-                        return iceberg_error_result(
-                            400u16,
-                            "BadRequestException",
-                            "Amazon S3 Tables deletes a table's data with the table: drop it with purgeRequested=true",
-                            req_id,
-                        )
-                    }
-                    if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                        return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-                    }
-                    let tkey = table_map_key(bucket_scope(acct, aws_region, bucket.arn), ns_name, table_name)
-                    let .Some(table) = s.tables.get_cloned_str(tkey) else {
-                        return iceberg_meta_err_result(no_such_table_err(), false, req_id)
-                    }
-                    return delete_table_and_warehouse(mut s, acct, tkey, table, req_id)
-                }
-                return iceberg_error_result(405u16, "MethodNotAllowedException", "Method not allowed", req_id)
-            }
-
-            // POST /iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/metrics
-            if raw_segs.len() == 8u64 && raw_segs[7] == "metrics" && (req.method is .Post) {
-                if find_namespace(s, bucket_scope(acct, aws_region, bucket.arn), ns_name) is .None {
-                    return iceberg_meta_err_result(no_such_ns_err(ns_name), false, req_id)
-                }
-                if find_table(s, bucket_scope(acct, aws_region, bucket.arn), ns_name, table_name) is .None {
-                    return iceberg_meta_err_result(no_such_table_err(), false, req_id)
-                }
-                return rest_json_empty(204u16, req_id)
-            }
-        }
-
-        return iceberg_error_result(404u16, "NotFoundException", "Unknown Iceberg REST endpoint", req_id)
-    }
-
-    // POST /iceberg/v1/{prefix}/tables/rename
-    if section == "tables" && raw_segs.len() == 5u64 && raw_segs[4] == "rename" && (req.method is .Post) {
-        return handle_iceberg_rename(mut s, bucket, req)
-    }
-
-    // POST /iceberg/v1/{prefix}/transactions/commit
-    if section == "transactions" && raw_segs.len() == 5u64 && raw_segs[4] == "commit" && (req.method is .Post) {
-        return handle_iceberg_commit_transaction(mut s, bucket, req, existing_s3_objects)
-    }
-
-    iceberg_error_result(404u16, "NotFoundException", "Unknown Iceberg REST endpoint", req_id)
 }
