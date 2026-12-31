@@ -8,13 +8,11 @@ test "pure blood local CA generates valid P-256 certs and TlsServer" {
     assert ca.ca_pem.starts_with("-----BEGIN CERTIFICATE-----")
     assert ca.leaf_chain_pem.contains("-----END CERTIFICATE-----")
     assert ca.leaf_key_pem.starts_with("-----BEGIN PRIVATE KEY-----")
-    provide { tls.Unaudited } {
-        let srv = build_tls_server(ca) catch { e => {
-            assert false
-            return
-        } }
-        tls.Tls.close_server(move srv)
-    }
+    let srv = build_mux_tls_server(ca) catch { e => {
+        assert false
+        return
+    } }
+    srv.close()
 }
 
 test "cli and env precedence" {
@@ -371,33 +369,33 @@ test "ContainerBackendManager linear close and reconcile via DockerEngine.Fake" 
 }
 
 
-test "arbitrary-depth router accepts 20+ segment S3 keys, trailing slashes, and %2F encoded paths" {
-    let b = http.RouterBuilder.new()
-    register_aws_routes(mut b) catch { _ => { assert false; return } }
-    let router = b.compile() catch { _ => { assert false; return } }
-    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
-
-    let cases: Vec<(http.Method, str)> = [
-        (.Get, "/"),
-        (.Put, "/my-bucket"),
-        (.Get, "/my-bucket/"),
-        (.Put, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/leaf.txt"),
-        (.Get, "/my-bucket/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/s20/s21/s22/s23/s24/s25/deep.bin"),
-        (.Head, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
-        (.Delete, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
-        (.Put, "/my-bucket/dir%2Fsub/file.txt"),
-        (.Post, "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A000000000000%3Afunction%3Amy-fn/invocations"),
-        (.Get, "/tables/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fmybkt/ns1/tbl1/metadata-location"),
+test "arbitrary-depth HTTP/1.1 parser accepts 20+ segment S3 keys, trailing slashes, and %2F encoded paths" {
+    let limits = http.ConnLimits {
+        max_head: MUX_MAX_HEAD_BYTES,
+        max_headers: MUX_MAX_HEADERS,
+        max_body: MUX_MAX_BODY_BYTES,
+    }
+    let cases: Vec<(str, str)> = [
+        ("GET", "/"),
+        ("PUT", "/my-bucket"),
+        ("GET", "/my-bucket/"),
+        ("PUT", "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/leaf.txt"),
+        ("GET", "/my-bucket/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/s20/s21/s22/s23/s24/s25/deep.bin"),
+        ("HEAD", "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
+        ("DELETE", "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
+        ("PUT", "/my-bucket/dir%2Fsub/file.txt"),
+        ("POST", "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A000000000000%3Afunction%3Amy-fn/invocations"),
+        ("GET", "/tables/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fmybkt/ns1/tbl1/metadata-location"),
     ]
     for tc in cases {
-        let m = router.match_target_bytes(tc.0, std.bytes.of_str(tc.1), mut spans)
-        match m {
-            .Found { policy, .. } => {
-                assert policy.body_plan is http.BodyPlan.Worker { .. }
+        let raw = std.bytes.of_str("${tc.0} ${tc.1} HTTP/1.1\r\nHost: localhost:4566\r\n\r\n")
+        let scan: u64 = 0u64
+        match http.next_head(raw, mut scan, limits) {
+            .Whole { head, .. } => {
+                let req = build_h1_aws_request(raw, head, [], false)
+                assert req.path == tc.1
             },
-            _ => {
-                assert false
-            },
+            _ => assert false,
         }
     }
 }
@@ -1198,4 +1196,52 @@ test "prometheus /_floci/metrics endpoint tracks requests, errors, shards, stora
         assert body.contains("floci_active_service_shards 22")
         assert body.contains("floci_storage_persistent 0")
     }
+}
+
+test "WsHub register, get, post 128KB limit, delete server-closed, and mux protocol helpers" {
+    let hub = WsHub.new()
+    hub.register(WsConnInfo {
+        conn_id: "conn-1",
+        conn_token: 42u64,
+        api_id: "api1234567",
+        stage: "prod",
+        aws_region: "us-east-1",
+        domain_name: "api1234567.execute-api.localhost.floci.io:4566",
+        connected_at_ms: 1_767_052_800_000i64,
+        last_active_at_ms: 1_767_052_800_000i64,
+        source_ip: "127.0.0.1",
+        user_agent: "ws-test",
+    })
+    assert hub.active_count() == 1u64
+    let info_json = hub.get_connection_json("api1234567", "prod", "conn-1") ?? ""
+    assert info_json.contains("connectedAt")
+    assert hub.get_connection_json("api1234567", "prod", "missing") is .None
+
+    assert hub.post_to_connection("api1234567", "prod", "conn-1", b"hello", 1_767_052_801_000i64) == .Ok
+    let oversize: Vec<u8> = Vec.filled<u8>(WS_MAX_PAYLOAD_BYTES + 1u64, 65u8)
+    assert hub.post_to_connection("api1234567", "prod", "conn-1", oversize, 1_767_052_801_000i64) == .TooLarge
+    assert hub.post_to_connection("api1234567", "prod", "missing", b"hi", 1_767_052_801_000i64) == .Gone
+
+    assert hub.delete_connection("api1234567", "prod", "conn-1")
+    assert hub.post_to_connection("api1234567", "prod", "conn-1", b"after", 1_767_052_802_000i64) == .Gone
+    let cmds = hub.drain_cmds(42u64)
+    assert cmds.len() == 2u64
+    let (_, was_server_closed) = hub.unregister_by_token(42u64)
+    assert was_server_closed
+
+    let chunked_raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    match decode_chunked_body(chunked_raw, 0u64, 1024u64) {
+        .Complete { body, end_pos } => {
+            assert std.text.from_utf8_lossy(body) == "hello world"
+            assert end_pos == chunked_raw.len()
+        },
+        _ => assert false,
+    }
+    assert check_h2_preface(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") == 1i32
+    assert check_h2_preface(b"PRI * ") == 0i32
+    assert check_h2_preface(b"GET / HTTP/1.1\r\n") == -1i32
+
+    let ca = generate_local_ca(99u64, 1_767_052_800_000i64) catch { _ => { assert false; return } }
+    let ts = build_mux_tls_server(ca) catch { _ => { assert false; return } }
+    ts.close()
 }

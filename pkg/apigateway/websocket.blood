@@ -1,0 +1,484 @@
+/// Pure-Blood AWS API Gateway v2 WebSocket data-plane routing, authorizer, and event construction.
+namespace floci_apigateway
+
+/// Lambda invocation plan produced by WebSocket `$connect`, message, or `$disconnect` routing.
+pub struct WsLambdaTarget {
+    pub function_arn: str,
+    pub payload_json: str,
+    pub account_id: str,
+    pub aws_region: str,
+}
+
+/// Result of validating and preparing a WebSocket `$connect` handshake.
+pub enum WsConnectPlan {
+    Rejected { status: u16, message: str },
+    Allow {
+        api_id: str,
+        stage: str,
+        aws_region: str,
+        account_id: str,
+        domain_name: str,
+        authorizer: Option<WsLambdaTarget>,
+        connect_call: Option<WsLambdaTarget>,
+    },
+}
+
+/// Result of routing an inbound WebSocket text or binary message frame.
+pub enum WsMessagePlan {
+    NoRoute,
+    Reply(str),
+    Invoke { target: WsLambdaTarget, send_reply: bool },
+}
+
+/// Substitutes `${stageVariables.<name>}` placeholders in an integration or authorizer URI.
+pub fn substitute_stage_variables(input: str, vars: std.SecureMap<str, str>) -> str {
+    let pfx = r"${stageVariables."
+    if !input.contains(pfx) {
+        return input.clone()
+    }
+    let out = input.clone()
+    for pair in floci_core.secure_map_entries(vars) {
+        let token = "${pfx}${pair.0}}"
+        if out.contains(token) {
+            out = out.replace(token, pair.1)
+        }
+    }
+    out
+}
+
+/// Extracts a Lambda function ARN or name from either a raw Lambda ARN or an API Gateway proxy URI.
+priv fn extract_ws_lambda_ref(raw_uri: str) -> str {
+    let uri = raw_uri.trim()
+    let marker = "/functions/"
+    let idx_opt: Option<u64> = try uri.find(marker)
+    if idx_opt is .Some(idx) {
+        let start = idx + marker.len()
+        let tail = uri[start..uri.len()].clone()
+        let inv_opt: Option<u64> = try tail.find("/invocations")
+        if inv_opt is .Some(inv_idx) {
+            return tail[0..inv_idx].clone()
+        }
+        return tail
+    }
+    uri
+}
+
+/// Evaluates a WebSocket `RouteSelectionExpression` (such as `$request.body.action`) against a text payload.
+pub fn evaluate_ws_route_selection(expr: str, body_text: str) -> Option<str> {
+    let prefix = r"$request.body."
+    if !expr.starts_with(prefix) || body_text.is_empty() {
+        return .None
+    }
+    let path_spec = expr[prefix.len()..expr.len()].clone()
+    if path_spec.is_empty() {
+        return .None
+    }
+    let .Some(cur_val) = floci_core.parse_json_str(body_text) else {
+        return .None
+    }
+    let cur = cur_val
+    for seg in path_spec.split(".") {
+        if seg.is_empty() {
+            return .None
+        }
+        let .Some(next) = floci_core.json_get(cur, seg) else {
+            return .None
+        }
+        cur = next
+    }
+    match cur {
+        .Str { value } => if value.is_empty() { .None } else { .Some(value.clone()) },
+        _ => .None,
+    }
+}
+
+priv fn lookup_ws_api_and_stage(
+    s: ApiGatewayState,
+    api_id: str,
+    stage_name: str,
+    expected_region: Option<str>,
+    default_region: str,
+    cross_region: bool,
+) -> Option<(HttpApiV2, StageV2)> {
+    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
+        return .None
+    }
+    if api.protocol_type != "WEBSOCKET" {
+        return .None
+    }
+    match expected_region {
+        .Some(r) => {
+            if !floci_core.eq_ascii_ci(api.aws_region, r) {
+                return .None
+            }
+        },
+        .None => {
+            if !cross_region && !floci_core.eq_ascii_ci(api.aws_region, default_region) {
+                return .None
+            }
+        },
+    }
+    let .Some(stage) = api.stages.get_cloned(stage_name) else {
+        return .None
+    }
+    .Some((api, stage))
+}
+
+priv fn find_ws_route(api: HttpApiV2, route_key: str) -> Option<RouteV2> {
+    for pair in floci_core.secure_map_entries(api.routes) {
+        if pair.1.route_key == route_key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_ws_integration(api: HttpApiV2, route: RouteV2) -> Option<IntegrationV2> {
+    let .Some(target) = route.target else {
+        return .None
+    }
+    let integ_id = if target.starts_with("integrations/") {
+        target[13u64..target.len()].clone()
+    } else {
+        target.clone()
+    }
+    api.integrations.get_cloned(integ_id)
+}
+
+priv fn route_expects_reply(route: RouteV2) -> bool {
+    if route.route_response_selection_expression is .Some(expr) {
+        if !expr.trim().is_empty() {
+            return true
+        }
+    }
+    !route.route_responses.is_empty()
+}
+
+priv fn write_ws_request_context(
+    mut w: std.json.Writer,
+    api: HttpApiV2,
+    stage: str,
+    route_key: str,
+    event_type: str,
+    conn_id: str,
+    domain_name: str,
+    request_id: str,
+    connected_at_ms: i64,
+    now_ms: i64,
+    authorizer_ctx: Option<std.SecureMap<str, str>>,
+) {
+    w.key("requestContext")
+    w.begin_object()
+    w.field_str("routeKey", route_key)
+    w.field_str("eventType", event_type)
+    w.field_str("extendedRequestId", request_id)
+    w.field_str("requestTime", floci_core.format_iso8601(now_ms))
+    w.field_str("messageDirection", "IN")
+    w.field_str("stage", stage)
+    w.field_i64("connectedAt", connected_at_ms)
+    w.field_i64("requestTimeEpoch", now_ms)
+    w.key("identity")
+    w.begin_object()
+    w.field_str("sourceIp", "127.0.0.1")
+    w.end_object()
+    w.field_str("requestId", request_id)
+    w.field_str("domainName", domain_name)
+    w.field_str("connectionId", conn_id)
+    w.field_str("apiId", api.api_id)
+    if authorizer_ctx is .Some(actx) {
+        w.key("authorizer")
+        floci_core.write_secure_str_map(mut w, actx)
+    }
+    w.end_object()
+}
+
+priv fn build_ws_connect_event_json(
+    api: HttpApiV2,
+    stage_cfg: StageV2,
+    req: floci_core.AwsRequest,
+    conn_id: str,
+    domain_name: str,
+    request_id: str,
+    now_ms: i64,
+    is_authorizer: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if is_authorizer {
+        w.field_str("type", "REQUEST")
+        w.field_str(
+            "methodArn",
+            "arn:aws:execute-api:${api.aws_region}:${api.account_id}:${api.api_id}/${stage_cfg.stage_name}/$$connect",
+        )
+    }
+    write_v1_headers_and_query(mut w, req)
+    w.key("stageVariables")
+    floci_core.write_secure_str_map(mut w, stage_cfg.stage_variables)
+    write_ws_request_context(
+        mut w,
+        api,
+        stage_cfg.stage_name,
+        r"$connect",
+        "CONNECT",
+        conn_id,
+        domain_name,
+        request_id,
+        now_ms,
+        now_ms,
+        .None,
+    )
+    w.field_bool("isBase64Encoded", false)
+    w.end_object()
+    w.finish()
+}
+
+/// Validates a WebSocket `$connect` request and builds any authorizer / `$connect` Lambda calls.
+pub fn ApiGatewayState.prepare_ws_connect(
+    s: ApiGatewayState,
+    api_id: str,
+    stage_name: str,
+    req: floci_core.AwsRequest,
+    conn_id: str,
+    domain_name: str,
+    request_id: str,
+    now_ms: i64,
+    expected_region: Option<str>,
+    default_region: str,
+    cross_region: bool,
+) -> WsConnectPlan {
+    let .Some((api, stage_cfg)) = lookup_ws_api_and_stage(
+        s, api_id, stage_name, expected_region, default_region, cross_region,
+    ) else {
+        return .Rejected { status: 404u16, message: "WebSocket API or stage not found" }
+    }
+
+    let authorizer_call: Option<WsLambdaTarget> = .None
+    let connect_call: Option<WsLambdaTarget> = .None
+
+    if find_ws_route(api, r"$connect") is .Some(route) {
+        if floci_core.eq_ascii_ci(route.authorization_type, "CUSTOM") {
+            if route.authorizer_id is .Some(auth_id) {
+                if api.authorizers.get_cloned(auth_id) is .Some(auth) {
+                    if auth.authorizer_uri is .Some(raw_uri) {
+                        let resolved = substitute_stage_variables(raw_uri, stage_cfg.stage_variables)
+                        let fn_ref = extract_ws_lambda_ref(resolved)
+                        let payload = build_ws_connect_event_json(
+                            api, stage_cfg, req, conn_id, domain_name, request_id, now_ms, true,
+                        )
+                        authorizer_call = .Some(WsLambdaTarget {
+                            function_arn: fn_ref,
+                            payload_json: payload,
+                            account_id: api.account_id.clone(),
+                            aws_region: api.aws_region.clone(),
+                        })
+                    }
+                }
+            }
+        }
+        if find_ws_integration(api, route) is .Some(integ) {
+            let itype = floci_core.ascii_upper(integ.integration_type)
+            if (itype == "AWS_PROXY" || itype == "AWS") {
+                if integ.integration_uri is .Some(raw_uri) {
+                    let resolved = substitute_stage_variables(raw_uri, stage_cfg.stage_variables)
+                    let fn_ref = extract_ws_lambda_ref(resolved)
+                    let payload = build_ws_connect_event_json(
+                        api, stage_cfg, req, conn_id, domain_name, request_id, now_ms, false,
+                    )
+                    connect_call = .Some(WsLambdaTarget {
+                        function_arn: fn_ref,
+                        payload_json: payload,
+                        account_id: api.account_id.clone(),
+                        aws_region: api.aws_region.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    .Allow {
+        api_id: api.api_id.clone(),
+        stage: stage_cfg.stage_name.clone(),
+        aws_region: api.aws_region.clone(),
+        account_id: api.account_id.clone(),
+        domain_name: domain_name.clone(),
+        authorizer: authorizer_call,
+        connect_call,
+    }
+}
+
+/// Routes an inbound WebSocket text or binary frame and builds its Lambda invocation payload.
+pub fn ApiGatewayState.prepare_ws_message(
+    s: ApiGatewayState,
+    api_id: str,
+    stage_name: str,
+    conn_id: str,
+    domain_name: str,
+    request_id: str,
+    body_bytes: [u8],
+    is_binary: bool,
+    connected_at_ms: i64,
+    now_ms: i64,
+) -> WsMessagePlan {
+    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
+        return .NoRoute
+    }
+    let .Some(stage_cfg) = api.stages.get_cloned(stage_name) else {
+        return .NoRoute
+    }
+    let (body_str, is_b64) = if is_binary {
+        (std.enc.base64_str(body_bytes, std.enc.Base64.Standard), true)
+    } else {
+        let text = std.text.from_utf8_slice(body_bytes) catch {
+            std.Malformed { .. } => std.enc.base64_str(body_bytes, std.enc.Base64.Standard),
+        }
+        (text, false)
+    }
+
+    let chosen_route: Option<RouteV2> = if !is_binary {
+        if evaluate_ws_route_selection(api.route_selection_expression, body_str) is .Some(key) {
+            find_ws_route(api, key)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let route_opt: Option<RouteV2> = match chosen_route {
+        .Some(r) => .Some(r),
+        .None => find_ws_route(api, r"$default"),
+    }
+    let .Some(route) = route_opt else {
+        return .NoRoute
+    }
+    let .Some(integ) = find_ws_integration(api, route) else {
+        return .NoRoute
+    }
+    let itype = floci_core.ascii_upper(integ.integration_type)
+    if itype == "MOCK" {
+        return if route_expects_reply(route) { .Reply("") } else { .NoRoute }
+    }
+    let .Some(raw_uri) = integ.integration_uri else {
+        return .NoRoute
+    }
+    let resolved = substitute_stage_variables(raw_uri, stage_cfg.stage_variables)
+    let fn_ref = extract_ws_lambda_ref(resolved)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("stageVariables")
+    floci_core.write_secure_str_map(mut w, stage_cfg.stage_variables)
+    write_ws_request_context(
+        mut w,
+        api,
+        stage_cfg.stage_name,
+        route.route_key,
+        "MESSAGE",
+        conn_id,
+        domain_name,
+        request_id,
+        connected_at_ms,
+        now_ms,
+        .None,
+    )
+    w.field_str("body", body_str)
+    w.field_bool("isBase64Encoded", is_b64)
+    w.end_object()
+
+    .Invoke {
+        target: WsLambdaTarget {
+            function_arn: fn_ref,
+            payload_json: w.finish(),
+            account_id: api.account_id.clone(),
+            aws_region: api.aws_region.clone(),
+        },
+        send_reply: route_expects_reply(route),
+    }
+}
+
+/// Builds the `$disconnect` Lambda invocation plan when a WebSocket client closes a connection.
+pub fn ApiGatewayState.prepare_ws_disconnect(
+    s: ApiGatewayState,
+    api_id: str,
+    stage_name: str,
+    conn_id: str,
+    domain_name: str,
+    request_id: str,
+    connected_at_ms: i64,
+    now_ms: i64,
+) -> Option<WsLambdaTarget> {
+    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
+        return .None
+    }
+    let .Some(stage_cfg) = api.stages.get_cloned(stage_name) else {
+        return .None
+    }
+    let .Some(route) = find_ws_route(api, r"$disconnect") else {
+        return .None
+    }
+    let .Some(integ) = find_ws_integration(api, route) else {
+        return .None
+    }
+    let itype = floci_core.ascii_upper(integ.integration_type)
+    if itype != "AWS_PROXY" && itype != "AWS" {
+        return .None
+    }
+    let .Some(raw_uri) = integ.integration_uri else {
+        return .None
+    }
+    let resolved = substitute_stage_variables(raw_uri, stage_cfg.stage_variables)
+    let fn_ref = extract_ws_lambda_ref(resolved)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("stageVariables")
+    floci_core.write_secure_str_map(mut w, stage_cfg.stage_variables)
+    write_ws_request_context(
+        mut w,
+        api,
+        stage_cfg.stage_name,
+        r"$disconnect",
+        "DISCONNECT",
+        conn_id,
+        domain_name,
+        request_id,
+        connected_at_ms,
+        now_ms,
+        .None,
+    )
+    w.field_bool("isBase64Encoded", false)
+    w.end_object()
+
+    .Some(WsLambdaTarget {
+        function_arn: fn_ref,
+        payload_json: w.finish(),
+        account_id: api.account_id.clone(),
+        aws_region: api.aws_region.clone(),
+    })
+}
+
+/// Validates that an `@connections` Management API request targets a known WebSocket API and stage.
+pub fn ApiGatewayState.validate_ws_management_target(
+    s: ApiGatewayState,
+    api_id: str,
+    stage_name: str,
+    expected_region: Option<str>,
+    default_region: str,
+    cross_region: bool,
+) -> bool {
+    lookup_ws_api_and_stage(s, api_id, stage_name, expected_region, default_region, cross_region) is .Some(_)
+}
+
+test "websocket route selection and stage variable substitution" {
+    assert evaluate_ws_route_selection(r"$request.body.action", "{\"action\":\"ping\"}") == .Some("ping")
+    assert evaluate_ws_route_selection(r"$request.body.nested.op", "{\"nested\":{\"op\":\"send\"}}") == .Some("send")
+    assert evaluate_ws_route_selection(r"$request.body.action", "not-json") is .None
+    assert evaluate_ws_route_selection(r"$request.body.action", "{\"other\":1}") is .None
+
+    let vars: std.SecureMap<str, str> = std.SecureMap.with_key(floci_core.default_sip_key())
+    let _ = vars.put("functionName", "my-echo-fn")
+    let out = substitute_stage_variables(
+        r"arn:aws:lambda:us-east-1:000000000000:function:${stageVariables.functionName}",
+        vars,
+    )
+    assert out == "arn:aws:lambda:us-east-1:000000000000:function:my-echo-fn"
+}

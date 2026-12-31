@@ -1,0 +1,1459 @@
+/// Pure-Blood multi-protocol gateway server supporting simultaneous HTTP/1.1, HTTPS (TLS 1.3),
+/// HTTP/2 (`h2` via TLS ALPN and `h2c` prior knowledge), and RFC 6455 WebSockets (`ws://` & `wss://`)
+/// on a single listening port using non-blocking `std.sys.Poll` + structured `PoolTasks` workers.
+namespace floci_gateway
+
+const MUX_MAX_BODY_BYTES: u64 = 67_108_864u64
+const MUX_MAX_HEAD_BYTES: u64 = 65_536u64
+const MUX_MAX_HEADERS: u64 = 256u64
+const MUX_TLS_SEAL_CHUNK: u64 = 16_384u64
+const MUX_TX_COMPACT_THRESHOLD: u64 = 65_536u64
+const MUX_WS_WIRE_MAX_PAYLOAD: u64 = 4_194_304u64
+const MUX_WORKER_COUNT: u64 = 16u64
+
+priv const H2_CLIENT_PREFACE_BYTES: [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// Offloaded request work sent from the non-blocking reactor to the worker pool.
+priv enum MuxJob {
+    H1Request {
+        conn_token: u64,
+        is_head: bool,
+        keep_alive: bool,
+        req: floci_core.AwsRequest,
+        now_ms: i64,
+    },
+    H2Request {
+        conn_token: u64,
+        stream_id: u32,
+        is_head: bool,
+        req: floci_core.AwsRequest,
+        now_ms: i64,
+    },
+    WsConnect {
+        conn_token: u64,
+        api_id: str,
+        stage: str,
+        from_subdomain: bool,
+        sec_key: str,
+        req: floci_core.AwsRequest,
+        now_ms: i64,
+    },
+    WsMessage {
+        conn_token: u64,
+        info: WsConnInfo,
+        body: Vec<u8>,
+        is_binary: bool,
+        now_ms: i64,
+    },
+    WsDisconnect {
+        info: WsConnInfo,
+        now_ms: i64,
+    },
+}
+
+/// Completed work returned from worker threads to the reactor.
+priv enum MuxDone {
+    H1Reply {
+        conn_token: u64,
+        is_head: bool,
+        keep_alive: bool,
+        resp: floci_core.AwsResponse,
+    },
+    H2Reply {
+        conn_token: u64,
+        stream_id: u32,
+        resp: floci_core.AwsResponse,
+    },
+    WsConnectReply {
+        conn_token: u64,
+        sec_key: str,
+        outcome: WsConnectOutcome,
+    },
+    WsMessageReply {
+        conn_token: u64,
+        reply_text: Option<str>,
+    },
+}
+
+/// Transport state for one accepted TCP connection.
+priv linear enum MuxTransport {
+    Detecting,
+    Plain,
+    TlsHandshaking(tls.ServerHandshake),
+    Tls(tls.Session),
+}
+
+/// Per-connection WebSocket reassembly & metadata state.
+priv struct MuxWsState {
+    priv info: WsConnInfo,
+    priv frag_opcode: u8,
+    priv frag_buf: std.bytes.Bytes,
+    priv frag_oversize: bool,
+}
+
+/// Framing protocol state above `MuxTransport`.
+priv enum MuxProto {
+    DetectProto,
+    H1,
+    H2(http.H2Conn),
+    Ws(MuxWsState),
+}
+
+/// One live TCP connection managed by the reactor.
+priv linear struct MuxConn {
+    priv token: u64,
+    priv fd: std.os.Fd,
+    priv is_tls: bool,
+    priv transport: MuxTransport,
+    priv proto: MuxProto,
+    priv raw_rx: std.bytes.Bytes,
+    priv plain_rx: std.bytes.Bytes,
+    priv raw_tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv poll_writable: bool,
+    priv h1_scan: u64,
+    priv h1_sent_100: bool,
+    priv h1_in_flight: bool,
+    priv should_close: bool,
+}
+
+/// Linear bound TCP listener for the multi-protocol gateway server.
+pub linear struct BoundMuxServer {
+    priv listener: std.os.Fd,
+    priv port: u16,
+    priv tls_enabled: bool,
+}
+
+/// Binds a TCP listener on `(config.host, config.port)` for the multi-protocol gateway server.
+pub fn BoundMuxServer.bind(config: floci_core.EmulatorConfig) -> BoundMuxServer needs { std.sys.Net } fails { GatewayError } {
+    let ip = parse_bind_ipv4(config.host)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 512i32,
+        v6_only: .None,
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: ip }, port: config.port }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        e => fail GatewayError.Server("bind failed: $e"),
+    }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => fail GatewayError.Server("set_nonblocking failed: $e"),
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        e => fail GatewayError.Server("local_port failed: $e"),
+    }
+    BoundMuxServer {
+        listener: move listener,
+        port: bound_port,
+        tls_enabled: config.tls_enabled,
+    }
+}
+
+pub fn BoundMuxServer.local_port(s: BoundMuxServer) -> u16 {
+    s.port
+}
+
+pub fn BoundMuxServer.close(move s: BoundMuxServer) needs { std.sys.Net } {
+    let BoundMuxServer { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn mux_append_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if !src.is_empty() {
+        dst.push_bytes(src)
+    }
+}
+
+priv fn mux_consume_front(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    let cur_len = buf.len()
+    if n >= cur_len {
+        buf.clear()
+        return
+    }
+    let rem = cur_len - n
+    let tmp = std.bytes.Bytes.with_capacity(rem)
+    let v = buf.view_of()
+    tmp.push_bytes(v[n..cur_len])
+    buf.clear()
+    buf.push_bytes(tmp.view_of())
+}
+
+priv fn mux_close_transport(move tr: MuxTransport) {
+    match move tr {
+        .Detecting => (),
+        .Plain => (),
+        .TlsHandshaking(hs) => {
+            let _ = hs.abort()
+        },
+        .Tls(sess) => sess.abort(),
+    }
+}
+
+priv fn mux_seal_and_queue(mut sess: tls.Session, plain: [u8], mut tx_buf: std.bytes.Bytes) -> bool {
+    if plain.is_empty() {
+        return true
+    }
+    let off: u64 = 0u64
+    let total = plain.len()
+    while off < total {
+        let rem = total - off
+        let step = if rem > MUX_TLS_SEAL_CHUNK { MUX_TLS_SEAL_CHUNK } else { rem }
+        let chunk = plain[off..off + step]
+        let need = tls.sealed_len(chunk.len())
+        let sealed = std.bytes.Bytes.with_capacity(need)
+        if sealed.cap() - sealed.len() < need {
+            return false
+        }
+        match sess.seal(chunk, mut sealed) {
+            .Ok(_) => mux_append_bytes(mut tx_buf, sealed.view_of()),
+            .Err(_) => return false,
+        }
+        off += step
+    }
+    true
+}
+
+priv fn mux_queue_plain_out(mut c: MuxConn, plain: [u8]) {
+    if plain.is_empty() {
+        return
+    }
+    let tr = std.mem.replace(mut c.transport, MuxTransport.Plain)
+    match move tr {
+        .Tls(sess) => {
+            if !mux_seal_and_queue(mut sess, plain, mut c.raw_tx) {
+                c.should_close = true
+            }
+            let prev = std.mem.replace(mut c.transport, MuxTransport.Tls(move sess))
+            mux_close_transport(move prev)
+        },
+        other => {
+            mux_append_bytes(mut c.raw_tx, plain)
+            let prev = std.mem.replace(mut c.transport, move other)
+            mux_close_transport(move prev)
+        },
+    }
+}
+
+priv fn mux_tx_has_pending(c: MuxConn) -> bool {
+    c.tx_off < c.raw_tx.len()
+}
+
+priv fn mux_flush_tx(mut c: MuxConn) -> bool needs { std.sys.Net } {
+    while c.tx_off < c.raw_tx.len() {
+        let res = try std.sys.Net.send_from(c.fd, c.raw_tx, c.tx_off)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                c.tx_off += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    break
+                }
+                return false
+            },
+        }
+    }
+    if c.tx_off >= c.raw_tx.len() {
+        c.raw_tx.clear()
+        c.tx_off = 0u64
+    } else if c.tx_off >= MUX_TX_COMPACT_THRESHOLD {
+        mux_consume_front(mut c.raw_tx, c.tx_off)
+        c.tx_off = 0u64
+    }
+    true
+}
+
+priv fn mux_sync_interest(mut c: MuxConn, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let want_w = mux_tx_has_pending(c)
+    if want_w == c.poll_writable {
+        return
+    }
+    let intr = if want_w {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if (try std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.token }, intr)) is .Ok(_) {
+        c.poll_writable = want_w
+    }
+}
+
+priv fn mux_make_seed(seed_counter: u64, now_ns: i64) -> [u8; 32] {
+    let out = [0u8; 32]
+    let rng = floci_core.Rng64.new(seed_counter ^ now_ns.to_u64() ^ 0x4D55_585F_544C_5331u64)
+    for i in 0u64..4u64 {
+        let v = rng.next_u64()
+        let base = i * 8u64
+        out[base + 0u64] = (v & 0xffu64).to_u8()
+        out[base + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        out[base + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        out[base + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        out[base + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+        out[base + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+        out[base + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+        out[base + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
+    }
+    out
+}
+
+priv fn mux_h2_config() -> http.H2Config {
+    http.H2Config {
+        max_streams: 256u32,
+        max_body: MUX_MAX_BODY_BYTES,
+        max_send_body: MUX_MAX_BODY_BYTES,
+        max_buffered: MUX_MAX_BODY_BYTES,
+        max_send_buffered: MUX_MAX_BODY_BYTES,
+    }
+}
+
+priv fn mux_open_h2(mut c: MuxConn) {
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(http.H2Role.Server, mux_h2_config(), mut out)
+    c.proto = MuxProto.H2(move h2)
+    if !out.is_empty() {
+        mux_queue_plain_out(mut c, out.view_of())
+    }
+}
+
+/// Checks if `buf` matches a prefix of `H2_CLIENT_PREFACE_BYTES`:
+/// returns `1` = full match, `0` = partial prefix (need more), `-1` = mismatch.
+priv fn check_h2_preface(buf: [u8]) -> i32 {
+    let n = buf.len()
+    if n == 0u64 {
+        return 0i32
+    }
+    let check_len = if n < H2_CLIENT_PREFACE_BYTES.len() { n } else { H2_CLIENT_PREFACE_BYTES.len() }
+    for i in 0u64..check_len {
+        if buf[i] != H2_CLIENT_PREFACE_BYTES[i] {
+            return -1i32
+        }
+    }
+    if n >= H2_CLIENT_PREFACE_BYTES.len() { 1i32 } else { 0i32 }
+}
+
+priv enum ChunkedStep {
+    Incomplete,
+    Complete { body: Vec<u8>, end_pos: u64 },
+    Malformed,
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    let n = buf.len()
+    if from + 1u64 >= n {
+        return .None
+    }
+    for i in from..(n - 1u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(slice: [u8]) -> Option<u64> {
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b == ';' || b == ' ' || b == '\t' {
+            break
+        }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > 0x0fff_ffff_ffff_ffffu64 {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn decode_chunked_body(rx: [u8], start: u64, max_body: u64) -> ChunkedStep {
+    let pos = start
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(line_end) = find_crlf(rx, pos) else {
+            return .Incomplete
+        }
+        let .Some(chunk_len) = parse_hex_u64(rx[pos..line_end]) else {
+            return .Malformed
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            loop {
+                let .Some(tr_end) = find_crlf(rx, pos) else {
+                    return .Incomplete
+                }
+                if tr_end == pos {
+                    return .Complete {
+                        body: std.bytes.Bytes.into_vec(move out),
+                        end_pos: tr_end + 2u64,
+                    }
+                }
+                pos = tr_end + 2u64
+            }
+        }
+        if out.len() + chunk_len > max_body {
+            return .Malformed
+        }
+        if pos + chunk_len + 2u64 > rx.len() {
+            return .Incomplete
+        }
+        out.push_bytes(rx[pos..pos + chunk_len])
+        if rx[pos + chunk_len] != 13u8 || rx[pos + chunk_len + 1u64] != 10u8 {
+            return .Malformed
+        }
+        pos = pos + chunk_len + 2u64
+    }
+}
+
+priv fn parse_ws_upgrade_target(req: floci_core.AwsRequest) -> Option<(str, str, bool)> {
+    if floci_core.extract_execute_api_host_id(req.host) is .Some(host_api_id) {
+        let (stage, _) = split_host_execute_api_path(req.path)
+        if !stage.is_empty() {
+            return .Some((host_api_id, stage, true))
+        }
+    }
+    let segs = floci_core.raw_path_segments(req.path)
+    if segs.len() >= 3u64 && segs[0u64] == "ws" {
+        return .Some((segs[1u64].clone(), segs[2u64].clone(), false))
+    }
+    .None
+}
+
+priv fn build_h1_aws_request(
+    rx: [u8],
+    head: http.RequestHead,
+    move body: Vec<u8>,
+    is_tls: bool,
+) -> floci_core.AwsRequest {
+    let method = map_http_method(head.method)
+    let path = http.path(rx, head)
+    let raw_query = http.query_text(rx, head)
+    let headers = parse_raw_headers(rx, head.headers)
+    let host = "localhost:4566"
+    for h in headers {
+        if floci_core.eq_ascii_ci(h.name, "host") {
+            host = h.value.clone()
+            break
+        }
+    }
+    headers.push(floci_core.Header {
+        name: "x-floci-proto",
+        value: if is_tls { "https" } else { "http" },
+    })
+    floci_core.AwsRequest {
+        method,
+        path: if path.is_empty() { "/" } else { path },
+        raw_query,
+        headers,
+        body,
+        host,
+        caller: floci_core.CallerContext.default(),
+    }
+}
+
+priv fn map_method_str(m: str) -> floci_core.AwsMethod {
+    let up = floci_core.ascii_upper(m)
+    if up == "GET" { .Get }
+    else if up == "HEAD" { .Head }
+    else if up == "POST" { .Post }
+    else if up == "PUT" { .Put }
+    else if up == "DELETE" { .Delete }
+    else if up == "PATCH" { .Patch }
+    else if up == "OPTIONS" { .Options }
+    else { .Get }
+}
+
+priv fn h2_message_to_aws_request(msg: http.H2Message, is_tls: bool) -> (floci_core.AwsRequest, bool) {
+    let method_str = "GET"
+    let raw_path = "/"
+    let authority = "localhost:4566"
+    let headers: Vec<floci_core.Header> = []
+    for f in msg.headers {
+        let name_opt: Option<str> = try std.text.from_utf8_slice(f.name)
+        let .Some(name) = name_opt else { continue }
+        let val_opt: Option<str> = try std.text.from_utf8_slice(f.value)
+        let val = val_opt ?? ""
+        if name == ":method" {
+            method_str = val
+        } else if name == ":path" {
+            raw_path = val
+        } else if name == ":authority" {
+            authority = val
+        } else if name == ":scheme" {
+            continue
+        } else if !name.is_empty() {
+            if floci_core.eq_ascii_ci(name, "host") && authority == "localhost:4566" {
+                authority = val.clone()
+            }
+            headers.push(floci_core.Header { name, value: val })
+        }
+    }
+    headers.push(floci_core.Header { name: "host", value: authority.clone() })
+    headers.push(floci_core.Header {
+        name: "x-floci-proto",
+        value: if is_tls { "https" } else { "http" },
+    })
+    let q_opt: Option<u64> = try raw_path.find("?")
+    let (path, raw_query) = match q_opt {
+        .Some(q) => (raw_path[0u64..q].clone(), raw_path[q + 1u64..raw_path.len()].clone()),
+        .None => (raw_path.clone(), ""),
+    }
+    let method = map_method_str(method_str)
+    let is_head = method is .Head
+    let req = floci_core.AwsRequest {
+        method,
+        path: if path.is_empty() { "/" } else { path },
+        raw_query,
+        headers,
+        body: msg.body.clone(),
+        host: authority,
+        caller: floci_core.CallerContext.default(),
+    }
+    (req, is_head)
+}
+
+priv fn aws_response_to_h2_message(move resp: floci_core.AwsResponse) -> http.H2Message {
+    let floci_core.AwsResponse { status, headers, body } = move resp
+    let out = http.H2Message.response(status, body)
+    for h in headers {
+        let lname = floci_core.ascii_lower(h.name.trim())
+        if lname.is_empty()
+            || lname.starts_with(":")
+            || lname == "content-length"
+            || lname == "connection"
+            || lname == "keep-alive"
+            || lname == "transfer-encoding"
+            || lname == "upgrade"
+            || lname == "proxy-connection"
+        {
+            continue
+        }
+        out.headers.push(http.H2Field.new(std.bytes.of_str(lname), std.bytes.of_str(h.value)))
+    }
+    out
+}
+
+/// Runs one AWS request on a worker thread (preserving lock-free Lambda offload).
+priv fn dispatch_aws_request_offloaded(
+    gw: std.sync.Shared<FlociGateway>,
+    req: floci_core.AwsRequest,
+    now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if extract_lambda_invoke_path_name(req) is .Some(raw_name) {
+        let prep = std.sync.Shared.with<FlociGateway, GatewayLambdaPrep>(
+            gw,
+            { g => g.prepare_offloaded_lambda_invoke(req.clone(), raw_name, now_ms) },
+        )
+        return match move prep {
+            .Immediate(r) => r,
+            .Run(p) => {
+                let (done_prep, exec_out) = floci_lambda.run_prepared_lambda_invoke(move p)
+                let end_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let done_box = std.sync.Mutex.new<Option<floci_lambda.PreparedLambdaInvoke>>(.Some(move done_prep))
+                let fin_resp = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
+                    gw,
+                    { g =>
+                        let taken = done_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                        match move taken {
+                            .Some(dp) => g.finish_offloaded_lambda_invoke(move dp, exec_out, end_ms),
+                            .None => floci_core.AwsResponse.empty(500u16),
+                        }
+                    },
+                )
+                if move (std.sync.Mutex.into_inner(move done_box)) is .Some(unspent) {
+                    unspent.close()
+                }
+                fin_resp
+            },
+        }
+    }
+    std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
+        gw,
+        { g => g.handle_aws_request(req.clone(), now_ms) },
+    )
+}
+
+priv fn mux_write_h1_response(mut c: MuxConn, move aws_resp: floci_core.AwsResponse, is_head: bool, keep_alive: bool) needs { std.sys.Clock } {
+    let http_resp = aws_to_http_response_for_method(move aws_resp, is_head)
+    let date = http.date_header(std.sys.Clock.wall())
+    let mode = if is_head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    let out = std.bytes.Bytes.new()
+    http.write_response(mut out, move http_resp, date, !keep_alive, mode)
+    mux_queue_plain_out(mut c, out.view_of())
+    if !keep_alive {
+        c.should_close = true
+    }
+}
+
+priv fn mux_process_h1(
+    mut c: MuxConn,
+    jobs: std.sync.Channel<MuxJob>,
+    mut in_flight: u64,
+    now_ms: i64,
+) needs { std.sys.Clock } {
+    if c.h1_in_flight || c.should_close || c.plain_rx.is_empty() {
+        return
+    }
+    let limits = http.ConnLimits {
+        max_head: MUX_MAX_HEAD_BYTES,
+        max_headers: MUX_MAX_HEADERS,
+        max_body: MUX_MAX_BODY_BYTES,
+    }
+    match http.next_head(c.plain_rx.view_of(), mut c.h1_scan, limits) {
+        .More => (),
+        .Refused { status, at: _ } => {
+            mux_write_h1_response(mut c, floci_core.AwsResponse.empty(status), false, false)
+            c.should_close = true
+        },
+        .Whole { head, end } => {
+            if head.expect_continue && !c.h1_sent_100 {
+                mux_queue_plain_out(mut c, b"HTTP/1.1 100 Continue\r\n\r\n")
+                c.h1_sent_100 = true
+            }
+            let (body_opt, consumed_total): (Option<Vec<u8>>, u64) = if head.chunked {
+                match decode_chunked_body(c.plain_rx.view_of(), end, MUX_MAX_BODY_BYTES) {
+                    .Incomplete => (.None, 0u64),
+                    .Malformed => {
+                        mux_write_h1_response(mut c, floci_core.AwsResponse.empty(400u16), false, false)
+                        c.should_close = true
+                        return
+                    },
+                    .Complete { body, end_pos } => (.Some(move body), end_pos),
+                }
+            } else {
+                if head.content_length > MUX_MAX_BODY_BYTES {
+                    mux_write_h1_response(mut c, floci_core.AwsResponse.empty(413u16), false, false)
+                    c.should_close = true
+                    return
+                }
+                if c.plain_rx.len() < end + head.content_length {
+                    (.None, 0u64)
+                } else {
+                    let rx_v = c.plain_rx.view_of()
+                    let bbuf = std.bytes.Bytes.with_capacity(head.content_length)
+                    if head.content_length > 0u64 {
+                        bbuf.push_bytes(rx_v[end..end + head.content_length])
+                    }
+                    (.Some(std.bytes.Bytes.into_vec(move bbuf)), end + head.content_length)
+                }
+            }
+            let .Some(body) = body_opt else { return }
+            let aws_req = build_h1_aws_request(c.plain_rx.view_of(), head, move body, c.is_tls)
+            mux_consume_front(mut c.plain_rx, consumed_total)
+            c.h1_scan = 0u64
+            c.h1_sent_100 = false
+
+            let upg_hdr = aws_req.header("upgrade") ?? ""
+            let ws_key_opt = aws_req.header("sec-websocket-key")
+            if floci_core.eq_ascii_ci(upg_hdr.trim(), "websocket") {
+                if ws_key_opt is .Some(sec_key) {
+                    if parse_ws_upgrade_target(aws_req) is .Some((api_id, stage, from_sub)) {
+                        c.h1_in_flight = true
+                        in_flight += 1u64
+                        let _ = jobs.send(MuxJob.WsConnect {
+                            conn_token: c.token,
+                            api_id,
+                            stage,
+                            from_subdomain: from_sub,
+                            sec_key: sec_key.trim(),
+                            req: aws_req,
+                            now_ms,
+                        })
+                        return
+                    }
+                    mux_write_h1_response(
+                        mut c,
+                        floci_core.AwsResponse.json(404u16, "{\"message\":\"WebSocket route not found\"}"),
+                        false,
+                        false,
+                    )
+                    return
+                }
+            }
+
+            let is_head = head.method is .Head
+            let keep_alive = head.keep_alive
+            c.h1_in_flight = true
+            in_flight += 1u64
+            let _ = jobs.send(MuxJob.H1Request {
+                conn_token: c.token,
+                is_head,
+                keep_alive,
+                req: aws_req,
+                now_ms,
+            })
+        },
+    }
+}
+
+priv fn mux_process_h2(
+    mut c: MuxConn,
+    jobs: std.sync.Channel<MuxJob>,
+    mut in_flight: u64,
+    now_ms: i64,
+) {
+    if c.should_close || c.plain_rx.is_empty() {
+        return
+    }
+    let cur = std.mem.replace(mut c.proto, MuxProto.H1)
+    let h2 = match move cur {
+        .H2(inner) => inner,
+        other => {
+            c.proto = move other
+            return
+        },
+    }
+    let at: u64 = 0u64
+    let out = std.bytes.Bytes.new()
+    let fail_close = false
+    loop {
+        if at >= c.plain_rx.len() {
+            break
+        }
+        let step = try h2.receive(c.plain_rx.view_of(), mut at, mut out)
+        match step {
+            .Ok(.Some(.Message { stream, message })) => {
+                let (aws_req, is_head) = h2_message_to_aws_request(message, c.is_tls)
+                in_flight += 1u64
+                let _ = jobs.send(MuxJob.H2Request {
+                    conn_token: c.token,
+                    stream_id: stream,
+                    is_head,
+                    req: aws_req,
+                    now_ms,
+                })
+            },
+            .Ok(.Some(.GoAway { .. })) => {
+                fail_close = true
+                break
+            },
+            .Ok(.Some(.Reset { .. })) => (),
+            .Ok(.Some(.Informational { .. })) => (),
+            .Ok(.None) => break,
+            .Err(err) => {
+                if err.stream == 0u32 {
+                    fail_close = true
+                }
+                break
+            },
+        }
+    }
+    c.proto = MuxProto.H2(move h2)
+    if at > 0u64 {
+        mux_consume_front(mut c.plain_rx, at)
+    }
+    if !out.is_empty() {
+        mux_queue_plain_out(mut c, out.view_of())
+    }
+    if fail_close {
+        c.should_close = true
+    }
+}
+
+priv fn mux_send_ws_frame(mut c: MuxConn, opcode: u8, payload: [u8]) {
+    let encoded = http.ws_encode_frame(true, opcode, payload, .None)
+    mux_queue_plain_out(mut c, encoded.view_of())
+}
+
+priv fn mux_process_ws_frames(
+    mut c: MuxConn,
+    ws_hub: std.sync.Shared<std.sync.Mutex<WsHub>>,
+    jobs: std.sync.Channel<MuxJob>,
+    mut in_flight: u64,
+    now_ms: i64,
+) {
+    if c.should_close || c.plain_rx.is_empty() {
+        return
+    }
+    let cur = std.mem.replace(mut c.proto, MuxProto.H1)
+    let ws = match move cur {
+        .Ws(inner) => inner,
+        other => {
+            c.proto = move other
+            return
+        },
+    }
+
+    let pending_sends: Vec<(u8, Vec<u8>)> = []
+    let close_now = false
+
+    loop {
+        if c.plain_rx.is_empty() {
+            break
+        }
+        match http.ws_decode_frame(c.plain_rx.view_of(), MUX_WS_WIRE_MAX_PAYLOAD) {
+            .Incomplete => break,
+            .TooLarge { .. } => {
+                let err_json = "{\"message\":\"Message too long\",\"connectionId\":\"${ws.info.conn_id}\"}"
+                pending_sends.push((http.WS_OPCODE_TEXT, std.bytes.of_str(err_json)))
+                close_now = true
+                break
+            },
+            .Malformed => {
+                close_now = true
+                break
+            },
+            .Frame { frame, consumed } => {
+                mux_consume_front(mut c.plain_rx, consumed)
+                if frame.opcode == http.WS_OPCODE_PING {
+                    pending_sends.push((http.WS_OPCODE_PONG, frame.payload))
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    ()
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    pending_sends.push((http.WS_OPCODE_CLOSE, frame.payload))
+                    close_now = true
+                    break
+                } else {
+                    let is_start = frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY
+                    if is_start {
+                        ws.frag_opcode = frame.opcode
+                        ws.frag_buf.clear()
+                        ws.frag_oversize = false
+                    }
+                    if !ws.frag_oversize {
+                        if ws.frag_buf.len() + frame.payload.len() > WS_MAX_PAYLOAD_BYTES {
+                            ws.frag_oversize = true
+                            ws.frag_buf.clear()
+                        } else {
+                            ws.frag_buf.push_bytes(frame.payload)
+                        }
+                    }
+                    if frame.fin {
+                        if ws.frag_oversize {
+                            let err_json = "{\"message\":\"Message too long\",\"connectionId\":\"${ws.info.conn_id}\"}"
+                            pending_sends.push((http.WS_OPCODE_TEXT, std.bytes.of_str(err_json)))
+                            ws.frag_oversize = false
+                        } else {
+                            let is_binary = ws.frag_opcode == http.WS_OPCODE_BINARY
+                            let taken = std.mem.replace(mut ws.frag_buf, std.bytes.Bytes.new())
+                            let body = std.bytes.Bytes.into_vec(move taken)
+                            in_flight += 1u64
+                            let _ = jobs.send(MuxJob.WsMessage {
+                                conn_token: c.token,
+                                info: ws.info.clone(),
+                                body,
+                                is_binary,
+                                now_ms,
+                            })
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let ws_token = c.token
+    c.proto = MuxProto.Ws(move ws)
+    for item in pending_sends {
+        mux_send_ws_frame(mut c, item.0, item.1)
+    }
+    if close_now {
+        c.should_close = true
+        let (info_opt, was_server_closed) = std.sync.Shared.with_mutex<WsHub, (Option<WsConnInfo>, bool)>(
+            ws_hub,
+            { mut h => h.unregister_by_token(ws_token) },
+        )
+        if !was_server_closed {
+            if info_opt is .Some(info) {
+                let _ = jobs.send(MuxJob.WsDisconnect { info, now_ms })
+            }
+        }
+    }
+}
+
+priv fn mux_process_plain_rx(
+    mut c: MuxConn,
+    ws_hub: std.sync.Shared<std.sync.Mutex<WsHub>>,
+    jobs: std.sync.Channel<MuxJob>,
+    mut in_flight: u64,
+    now_ms: i64,
+) needs { std.sys.Clock } {
+    if c.proto is .DetectProto {
+        let p = check_h2_preface(c.plain_rx.view_of())
+        if p == 0i32 {
+            return
+        } else if p > 0i32 {
+            mux_open_h2(mut c)
+        } else {
+            c.proto = MuxProto.H1
+        }
+    }
+    if c.proto is .H1 {
+        mux_process_h1(mut c, jobs, mut in_flight, now_ms)
+    } else if c.proto is .H2(_) {
+        mux_process_h2(mut c, jobs, mut in_flight, now_ms)
+    } else if c.proto is .Ws(_) {
+        mux_process_ws_frames(mut c, ws_hub, jobs, mut in_flight, now_ms)
+    }
+}
+
+priv fn mux_recv_raw(mut c: MuxConn) -> bool needs { std.sys.Net } {
+    let eof = false
+    loop {
+        let before = c.raw_rx.len()
+        match try std.sys.Net.recv(c.fd, mut c.raw_rx) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    eof = true
+                    break
+                }
+                if c.raw_rx.len() == before {
+                    break
+                }
+                if c.raw_rx.len() > MUX_MAX_BODY_BYTES + 131_072u64 {
+                    c.should_close = true
+                    break
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    eof = true
+                }
+                break
+            },
+        }
+    }
+    eof
+}
+
+priv fn mux_step_transport(
+    mut c: MuxConn,
+    tls_server_opt: Option<tls.TlsServer>,
+    seed_counter: u64,
+    now_ns: i64,
+) {
+    loop {
+        if c.should_close {
+            return
+        }
+        let tr = std.mem.replace(mut c.transport, MuxTransport.Plain)
+        match move tr {
+            .Detecting => {
+                if c.raw_rx.is_empty() {
+                    let prev = std.mem.replace(mut c.transport, MuxTransport.Detecting)
+                    mux_close_transport(move prev)
+                    return
+                }
+                let first = c.raw_rx.view_of()[0u64]
+                if first == 0x16u8 {
+                    if tls_server_opt is .Some(tsrv) {
+                        let seed = mux_make_seed(seed_counter, now_ns)
+                        let hs = tsrv.handshake(seed)
+                        c.is_tls = true
+                        let prev = std.mem.replace(mut c.transport, MuxTransport.TlsHandshaking(move hs))
+                        mux_close_transport(move prev)
+                        continue
+                    }
+                }
+                c.is_tls = false
+                mux_append_bytes(mut c.plain_rx, c.raw_rx.view_of())
+                c.raw_rx.clear()
+                let prev = std.mem.replace(mut c.transport, MuxTransport.Plain)
+                mux_close_transport(move prev)
+                return
+            },
+            .Plain => {
+                if !c.raw_rx.is_empty() {
+                    mux_append_bytes(mut c.plain_rx, c.raw_rx.view_of())
+                    c.raw_rx.clear()
+                }
+                return
+            },
+            .TlsHandshaking(hs) => {
+                let step = try hs.step(mut c.raw_rx, mut c.raw_tx)
+                match move step {
+                    .Ok(.NeedMore { hs: next_hs }) => {
+                        let prev = std.mem.replace(mut c.transport, MuxTransport.TlsHandshaking(move next_hs))
+                        mux_close_transport(move prev)
+                        return
+                    },
+                    .Ok(.Established { session, peer }) => {
+                        let prev = std.mem.replace(mut c.transport, MuxTransport.Tls(move session))
+                        mux_close_transport(move prev)
+                        if peer.alpn == .Some("h2") {
+                            mux_open_h2(mut c)
+                        } else {
+                            c.proto = MuxProto.H1
+                        }
+                        if !c.raw_rx.is_empty() {
+                            continue
+                        }
+                        return
+                    },
+                    .Err(_) => {
+                        c.should_close = true
+                        return
+                    },
+                }
+            },
+            .Tls(sess) => {
+                let close_conn = false
+                loop {
+                    if c.raw_rx.is_empty() {
+                        break
+                    }
+                    let opened = try sess.open(mut c.raw_rx, mut c.plain_rx, mut c.raw_tx)
+                    match opened {
+                        .Ok(.Data) | .Ok(.Handled) => continue,
+                        .Ok(.NeedMore) => break,
+                        .Ok(.PeerClosed) => {
+                            close_conn = true
+                            break
+                        },
+                        .Err(_) => {
+                            close_conn = true
+                            break
+                        },
+                    }
+                }
+                let peer_closed = sess.peer_closed()
+                let prev = std.mem.replace(mut c.transport, MuxTransport.Tls(move sess))
+                mux_close_transport(move prev)
+                if close_conn || peer_closed {
+                    c.should_close = true
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn mux_find_conn(conns: Vec<MuxConn>, token: u64) -> Option<u64> {
+    let n = conns.len_linear()
+    for i in 0u64..n {
+        if conns[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mux_close_conn(
+    move c: MuxConn,
+    mut poller: std.sys.Poller,
+    ws_hub: std.sync.Shared<std.sync.Mutex<WsHub>>,
+    jobs: std.sync.Channel<MuxJob>,
+    now_ms: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let tok = c.token
+    let is_ws = c.proto is .Ws(_)
+    let MuxConn { fd, transport, .. } = move c
+    mux_close_transport(move transport)
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    if is_ws {
+        let (info_opt, was_server_closed) = std.sync.Shared.with_mutex<WsHub, (Option<WsConnInfo>, bool)>(
+            ws_hub,
+            { mut h => h.unregister_by_token(tok) },
+        )
+        if !was_server_closed {
+            if info_opt is .Some(info) {
+                let _ = jobs.send(MuxJob.WsDisconnect { info, now_ms })
+            }
+        }
+    }
+}
+
+priv fn mux_apply_done(
+    mut conns: Vec<MuxConn>,
+    move done: MuxDone,
+    ws_hub: std.sync.Shared<std.sync.Mutex<WsHub>>,
+    jobs: std.sync.Channel<MuxJob>,
+    mut in_flight: u64,
+    now_ms: i64,
+) needs { std.sys.Clock } {
+    match move done {
+        .H1Reply { conn_token, is_head, keep_alive, resp } => {
+            if in_flight > 0u64 { in_flight -= 1u64 }
+            if mux_find_conn(conns, conn_token) is .Some(idx) {
+                conns[idx].h1_in_flight = false
+                mux_write_h1_response(mut conns[idx], move resp, is_head, keep_alive)
+                if !conns[idx].should_close && !conns[idx].plain_rx.is_empty() {
+                    mux_process_plain_rx(mut conns[idx], ws_hub, jobs, mut in_flight, now_ms)
+                }
+            }
+        },
+        .H2Reply { conn_token, stream_id, resp } => {
+            if in_flight > 0u64 { in_flight -= 1u64 }
+            if mux_find_conn(conns, conn_token) is .Some(idx) {
+                let h2_msg = aws_response_to_h2_message(move resp)
+                let cur = std.mem.replace(mut conns[idx].proto, MuxProto.H1)
+                match move cur {
+                    .H2(h2) => {
+                        let out = std.bytes.Bytes.new()
+                        let _ = try h2.respond(stream_id, move h2_msg, mut out)
+                        conns[idx].proto = MuxProto.H2(move h2)
+                        if !out.is_empty() {
+                            mux_queue_plain_out(mut conns[idx], out.view_of())
+                        }
+                    },
+                    other => {
+                        conns[idx].proto = move other
+                    },
+                }
+            }
+        },
+        .WsConnectReply { conn_token, sec_key, outcome } => {
+            if in_flight > 0u64 { in_flight -= 1u64 }
+            if mux_find_conn(conns, conn_token) is .Some(idx) {
+                conns[idx].h1_in_flight = false
+                match outcome {
+                    .Accepted { info } => {
+                        let accept = http.websocket_accept_key(sec_key)
+                        let upg = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                        mux_queue_plain_out(mut conns[idx], std.bytes.of_str(upg))
+                        conns[idx].proto = MuxProto.Ws(MuxWsState {
+                            info,
+                            frag_opcode: 0u8,
+                            frag_buf: std.bytes.Bytes.new(),
+                            frag_oversize: false,
+                        })
+                        if !conns[idx].plain_rx.is_empty() {
+                            mux_process_ws_frames(mut conns[idx], ws_hub, jobs, mut in_flight, now_ms)
+                        }
+                    },
+                    .Rejected { status, message } => {
+                        let err_resp = floci_core.AwsResponse.json(status, "{\"message\":\"$message\"}")
+                        mux_write_h1_response(mut conns[idx], move err_resp, false, false)
+                        conns[idx].should_close = true
+                    },
+                }
+            } else {
+                if outcome is .Accepted { .. } {
+                    let _ = std.sync.Shared.with_mutex<WsHub, (Option<WsConnInfo>, bool)>(
+                        ws_hub,
+                        { mut h => h.unregister_by_token(conn_token) },
+                    )
+                }
+            }
+        },
+        .WsMessageReply { conn_token, reply_text } => {
+            if in_flight > 0u64 { in_flight -= 1u64 }
+            if reply_text is .Some(text) {
+                if mux_find_conn(conns, conn_token) is .Some(idx) {
+                    if conns[idx].proto is .Ws(_) && !conns[idx].should_close {
+                        mux_send_ws_frame(mut conns[idx], http.WS_OPCODE_TEXT, std.bytes.of_str(text))
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn mux_worker_loop(
+    gw: std.sync.Shared<FlociGateway>,
+    jobs: std.sync.Channel<MuxJob>,
+    dones: std.sync.Channel<MuxDone>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    loop {
+        let job_res = try jobs.recv()
+        let .Ok(job) = job_res else { break }
+        match move job {
+            .H1Request { conn_token, is_head, keep_alive, req, now_ms } => {
+                let resp = dispatch_aws_request_offloaded(gw, req, now_ms)
+                let _ = dones.send(MuxDone.H1Reply { conn_token, is_head, keep_alive, resp })
+            },
+            .H2Request { conn_token, stream_id, is_head: _, req, now_ms } => {
+                let resp = dispatch_aws_request_offloaded(gw, req, now_ms)
+                let _ = dones.send(MuxDone.H2Reply { conn_token, stream_id, resp })
+            },
+            .WsConnect { conn_token, api_id, stage, from_subdomain, sec_key, req, now_ms } => {
+                let outcome = std.sync.Shared.with<FlociGateway, WsConnectOutcome>(
+                    gw,
+                    { g => g.execute_ws_connect(conn_token, api_id, stage, from_subdomain, req, now_ms) },
+                )
+                let _ = dones.send(MuxDone.WsConnectReply { conn_token, sec_key, outcome })
+            },
+            .WsMessage { conn_token, info, body, is_binary, now_ms } => {
+                let reply_text = std.sync.Shared.with<FlociGateway, Option<str>>(
+                    gw,
+                    { g => g.execute_ws_message(info, body, is_binary, now_ms) },
+                )
+                let _ = dones.send(MuxDone.WsMessageReply { conn_token, reply_text })
+            },
+            .WsDisconnect { info, now_ms } => {
+                std.sync.Shared.with<FlociGateway, ()>(
+                    gw,
+                    { g => g.execute_ws_disconnect(info, now_ms) },
+                )
+            },
+        }
+    }
+}
+
+/// Serves HTTP/1.1, HTTPS (TLS 1.3), HTTP/2 (`h2`/`h2c`), and WebSockets (`ws://`/`wss://`)
+/// until cancelled or interrupted by `SIGINT`/`SIGTERM`.
+pub fn BoundMuxServer.run(
+    move s: BoundMuxServer,
+    gw: std.sync.Shared<FlociGateway>,
+    ca: FlociCaBundle,
+    watch_signals: bool,
+    cancel: std.tasks.CancelSource,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} fails { GatewayError } {
+    let BoundMuxServer { listener, port: _, tls_enabled } = move s
+    defer std.sys.Net.close_quiet(move listener)
+
+    let tls_srv_opt: Option<tls.TlsServer> = if tls_enabled {
+        let srv = build_mux_tls_server(ca) catch { e => fail GatewayError.Tls("$e") }
+        .Some(move srv)
+    } else {
+        .None
+    }
+    defer {
+        if move tls_srv_opt is .Some(ts) {
+            ts.close()
+        }
+    }
+
+    let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
+        let sw = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+            e => fail GatewayError.Server("signals: $e"),
+        }
+        .Some(move sw)
+    } else {
+        .None
+    }
+    defer {
+        if move sig_opt is .Some(sw) {
+            let _ = try std.sys.Signals.close(move sw)
+        }
+    }
+
+    let poller = std.sys.Poll.open() catch { e => fail GatewayError.Server("poll open: $e") }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let listen_tok: u64 = 1u64
+    let sig_tok: u64 = 2u64
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: listen_tok },
+        std.sys.Interest.of(.Readable),
+    ) catch { e => fail GatewayError.Server("poll register listener: $e") }
+
+    if sig_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            let _ = try std.sys.Poll.register_fd(
+                mut poller,
+                sfd,
+                std.sys.Token { raw: sig_tok },
+                std.sys.Interest.of(.Readable),
+            )
+        }
+    }
+
+    let ws_hub = std.sync.Shared.with<FlociGateway, std.sync.Shared<std.sync.Mutex<WsHub>>>(
+        gw,
+        { g => std.sync.Shared.share(g.ws_hub) },
+    )
+    defer std.sync.Shared.release_mutex<WsHub>(move ws_hub)
+
+    let jobs = std.sync.Channel.unbounded<MuxJob>()
+    let dones = std.sync.Channel.unbounded<MuxDone>()
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..MUX_WORKER_COUNT {
+            workers.push_linear(fork {
+                mux_worker_loop(gw, jobs, dones)
+            })
+        }
+
+        let conns: Vec<MuxConn> = Vec.new_linear()
+        let next_tok: u64 = 10u64
+        let seed_counter: u64 = 1u64
+        let in_flight: u64 = 0u64
+        let events: Vec<std.sys.PollEvent> = []
+        let running = true
+
+        while running {
+            if cancel.is_cancelled() {
+                break
+            }
+
+            let now_ns = std.sys.Clock.wall().ns
+            let now_ms = now_ns / 1_000_000i64
+
+            loop {
+                match dones.try_recv() {
+                    .Ok(done) => mux_apply_done(mut conns, move done, ws_hub, jobs, mut in_flight, now_ms),
+                    .Err(_) => break,
+                }
+            }
+
+            let n_conns = conns.len_linear()
+            let has_ws = false
+            for i in 0u64..n_conns {
+                if conns[i].proto is .Ws(_) {
+                    has_ws = true
+                    let cmds = std.sync.Shared.with_mutex<WsHub, Vec<WsOutboundCmd>>(ws_hub, { mut h =>
+                        h.drain_cmds(conns[i].token)
+                    })
+                    for cmd in cmds {
+                        match cmd {
+                            .Text(t) => mux_send_ws_frame(mut conns[i], http.WS_OPCODE_TEXT, std.bytes.of_str(t)),
+                            .Binary(b) => mux_send_ws_frame(mut conns[i], http.WS_OPCODE_BINARY, b),
+                            .Close => {
+                                mux_send_ws_frame(mut conns[i], http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8])
+                                conns[i].should_close = true
+                            },
+                        }
+                    }
+                }
+                if mux_tx_has_pending(conns[i]) {
+                    if !mux_flush_tx(mut conns[i]) {
+                        conns[i].should_close = true
+                    }
+                }
+                mux_sync_interest(mut conns[i], mut poller)
+            }
+
+            let any_dead = for i in 0u64..conns.len_linear() {
+                if conns[i].should_close && !mux_tx_has_pending(conns[i]) {
+                    break true
+                }
+            } else { false }
+            if any_dead {
+                let old = std.mem.replace(mut conns, Vec.new_linear<MuxConn>())
+                let kept: Vec<MuxConn> = Vec.new_linear()
+                old.drain_with { move c =>
+                    if c.should_close && !mux_tx_has_pending(c) {
+                        mux_close_conn(move c, mut poller, ws_hub, jobs, now_ms)
+                    } else {
+                        kept.push_linear(move c)
+                    }
+                }
+                let empty_c = std.mem.replace(mut conns, move kept)
+                empty_c.drain_with { move c => mux_close_conn(move c, mut poller, ws_hub, jobs, now_ms) }
+            }
+
+            let hub_ws_active = std.sync.Shared.with_mutex<WsHub, bool>(ws_hub, { h =>
+                h.active_count() > 0u64
+            })
+            let timeout_ns: u64 = if in_flight > 0u64 || has_ws || hub_ws_active {
+                2_000_000u64
+            } else {
+                25_000_000u64
+            }
+            events.clear()
+            let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+            if wait_res is .Err(_) {
+                continue
+            }
+
+            let ev_now_ns = std.sys.Clock.wall().ns
+            let ev_now_ms = ev_now_ns / 1_000_000i64
+
+            for ev in events {
+                let tok = ev.token.raw
+                if tok == sig_tok {
+                    if sig_opt is .Some(sw) {
+                        if (try std.sys.Signals.try_recv(sw)) is .Ok(.Some(_)) {
+                            running = false
+                        }
+                    }
+                    continue
+                }
+                if tok == listen_tok {
+                    loop {
+                        match try std.sys.Net.accept_nonblocking(listener) {
+                            .Ok(cfd) => {
+                                let ctok = next_tok
+                                next_tok += 1u64
+                                if (try std.sys.Poll.register_fd(
+                                    mut poller,
+                                    cfd.borrow(),
+                                    std.sys.Token { raw: ctok },
+                                    std.sys.Interest.of(.Readable),
+                                )) is .Ok(_) {
+                                    let init_tr = if tls_enabled { MuxTransport.Detecting } else { MuxTransport.Plain }
+                                    conns.push_linear(MuxConn {
+                                        token: ctok,
+                                        fd: move cfd,
+                                        is_tls: false,
+                                        transport: move init_tr,
+                                        proto: MuxProto.DetectProto,
+                                        raw_rx: std.bytes.Bytes.new(),
+                                        plain_rx: std.bytes.Bytes.new(),
+                                        raw_tx: std.bytes.Bytes.new(),
+                                        tx_off: 0u64,
+                                        poll_writable: false,
+                                        h1_scan: 0u64,
+                                        h1_sent_100: false,
+                                        h1_in_flight: false,
+                                        should_close: false,
+                                    })
+                                } else {
+                                    std.sys.Net.close_quiet(move cfd)
+                                }
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                    continue
+                }
+
+                let .Some(idx) = mux_find_conn(conns, tok) else { continue }
+                if ev.readable {
+                    let eof = mux_recv_raw(mut conns[idx])
+                    seed_counter += 1u64
+                    mux_step_transport(mut conns[idx], tls_srv_opt, seed_counter, ev_now_ns)
+                    if !conns[idx].plain_rx.is_empty() && !conns[idx].should_close {
+                        mux_process_plain_rx(mut conns[idx], ws_hub, jobs, mut in_flight, ev_now_ms)
+                    }
+                    if eof && conns[idx].plain_rx.is_empty() && !conns[idx].h1_in_flight {
+                        conns[idx].should_close = true
+                    }
+                }
+                if ev.writable || mux_tx_has_pending(conns[idx]) {
+                    if !mux_flush_tx(mut conns[idx]) {
+                        conns[idx].should_close = true
+                    }
+                }
+                if ev.hangup || ev.error {
+                    if !conns[idx].h1_in_flight && !mux_tx_has_pending(conns[idx]) {
+                        conns[idx].should_close = true
+                    }
+                }
+                mux_sync_interest(mut conns[idx], mut poller)
+            }
+        }
+
+        let end_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        conns.drain_with { move c =>
+            mux_close_conn(move c, mut poller, ws_hub, jobs, end_ms)
+        }
+        jobs.close()
+        workers.drain_with { move t => t.join_ok() }
+    }
+    dones.close()
+    jobs.release()
+    dones.release()
+}

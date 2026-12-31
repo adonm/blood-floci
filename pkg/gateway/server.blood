@@ -1,4 +1,5 @@
-/// Live HTTP/1.1 and TLS 1.3 gateway server built on Blood's `pkg/http` and `pkg/tls`.
+/// Live gateway bootstrap built on `BoundMuxServer` (HTTP/1.1, HTTPS TLS 1.3, HTTP/2, WebSockets),
+/// `BoundMqttBroker`, and `BoundPgServer`.
 namespace floci_gateway
 
 /// Parses an IPv4 dotted-quad string (or `localhost` / `0.0.0.0`) into host-order `u32`.
@@ -29,274 +30,8 @@ pub fn parse_bind_ipv4(host: str) -> u32 {
     (a << 24u32) | (b << 16u32) | (c << 8u32) | d
 }
 
-/// Registers arbitrary-depth catch-all routes (`/*rest`) plus encoded prefix routes for AWS
-/// ARN/key segments carrying percent-encoded slashes (`%2F`), all with `BodyPlan.Worker` so
-/// blocking container/process calls offload cleanly off the ingress reactor thread.
-pub fn register_aws_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let worker_catchall = http.RoutePolicy {
-        encoding: http.ParamEncoding.Strict,
-        body_plan: http.BodyPlan.Worker {},
-    }
-    let enc = http.RoutePolicy {
-        encoding: http.ParamEncoding.Encoded,
-        body_plan: http.BodyPlan.Worker {},
-    }
-    let methods: Vec<http.Method> = [.Get, .Head, .Post, .Put, .Delete, .Patch, .Options]
-    // Encoded `{param}` prefixes permit raw `%2F` in AWS ARN / S3 key segments while terminal
-    // `*rest` wildcards match arbitrarily deep S3 object paths without any segment depth cap.
-    let encoded_patterns: Vec<str> = [
-        "/{p1}",
-        "/{p1}/{p2}",
-        "/{p1}/{p2}/{p3}",
-        "/{p1}/{p2}/{p3}/{p4}",
-        "/{p1}/{p2}/{p3}/{p4}/*rest",
-    ]
-    let rid: u32 = 1u32
-    for m in methods {
-        b.add(m, "/", rid, worker_catchall)?
-        rid += 1u32
-        b.add(m, "/*rest", rid, worker_catchall)?
-        rid += 1u32
-        for pat in encoded_patterns {
-            b.add(m, pat, rid, enc)?
-            rid += 1u32
-        }
-    }
-}
-
-priv fn dispatch_gateway_http_request(
-    gw: std.sync.Shared<FlociGateway>,
-    req: http.Request,
-) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let is_head = req.method() is .Head
-    let aws_req = http_to_aws_request(req, floci_core.CallerContext.default())
-    // Run Lambda invocations lock-free so containerized/process handlers can call back into blood-floci.
-    if extract_lambda_invoke_path_name(aws_req) is .Some(raw_name) {
-        let prep = std.sync.Shared.with<FlociGateway, GatewayLambdaPrep>(
-            gw,
-            { g => g.prepare_offloaded_lambda_invoke(aws_req.clone(), raw_name, now_ms) },
-        )
-        let aws_resp = match move prep {
-            .Immediate(r) => r,
-            .Run(p) => {
-                let (done_prep, exec_out) = floci_lambda.run_prepared_lambda_invoke(move p)
-                let end_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                let done_box = std.sync.Mutex.new<Option<floci_lambda.PreparedLambdaInvoke>>(.Some(move done_prep))
-                let fin_resp = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
-                    gw,
-                    { g =>
-                        let taken = done_box.with({ mut opt => std.mem.replace(mut opt, .None) })
-                        match move taken {
-                            .Some(dp) => g.finish_offloaded_lambda_invoke(move dp, exec_out, end_ms),
-                            .None => floci_core.AwsResponse.empty(500u16),
-                        }
-                    },
-                )
-                if move (std.sync.Mutex.into_inner(move done_box)) is .Some(unspent) {
-                    unspent.close()
-                }
-                fin_resp
-            },
-        }
-        return http.Outcome.Reply(aws_to_http_response_for_method(move aws_resp, is_head))
-    }
-    let aws_resp = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
-        gw,
-        { g => g.handle_aws_request(aws_req.clone(), now_ms) },
-    )
-    http.Outcome.Reply(aws_to_http_response_for_method(move aws_resp, is_head))
-}
-
-priv layer GatewayExchange(gw: std.sync.Shared<FlociGateway>): http.Exchange
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_aws_routes(mut b)?
-    }
-
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_gateway_http_request(gw, req)
-    }
-}
-
-priv layer GatewayWorkerHandler(gw: std.sync.Shared<FlociGateway>): http.WorkerHandler
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_gateway_http_request(gw, req)
-    }
-}
-
-/// Builds the default `http.ServerConfig` for blood-floci (64 MiB max body for S3 & Lambda ZIPs).
-pub fn build_server_config(cfg: floci_core.EmulatorConfig) -> http.ServerConfig {
-    http.ServerConfig {
-        addr: parse_bind_ipv4(cfg.host),
-        port: cfg.port,
-        config: http.Config {
-            max_body: 67_108_864u64,
-            max_head: 65_536u64,
-            max_headers: 256u64,
-            idle_ms: 120_000u64,
-            write_ms: 60_000u64,
-        },
-        max_conns: 1024u64,
-        drain_ms: 2000u64,
-    }
-}
-
-priv fn map_route_or_io_err(ctx: str) -> GatewayError {
-    GatewayError.Server(ctx.clone())
-}
-
-priv fn prepare_tls_server_loop(
-    move server: http.BoundServer,
-    ca: FlociCaBundle,
-    watch_signals: bool,
-) -> (http.BoundServer, tls.Server, Option<std.sys.SignalWatcher>) needs { std.sys.Net, std.sys.Signals, tls.Tls } fails { GatewayError } {
-    errdefer server.close()
-    let tls_srv = build_tls_server(ca) catch { e => fail GatewayError.Tls("$e") }
-    errdefer tls.Tls.close_server(move tls_srv)
-    let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
-        let s = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
-            e => fail GatewayError.Server("signals: $e"),
-        }
-        .Some(move s)
-    } else {
-        .None
-    }
-    (move server, move tls_srv, move sig_opt)
-}
-
-priv fn prepare_plain_signal_loop(
-    move server: http.BoundServer,
-) -> (http.BoundServer, std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Signals } fails { GatewayError } {
-    errdefer server.close()
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
-        e => fail GatewayError.Server("signals: $e"),
-    }
-    (move server, move signals)
-}
-
-priv fn run_server_loop(
-    move server: http.BoundServer,
-    tls_enabled: bool,
-    ca: FlociCaBundle,
-    watch_signals: bool,
-) needs {
-    std.sys.Clock,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Random,
-    std.sys.Signals,
-    http.Exchange,
-    http.Ticker,
-    http.SseHub,
-    http.WorkerLane,
-    http.PipeLane,
-    tls.Tls,
-} fails { GatewayError } {
-    if tls_enabled {
-        let (srv, tls_srv, sig_opt) = prepare_tls_server_loop(move server, ca, watch_signals)?
-        if move sig_opt is .Some(signals) {
-            defer { std.sys.Signals.close(move signals) ?? () }
-            srv.run_tls_on_signals(move tls_srv, signals) catch {
-                std.sys.IoError { .. } => fail map_route_or_io_err("I/O error in TLS server loop"),
-                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail map_route_or_io_err("route conflict"),
-            }
-        } else {
-            srv.run_tls(move tls_srv) catch {
-                std.sys.IoError { .. } => fail map_route_or_io_err("I/O error in TLS server loop"),
-                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail map_route_or_io_err("route conflict"),
-            }
-        }
-    } else if watch_signals {
-        let (srv, signals) = prepare_plain_signal_loop(move server)?
-        defer { std.sys.Signals.close(move signals) ?? () }
-        srv.run_on_signals(signals) catch {
-            std.sys.IoError { .. } => fail map_route_or_io_err("I/O error in HTTP server loop"),
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail map_route_or_io_err("route conflict"),
-        }
-    } else {
-        server.run() catch {
-            std.sys.IoError { .. } => fail map_route_or_io_err("I/O error in HTTP server loop"),
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail map_route_or_io_err("route conflict"),
-        }
-    }
-}
-
-/// Runs a `BoundServer` backed by sharded `Shared<FlociGateway>` with an active `http.WorkerPool`
-/// under `PoolTasks` so independent AWS services execute in parallel across worker threads.
-pub fn serve_bound(
-    move server: http.BoundServer,
-    gw: std.sync.Shared<FlociGateway>,
-    tls_enabled: bool,
-    ca: FlociCaBundle,
-    watch_signals: bool,
-) needs {
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Signals,
-    std.tasks.Tasks,
-    tls.Tls,
-} fails { GatewayError } {
-    let max_w = http.WorkerPool.max_workers()
-    let desired_w = if max_w >= 8u64 { 8u64 } else if max_w >= 2u64 { max_w } else { 0u64 }
-    if desired_w >= 2u64 {
-        let pool_res = try http.WorkerPool.new(http.WorkerConfig {
-            offload: http.OffloadOptions { max_in_flight: 128u64 },
-            workers: desired_w,
-            max_response_bytes: 67_108_864u64,
-        })
-        match move pool_res {
-            .Ok(pool) => {
-                defer pool.release()
-                let gw_worker = std.sync.Shared.share(gw)
-                defer std.sync.Shared.release_with<FlociGateway>(move gw_worker, { move inner => inner.close() })
-                let run_err: Option<GatewayError> = provide {
-                    GatewayExchange(gw),
-                    GatewayWorkerHandler(gw_worker),
-                    http.Ticker.None,
-                    http.SseHub.None,
-                    http.PipeLane.None,
-                } {
-                    scope {
-                        let t_pool = fork { pool.run() }
-                        defer {
-                            pool.close()
-                            let _ = t_pool.join()
-                        }
-                        provide { http.WorkerLane.FromPool(pool) } {
-                            match try run_server_loop(move server, tls_enabled, ca, watch_signals) {
-                                .Ok(_) => .None,
-                                .Err(e) => .Some(e),
-                            }
-                        }
-                    }
-                }
-                if run_err is .Some(e) {
-                    fail e
-                }
-                return
-            },
-            .Err(_) => (),
-        }
-    }
-    provide {
-        GatewayExchange(gw),
-        http.Ticker.None,
-        http.SseHub.None,
-        http.WorkerLane.None,
-        http.PipeLane.None,
-    } {
-        run_server_loop(move server, tls_enabled, ca, watch_signals)?
-    }
-}
-
-/// Opens `FlociGateway`, binds the HTTP/MQTT/PG listeners, prints the banner, and serves under
-/// structured concurrency (`scope` + `CancelSource`) until SIGINT/SIGTERM.
+/// Boots the live `blood-floci` server using `cfg`, prints the startup banner, and blocks
+/// until `SIGINT` / `SIGTERM`, flushing persistent state and cleaning up containers on exit.
 pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
     std.sys.Fs,
     std.sys.Process,
@@ -308,16 +43,7 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
     std.sys.Stdio,
     std.tasks.Tasks,
     std.Log,
-    tls.Tls,
 } {
-    // Mask SIGINT/SIGTERM before spawning background tasks so worker threads inherit the mask
-    // and signals always land cleanly on the main loop's signalfd for deterministic cleanup.
-    let pre_signals: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
-    defer {
-        if move pre_signals is .Some(sig) {
-            std.sys.Signals.close(move sig) ?? ()
-        }
-    }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let gw = FlociGateway.open(cfg, now_ms) catch {
         e => {
@@ -333,8 +59,7 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
         std.sync.Shared.release_with<FlociGateway>(move gw_shared, { move inner => inner.close() })
     }
 
-    let srv_cfg = build_server_config(cfg)
-    let (server, handle) = http.BoundServer.bind(move srv_cfg) catch {
+    let server = BoundMuxServer.bind(cfg) catch {
         e => {
             std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge_ref)
             std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move rds_bridge_ref, { move b => b.close() })
@@ -342,10 +67,9 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
             return 1u8
         },
     }
-    defer handle.release()
 
     let eff_cfg = cfg.clone()
-    eff_cfg.port = handle.port()
+    eff_cfg.port = server.local_port()
     std.sync.Shared.with<FlociGateway, ()>(gw_shared, { g =>
         g.set_port(eff_cfg.port)
     })
@@ -395,11 +119,20 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
             }
         }
 
-        serve_bound(move server, gw_shared, eff_cfg.tls_enabled, ca, true) catch {
-            e => {
-                std.sys.Stdio.eprintln("blood-floci: server error: $e")
-                exit_code = 1u8
-            },
+        let srv_box = std.sync.Mutex.new<Option<BoundMuxServer>>(.Some(move server))
+        defer {
+            if move (std.sync.Mutex.into_inner(move srv_box)) is .Some(unstarted_s) {
+                unstarted_s.close()
+            }
+        }
+        let taken_srv = srv_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+        if move taken_srv is .Some(bound_srv) {
+            BoundMuxServer.run(move bound_srv, gw_shared, ca, true, aux_cancel) catch {
+                e => {
+                    std.sys.Stdio.eprintln("blood-floci: server error: $e")
+                    exit_code = 1u8
+                },
+            }
         }
     }
     exit_code
