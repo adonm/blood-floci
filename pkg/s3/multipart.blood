@@ -1,577 +1,212 @@
 /// S3 Multipart Upload operations: Create, UploadPart, UploadPartCopy, Complete, Abort, ListParts, ListUploads.
 namespace floci_s3
 
-priv struct CompletePartSpec {
-    pub part_number: u64,
-    pub etag: str,
+priv struct CompletePartSpec { pub part_number: u64, pub etag: str }
+priv struct UploadSummary { pub key: str, pub upload_id: str, pub initiated_ms: i64 }
+
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase") priv struct InitiateMultipartXml { pub bucket: str, pub key: str, pub upload_id: str }
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase") priv struct CopyPartResultXml { pub last_modified: str, @floci_core.AwsXml(tag: "ETag") pub etag: str }
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+priv struct CompleteMultipartXml {
+    pub location: str, pub bucket: str, pub key: str, @floci_core.AwsXml(tag: "ETag") pub etag: str,
+    @floci_core.AwsXml(tag: "ChecksumSHA256") pub checksum_sha256: str, @floci_core.AwsXml(tag: "ChecksumCRC32") pub checksum_crc32: str,
+    pub checksum_type: str, pub version_id: Option<str> = .None,
+}
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+priv struct ListPartItemXml { pub part_number: u64, pub last_modified: str, @floci_core.AwsXml(tag: "ETag") pub etag: str, pub size: u64 }
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+priv struct ListPartsResultXml {
+    pub bucket: str, pub key: str, pub upload_id: str, pub part_number_marker: u64, pub max_parts: u64, pub is_truncated: bool,
+    @floci_core.AwsXml(tag: "Part") pub parts: Vec<ListPartItemXml>, pub next_part_number_marker: Option<u64> = .None,
+    pub initiator: S3PrincipalXml, pub owner: S3PrincipalXml, pub storage_class: str,
+}
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+priv struct UploadItemXml { pub key: str, pub upload_id: str, pub initiator: S3PrincipalXml, pub owner: S3PrincipalXml, pub storage_class: str, pub initiated: str }
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+priv struct ListMultipartUploadsResultXml {
+    pub bucket: str, pub key_marker: str, pub upload_id_marker: str, pub prefix: str,
+    @floci_core.AwsXml(omit_empty: true) pub delimiter: str = "", pub max_uploads: u64, pub is_truncated: bool,
+    pub encoding_type: Option<str> = .None, @floci_core.AwsXml(tag: "Upload") pub uploads: Vec<UploadItemXml>,
+    pub next_key_marker: Option<str> = .None, pub next_upload_id_marker: Option<str> = .None,
+    @floci_core.AwsXml(tag: "CommonPrefixes") pub common_prefixes: Vec<S3CommonPrefixXml>,
 }
 
-/// `POST /{bucket}/{key}?uploads` -> `CreateMultipartUpload`
-priv fn handle_create_multipart_upload(
-    mut s: S3State,
-    bucket_name: str,
-    key: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let upload_id = next_upload_id(mut s)
-    let hdrs = extract_object_write_headers(req, s.hash_key)
-
-    let upload = MultipartUpload {
-        upload_id: upload_id.clone(),
-        key: key.clone(),
-        content_type: hdrs.content_type,
-        content_encoding: hdrs.content_encoding,
-        cache_control: hdrs.cache_control,
-        content_disposition: hdrs.content_disposition,
-        checksum_type: req.header("x-amz-checksum-type"),
-        metadata: hdrs.metadata,
-        tags: hdrs.tags,
-        initiated_ms: req.caller.now_epoch_ms,
-        parts: [],
-    }
-    let _ = b.uploads.put(upload_id.clone(), move upload)
-    let _ = s.buckets.put(bucket_name.clone(), move b)
-
-    let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("InitiateMultipartUploadResult", S3_XMLNS)
-    w.elem("Bucket", bucket_name)
-    w.elem("Key", key)
-    w.elem("UploadId", upload_id)
-    w.close("InitiateMultipartUploadResult")
-    dispatch_resp(s3_xml_ok(w.finish(), req_id))
-}
-
-/// `PUT /{bucket}/{key}?partNumber=N&uploadId=ID` -> `UploadPart` or `UploadPartCopy`
 priv fn take_upload_for_key(mut b: BucketData, upload_id: str, key: str) -> Option<MultipartUpload> {
-    let .Some(upload) = b.uploads.remove(upload_id.clone()) else { return .None }
-    if upload.key != key {
-        let _ = b.uploads.put(upload_id.clone(), move upload)
-        return .None
-    }
-    .Some(move upload)
-}
-
-priv fn handle_upload_part(
-    mut s: S3State,
-    bucket_name: str,
-    key: str,
-    upload_id: str,
-    part_num_raw: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let resource = "/$bucket_name/$key"
-    let part_number = std.num.parse_u64(part_num_raw.trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-    if part_number < 1u64 || part_number > 10000u64 {
-        return dispatch_resp(s3_err(
-            400u16,
-            "InvalidArgument",
-            "Part number must be an integer between 1 and 10000, inclusive",
-            resource,
-            req_id,
-        ))
-    }
-
-    if req.header("x-amz-copy-source") is .Some(copy_src_raw) {
-        return handle_upload_part_copy(mut s, bucket_name, key, upload_id, part_number, copy_src_raw, req)
-    }
-
-    let .Some(body_bytes) = decode_request_body(req) else {
-        return dispatch_resp(s3_err(400u16, "IncompleteBody", "Malformed aws-chunked body.", resource, req_id))
-    }
-    if validate_upload_digests(body_bytes, req, resource) is .Some(err_resp) {
-        return dispatch_resp(move err_resp)
-    }
-
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let .Some(upload) = take_upload_for_key(mut b, upload_id, key) else {
-        let _ = s.buckets.put(bucket_name.clone(), move b)
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", resource, req_id))
-    }
-
-    let etag = quote_etag(floci_core.md5_hex(body_bytes))
-    upsert_upload_part(mut upload, UploadPartData {
-        part_number,
-        etag: etag.clone(),
-        data: body_bytes,
-        last_modified_ms: req.caller.now_epoch_ms,
-    })
-    let _ = b.uploads.put(upload_id.clone(), move upload)
-    let _ = s.buckets.put(bucket_name.clone(), move b)
-
-    dispatch_resp(s3_empty(200u16, req_id).with_header("ETag", etag))
-}
-
-priv fn handle_upload_part_copy(
-    mut s: S3State,
-    bucket_name: str,
-    key: str,
-    upload_id: str,
-    part_number: u64,
-    copy_src_raw: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let resource = "/$bucket_name/$key"
-    let .Some((src_bucket, src_key, src_ver_opt)) = parse_copy_source(copy_src_raw) else {
-        return dispatch_resp(s3_err(400u16, "InvalidArgument", "Invalid x-amz-copy-source header.", resource, req_id))
-    }
-
-    let part_bytes: Vec<u8> = []
-    let src_actual_vid: Option<str> = .None
-    match s.buckets.get_view_str(src_bucket) {
-        .None => return dispatch_resp(s3_no_such_bucket(src_bucket, req_id, false)),
-        .Some(sb) => {
-            let .Some(versions) = sb.objects.get_view_str(src_key) else {
-                return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$src_bucket/$src_key", req_id))
-            }
-            let idx_opt = match src_ver_opt {
-                .Some(vid) => find_version_idx_by_id(versions, vid),
-                .None => find_latest_version_idx(versions),
-            }
-            let .Some(idx) = idx_opt else {
-                return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key or version does not exist.", "/$src_bucket/$src_key", req_id))
-            }
-            let sv = versions[idx]
-            if sv.is_delete_marker {
-                return dispatch_resp(s3_err(404u16, "NoSuchKey", "The specified key does not exist.", "/$src_bucket/$src_key", req_id))
-            }
-            if req.header("x-amz-copy-source-range") is .Some(range_hdr) {
-                let .Some((first, last)) = parse_copy_source_range(range_hdr, sv.data.len()) else {
-                    return dispatch_resp(s3_err(416u16, "InvalidRange", "The requested copy source range is not valid.", resource, req_id))
-                }
-                part_bytes = clone_bytes(sv.data[first..last + 1u64])
-            } else {
-                part_bytes = clone_bytes(sv.data)
-            }
-            if sv.version_id != "null" {
-                src_actual_vid = .Some(sv.version_id.clone())
-            }
-        },
-    }
-
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let .Some(upload) = take_upload_for_key(mut b, upload_id, key) else {
-        let _ = s.buckets.put(bucket_name.clone(), move b)
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", resource, req_id))
-    }
-
-    let etag = quote_etag(floci_core.md5_hex(part_bytes))
-    upsert_upload_part(mut upload, UploadPartData {
-        part_number,
-        etag: etag.clone(),
-        data: part_bytes,
-        last_modified_ms: req.caller.now_epoch_ms,
-    })
-    let _ = b.uploads.put(upload_id.clone(), move upload)
-    let _ = s.buckets.put(bucket_name.clone(), move b)
-
-    let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("CopyPartResult", S3_XMLNS)
-    w.elem("LastModified", floci_core.format_iso8601_millis(req.caller.now_epoch_ms))
-    w.elem("ETag", etag)
-    w.close("CopyPartResult")
-    let resp = s3_xml_ok(w.finish(), req_id)
-    if src_actual_vid is .Some(svid) {
-        resp = resp.with_header("x-amz-copy-source-version-id", svid)
-    }
-    dispatch_resp(move resp)
-}
-
-priv fn upsert_upload_part(mut upload: MultipartUpload, move part: UploadPartData) {
-    for i in 0..upload.parts.len() {
-        if upload.parts[i].part_number == part.part_number {
-            upload.parts[i] = move part
-            return
-        }
-    }
-    upload.parts.push(move part)
+    let .Some(up) = b.uploads.remove(upload_id.clone()) else { return .None }
+    if up.key != key { let _ = b.uploads.put(upload_id.clone(), move up); return .None }
+    .Some(move up)
 }
 
 priv fn find_upload_part_idx(parts: [UploadPartData], part_number: u64) -> Option<u64> {
-    for i in 0..parts.len() {
-        if parts[i].part_number == part_number {
-            return .Some(i)
-        }
-    }
+    for i in 0..parts.len() { if parts[i].part_number == part_number { return .Some(i) } }
     .None
 }
 
-/// `POST /{bucket}/{key}?uploadId=ID` -> `CompleteMultipartUpload`
-priv fn handle_complete_multipart_upload(
-    mut s: S3State,
-    bucket_name: str,
-    key: str,
-    upload_id: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let resource = "/$bucket_name/$key"
+priv fn handle_create_multipart_upload(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else { fail err_no_bucket() }
+    let upload_id = next_upload_id(mut s); let wh = extract_object_write_headers(req, s.hash_key)
+    let _ = b.uploads.put(upload_id.clone(), MultipartUpload {
+        upload_id: upload_id.clone(), key: key.clone(), hdrs: wh.http, checksum_type: req.header("x-amz-checksum-type"),
+        metadata: wh.metadata, tags: wh.tags, initiated_ms: req.caller.now_epoch_ms, parts: [],
+    })
+    let _ = s.buckets.put(bucket_name.clone(), move b)
+    dispatch_resp(s3_xml_dto("InitiateMultipartUploadResult", InitiateMultipartXml { bucket: bucket_name.clone(), key: key.clone(), upload_id }, req.caller.request_id))
+}
 
-    let .Some(root) = floci_core.parse_xml(req.body) else {
-        return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid CompleteMultipartUpload XML.", resource, req_id))
+priv fn handle_upload_part(mut s: S3State, bucket_name: str, key: str, upload_id: str, qp: floci_core.QueryParams, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let part_number = qp.get_u64("partNumber") ?? 0u64
+    if part_number < 1u64 || part_number > 10000u64 { fail floci_core.AwsError.bad_request("InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive") }
+    let is_copy = req.header("x-amz-copy-source") is .Some(_)
+    let src_actual_vid: Option<str> = .None
+    let body_bytes = if req.header("x-amz-copy-source") is .Some(copy_src_raw) {
+        let src = load_copy_source(s, copy_src_raw)?
+        src_actual_vid = src.actual_vid
+        if req.header("x-amz-copy-source-range") is .Some(range_hdr) {
+            let .Some((first, last)) = parse_copy_source_range(range_hdr, src.data.len()) else { fail floci_core.AwsError.new("InvalidRange", "The requested copy source range is not valid.", 416u16) }
+            clone_bytes(src.data[first..last + 1u64])
+        } else { src.data }
+    } else {
+        let decoded = decode_request_body(req)?; validate_upload_digests(decoded, req)?; decoded
     }
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else { fail err_no_bucket() }
+    let .Some(upload) = take_upload_for_key(mut b, upload_id, key) else { let _ = s.buckets.put(bucket_name.clone(), move b); fail err_no_upload() }
+    let etag = quote_etag(floci_core.md5_hex(body_bytes))
+    let part = UploadPartData { part_number, etag: etag.clone(), data: body_bytes, last_modified_ms: req.caller.now_epoch_ms }
+    match find_upload_part_idx(upload.parts, part_number) { .Some(i) => upload.parts[i] = move part, .None => upload.parts.push(move part) }
+    let _ = b.uploads.put(upload_id.clone(), move upload); let _ = s.buckets.put(bucket_name.clone(), move b)
+    if is_copy {
+        dispatch_resp(with_opt_hdr(s3_xml_dto("CopyPartResult", CopyPartResultXml { last_modified: floci_core.format_iso8601_millis(req.caller.now_epoch_ms), etag }, req.caller.request_id), "x-amz-copy-source-version-id", src_actual_vid))
+    } else { dispatch_resp(s3_empty(200u16, req.caller.request_id).with_header("ETag", etag)) }
+}
+
+priv fn handle_complete_multipart_upload(mut s: S3State, bucket_name: str, key: str, upload_id: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let .Some(root) = floci_core.parse_xml(req.body) else { fail err_malformed("Invalid CompleteMultipartUpload XML.") }
     let specs: Vec<CompletePartSpec> = []
     for pn in root.children_named("Part") {
-        let num_str = (pn.child_text("PartNumber") ?? "").trim()
-        let num = std.num.parse_u64(num_str) catch {
-            std.Malformed { .. } => return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid PartNumber.", resource, req_id)),
-            std.Overflow { .. } => return dispatch_resp(s3_err(400u16, "MalformedXML", "Invalid PartNumber.", resource, req_id)),
-        }
-        let etag = (pn.child_text("ETag") ?? "").trim()
-        specs.push(CompletePartSpec { part_number: num, etag })
+        let .Some(num) = parse_u64_opt(pn.child_text("PartNumber") ?? "") else { fail err_malformed("Invalid PartNumber.") }
+        specs.push(CompletePartSpec { part_number: num, etag: (pn.child_text("ETag") ?? "").trim() })
     }
-    if specs.is_empty() {
-        return dispatch_resp(s3_err(400u16, "MalformedXML", "You must specify at least one part.", resource, req_id))
-    }
+    if specs.is_empty() { fail err_malformed("You must specify at least one part.") }
 
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let .Some(upload) = take_upload_for_key(mut b, upload_id, key) else {
-        let _ = s.buckets.put(bucket_name.clone(), move b)
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", resource, req_id))
-    }
-
-    // Validate part order, existence, and ETags before concatenating.
-    let prev_num: u64 = 0u64
-    let part_indices: Vec<u64> = []
-    let total_size: u64 = 0u64
+    let .Some(bv) = s.buckets.get_view_str(bucket_name) else { fail err_no_bucket() }
+    let .Some(upv) = bv.uploads.get_view_str(upload_id) else { fail err_no_upload() }
+    if upv.key != key { fail err_no_upload() }
+    let prev_num: u64 = 0u64; let part_indices: Vec<u64> = []; let total_size: u64 = 0u64
     for sp in specs {
-        if sp.part_number <= prev_num {
-            let _ = b.uploads.put(upload_id.clone(), move upload)
-            let _ = s.buckets.put(bucket_name.clone(), move b)
-            return dispatch_resp(s3_err(400u16, "InvalidPartOrder", "The list of parts was not in ascending order.", resource, req_id))
-        }
+        if sp.part_number <= prev_num { fail floci_core.AwsError.bad_request("InvalidPartOrder", "The list of parts was not in ascending order.") }
         prev_num = sp.part_number
-        let .Some(pidx) = find_upload_part_idx(upload.parts, sp.part_number) else {
-            let _ = b.uploads.put(upload_id.clone(), move upload)
-            let _ = s.buckets.put(bucket_name.clone(), move b)
-            return dispatch_resp(s3_err(400u16, "InvalidPart", "Part ${sp.part_number} could not be found.", resource, req_id))
-        }
-        if !sp.etag.is_empty() && normalize_etag(sp.etag) != normalize_etag(upload.parts[pidx].etag) {
-            let _ = b.uploads.put(upload_id.clone(), move upload)
-            let _ = s.buckets.put(bucket_name.clone(), move b)
-            return dispatch_resp(s3_err(400u16, "InvalidPart", "Part ${sp.part_number} has an invalid ETag.", resource, req_id))
-        }
-        total_size += upload.parts[pidx].data.len()
-        part_indices.push(pidx)
+        let .Some(pidx) = find_upload_part_idx(upv.parts, sp.part_number) else { fail floci_core.AwsError.bad_request("InvalidPart", "Part ${sp.part_number} could not be found.") }
+        if !sp.etag.is_empty() && normalize_etag(sp.etag) != normalize_etag(upv.parts[pidx].etag) { fail floci_core.AwsError.bad_request("InvalidPart", "Part ${sp.part_number} has an invalid ETag.") }
+        total_size += upv.parts[pidx].data.len(); part_indices.push(pidx)
     }
+    check_write_preconditions(bv, key, req)?
 
-    // Check write preconditions (If-Match / If-None-Match) if supplied.
-    if check_write_preconditions(b, key, req) is .Some(err_resp) {
-        let _ = b.uploads.put(upload_id.clone(), move upload)
-        let _ = s.buckets.put(bucket_name.clone(), move b)
-        return dispatch_resp(move err_resp)
-    }
-
-    // Concatenate part bytes, raw 16-byte MD5, raw 32-byte SHA-256, and raw 4-byte BE CRC32 digests for S3 composite checksums.
-    let combined = std.bytes.Bytes.with_capacity(total_size)
-    let raw_md5s = std.bytes.Bytes.with_capacity(part_indices.len() * 16u64)
-    let raw_sha256s = std.bytes.Bytes.with_capacity(part_indices.len() * 32u64)
-    let raw_crc32s = std.bytes.Bytes.with_capacity(part_indices.len() * 4u64)
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else { fail err_no_bucket() }
+    let .Some(upload) = take_upload_for_key(mut b, upload_id, key) else { let _ = s.buckets.put(bucket_name.clone(), move b); fail err_no_upload() }
+    let n_parts = part_indices.len()
+    let combined = std.bytes.Bytes.with_capacity(total_size); let raw_md5s = std.bytes.Bytes.with_capacity(n_parts * 16u64)
+    let raw_sha256s = std.bytes.Bytes.with_capacity(n_parts * 32u64); let raw_crc32s = std.bytes.Bytes.with_capacity(n_parts * 4u64)
     let part_infos: Vec<ObjectPartInfo> = []
     for pidx in part_indices {
-        let p = upload.parts[pidx]
-        combined.push_bytes(p.data)
-        let part_hex = normalize_etag(p.etag)
-        let digest_bytes = std.enc.hex_decode_vec(part_hex) catch { std.Malformed { .. } => [] }
-        raw_md5s.push_bytes(digest_bytes)
-        let part_sha = std.crypto.sha256(p.data)
-        raw_sha256s.push_bytes(part_sha)
-        let part_crc = floci_core.crc32_u32(p.data)
-        raw_crc32s.push_u32_be(part_crc)
-        part_infos.push(ObjectPartInfo {
-            part_number: p.part_number,
-            size: p.data.len(),
-            checksum_sha256: std.enc.base64_str(part_sha, .Standard),
-            checksum_crc32: floci_core.crc32_base64(p.data),
-        })
+        let p = upload.parts[pidx]; combined.push_bytes(p.data)
+        let md5_part: Vec<u8> = std.enc.hex_decode_vec(normalize_etag(p.etag)) catch { std.Malformed { .. } => [] }
+        raw_md5s.push_bytes(md5_part)
+        let part_sha = std.crypto.sha256(p.data); raw_sha256s.push_bytes(part_sha); raw_crc32s.push_u32_be(floci_core.crc32_u32(p.data))
+        part_infos.push(ObjectPartInfo { part_number: p.part_number, size: p.data.len(), checksum_sha256: std.enc.base64_str(part_sha, .Standard), checksum_crc32: floci_core.crc32_base64(p.data) })
     }
-    let composite_hex = floci_core.md5_hex(raw_md5s.view_of())
-    let composite_etag = "\"${composite_hex}-${part_indices.len()}\""
-    let composite_sha256 = "${floci_core.sha256_base64(raw_sha256s.view_of())}-${part_indices.len()}"
-    let composite_crc32 = "${floci_core.crc32_base64(raw_crc32s.view_of())}-${part_indices.len()}"
-    let req_ct: Option<str> = match req.header("x-amz-checksum-type") {
-        .Some(ct) => .Some(ct),
-        .None => upload.checksum_type.clone(),
-    }
-    let want_full = match req_ct {
-        .Some(ct) => floci_core.eq_ascii_ci(ct.trim(), "FULL_OBJECT"),
-        .None => false,
-    }
-    let eff_checksum_type = if want_full { "FULL_OBJECT" } else { "COMPOSITE" }
-    let final_bytes = std.bytes.Bytes.into_vec(move combined)
-
-    let stored = store_object_version(
-        mut s,
-        mut b,
-        key,
-        move final_bytes,
-        upload.content_type,
-        upload.content_encoding,
-        upload.cache_control,
-        upload.content_disposition,
-        move upload.metadata,
-        move upload.tags,
-        .Some(composite_etag),
-        req.caller.now_epoch_ms,
-    )
-    let eff_sha256 = if want_full { stored.sha256_b64.clone() } else { composite_sha256.clone() }
-    let eff_crc32 = if want_full { stored.crc32_b64.clone() } else { composite_crc32.clone() }
-    // Patch the newly stored latest version's composite checksums, checksum_type, and part metadata
+    let composite_etag = "\"${floci_core.md5_hex(raw_md5s.view_of())}-$n_parts\""
+    let req_ct: Option<str> = match req.header("x-amz-checksum-type") { .Some(ct) => .Some(ct), .None => upload.checksum_type.clone() }
+    let want_full = match req_ct { .Some(ct) => floci_core.eq_ascii_ci(ct.trim(), "FULL_OBJECT"), .None => false }
+    let eff_ct = if want_full { "FULL_OBJECT" } else { "COMPOSITE" }
+    let stored = store_object_version(mut s, mut b, key, std.bytes.Bytes.into_vec(move combined), upload.hdrs, move upload.metadata, move upload.tags, .Some(composite_etag), req.caller.now_epoch_ms)
+    let eff_sha = if want_full { stored.sha256_b64 } else { "${floci_core.sha256_base64(raw_sha256s.view_of())}-$n_parts" }
+    let eff_crc = if want_full { stored.crc32_b64 } else { "${floci_core.crc32_base64(raw_crc32s.view_of())}-$n_parts" }
     if b.objects.remove(key.clone()) is .Some(vers) {
         if !vers.is_empty() {
-            let last_i = vers.len() - 1u64
-            vers[last_i].checksum_sha256 = eff_sha256.clone()
-            vers[last_i].checksum_crc32 = eff_crc32.clone()
-            vers[last_i].checksum_type = eff_checksum_type.clone()
-            vers[last_i].parts = move part_infos
+            let li = vers.len() - 1u64; vers[li].checksum_sha256 = eff_sha.clone(); vers[li].checksum_crc32 = eff_crc.clone()
+            vers[li].checksum_type = eff_ct.clone(); vers[li].parts = move part_infos
         }
         let _ = b.objects.put(key.clone(), move vers)
     }
-    let events = build_notification_events(
-        b,
-        "s3:ObjectCreated:CompleteMultipartUpload",
-        key,
-        total_size,
-        stored.etag,
-        stored.version_id,
-        req.caller.now_epoch_ms,
-    )
+    let events = build_notification_events(b, "s3:ObjectCreated:CompleteMultipartUpload", key, total_size, stored.etag, stored.version_id, req.caller.now_epoch_ms)
     let _ = s.buckets.put(bucket_name.clone(), move b)
-
-    let loc = "${req.caller.base_url}/$bucket_name/$key"
-    let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("CompleteMultipartUploadResult", S3_XMLNS)
-    w.elem("Location", loc)
-    w.elem("Bucket", bucket_name)
-    w.elem("Key", key)
-    w.elem("ETag", stored.etag)
-    w.elem("ChecksumSHA256", eff_sha256)
-    w.elem("ChecksumCRC32", eff_crc32)
-    w.elem("ChecksumType", eff_checksum_type)
-    if stored.version_id is .Some(vid) {
-        w.elem("VersionId", vid)
-    }
-    w.close("CompleteMultipartUploadResult")
-
-    let resp = s3_xml_ok(w.finish(), req_id)
-        .with_header("ETag", stored.etag)
-        .with_header("x-amz-checksum-sha256", eff_sha256)
-        .with_header("x-amz-checksum-crc32", eff_crc32)
-        .with_header("x-amz-checksum-type", eff_checksum_type)
-    if stored.version_id is .Some(vid) {
-        resp = resp.with_header("x-amz-version-id", vid)
-    }
+    let resp = with_opt_hdr(
+        s3_xml_dto("CompleteMultipartUploadResult", CompleteMultipartXml {
+            location: "${req.caller.base_url}/$bucket_name/$key", bucket: bucket_name.clone(), key: key.clone(), etag: stored.etag.clone(),
+            checksum_sha256: eff_sha.clone(), checksum_crc32: eff_crc.clone(), checksum_type: eff_ct.clone(), version_id: stored.version_id.clone(),
+        }, req.caller.request_id)
+            .with_header("ETag", stored.etag).with_header("x-amz-checksum-sha256", eff_sha)
+            .with_header("x-amz-checksum-crc32", eff_crc).with_header("x-amz-checksum-type", eff_ct),
+        "x-amz-version-id", stored.version_id,
+    )
     dispatch_with_events(move resp, move events)
 }
 
-/// `DELETE /{bucket}/{key}?uploadId=ID` -> `AbortMultipartUpload`
-priv fn handle_abort_multipart_upload(
-    mut s: S3State,
-    bucket_name: str,
-    key: str,
-    upload_id: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let .Some(_) = take_upload_for_key(mut b, upload_id, key) else {
-        let _ = s.buckets.put(bucket_name.clone(), move b)
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", "/$bucket_name/$key", req_id))
-    }
+priv fn handle_abort_multipart_upload(mut s: S3State, bucket_name: str, key: str, upload_id: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let .Some(b) = s.buckets.remove(bucket_name.clone()) else { fail err_no_bucket() }
+    let .Some(_) = take_upload_for_key(mut b, upload_id, key) else { let _ = s.buckets.put(bucket_name.clone(), move b); fail err_no_upload() }
     let _ = s.buckets.put(bucket_name.clone(), move b)
-    dispatch_resp(s3_empty(204u16, req_id))
+    dispatch_resp(s3_empty(204u16, req.caller.request_id))
 }
 
-/// `GET /{bucket}/{key}?uploadId=ID` -> `ListParts`
-priv fn handle_list_parts(
-    s: S3State,
-    bucket_name: str,
-    key: str,
-    upload_id: str,
-    req: floci_core.AwsRequest,
-) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let .Some(upload) = b.uploads.get_view_str(upload_id) else {
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", "/$bucket_name/$key", req_id))
-    }
-    if upload.key != key {
-        return dispatch_resp(s3_err(404u16, "NoSuchUpload", "The specified multipart upload does not exist.", "/$bucket_name/$key", req_id))
-    }
-
-    let qp = req.query_params()
-    let marker = qp.get_u64("part-number-marker") ?? 0u64
-    let max_parts = qp.get_u64("max-parts") ?? 1000u64
-
-    // Collect indices sorted by part_number and filtered by marker.
+priv fn handle_list_parts(s: S3State, bucket_name: str, key: str, upload_id: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else { fail err_no_bucket() }
+    let .Some(upload) = b.uploads.get_view_str(upload_id) else { fail err_no_upload() }
+    if upload.key != key { fail err_no_upload() }
+    let qp = req.query_params(); let max_parts = qp.get_u64("max-parts") ?? 1000u64; let marker = qp.get_u64("part-number-marker") ?? 0u64
     let indices: Vec<u64> = []
-    for i in 0..upload.parts.len() {
-        if upload.parts[i].part_number > marker {
-            indices.push(i)
-        }
-    }
-    indices.sort_by({ a, b_idx => upload.parts[a].part_number.cmp(upload.parts[b_idx].part_number) })
-
+    for i in 0..upload.parts.len() { if upload.parts[i].part_number > marker { indices.push(i) } }
+    indices.sort_by({ ia, ib => upload.parts[ia].part_number.cmp(upload.parts[ib].part_number) })
     let is_truncated = max_parts > 0u64 && indices.len() > max_parts
     let take_n = if indices.len() < max_parts { indices.len() } else { max_parts }
-    let next_marker: u64 = 0u64
-
-    let owner_cid = canonical_owner_id(b.account_id)
-    let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("ListPartsResult", S3_XMLNS)
-    w.elem("Bucket", bucket_name)
-    w.elem("Key", key)
-    w.elem("UploadId", upload_id)
-    w.elem_u64("PartNumberMarker", marker)
-    w.elem_u64("MaxParts", max_parts)
-    w.elem_bool("IsTruncated", is_truncated)
-
+    let parts_xml: Vec<ListPartItemXml> = []; let next_marker: u64 = 0u64
     for j in 0..take_n {
-        let p = upload.parts[indices[j]]
-        next_marker = p.part_number
-        w.open("Part")
-        w.elem_u64("PartNumber", p.part_number)
-        w.elem("LastModified", floci_core.format_iso8601_millis(p.last_modified_ms))
-        w.elem("ETag", p.etag)
-        w.elem_u64("Size", p.data.len())
-        w.close("Part")
+        let p = upload.parts[indices[j]]; next_marker = p.part_number
+        parts_xml.push(ListPartItemXml { part_number: p.part_number, last_modified: floci_core.format_iso8601_millis(p.last_modified_ms), etag: p.etag.clone(), size: p.data.len() })
     }
-    if is_truncated {
-        w.elem_u64("NextPartNumberMarker", next_marker)
-    }
-    write_xml_principal(mut w, "Initiator", owner_cid)
-    write_xml_principal(mut w, "Owner", owner_cid)
-    w.elem("StorageClass", "STANDARD")
-    w.close("ListPartsResult")
-    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+    let owner = s3_owner(b.account_id)
+    dispatch_resp(s3_xml_dto("ListPartsResult", ListPartsResultXml {
+        bucket: bucket_name.clone(), key: key.clone(), upload_id: upload_id.clone(), part_number_marker: marker, max_parts, is_truncated,
+        parts: parts_xml, next_part_number_marker: if is_truncated { .Some(next_marker) } else { .None },
+        initiator: owner.clone(), owner, storage_class: "STANDARD",
+    }, req.caller.request_id))
 }
 
-priv struct UploadSummary {
-    pub key: str,
-    pub upload_id: str,
-    pub initiated_ms: i64,
-}
-
-/// `GET /{bucket}?uploads` -> `ListMultipartUploads`
-priv fn handle_list_multipart_uploads(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(b) = s.buckets.get_view_str(bucket_name) else {
-        return dispatch_resp(s3_no_such_bucket(bucket_name, req_id, false))
-    }
-    let qp = req.query_params()
-    let clq = parse_common_list_query(qp, "max-uploads")
-    let prefix = clq.prefix
-    let delimiter = clq.delimiter
-    let max_uploads = clq.max_items
-    let encoding_type = clq.encoding_type
-    let key_marker = qp.get("key-marker") ?? ""
-    let upload_id_marker = qp.get("upload-id-marker") ?? ""
-
-    let all: Vec<UploadSummary> = []
-    let seen_prefixes: std.SecureMap<str, bool> = std.SecureMap.with_key(s.hash_key)
-    let common_prefixes: Vec<str> = []
-
-    let uids = b.uploads.keys()
-    for uid in uids {
+priv fn handle_list_multipart_uploads(s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let .Some(b) = s.buckets.get_view_str(bucket_name) else { fail err_no_bucket() }
+    let qp = req.query_params(); let clq = parse_common_list_query(qp, "max-uploads")
+    let key_marker = qp.get("key-marker") ?? ""; let upload_id_marker = qp.get("upload-id-marker") ?? ""
+    let all: Vec<UploadSummary> = []; let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(s.hash_key); let common_prefixes: Vec<str> = []
+    for uid in b.uploads.keys() {
         let .Some(up) = b.uploads.get_view_str(uid) else { continue }
-        if !up.key.starts_with(prefix) {
-            continue
+        if !up.key.starts_with(clq.prefix) { continue }
+        if compute_common_prefix(up.key, clq.prefix, clq.delimiter) is .Some(cp) {
+            if !seen.contains_str(cp) { let _ = seen.put(cp.clone(), true); common_prefixes.push(cp) }; continue
         }
-        if compute_common_prefix(up.key, prefix, delimiter) is .Some(cp) {
-            if !seen_prefixes.contains_str(cp) {
-                let _ = seen_prefixes.put(cp.clone(), true)
-                common_prefixes.push(cp)
-            }
-            continue
-        }
-        all.push(UploadSummary {
-            key: up.key.clone(),
-            upload_id: up.upload_id.clone(),
-            initiated_ms: up.initiated_ms,
-        })
+        all.push(UploadSummary { key: up.key.clone(), upload_id: up.upload_id.clone(), initiated_ms: up.initiated_ms })
     }
-
-    all.sort_by({ a, b_up =>
-        let kc = a.key.cmp(b_up.key)
-        if kc is .Equal { a.upload_id.cmp(b_up.upload_id) } else { kc }
-    })
+    all.sort_by({ a, b_up => let kc = a.key.cmp(b_up.key); if kc is .Equal { a.upload_id.cmp(b_up.upload_id) } else { kc } })
     common_prefixes.sort()
-
     let filtered: Vec<UploadSummary> = []
     for item in all {
-        if !key_marker.is_empty() {
-            if item.key < key_marker {
-                continue
-            }
-            if item.key == key_marker && (upload_id_marker.is_empty() || item.upload_id <= upload_id_marker) {
-                continue
-            }
-        }
-        filtered.push(UploadSummary {
-            key: item.key.clone(),
-            upload_id: item.upload_id.clone(),
-            initiated_ms: item.initiated_ms,
-        })
+        if !key_marker.is_empty() && (item.key < key_marker || (item.key == key_marker && (upload_id_marker.is_empty() || item.upload_id <= upload_id_marker))) { continue }
+        filtered.push(item.clone())
     }
-
-    let is_truncated = max_uploads > 0u64 && filtered.len() > max_uploads
-    let take_n = if filtered.len() < max_uploads { filtered.len() } else { max_uploads }
-    let next_key_marker = ""
-    let next_uid_marker = ""
-
-    let owner_cid = canonical_owner_id(b.account_id)
-    let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("ListMultipartUploadsResult", S3_XMLNS)
-    w.elem("Bucket", bucket_name)
-    w.elem("KeyMarker", maybe_encode_key(key_marker, encoding_type))
-    w.elem("UploadIdMarker", upload_id_marker)
-    w.elem("Prefix", maybe_encode_key(prefix, encoding_type))
-    if !delimiter.is_empty() {
-        w.elem("Delimiter", maybe_encode_key(delimiter, encoding_type))
-    }
-    w.elem_u64("MaxUploads", max_uploads)
-    w.elem_bool("IsTruncated", is_truncated)
-    if encoding_type is .Some(et) {
-        w.elem("EncodingType", et)
-    }
-
+    let is_truncated = clq.max_items > 0u64 && filtered.len() > clq.max_items
+    let take_n = if filtered.len() < clq.max_items { filtered.len() } else { clq.max_items }
+    let owner = s3_owner(b.account_id); let uploads_xml: Vec<UploadItemXml> = []; let next_km = ""; let next_um = ""
     for i in 0..take_n {
-        let u = filtered[i]
-        next_key_marker = u.key.clone()
-        next_uid_marker = u.upload_id.clone()
-        w.open("Upload")
-        w.elem("Key", maybe_encode_key(u.key, encoding_type))
-        w.elem("UploadId", u.upload_id)
-        write_xml_principal(mut w, "Initiator", owner_cid)
-        write_xml_principal(mut w, "Owner", owner_cid)
-        w.elem("StorageClass", "STANDARD")
-        w.elem("Initiated", floci_core.format_iso8601_millis(u.initiated_ms))
-        w.close("Upload")
+        let u = filtered[i]; next_km = u.key.clone(); next_um = u.upload_id.clone()
+        uploads_xml.push(UploadItemXml { key: maybe_encode_key(u.key, clq.encoding_type), upload_id: u.upload_id.clone(), initiator: owner.clone(), owner: owner.clone(), storage_class: "STANDARD", initiated: floci_core.format_iso8601_millis(u.initiated_ms) })
     }
-    if is_truncated {
-        w.elem("NextKeyMarker", maybe_encode_key(next_key_marker, encoding_type))
-        w.elem("NextUploadIdMarker", next_uid_marker)
-    }
-    for cp in common_prefixes {
-        w.open("CommonPrefixes")
-        w.elem("Prefix", maybe_encode_key(cp, encoding_type))
-        w.close("CommonPrefixes")
-    }
-    w.close("ListMultipartUploadsResult")
-    dispatch_resp(s3_xml_ok(w.finish(), req_id))
+    let cp_xml: Vec<S3CommonPrefixXml> = []
+    for cp in common_prefixes { cp_xml.push(S3CommonPrefixXml { prefix: maybe_encode_key(cp, clq.encoding_type) }) }
+    dispatch_resp(s3_xml_dto("ListMultipartUploadsResult", ListMultipartUploadsResultXml {
+        bucket: bucket_name.clone(), key_marker: maybe_encode_key(key_marker, clq.encoding_type), upload_id_marker,
+        prefix: maybe_encode_key(clq.prefix, clq.encoding_type),
+        delimiter: if clq.delimiter.is_empty() { "" } else { maybe_encode_key(clq.delimiter, clq.encoding_type) },
+        max_uploads: clq.max_items, is_truncated, encoding_type: clq.encoding_type.clone(), uploads: uploads_xml,
+        next_key_marker: if is_truncated { .Some(maybe_encode_key(next_km, clq.encoding_type)) } else { .None },
+        next_upload_id_marker: if is_truncated { .Some(next_um) } else { .None }, common_prefixes: cp_xml,
+    }, req.caller.request_id))
 }
