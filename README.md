@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-floci.svg)](https://bloodpkg.org/pkg/adonm/blood-floci/)
+
 <p align="center">
   <img src="assets/logo.svg" width="88" height="88" alt="blood-floci logo" />
 </p>
