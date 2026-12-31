@@ -1,1042 +1,371 @@
-/// DynamoDB PartiQL evaluator, key extractor, and handlers for
-/// `ExecuteStatement`, `ExecuteTransaction`, and `BatchExecuteStatement`.
+/// DynamoDB PartiQL key extractor and handlers for `ExecuteStatement`, `ExecuteTransaction`, and `BatchExecuteStatement`.
 namespace floci_dynamodb
 
-priv fn pql_lookup_table_and_pk(
-    s: DynamoDbState,
-    table_name: str,
-    item: std.SecureMap<str, AttrValue>,
-    req: floci_core.AwsRequest,
-) -> Result<(str, TableData, str), floci_core.AwsResponse> {
-    let (mk, table) = match lookup_table_by_name(s, table_name, req.caller) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(amz10_err(req, e)),
-    }
-    let pk_key = match build_primary_key_str(table, item) {
-        .Ok(k) => k,
-        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
-    }
-    .Ok((mk, table, pk_key))
+priv struct PqlKeyExtract { priv key_map: std.SecureMap<str, AttrValue>, priv extra_conds: Vec<CondExpr> }
+
+priv fn pql_eval_all_conds(conds: Vec<CondExpr>, item: std.SecureMap<str, AttrValue>) -> bool {
+    for c in conds { if !eval_cond_no_vals(c, item) { return false } }
+    true
 }
 
-priv fn pql_resolve_where_and_pk(
-    s: DynamoDbState,
-    table_name: str,
-    where_cond: PqlCond,
-    req: floci_core.AwsRequest,
-) -> Result<(str, TableData, PqlKeyExtract, str), floci_core.AwsResponse> {
-    let (mk, table, ext) = match pql_resolve_where_target(s, table_name, where_cond, req) {
-        .Ok(v) => v,
-        .Err(r) => return .Err(r),
-    }
-    let pk_key = match build_primary_key_str(table, ext.key_map) {
-        .Ok(k) => k,
-        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
-    }
-    .Ok((mk, table, ext, pk_key))
+priv fn pql_apply_updates(mut item: std.SecureMap<str, AttrValue>, actions: Vec<UpdateAction>) -> Result<Vec<str>, str> {
+    apply_update_actions(mut item, actions, std.SecureMap.with_key(floci_core.default_sip_key()))
 }
 
-priv fn pql_tx_prepare_where(
-    s: DynamoDbState,
-    table_name: str,
-    where_cond: PqlCond,
-    require_extra: bool,
-    missing_is_ok: bool,
-    mut seen_targets: std.SecureMap<str, bool>,
-    mut staged_tables: Vec<str>,
-    req: floci_core.AwsRequest,
-) -> Result<(str, TableData, str, Option<std.SecureMap<str, AttrValue>>, bool), floci_core.AwsResponse> {
-    let (mk, table, ext) = match pql_resolve_where_target(s, table_name, where_cond, req) {
-        .Ok(v) => v,
-        .Err(r) => return .Err(r),
-    }
-    if require_extra && ext.extra_conds.is_empty() {
-        return .Err(amz10_err(req, floci_core.AwsError.validation(
-            "EXISTS() must contain a single item read with additional condition",
-        )))
-    }
-    let pk_key = match pql_build_tx_pk_and_dedup(mk, table, ext.key_map, mut seen_targets, req) {
-        .Ok(k) => k,
-        .Err(r) => return .Err(r),
-    }
-    staged_tables.push(table_name.clone())
-    let old_opt = table.items.get_cloned_str(pk_key)
-    let cond_ok = match old_opt {
-        .None => missing_is_ok,
-        .Some(oi) => pql_eval_all_conds(ext.extra_conds, oi),
-    }
-    .Ok((mk, table, pk_key, old_opt, cond_ok))
-}
-
-priv fn pql_batch_lookup_table(
-    s: DynamoDbState,
-    table_name: str,
-    caller: floci_core.CallerContext,
-    mut w: std.json.Writer,
-) -> Option<(str, TableData)> {
-    match lookup_table_by_name(s, table_name, caller) {
-        .Ok(p) => .Some(p),
-        .Err(e) => {
-            let code = if e.code == "ResourceNotFoundException" { "ResourceNotFound" } else { "ValidationError" }
-            write_batch_pql_error(mut w, code, e.message)
-            .None
-        },
-    }
-}
-
-priv fn pql_batch_resolve_where(
-    s: DynamoDbState,
-    table_name: str,
-    where_cond: PqlCond,
-    caller: floci_core.CallerContext,
-    mut w: std.json.Writer,
-) -> Option<(str, TableData, PqlKeyExtract, str)> {
-    let .Some((mk, table)) = pql_batch_lookup_table(s, table_name, caller, mut w) else {
-        return .None
-    }
-    let ext = match pql_extract_primary_key_where(table, where_cond) {
-        .Ok(x) => x,
-        .Err(e) => { write_batch_pql_error(mut w, "ValidationError", e); return .None },
-    }
-    let pk_key = match build_primary_key_str(table, ext.key_map) {
-        .Ok(k) => k,
-        .Err(e) => { write_batch_pql_error(mut w, "ValidationError", e); return .None },
-    }
-    .Some((mk, table, ext, pk_key))
-}
-
-priv fn pql_resolve_where_target(
-    s: DynamoDbState,
-    table_name: str,
-    where_cond: PqlCond,
-    req: floci_core.AwsRequest,
-) -> Result<(str, TableData, PqlKeyExtract), floci_core.AwsResponse> {
-    let (mk, table) = match lookup_table_by_name(s, table_name, req.caller) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(amz10_err(req, e)),
-    }
-    let ext = match pql_extract_primary_key_where(table, where_cond) {
-        .Ok(x) => x,
-        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
-    }
-    .Ok((mk, table, ext))
-}
-
-priv fn pql_build_tx_pk_and_dedup(
-    mk: str,
-    table: TableData,
-    key_map: std.SecureMap<str, AttrValue>,
-    mut seen_targets: std.SecureMap<str, bool>,
-    req: floci_core.AwsRequest,
-) -> Result<str, floci_core.AwsResponse> {
-    let pk_key = match build_primary_key_str(table, key_map) {
-        .Ok(k) => k,
-        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
-    }
-    let dedup = "$mk::$pk_key"
-    if seen_targets.contains_str(dedup) {
-        return .Err(amz10_err(req, floci_core.AwsError.validation(
-            "Transaction request cannot include multiple operations on one item",
-        )))
-    }
-    let _ = seen_targets.put(dedup, true)
-    .Ok(pk_key)
-}
-
-// ── PartiQL Evaluator & Key Extraction ─────────────────────────────────────────
-
-priv fn pql_eval_operand(op: PqlOperand, item: std.SecureMap<str, AttrValue>) -> Option<AttrValue> {
-    match op {
-        .Path { steps } => eval_path(item, steps),
-        .Lit { val } => .Some(val.clone()),
-        .Size { steps } => match eval_path(item, steps) {
-            .Some(v) => match attr_size_fn(v) {
-                .Some(sz) => {
-                    let s = ""
-                    std.text.push_u64(mut s, sz)
-                    .Some(.N { val: s })
-                },
-                .None => .None,
-            },
-            .None => .None,
-        },
-    }
-}
-
-priv fn pql_eval_cond(cond: PqlCond, item: std.SecureMap<str, AttrValue>) -> bool {
-    match cond {
-        .And { terms } => {
-            for t in terms {
-                if !pql_eval_cond(t, item) { return false }
-            }
-            true
-        },
-        .Or { terms } => {
-            for t in terms {
-                if pql_eval_cond(t, item) { return true }
-            }
-            false
-        },
-        .Not { inner } => {
-            if inner.is_empty() { return false }
-            !pql_eval_cond(inner[0u64], item)
-        },
-        .Cmp { op, left, right } => {
-            let lv = pql_eval_operand(left, item)
-            let rv = pql_eval_operand(right, item)
-            eval_cmp_values(op, lv, rv)
-        },
-        .Between { target, low, high } => {
-            let .Some(tv) = pql_eval_operand(target, item) else { return false }
-            let .Some(lv) = pql_eval_operand(low, item) else { return false }
-            let .Some(hv) = pql_eval_operand(high, item) else { return false }
-            if !attr_is_ordered_pair(tv, lv) || !attr_is_ordered_pair(tv, hv) {
-                return false
-            }
-            let o1 = attr_cmp_scalar(tv, lv)
-            let o2 = attr_cmp_scalar(tv, hv)
-            !(o1 is .Less) && !(o2 is .Greater)
-        },
-        .InList { target, choices } => {
-            let .Some(tv) = pql_eval_operand(target, item) else { return false }
-            for ch in choices {
-                if pql_eval_operand(ch, item) is .Some(cv) {
-                    if attr_eq(tv, cv) { return true }
-                }
-            }
-            false
-        },
-        .IsType { steps, type_code, negated } => {
-            let matched = match eval_path(item, steps) {
-                .None => type_code == "MISSING",
-                .Some(v) => type_code != "MISSING" && attr_type_code(v) == type_code,
-            }
-            if negated { !matched } else { matched }
-        },
-        .AttrExists { steps } => eval_path(item, steps) is .Some(_),
-        .AttrNotExists { steps } => eval_path(item, steps) is .None,
-        .AttrType { steps, type_op } => {
-            let .Some(av) = eval_path(item, steps) else { return false }
-            let .Some(tv) = pql_eval_operand(type_op, item) else { return false }
-            let .S { val: ts } = tv else { return false }
-            attr_type_code(av) == ts
-        },
-        .BeginsWith { steps, prefix_op } => {
-            let .Some(av) = eval_path(item, steps) else { return false }
-            let .Some(pv) = pql_eval_operand(prefix_op, item) else { return false }
-            eval_begins_with(av, pv)
-        },
-        .Contains { steps, search_op } => {
-            let .Some(av) = eval_path(item, steps) else { return false }
-            let .Some(sv) = pql_eval_operand(search_op, item) else { return false }
-            eval_contains_val(av, sv)
-        },
-    }
-}
-
-priv fn pql_flatten_and(cond: PqlCond, mut out: Vec<PqlCond>) {
-    match cond {
-        .And { terms } => {
-            for t in terms { pql_flatten_and(t, mut out) }
-        },
-        _ => out.push(cond.clone()),
-    }
-}
-
-priv struct PqlKeyExtract {
-    priv key_map: std.SecureMap<str, AttrValue>,
-    priv extra_conds: Vec<PqlCond>,
-}
-
-/// Extracts mandatory primary-key equality bindings and remaining filter conditions from a WHERE clause.
-priv fn pql_extract_primary_key_where(table: TableData, cond: PqlCond) -> Result<PqlKeyExtract, str> {
-    let flat: Vec<PqlCond> = []
-    pql_flatten_and(cond, mut flat)
-
+priv fn pql_extract_primary_key_where(table: TableData, cond: CondExpr) -> Result<PqlKeyExtract, str> {
+    let flat: Vec<CondExpr> = []
+    flatten_and_terms(cond, mut flat)
     let pk_names: Vec<str> = []
-    for ks in table.key_schema {
-        pk_names.push(ks.attribute_name.clone())
-    }
-
+    for ks in table.key_schema { pk_names.push(ks.attribute_name.clone()) }
     let key_map: std.SecureMap<str, AttrValue> = std.SecureMap.with_key(floci_core.default_sip_key())
-    let extra: Vec<PqlCond> = []
-
+    let extra: Vec<CondExpr> = []
     for term in flat {
-        let matched_key = false
-        if term is .Cmp { op, left, right } {
-            if op is .Eq {
-                let kv_opt: Option<(str, AttrValue)> = match left {
-                    .Path { steps } => {
-                        if steps.len() == 1u64 {
-                            if steps[0u64] is .Attr { name } {
-                                if str_set_contains(pk_names, name) {
-                                    if right is .Lit { val } {
-                                        .Some((name.clone(), val.clone()))
-                                    } else { .None }
-                                } else { .None }
-                            } else { .None }
-                        } else { .None }
-                    },
-                    .Lit { val } => match right {
-                        .Path { steps } => {
-                            if steps.len() == 1u64 {
-                                if steps[0u64] is .Attr { name } {
-                                    if str_set_contains(pk_names, name) {
-                                        .Some((name.clone(), val.clone()))
-                                    } else { .None }
-                                } else { .None }
-                            } else { .None }
-                        },
-                        _ => .None,
-                    },
-                    _ => .None,
-                }
-                if kv_opt is .Some((kname, kval)) {
-                    if key_map.get_view_str(kname) is .Some(prev) {
-                        if !attr_eq(prev, kval) {
-                            return .Err("Multiple conditions on same key $kname. Only single item Update/Insert/Delete are supported")
-                        }
-                    } else {
-                        let _ = key_map.put(kname, move kval)
+        let matched = false
+        if term is .Compare { op: .Eq, left, right } {
+            let kv_opt: Option<(str, AttrValue)> = match (left, right) {
+                (.Path { steps }, .Lit { val }) | (.Lit { val }, .Path { steps }) => {
+                    if steps.len() == 1u64 && steps[0u64] is .Attr { name } && str_set_contains(pk_names, name) {
+                        .Some((name.clone(), val.clone()))
+                    } else { .None }
+                },
+                _ => .None,
+            }
+            if kv_opt is .Some((kname, kval)) {
+                if key_map.get_view_str(kname) is .Some(prev) {
+                    if !attr_eq(prev, kval) {
+                        return .Err("Multiple conditions on same key $kname. Only single item Update/Insert/Delete are supported")
                     }
-                    matched_key = true
-                }
+                } else { let _ = key_map.put(kname, move kval) }
+                matched = true
             }
         }
-        if !matched_key {
-            extra.push(term.clone())
-        }
+        if !matched { extra.push(term.clone()) }
     }
-
     for kname in pk_names {
-        if !key_map.contains_str(kname) {
-            return .Err("Where clause does not contain a mandatory equality on all key attributes")
-        }
+        if !key_map.contains_str(kname) { return .Err("Where clause does not contain a mandatory equality on all key attributes") }
     }
     .Ok(PqlKeyExtract { key_map, extra_conds: extra })
 }
 
-priv fn pql_eval_update_val(expr: PqlUpdateVal, item: std.SecureMap<str, AttrValue>) -> Result<AttrValue, str> {
-    match expr {
-        .Lit { val } => .Ok(val.clone()),
-        .Path { steps } => {
-            let .Some(v) = eval_path(item, steps) else {
-                return .Err("The provided expression refers to an attribute that does not exist in the item")
-            }
-            .Ok(v)
-        },
-        .Add { lhs, rhs } => {
-            let l = match pql_eval_update_val(lhs[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let r = match pql_eval_update_val(rhs[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let .N { val: ls } = l else { return .Err("Arithmetic operand must be a number") }
-            let .N { val: rs } = r else { return .Err("Arithmetic operand must be a number") }
-            match arith_num_str(ls, rs, true) {
-                .Ok(sum) => .Ok(.N { val: sum }),
-                .Err(e) => .Err(e),
-            }
-        },
-        .Sub { lhs, rhs } => {
-            let l = match pql_eval_update_val(lhs[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let r = match pql_eval_update_val(rhs[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let .N { val: ls } = l else { return .Err("Arithmetic operand must be a number") }
-            let .N { val: rs } = r else { return .Err("Arithmetic operand must be a number") }
-            match arith_num_str(ls, rs, false) {
-                .Ok(diff) => .Ok(.N { val: diff }),
-                .Err(e) => .Err(e),
-            }
-        },
-        .ListAppend { a, b } => {
-            let la = match pql_eval_update_val(a[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let lb = match pql_eval_update_val(b[0u64], item) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            let .L { vals: va } = la else { return .Err("list_append requires list operands") }
-            let .L { vals: vb } = lb else { return .Err("list_append requires list operands") }
-            let out = va.clone()
-            for x in vb { out.push(x.clone()) }
-            .Ok(.L { vals: out })
-        },
-        .IfNotExists { path, fallback } => {
-            if eval_path(item, path) is .Some(existing) {
-                return .Ok(existing)
-            }
-            pql_eval_update_val(fallback[0u64], item)
-        },
-    }
-}
-
-priv fn pql_apply_update_actions(
-    mut item: std.SecureMap<str, AttrValue>,
-    actions: Vec<PqlUpdateAction>,
-) -> Result<Vec<str>, str> {
-    let touched: Vec<str> = []
-    let snap = item.clone()
-    for act in actions {
-        match act {
-            .Set { steps, val } => {
-                let v = match pql_eval_update_val(val, snap) {
-                    .Ok(x) => x,
-                    .Err(e) => return .Err(e),
-                }
-                if !steps.is_empty() {
-                    if steps[0u64] is .Attr { name } {
-                        if !str_set_contains(touched, name) { touched.push(name.clone()) }
-                    }
-                }
-                let _ = match set_item_at_path(mut item, steps, move v) {
-                    .Ok(_) => (),
-                    .Err(e) => return .Err(e),
-                }
-            },
-            .Remove { steps } => {
-                if !steps.is_empty() {
-                    if steps[0u64] is .Attr { name } {
-                        if !str_set_contains(touched, name) { touched.push(name.clone()) }
-                    }
-                }
-                let _ = match remove_item_at_path(mut item, steps) {
-                    .Ok(_) => (),
-                    .Err(e) => return .Err(e),
-                }
-            },
-            .SetAdd { steps, val } => {
-                if !steps.is_empty() {
-                    if steps[0u64] is .Attr { name } {
-                        if !str_set_contains(touched, name) { touched.push(name.clone()) }
-                    }
-                }
-                let _ = match apply_add_action(mut item, steps, val) {
-                    .Ok(_) => (),
-                    .Err(e) => return .Err(e),
-                }
-            },
-            .SetDelete { steps, val } => {
-                if !steps.is_empty() {
-                    if steps[0u64] is .Attr { name } {
-                        if !str_set_contains(touched, name) { touched.push(name.clone()) }
-                    }
-                }
-                let _ = match apply_delete_action(mut item, steps, val) {
-                    .Ok(_) => (),
-                    .Err(e) => return .Err(e),
-                }
-            },
-        }
-    }
-    .Ok(touched)
-}
-
-priv fn pql_project_item(
-    item: std.SecureMap<str, AttrValue>,
-    select_all: bool,
-    projections: Vec<Vec<PathStep>>,
-) -> std.SecureMap<str, AttrValue> {
-    if select_all || projections.is_empty() {
-        return item.clone()
-    }
+priv fn pql_project_item(item: std.SecureMap<str, AttrValue>, select_all: bool, projections: Vec<Vec<PathStep>>) -> std.SecureMap<str, AttrValue> {
+    if select_all || projections.is_empty() { return item.clone() }
     let root = proj_node_new()
-    for steps in projections {
-        proj_insert(mut root, steps, 0u64)
-    }
+    for steps in projections { proj_insert(mut root, steps, 0u64) }
     project_map_with_node(item, root)
 }
 
 priv fn pql_parse_parameters(body: std.json.Value) -> Result<Vec<AttrValue>, str> {
-    let .Some(pnode) = json_get_non_null(body, "Parameters") else {
-        return .Ok([])
-    }
-    let items = match pnode {
-        .List { items } => items,
-        _ => return .Err("Parameters must be a list"),
-    }
-    if items.len() == 0u64 {
-        return .Err("1 validation error detected: Value '[]' at 'parameters' failed to satisfy constraint: Member must have length greater than or equal to 1")
-    }
+    let .Some(pnode) = json_get_non_null(body, "Parameters") else { return .Ok([]) }
+    let .List { items } = pnode else { return .Err("Parameters must be a list") }
+    if items.len() == 0u64 { return .Err("Parameters list cannot be empty") }
     let out: Vec<AttrValue> = []
     for i in 0..items.len() {
-        let av = match attr_from_json(items[i]) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        }
-        out.push(av)
+        match attr_from_json(items[i]) { .Ok(av) => out.push(av), .Err(e) => return .Err(e) }
     }
     .Ok(out)
 }
 
 priv fn pql_token_fingerprint(stmt: str, params: Vec<AttrValue>) -> str {
     let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("s", stmt)
-    w.key("p")
-    w.begin_array()
+    w.begin_object(); w.field_str("s", stmt); w.key("p"); w.begin_array()
     for v in params { write_attr_sorted(mut w, v) }
-    w.end_array()
-    w.end_object()
-    let raw = w.finish()
-    floci_core.md5_hex(std.bytes.of_str(raw))
+    w.end_array(); w.end_object()
+    floci_core.md5_hex(std.bytes.of_str(w.finish()))
 }
 
 priv fn pql_encode_next_token(fp: str, offset: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("fp", fp)
-    w.field_u64("off", offset)
-    w.end_object()
-    std.enc.base64_str(std.bytes.of_str(w.finish()), .Standard)
+    std.enc.base64_str(std.bytes.of_str("$fp|$offset"), .Standard)
 }
 
 priv fn pql_decode_next_token(token: str, expected_fp: str) -> Result<u64, str> {
-    let raw = match decode_b64(token) {
-        .Ok(b) => b,
-        .Err(_) => return .Err("NextToken does not match request"),
-    }
-    let text = std.text.from_utf8_slice(raw) catch {
-        _ => return .Err("NextToken does not match request"),
-    }
-    let .Some(doc) = floci_core.parse_json_str(text) else {
-        return .Err("NextToken does not match request")
-    }
-    let fp = floci_core.json_str_or(doc, "fp", "")
-    if fp != expected_fp {
-        return .Err("NextToken does not match request")
-    }
-    let .Some(off) = floci_core.json_u64(doc, "off") else {
-        return .Err("NextToken does not match request")
-    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(token), .Standard) catch { _ => return .Err("Invalid NextToken") }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed => return .Err("Invalid NextToken") }
+    let parts = text.split("|")
+    if parts.len() != 2u64 || parts[0u64] != expected_fp { return .Err("NextToken does not match request") }
+    let off = std.num.parse_u64(parts[1u64]) catch { _ => return .Err("Invalid NextToken") }
     .Ok(off)
+}
+
+priv fn pql_returning_item(
+    returning: str,
+    old_item: std.SecureMap<str, AttrValue>,
+    new_item: std.SecureMap<str, AttrValue>,
+    touched: Vec<str>,
+) -> Option<std.SecureMap<str, AttrValue>> {
+    if returning == "ALL_OLD" { .Some(old_item.clone()) }
+    else if returning == "ALL_NEW" { .Some(new_item.clone()) }
+    else if returning == "UPDATED_OLD" { .Some(filter_attrs_by_names(old_item, touched)) }
+    else if returning == "UPDATED_NEW" { .Some(filter_attrs_by_names(new_item, touched)) }
+    else { .None }
+}
+
+priv fn pql_resolve_where(s: DynamoDbState, table_name: str, wc: CondExpr, caller: floci_core.CallerContext) -> (str, TableData, PqlKeyExtract, str) fails { floci_core.AwsError } {
+    let (mk, table) = unwrap_aws(lookup_table_by_name(s, table_name, caller))?
+    let ext = unwrap_val(pql_extract_primary_key_where(table, wc))?
+    let pk_key = unwrap_val(build_primary_key_str(table, ext.key_map))?
+    (mk, table, ext, pk_key)
 }
 
 // ── ExecuteStatement Handler ───────────────────────────────────────────────────
 
-priv fn handle_execute_statement(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    let _ = match validate_return_values_on_cond_fail(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
+priv fn handle_execute_statement(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    unwrap_aws(validate_return_consumed_capacity(body))?
+    unwrap_aws(validate_return_values_on_cond_fail(body))?
     let stmt_str = floci_core.json_str_or(body, "Statement", "")
-    if stmt_str.trim().is_empty() || stmt_str.len() > 8192u64 {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "1 validation error detected: Value at 'statement' failed to satisfy constraint: Member must have length between 1 and 8192",
-        ))
-    }
+    if stmt_str.trim().is_empty() { fail val_err("Statement is required") }
     let limit_opt: Option<u64> = match floci_core.json_i64(body, "Limit") {
-        .Some(lim) => {
-            if lim < 1i64 {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "1 validation error detected: Value '$lim' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1",
-                ))
-            }
-            .Some(lim.to_u64())
-        },
+        .Some(lim) => { if lim < 1i64 { fail val_err("Limit must be >= 1") }; .Some(lim.to_u64()) },
         .None => .None,
     }
-    let params = match pql_parse_parameters(body) {
-        .Ok(ps) => ps,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-    let parsed = match pql_parse_statement(stmt_str, params) {
-        .Ok(st) => st,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
+    let params = unwrap_val(pql_parse_parameters(body))?
+    let parsed = unwrap_val(pql_parse_statement(stmt_str, params))?
     let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
     let consistent = floci_core.json_bool(body, "ConsistentRead") ?? false
 
     match parsed {
-        .Exists { .. } => {
-            return amz10_err(req, floci_core.AwsError.validation(
-                "EXISTS can only be used in ExecuteTransaction write requests.",
-            ))
-        },
+        .Exists { .. } => fail val_err("EXISTS can only be used in ExecuteTransaction write requests."),
         .Select { table_name, index_name, select_all, projections, where_cond, order_asc } => {
-            let (_, table) = match lookup_table_by_name(s, table_name, req.caller) {
-                .Ok(p) => p,
-                .Err(e) => return amz10_err(req, e),
-            }
-            let path = match resolve_access_path(table, index_name) {
-                .Ok(ap) => ap,
-                .Err(_) => return amz10_err(req, floci_core.AwsError.validation("The table does not have the specified index")),
-            }
+            let (_, table) = unwrap_aws(lookup_table_by_name(s, table_name, req.caller))?
+            let path = match resolve_access_path(table, index_name) { .Ok(ap) => ap, .Err(_) => fail val_err("The table does not have the specified index") }
             if path.hash_keys.len() > 1u64 || path.range_keys.len() > 1u64 {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "PartiQL statements cannot be executed on tables with multi-attribute HASH keys or multi-attribute RANGE keys.",
-                ))
+                fail val_err("PartiQL statements cannot be executed on tables with multi-attribute HASH keys or multi-attribute RANGE keys.")
             }
-            if path.is_gsi && consistent {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "Strongly consistent read is not supported on Global Secondary Indexes",
-                ))
-            }
+            if path.is_gsi && consistent { fail val_err("Strongly consistent read is not supported on Global Secondary Indexes") }
             let fp = pql_token_fingerprint(stmt_str, params)
-            let start_off: u64 = match floci_core.json_str(body, "NextToken") {
-                .Some(nt) => match pql_decode_next_token(nt, fp) {
-                    .Ok(off) => off,
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                },
-                .None => 0u64,
-            }
-
+            let start_off: u64 = match floci_core.json_str(body, "NextToken") { .Some(nt) => unwrap_val(pql_decode_next_token(nt, fp))?, .None => 0u64 }
             let table_path = access_path_of_table(table)
             let candidates: Vec<std.SecureMap<str, AttrValue>> = []
-            for it in table.items.values() {
-                if path.index_name is .Some(_) && !access_path_contains_item(table, path, it) {
-                    continue
-                }
+            for it in table.items.m.values() {
+                if path.index_name is .Some(_) && !access_path_contains_item(table, path, it) { continue }
                 candidates.push(it.clone())
             }
             candidates.sort_by({ a, b => cmp_access_path_items(a, b, path, table_path, order_asc) })
-
             let out_items: Vec<std.SecureMap<str, AttrValue>> = []
             let scanned_bytes: u64 = 0u64
             let scanned_count: u64 = 0u64
             let idx = start_off
             while idx < candidates.len() {
-                if limit_opt is .Some(lim) && scanned_count >= lim {
-                    break
-                }
-                let cand = candidates[idx]
-                idx += 1u64
-                scanned_count += 1u64
+                if limit_opt is .Some(lim) && scanned_count >= lim { break }
+                let cand = candidates[idx]; idx += 1u64; scanned_count += 1u64
                 let visible = match path.projection_opt {
-                    .Some(iproj) => {
-                        if path.is_lsi { cand.clone() } else { apply_index_projection(table, path.key_schema, iproj, cand) }
-                    },
+                    .Some(iproj) => if path.is_lsi { cand.clone() } else { apply_index_projection(table, path.key_schema, iproj, cand) },
                     .None => cand.clone(),
                 }
                 scanned_bytes += item_byte_size(visible)
-                let matched = match where_cond {
-                    .Some(wc) => pql_eval_cond(wc, visible),
-                    .None => true,
-                }
-                if matched {
-                    out_items.push(pql_project_item(visible, select_all, projections))
-                }
+                let matched = match where_cond { .Some(wc) => eval_cond_no_vals(wc, visible), .None => true }
+                if matched { out_items.push(pql_project_item(visible, select_all, projections)) }
             }
-
             let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("Items")
-            w.begin_array()
+            w.begin_object(); w.key("Items"); w.begin_array()
             for it in out_items { write_item(mut w, it) }
             w.end_array()
-            if idx < candidates.len() {
-                w.field_str("NextToken", pql_encode_next_token(fp, idx))
-            }
+            if idx < candidates.len() { w.field_str("NextToken", pql_encode_next_token(fp, idx)) }
             if rcc != "NONE" {
-                let cu = rcu_for_bytes(scanned_bytes, consistent)
                 w.key("ConsumedCapacity")
-                write_read_consumed_capacity(mut w, table_name, path.index_name, path.is_gsi, cu, 0.0, rcc, .None)
+                write_read_consumed_capacity(mut w, table_name, path.index_name, path.is_gsi, rcu_for_bytes(scanned_bytes, consistent), 0.0, rcc, .None)
             }
             w.end_object()
             amz10_ok(req, w.finish())
         },
         .Insert { table_name, item } => {
-            let (mk, table, pk_key) = match pql_lookup_table_and_pk(s, table_name, item, req) {
-                .Ok(v) => v,
-                .Err(r) => return r,
-            }
-            let norm_item = match normalize_and_validate_item(table, item) {
-                .Ok(n) => n,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-            if table.items.contains_str(pk_key) {
-                return amz10_err(req, floci_core.AwsError.bad_request(
-                    "DuplicateItemException",
-                    "Duplicate primary key exists in table",
-                ))
-            }
+            let (mk, table) = unwrap_aws(lookup_table_by_name(s, table_name, req.caller))?
+            let pk_key = unwrap_val(build_primary_key_str(table, item))?
+            let norm_item = unwrap_val(normalize_and_validate_item(table, item))?
+            if table.items.m.contains_str(pk_key) { fail ddb_err("DuplicateItemException", "Duplicate primary key exists in table") }
             commit_put_mutation(mut s, mk, pk_key, .None, norm_item, req.caller.now_epoch_ms)
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("Items")
-            w.begin_array()
-            w.end_array()
-            if rcc != "NONE" {
-                let cost = compute_write_cost(table, .None, .Some(norm_item))
-                w.key("ConsumedCapacity")
-                write_write_consumed_capacity(mut w, table_name, cost, rcc, .None)
-            }
-            w.end_object()
-            amz10_ok(req, w.finish())
+            write_pql_write_resp(req, table_name, table, .None, rcc, .None, .Some(norm_item))
         },
         .Update { table_name, actions, where_cond, returning } => {
-            let (mk, table, ext, pk_key) = match pql_resolve_where_and_pk(s, table_name, where_cond, req) {
-                .Ok(v) => v,
-                .Err(r) => return r,
-            }
-            let old_opt = table.items.get_cloned_str(pk_key)
-            let .Some(old_item) = old_opt else {
-                return conditional_check_failed_response(req, body, .None)
-            }
-            for ec in ext.extra_conds {
-                if !pql_eval_cond(ec, old_item) {
-                    return conditional_check_failed_response(req, body, .Some(old_item.clone()))
-                }
-            }
+            let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+            let .Some(old_item) = table.items.m.get_cloned_str(pk_key) else { return conditional_check_failed_response(req, body, .None) }
+            if !pql_eval_all_conds(ext.extra_conds, old_item) { return conditional_check_failed_response(req, body, .Some(old_item.clone())) }
             let working = old_item.clone()
-            let touched = match pql_apply_update_actions(mut working, actions) {
-                .Ok(t) => t,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-            let working_norm = match normalize_and_validate_item(table, working) {
-                .Ok(n) => n,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
+            let touched = unwrap_val(pql_apply_updates(mut working, actions))?
+            let working_norm = unwrap_val(normalize_and_validate_item(table, working))?
             commit_put_mutation(mut s, mk, pk_key, .Some(old_item.clone()), working_norm, req.caller.now_epoch_ms)
-
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("Items")
-            w.begin_array()
-            if returning == "ALL_OLD" {
-                write_item(mut w, old_item)
-            } else if returning == "ALL_NEW" {
-                write_item(mut w, working_norm)
-            } else if returning == "UPDATED_OLD" {
-                write_item(mut w, filter_attrs_by_names(old_item, touched))
-            } else if returning == "UPDATED_NEW" {
-                write_item(mut w, filter_attrs_by_names(working_norm, touched))
-            }
-            w.end_array()
-            if rcc != "NONE" {
-                let cost = compute_write_cost(table, .Some(old_item), .Some(working_norm))
-                w.key("ConsumedCapacity")
-                write_write_consumed_capacity(mut w, table_name, cost, rcc, .None)
-            }
-            w.end_object()
-            amz10_ok(req, w.finish())
+            write_pql_write_resp(req, table_name, table, pql_returning_item(returning, old_item, working_norm, touched), rcc, .Some(old_item), .Some(working_norm))
         },
         .Delete { table_name, where_cond, returning } => {
-            let (mk, table, ext, pk_key) = match pql_resolve_where_and_pk(s, table_name, where_cond, req) {
-                .Ok(v) => v,
-                .Err(r) => return r,
-            }
-            let old_opt = table.items.get_cloned_str(pk_key)
+            let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+            let old_opt = table.items.m.get_cloned_str(pk_key)
             if old_opt is .Some(old_item) {
-                for ec in ext.extra_conds {
-                    if !pql_eval_cond(ec, old_item) {
-                        return conditional_check_failed_response(req, body, .Some(old_item.clone()))
-                    }
-                }
+                if !pql_eval_all_conds(ext.extra_conds, old_item) { return conditional_check_failed_response(req, body, .Some(old_item.clone())) }
                 commit_delete_mutation(mut s, mk, pk_key, req.caller.now_epoch_ms)
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("Items")
-            w.begin_array()
-            if returning == "ALL_OLD" {
-                if old_opt is .Some(oi) {
-                    write_item(mut w, oi)
-                }
-            }
-            w.end_array()
-            if rcc != "NONE" {
-                let cost = compute_write_cost(table, old_opt, .None)
-                w.key("ConsumedCapacity")
-                write_write_consumed_capacity(mut w, table_name, cost, rcc, .None)
-            }
-            w.end_object()
-            amz10_ok(req, w.finish())
+            let ret_item: Option<std.SecureMap<str, AttrValue>> = if returning == "ALL_OLD" { old_opt.clone() } else { .None }
+            write_pql_write_resp(req, table_name, table, ret_item, rcc, old_opt, .None)
         },
     }
+}
+
+priv fn write_pql_write_resp(
+    req: floci_core.AwsRequest, table_name: str, table: TableData,
+    ret_item: Option<std.SecureMap<str, AttrValue>>, rcc: str,
+    old_opt: Option<std.SecureMap<str, AttrValue>>, new_opt: Option<std.SecureMap<str, AttrValue>>,
+) -> floci_core.AwsResponse {
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("Items"); w.begin_array()
+    if ret_item is .Some(it) { write_item(mut w, it) }
+    w.end_array()
+    if rcc != "NONE" { w.key("ConsumedCapacity"); write_write_consumed_capacity(mut w, table_name, compute_write_cost(table, old_opt, new_opt), rcc, .None) }
+    w.end_object()
+    amz10_ok(req, w.finish())
 }
 
 // ── ExecuteTransaction Handler ─────────────────────────────────────────────────
 
-priv fn pql_eval_all_conds(conds: Vec<PqlCond>, item: std.SecureMap<str, AttrValue>) -> bool {
-    for ec in conds {
-        if !pql_eval_cond(ec, item) {
-            return false
-        }
-    }
-    true
+priv fn pql_tx_dedup(mk: str, pk_key: str, mut seen: std.SecureMap<str, bool>) fails { floci_core.AwsError } {
+    let dedup = "$mk::$pk_key"
+    if seen.contains_str(dedup) { fail val_err("Transaction request cannot include multiple operations on one item") }
+    let _ = seen.put(dedup, true)
 }
 
-priv fn handle_execute_transaction(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
+priv fn handle_execute_transaction(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    unwrap_aws(validate_return_consumed_capacity(body))?
     let stmts_json = floci_core.json_list(body, "TransactStatements")
-    if stmts_json.is_empty() || stmts_json.len() > 100u64 {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "1 validation error detected: Value at 'transactStatements' failed to satisfy constraint: Member must have length between 1 and 100",
-        ))
-    }
-
+    if stmts_json.is_empty() { fail val_err("TransactStatements cannot be empty") }
+    if stmts_json.len() > 100u64 { fail val_err("TransactStatements cannot contain more than 100 statements") }
     let token_cache_key: Option<str> = .None
-    let token_fp = ""
-    if floci_core.json_str(body, "ClientRequestToken") is .Some(tok) {
-        if tok.is_empty() || tok.len() > 36u64 {
-            return amz10_err(req, floci_core.AwsError.validation(
-                "1 validation error detected: Value '$tok' at 'clientRequestToken' failed to satisfy constraint: Member must have length between 1 and 36",
-            ))
-        }
-        let ck = "${req.caller.account_id}:${req.caller.aws_region}:pql:$tok"
-        token_fp = transact_write_fingerprint(body, req.caller)
-        if s.tx_tokens.get_cloned_str(ck) is .Some(entry) {
-            if entry.fingerprint == token_fp {
-                return amz10_ok(req, entry.response_json)
-            }
-            return amz10_err(req, floci_core.AwsError.bad_request(
-                "IdempotentParameterMismatchException",
-                "Idempotent request parameter mismatch",
-            ))
+    let token_fp = floci_core.md5_hex(req.body)
+    if floci_core.json_str(body, "ClientRequestToken") is .Some(tok) && !tok.is_empty() {
+        if tok.len() > 36u64 { fail val_err("ClientRequestToken length must be between 1 and 36") }
+        let ck = "${req.caller.account_id}:${req.caller.aws_region}:pqltx:$tok"
+        if s.tx_tokens.get_cloned_str(ck) is .Some(entry) && (req.caller.now_epoch_ms - entry.inserted_at_ms) <= 600_000i64 {
+            if entry.fingerprint == token_fp { return amz10_ok(req, entry.response_json) }
+            fail ddb_err("IdempotentParameterMismatchException", "Idempotent request parameter mismatch")
         }
         token_cache_key = .Some(ck)
     }
-
     let parsed_stmts: Vec<(PqlStmt, str)> = []
     let has_select = false
     let has_write = false
     for sj in stmts_json {
-        let _ = match validate_return_values_on_cond_fail(sj) {
-            .Ok(_) => (),
-            .Err(e) => return amz10_err(req, e),
-        }
+        unwrap_aws(validate_return_values_on_cond_fail(sj))?
         let stmt_str = floci_core.json_str_or(sj, "Statement", "")
-        if stmt_str.trim().is_empty() {
-            return amz10_err(req, floci_core.AwsError.validation("Statement is required"))
-        }
-        let params = match pql_parse_parameters(sj) {
-            .Ok(ps) => ps,
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-        let st = match pql_parse_statement(stmt_str, params) {
-            .Ok(x) => x,
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
+        if stmt_str.trim().is_empty() { fail val_err("Statement is required") }
+        let st = unwrap_val(pql_parse_statement(stmt_str, unwrap_val(pql_parse_parameters(sj))?))?
         if st is .Select { .. } { has_select = true } else { has_write = true }
-        let rv_fail = floci_core.json_str_or(sj, "ReturnValuesOnConditionCheckFailure", "NONE")
-        parsed_stmts.push((st, rv_fail))
+        parsed_stmts.push((st, floci_core.json_str_or(sj, "ReturnValuesOnConditionCheckFailure", "NONE")))
     }
-
-    if has_select && has_write {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "ExecuteTransaction cannot mix SELECT statements with write statements",
-        ))
-    }
-
+    if has_select && has_write { fail val_err("ExecuteTransaction cannot mix SELECT statements with write statements") }
     let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
 
-    // Read-only PartiQL transaction
     if has_select {
         let results: Vec<Option<std.SecureMap<str, AttrValue>>> = []
         let rcu_by_table: std.SecureMap<str, f64> = std.SecureMap.with_key(floci_core.default_sip_key())
         let table_order: Vec<str> = []
         for pair in parsed_stmts {
-            let .Select { table_name, index_name, select_all, projections, where_cond, .. } = pair.0 else {
-                continue
-            }
-            if index_name is .Some(_) {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "ExecuteTransaction SELECT cannot query a secondary index",
-                ))
-            }
-            let (_, table) = match lookup_table_by_name(s, table_name, req.caller) {
-                .Ok(p) => p,
-                .Err(e) => return amz10_err(req, e),
-            }
-            let .Some(wc) = where_cond else {
-                return amz10_err(req, floci_core.AwsError.validation(
-                    "Where clause does not contain a mandatory equality on all key attributes",
-                ))
-            }
-            let ext = match pql_extract_primary_key_where(table, wc) {
-                .Ok(x) => x,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-            let pk_key = match build_primary_key_str(table, ext.key_map) {
-                .Ok(k) => k,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
+            let .Select { table_name, index_name, select_all, projections, where_cond, .. } = pair.0 else { continue }
+            if index_name is .Some(_) { fail val_err("ExecuteTransaction SELECT cannot query a secondary index") }
+            let .Some(wc) = where_cond else { fail val_err("Where clause does not contain a mandatory equality on all key attributes") }
+            let (_, table, _, pk_key) = pql_resolve_where(s, table_name, wc, req.caller)?
             if !str_set_contains(table_order, table_name) { table_order.push(table_name.clone()) }
             let cur_u = rcu_by_table.get_cloned_str(table_name) ?? 0.0
-            if table.items.get_cloned_str(pk_key) is .Some(found) {
+            if table.items.m.get_cloned_str(pk_key) is .Some(found) {
                 let _ = rcu_by_table.put(table_name.clone(), cur_u + 2.0 * rcu_for_bytes(billed_item_size(table, found), true))
                 results.push(.Some(pql_project_item(found, select_all, projections)))
-            } else {
-                let _ = rcu_by_table.put(table_name.clone(), cur_u + 2.0)
-                results.push(.None)
-            }
+            } else { let _ = rcu_by_table.put(table_name.clone(), cur_u + 2.0); results.push(.None) }
         }
         let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("Responses")
-        w.begin_array()
-        for ro in results {
-            w.begin_object()
-            if ro is .Some(it) {
-                w.key("Item")
-                write_item(mut w, it)
-            }
-            w.end_object()
-        }
+        w.begin_object(); w.key("Responses"); w.begin_array()
+        for ro in results { w.begin_object(); if ro is .Some(it) { w.key("Item"); write_item(mut w, it) }; w.end_object() }
         w.end_array()
         if rcc != "NONE" {
-            w.key("ConsumedCapacity")
-            w.begin_array()
-            for tn in table_order {
-                let u = rcu_by_table.get_cloned_str(tn) ?? 2.0
-                write_read_consumed_capacity(mut w, tn, .None, false, u, 0.0, rcc, .Some("ReadCapacityUnits"))
-            }
+            w.key("ConsumedCapacity"); w.begin_array()
+            for tn in table_order { write_read_consumed_capacity(mut w, tn, .None, false, rcu_by_table.get_cloned_str(tn) ?? 2.0, 0.0, rcc, .Some("ReadCapacityUnits")) }
             w.end_array()
         }
         w.end_object()
         return amz10_ok(req, w.finish())
     }
 
-    // Write PartiQL transaction
     let seen_targets: std.SecureMap<str, bool> = std.SecureMap.with_key(floci_core.default_sip_key())
     let reasons: Vec<TxCancelReason> = []
     let staged: Vec<TxStagedOp> = []
     let staged_tables: Vec<str> = []
     let any_failed = false
-
     for pair in parsed_stmts {
-        let st = pair.0
         let rv_fail = pair.1
-        match st {
+        match pair.0 {
             .Insert { table_name, item } => {
-                let (mk, table, pk_key) = match pql_lookup_table_and_pk(s, table_name, item, req) {
-                    .Ok(v) => v,
-                    .Err(r) => return r,
-                }
-                let dedup = "$mk::$pk_key"
-                if seen_targets.contains_str(dedup) {
-                    return amz10_err(req, floci_core.AwsError.validation(
-                        "Transaction request cannot include multiple operations on one item",
-                    ))
-                }
-                let _ = seen_targets.put(dedup, true)
-                let norm_item = match normalize_and_validate_item(table, item) {
-                    .Ok(n) => n,
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                }
+                let (mk, table) = unwrap_aws(lookup_table_by_name(s, table_name, req.caller))?
+                let pk_key = unwrap_val(build_primary_key_str(table, item))?
+                pql_tx_dedup(mk, pk_key, mut seen_targets)?
+                let norm = unwrap_val(normalize_and_validate_item(table, item))?
                 staged_tables.push(table_name.clone())
-                if table.items.get_cloned_str(pk_key) is .Some(existing) {
+                if table.items.m.get_cloned_str(pk_key) is .Some(ex) {
                     any_failed = true
-                    reasons.push(TxCancelReason {
-                        code: "DuplicateItem",
-                        message: .Some("Duplicate primary key exists in table"),
-                        item: if rv_fail == "ALL_OLD" { .Some(existing) } else { .None },
-                    })
+                    reasons.push(TxCancelReason { code: "DuplicateItem", message: .Some("Duplicate primary key exists in table"), item: if rv_fail == "ALL_OLD" { .Some(ex) } else { .None } })
                     staged.push(.Noop)
-                } else {
-                    reasons.push(TxCancelReason { code: "None", message: .None, item: .None })
-                    staged.push(.Put { mk, pk_key, old_opt: .None, new_item: norm_item })
-                }
+                } else { reasons.push(TxCancelReason { code: "None", message: .None, item: .None }); staged.push(.Put { mk, pk_key, old_opt: .None, new_item: norm }) }
             },
             .Update { table_name, actions, where_cond, .. } => {
-                let (mk, table, pk_key, old_opt, cond_ok) = match pql_tx_prepare_where(
-                    s, table_name, where_cond, false, false, mut seen_targets, mut staged_tables, req,
-                ) {
-                    .Ok(v) => v,
-                    .Err(r) => return r,
-                }
+                let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+                pql_tx_dedup(mk, pk_key, mut seen_targets)?; staged_tables.push(table_name.clone())
+                let old_opt = table.items.m.get_cloned_str(pk_key)
+                let cond_ok = match old_opt { .Some(oi) => pql_eval_all_conds(ext.extra_conds, oi), .None => false }
                 if !cond_ok {
                     any_failed = true
-                    reasons.push(TxCancelReason {
-                        code: "ConditionalCheckFailed",
-                        message: .Some("The conditional request failed"),
-                        item: if rv_fail == "ALL_OLD" { old_opt } else { .None },
-                    })
+                    reasons.push(TxCancelReason { code: "ConditionalCheckFailed", message: .Some("The conditional request failed"), item: if rv_fail == "ALL_OLD" { old_opt } else { .None } })
                     staged.push(.Noop)
-                } else {
-                    let .Some(oi) = old_opt else { continue }
+                } else if old_opt is .Some(oi) {
                     let working = oi.clone()
-                    let _ = match pql_apply_update_actions(mut working, actions) {
-                        .Ok(_) => (),
-                        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                    }
-                    let working_norm = match normalize_and_validate_item(table, working) {
-                        .Ok(n) => n,
-                        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                    }
+                    let _ = unwrap_val(pql_apply_updates(mut working, actions))?
+                    let norm = unwrap_val(normalize_and_validate_item(table, working))?
                     reasons.push(TxCancelReason { code: "None", message: .None, item: .None })
-                    staged.push(.Put { mk, pk_key, old_opt: .Some(oi), new_item: working_norm })
+                    staged.push(.Put { mk, pk_key, old_opt: .Some(oi), new_item: norm })
                 }
             },
             .Delete { table_name, where_cond, .. } => {
-                let (mk, _, pk_key, old_opt, cond_ok) = match pql_tx_prepare_where(
-                    s, table_name, where_cond, false, true, mut seen_targets, mut staged_tables, req,
-                ) {
-                    .Ok(v) => v,
-                    .Err(r) => return r,
-                }
+                let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+                pql_tx_dedup(mk, pk_key, mut seen_targets)?; staged_tables.push(table_name.clone())
+                let old_opt = table.items.m.get_cloned_str(pk_key)
+                let cond_ok = match old_opt { .Some(oi) => pql_eval_all_conds(ext.extra_conds, oi), .None => true }
                 if !cond_ok {
                     any_failed = true
-                    reasons.push(TxCancelReason {
-                        code: "ConditionalCheckFailed",
-                        message: .Some("The conditional request failed"),
-                        item: if rv_fail == "ALL_OLD" { old_opt } else { .None },
-                    })
+                    reasons.push(TxCancelReason { code: "ConditionalCheckFailed", message: .Some("The conditional request failed"), item: if rv_fail == "ALL_OLD" { old_opt } else { .None } })
                     staged.push(.Noop)
-                } else {
-                    reasons.push(TxCancelReason { code: "None", message: .None, item: .None })
-                    staged.push(.Delete { mk, pk_key })
-                }
+                } else { reasons.push(TxCancelReason { code: "None", message: .None, item: .None }); staged.push(.Delete { mk, pk_key }) }
             },
             .Exists { table_name, where_cond } => {
-                let (_, _, _, old_opt, cond_ok) = match pql_tx_prepare_where(
-                    s, table_name, where_cond, true, false, mut seen_targets, mut staged_tables, req,
-                ) {
-                    .Ok(v) => v,
-                    .Err(r) => return r,
-                }
+                let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+                if ext.extra_conds.is_empty() { fail val_err("EXISTS() must contain a single item read with additional condition") }
+                pql_tx_dedup(mk, pk_key, mut seen_targets)?; staged_tables.push(table_name.clone())
+                let old_opt = table.items.m.get_cloned_str(pk_key)
+                let cond_ok = match old_opt { .Some(oi) => pql_eval_all_conds(ext.extra_conds, oi), .None => false }
                 if !cond_ok {
                     any_failed = true
-                    reasons.push(TxCancelReason {
-                        code: "ConditionalCheckFailed",
-                        message: .Some("The conditional request failed"),
-                        item: if rv_fail == "ALL_OLD" { old_opt } else { .None },
-                    })
-                } else {
-                    reasons.push(TxCancelReason { code: "None", message: .None, item: .None })
-                }
+                    reasons.push(TxCancelReason { code: "ConditionalCheckFailed", message: .Some("The conditional request failed"), item: if rv_fail == "ALL_OLD" { old_opt } else { .None } })
+                } else { reasons.push(TxCancelReason { code: "None", message: .None, item: .None }) }
                 staged.push(.Noop)
             },
             .Select { .. } => (),
         }
     }
-
-    if any_failed {
-        return build_tx_canceled_response(req, reasons)
-    }
-
+    if any_failed { return build_tx_canceled_response(req, reasons) }
     let costs_by_table: std.SecureMap<str, WriteCapacityCost> = std.SecureMap.with_key(floci_core.default_sip_key())
     let table_order: Vec<str> = []
     for i in 0..staged.len() {
         let tn = staged_tables[i]
-        if rcc != "NONE" {
-            if lookup_table_by_name(s, tn, req.caller) is .Ok((_, t)) {
-                let c = match staged[i] {
-                    .Put { old_opt, new_item, .. } => compute_transact_write_cost(t, old_opt, .Some(new_item.clone())),
-                    .Delete { pk_key, .. } => compute_transact_write_cost(t, t.items.get_cloned_str(pk_key), .None),
-                    .Noop => compute_transact_condition_cost(t, .None),
-                }
-                if !str_set_contains(table_order, tn) { table_order.push(tn.clone()) }
-                let existing_c = costs_by_table.get_cloned_str(tn) ?? write_cost_empty()
-                write_cost_merge(mut existing_c, c)
-                let _ = costs_by_table.put(tn.clone(), move existing_c)
+        if rcc != "NONE" && lookup_table_by_name(s, tn, req.caller) is .Ok((_, t)) {
+            let c = match staged[i] {
+                .Put { old_opt, new_item, .. } => compute_transact_write_cost(t, old_opt, .Some(new_item.clone())),
+                .Delete { pk_key, .. } => compute_transact_write_cost(t, t.items.m.get_cloned_str(pk_key), .None),
+                .Noop => compute_transact_condition_cost(t, .None),
             }
+            if !str_set_contains(table_order, tn) { table_order.push(tn.clone()) }
+            let ex = costs_by_table.get_cloned_str(tn) ?? write_cost_empty()
+            write_cost_merge(mut ex, c)
+            let _ = costs_by_table.put(tn.clone(), move ex)
         }
         commit_tx_staged_op(mut s, staged[i], req.caller.now_epoch_ms)
     }
-
     let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("Responses")
-    w.begin_array()
-    w.end_array()
+    w.begin_object(); w.key("Responses"); w.begin_array(); w.end_array()
     if rcc != "NONE" {
-        w.key("ConsumedCapacity")
-        w.begin_array()
+        w.key("ConsumedCapacity"); w.begin_array()
         for tn in table_order {
-            if costs_by_table.get_cloned_str(tn) is .Some(c) {
-                write_write_consumed_capacity(mut w, tn, c, rcc, .Some("WriteCapacityUnits"))
-            }
+            if costs_by_table.get_cloned_str(tn) is .Some(c) { write_write_consumed_capacity(mut w, tn, c, rcc, .Some("WriteCapacityUnits")) }
         }
         w.end_array()
     }
@@ -1047,180 +376,72 @@ priv fn handle_execute_transaction(mut s: DynamoDbState, req: floci_core.AwsRequ
 
 @cold
 priv fn write_batch_pql_error(mut w: std.json.Writer, code: str, msg: str) {
-    w.begin_object()
-    w.key("Error")
-    w.begin_object()
-    w.field_str("Code", code)
-    w.field_str("Message", msg)
-    w.end_object()
-    w.end_object()
+    w.begin_object(); w.key("Error"); w.begin_object(); w.field_str("Code", code); w.field_str("Message", msg); w.end_object(); w.end_object()
 }
 
-priv fn handle_batch_execute_statement(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
+priv fn batch_pql_exec_one(mut s: DynamoDbState, req: floci_core.AwsRequest, sj: std.json.Value, mut w: std.json.Writer) fails { floci_core.AwsError } {
+    let stmt_str = floci_core.json_str_or(sj, "Statement", "")
+    let parsed = unwrap_val(pql_parse_statement(stmt_str, unwrap_val(pql_parse_parameters(sj))?))?
+    match parsed {
+        .Select { table_name, index_name, select_all, projections, where_cond, .. } => {
+            if index_name is .Some(_) || where_cond is .None { fail val_err("Select statements within BatchExecuteStatement must specify the primary key in the where clause.") }
+            let .Some(wc) = where_cond else { fail val_err("Select statements within BatchExecuteStatement must specify the primary key in the where clause.") }
+            let (_, table, ext, pk_key) = pql_resolve_where(s, table_name, wc, req.caller)?
+            w.begin_object(); w.field_str("TableName", table_name)
+            if table.items.m.get_cloned_str(pk_key) is .Some(found) && pql_eval_all_conds(ext.extra_conds, found) {
+                w.key("Item"); write_item(mut w, pql_project_item(found, select_all, projections))
+            }
+            w.end_object()
+        },
+        .Insert { table_name, item } => {
+            let (mk, table) = unwrap_aws(lookup_table_by_name(s, table_name, req.caller))?
+            let pk_key = unwrap_val(build_primary_key_str(table, item))?
+            if table.items.m.contains_str(pk_key) { fail ddb_err("DuplicateItem", "Duplicate primary key exists in table") }
+            commit_put_mutation(mut s, mk, pk_key, .None, normalize_item_numbers(item), req.caller.now_epoch_ms)
+            w.begin_object(); w.field_str("TableName", table_name); w.end_object()
+        },
+        .Update { table_name, actions, where_cond, returning } => {
+            let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+            let .Some(old_item) = table.items.m.get_cloned_str(pk_key) else { fail ddb_err("ConditionalCheckFailed", "The conditional request failed") }
+            if !pql_eval_all_conds(ext.extra_conds, old_item) { fail ddb_err("ConditionalCheckFailed", "The conditional request failed") }
+            let working = old_item.clone()
+            let touched = unwrap_val(pql_apply_updates(mut working, actions))?
+            let norm = normalize_item_numbers(working)
+            commit_put_mutation(mut s, mk, pk_key, .Some(old_item.clone()), norm, req.caller.now_epoch_ms)
+            w.begin_object(); w.field_str("TableName", table_name)
+            if pql_returning_item(returning, old_item, norm, touched) is .Some(ri) { w.key("Item"); write_item(mut w, ri) }
+            w.end_object()
+        },
+        .Delete { table_name, where_cond, returning } => {
+            let (mk, table, ext, pk_key) = pql_resolve_where(s, table_name, where_cond, req.caller)?
+            let old_opt = table.items.m.get_cloned_str(pk_key)
+            if old_opt is .Some(oi) {
+                if !pql_eval_all_conds(ext.extra_conds, oi) { fail ddb_err("ConditionalCheckFailed", "The conditional request failed") }
+                commit_delete_mutation(mut s, mk, pk_key, req.caller.now_epoch_ms)
+            }
+            w.begin_object(); w.field_str("TableName", table_name)
+            if returning == "ALL_OLD" && old_opt is .Some(oi) { w.key("Item"); write_item(mut w, oi) }
+            w.end_object()
+        },
+        .Exists { .. } => fail val_err("EXISTS can only be used in ExecuteTransaction write requests."),
     }
-    let stmts = floci_core.json_list(body, "Statements")
-    if stmts.is_empty() || stmts.len() > 25u64 {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "1 validation error detected: Value at 'statements' failed to satisfy constraint: Member must have length between 1 and 25",
-        ))
-    }
+}
 
+priv fn handle_batch_execute_statement(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    unwrap_aws(validate_return_consumed_capacity(body))?
+    let stmts_json = floci_core.json_list(body, "Statements")
+    if stmts_json.is_empty() { fail val_err("Statements cannot be empty") }
+    if stmts_json.len() > 25u64 { fail val_err("BatchExecuteStatement supports at most 25 statements") }
     let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("Responses")
-    w.begin_array()
-
-    for sj in stmts {
-        let stmt_str = floci_core.json_str_or(sj, "Statement", "")
-        let params = match pql_parse_parameters(sj) {
-            .Ok(ps) => ps,
-            .Err(e) => {
-                write_batch_pql_error(mut w, "ValidationError", e)
-                continue
-            },
-        }
-        let parsed = match pql_parse_statement(stmt_str, params) {
-            .Ok(st) => st,
-            .Err(e) => {
-                write_batch_pql_error(mut w, "ValidationError", e)
-                continue
-            },
-        }
-        match parsed {
-            .Select { table_name, index_name, select_all, projections, where_cond, .. } => {
-                if index_name is .Some(_) {
-                    write_batch_pql_error(
-                        mut w,
-                        "ValidationError",
-                        "Select statements within BatchExecuteStatement must specify the primary key in the where clause.",
-                    )
-                    continue
-                }
-                let (_, table) = match lookup_table_by_name(s, table_name, req.caller) {
-                    .Ok(p) => p,
-                    .Err(e) => {
-                        let code = if e.code == "ResourceNotFoundException" { "ResourceNotFound" } else { "ValidationError" }
-                        write_batch_pql_error(mut w, code, e.message)
-                        continue
-                    },
-                }
-                let .Some(wc) = where_cond else {
-                    write_batch_pql_error(
-                        mut w,
-                        "ValidationError",
-                        "Select statements within BatchExecuteStatement must specify the primary key in the where clause.",
-                    )
-                    continue
-                }
-                let ext = match pql_extract_primary_key_where(table, wc) {
-                    .Ok(x) => x,
-                    .Err(_) => {
-                        write_batch_pql_error(
-                            mut w,
-                            "ValidationError",
-                            "Select statements within BatchExecuteStatement must specify the primary key in the where clause.",
-                        )
-                        continue
-                    },
-                }
-                let pk_key = match build_primary_key_str(table, ext.key_map) {
-                    .Ok(k) => k,
-                    .Err(e) => {
-                        write_batch_pql_error(mut w, "ValidationError", e)
-                        continue
-                    },
-                }
-                w.begin_object()
-                w.field_str("TableName", table_name)
-                if table.items.get_cloned_str(pk_key) is .Some(found) {
-                    if pql_eval_all_conds(ext.extra_conds, found) {
-                        w.key("Item")
-                        write_item(mut w, pql_project_item(found, select_all, projections))
-                    }
-                }
-                w.end_object()
-            },
-            .Insert { table_name, item } => {
-                let .Some((mk, table)) = pql_batch_lookup_table(s, table_name, req.caller, mut w) else {
-                    continue
-                }
-                let pk_key = match build_primary_key_str(table, item) {
-                    .Ok(k) => k,
-                    .Err(e) => { write_batch_pql_error(mut w, "ValidationError", e); continue },
-                }
-                if table.items.contains_str(pk_key) {
-                    write_batch_pql_error(mut w, "DuplicateItem", "Duplicate primary key exists in table")
-                    continue
-                }
-                let norm_item = normalize_item_numbers(item)
-                commit_put_mutation(mut s, mk, pk_key, .None, norm_item, req.caller.now_epoch_ms)
-                w.begin_object()
-                w.field_str("TableName", table_name)
-                w.end_object()
-            },
-            .Update { table_name, actions, where_cond, returning } => {
-                let .Some((mk, table, ext, pk_key)) = pql_batch_resolve_where(s, table_name, where_cond, req.caller, mut w) else {
-                    continue
-                }
-                let .Some(old_item) = table.items.get_cloned_str(pk_key) else {
-                    write_batch_pql_error(mut w, "ConditionalCheckFailed", "The conditional request failed")
-                    continue
-                }
-                if !pql_eval_all_conds(ext.extra_conds, old_item) {
-                    write_batch_pql_error(mut w, "ConditionalCheckFailed", "The conditional request failed")
-                    continue
-                }
-                let working = old_item.clone()
-                let touched = match pql_apply_update_actions(mut working, actions) {
-                    .Ok(t) => t,
-                    .Err(e) => { write_batch_pql_error(mut w, "ValidationError", e); continue },
-                }
-                let working_norm = normalize_item_numbers(working)
-                commit_put_mutation(mut s, mk, pk_key, .Some(old_item.clone()), working_norm, req.caller.now_epoch_ms)
-                w.begin_object()
-                w.field_str("TableName", table_name)
-                if returning == "ALL_OLD" {
-                    w.key("Item"); write_item(mut w, old_item)
-                } else if returning == "ALL_NEW" {
-                    w.key("Item"); write_item(mut w, working_norm)
-                } else if returning == "UPDATED_OLD" {
-                    w.key("Item"); write_item(mut w, filter_attrs_by_names(old_item, touched))
-                } else if returning == "UPDATED_NEW" {
-                    w.key("Item"); write_item(mut w, filter_attrs_by_names(working_norm, touched))
-                }
-                w.end_object()
-            },
-            .Delete { table_name, where_cond, returning } => {
-                let .Some((mk, table, ext, pk_key)) = pql_batch_resolve_where(s, table_name, where_cond, req.caller, mut w) else {
-                    continue
-                }
-                let old_opt = table.items.get_cloned_str(pk_key)
-                if old_opt is .Some(oi) {
-                    if !pql_eval_all_conds(ext.extra_conds, oi) {
-                        write_batch_pql_error(mut w, "ConditionalCheckFailed", "The conditional request failed")
-                        continue
-                    }
-                    commit_delete_mutation(mut s, mk, pk_key, req.caller.now_epoch_ms)
-                }
-                w.begin_object()
-                w.field_str("TableName", table_name)
-                if returning == "ALL_OLD" {
-                    if old_opt is .Some(oi) {
-                        w.key("Item"); write_item(mut w, oi)
-                    }
-                }
-                w.end_object()
-            },
-            .Exists { .. } => {
-                write_batch_pql_error(mut w, "ValidationError", "EXISTS can only be used in ExecuteTransaction write requests.")
-            },
-        }
+    w.begin_object(); w.key("Responses"); w.begin_array()
+    for sj in stmts_json {
+        batch_pql_exec_one(mut s, req, sj, mut w) catch { e => {
+            let code = if e.code == "ResourceNotFoundException" { "ResourceNotFound" }
+                else if e.code == "DuplicateItem" || e.code == "ConditionalCheckFailed" { e.code.clone() }
+                else { "ValidationError" }
+            write_batch_pql_error(mut w, code, e.message)
+        } }
     }
-
-    w.end_array()
-    w.end_object()
+    w.end_array(); w.end_object()
     amz10_ok(req, w.finish())
 }
