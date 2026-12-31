@@ -1,957 +1,406 @@
 namespace floci_s3
 
-priv fn req(method: floci_core.AwsMethod, path: str) -> floci_core.AwsRequest {
-    floci_core.AwsRequest.new(method, path)
+priv fn req(method: floci_core.AwsMethod, path: str, query: str = "", body: str = "") -> floci_core.AwsRequest {
+    let r = floci_core.AwsRequest.new(method, path)
+    let r2 = if query.is_empty() { move r } else { r.with_query(query) }
+    if body.is_empty() { move r2 } else { r2.with_body_str(body) }
 }
 
-priv fn mk_bucket(mut s: S3State, name: str) {
-    let res = s.handle(req(.Put, "/$name"), .None)
-    assert res.response.status == 200u16
+priv fn mk_bucket(mut s: S3State, name: str) { assert s.handle(req(.Put, "/$name"), .None).response.status == 200u16 }
+priv fn s3_ok(mut s: S3State, r: floci_core.AwsRequest, status: u16 = 200u16, vhost: Option<str> = .None) -> floci_core.AwsResponse {
+    let resp = s.handle(r, vhost).response; assert resp.status == status; resp
+}
+priv fn s3_err_chk(mut s: S3State, r: floci_core.AwsRequest, status: u16, code: str) {
+    let resp = s.handle(r, .None).response
+    assert resp.status == status && resp.body_str().contains("<Code>$code</Code>")
+}
+priv fn xml_tag(body: [u8], tag: str) -> str {
+    let .Some(root) = floci_core.parse_xml(body) else { assert false; return "" }
+    let .Some(v) = root.child_text(tag) else { assert false; return "" }
+    v
+}
+priv fn comp_xml_for(parts: Vec<(u64, str)>) -> str {
+    let out = "<CompleteMultipartUpload>"
+    for p in parts { out.push("<Part><PartNumber>${p.0}</PartNumber><ETag>${p.1}</ETag></Part>") }
+    out.push("</CompleteMultipartUpload>"); out
 }
 
 test "bucket lifecycle, validation, location, and conflicts" {
     let s = S3State.new(42u64)
+    for bad in ["/ab", "/BadName", "/192.168.1.1", "/bad..name"] { assert s.handle(req(.Put, bad), .None).response.status == 400u16 }
+    let r1 = s3_ok(mut s, req(.Put, "/alpha-bucket"))
+    assert r1.header("Location") == .Some("/alpha-bucket")
+    let _ = s3_ok(mut s, req(.Put, "/alpha-bucket"))
 
-    // Invalid bucket names rejected
-    assert s.handle(req(.Put, "/ab"), .None).response.status == 400u16
-    assert s.handle(req(.Put, "/BadName"), .None).response.status == 400u16
-    assert s.handle(req(.Put, "/192.168.1.1"), .None).response.status == 400u16
-    assert s.handle(req(.Put, "/bad..name"), .None).response.status == 400u16
+    let eu_xml = "<CreateBucketConfiguration xmlns=\"$S3_XMLNS\"><LocationConstraint>eu-west-1</LocationConstraint></CreateBucketConfiguration>"
+    let _ = s3_ok(mut s, req(.Put, "/beta-bucket", "", eu_xml))
+    s3_err_chk(mut s, req(.Put, "/beta-bucket", "", eu_xml), 409u16, "BucketAlreadyOwnedByYou")
+    s3_err_chk(mut s, req(.Put, "/alpha-bucket").with_caller(floci_core.CallerContext.default().with_account("111122223333")), 409u16, "BucketAlreadyExists")
 
-    // Create default us-east-1 bucket
-    let r1 = s.handle(req(.Put, "/alpha-bucket"), .None)
-    assert r1.response.status == 200u16
-    assert r1.response.header("Location") == .Some("/alpha-bucket")
-
-    // Idempotent recreate in us-east-1 by same owner
-    assert s.handle(req(.Put, "/alpha-bucket"), .None).response.status == 200u16
-
-    // Create in eu-west-1 with LocationConstraint
-    let eu_xml = "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>eu-west-1</LocationConstraint></CreateBucketConfiguration>"
-    let r2 = s.handle(req(.Put, "/beta-bucket").with_body_str(eu_xml), .None)
-    assert r2.response.status == 200u16
-
-    // Recreate in non-default region returns 409 BucketAlreadyOwnedByYou
-    let r2_dup = s.handle(req(.Put, "/beta-bucket").with_body_str(eu_xml), .None)
-    assert r2_dup.response.status == 409u16
-    assert r2_dup.response.body_str().contains("<Code>BucketAlreadyOwnedByYou</Code>")
-
-    // Different account gets 409 BucketAlreadyExists
-    let other_caller = floci_core.CallerContext.default().with_account("111122223333")
-    let r_other = s.handle(req(.Put, "/alpha-bucket").with_caller(move other_caller), .None)
-    assert r_other.response.status == 409u16
-    assert r_other.response.body_str().contains("<Code>BucketAlreadyExists</Code>")
-
-    // HeadBucket & GetBucketLocation
-    let hb = s.handle(req(.Head, "/beta-bucket"), .None)
-    assert hb.response.status == 200u16
-    assert hb.response.header("x-amz-bucket-region") == .Some("eu-west-1")
+    assert s3_ok(mut s, req(.Head, "/beta-bucket")).header("x-amz-bucket-region") == .Some("eu-west-1")
     assert s.handle(req(.Head, "/missing-bucket"), .None).response.status == 404u16
+    assert s3_ok(mut s, req(.Get, "/alpha-bucket", "location")).body_str().contains("<LocationConstraint xmlns=\"$S3_XMLNS\"/>")
+    assert s3_ok(mut s, req(.Get, "/beta-bucket", "location")).body_str().contains(">eu-west-1</LocationConstraint>")
 
-    let loc_us = s.handle(req(.Get, "/alpha-bucket").with_query("location"), .None)
-    assert loc_us.response.status == 200u16
-    assert loc_us.response.body_str().contains("<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>")
+    let lb = s3_ok(mut s, req(.Get, "/")).body_str()
+    assert lb.contains("<Name>alpha-bucket</Name>") && lb.contains("<Name>beta-bucket</Name>")
 
-    let loc_eu = s.handle(req(.Get, "/beta-bucket").with_query("location"), .None)
-    assert loc_eu.response.status == 200u16
-    assert loc_eu.response.body_str().contains(">eu-west-1</LocationConstraint>")
-
-    // ListBuckets
-    let lb = s.handle(req(.Get, "/"), .None)
-    assert lb.response.status == 200u16
-    let lb_xml = lb.response.body_str()
-    assert lb_xml.contains("<Name>alpha-bucket</Name>")
-    assert lb_xml.contains("<Name>beta-bucket</Name>")
-
-    // Put object then fail DeleteBucket with 409 BucketNotEmpty
-    assert s.handle(req(.Put, "/alpha-bucket/file.txt").with_body_str("hi"), .None).response.status == 200u16
-    let del_nonempty = s.handle(req(.Delete, "/alpha-bucket"), .None)
-    assert del_nonempty.response.status == 409u16
-    assert del_nonempty.response.body_str().contains("<Code>BucketNotEmpty</Code>")
-
-    // Delete object then DeleteBucket succeeds with 204
-    assert s.handle(req(.Delete, "/alpha-bucket/file.txt"), .None).response.status == 204u16
-    assert s.handle(req(.Delete, "/alpha-bucket"), .None).response.status == 204u16
+    let _ = s3_ok(mut s, req(.Put, "/alpha-bucket/file.txt", "", "hi"))
+    s3_err_chk(mut s, req(.Delete, "/alpha-bucket"), 409u16, "BucketNotEmpty")
+    let _ = s3_ok(mut s, req(.Delete, "/alpha-bucket/file.txt"), 204u16)
+    let _ = s3_ok(mut s, req(.Delete, "/alpha-bucket"), 204u16)
     assert s.handle(req(.Delete, "/alpha-bucket"), .None).response.status == 404u16
 }
 
 test "bucket subresources: policy, tagging, lifecycle, encryption, pab, acl, ownership" {
-    let s = S3State.new(10u64)
-    mk_bucket(mut s, "cfg-bucket")
-
-    // Policy
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("policy"), .None).response.status == 404u16
+    let s = S3State.new(10u64); mk_bucket(mut s, "cfg-bucket")
+    assert s.handle(req(.Get, "/cfg-bucket", "policy"), .None).response.status == 404u16
     let pol = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("policy").with_body_str(pol), .None).response.status == 204u16
-    let gp = s.handle(req(.Get, "/cfg-bucket").with_query("policy"), .None)
-    assert gp.response.status == 200u16
-    assert gp.response.body_str() == pol
+    let _ = s3_ok(mut s, req(.Put, "/cfg-bucket", "policy", pol), 204u16)
+    assert s3_ok(mut s, req(.Get, "/cfg-bucket", "policy")).body_str() == pol
     assert s.get_bucket_policy_internal("000000000000", "cfg-bucket") == .Some(pol)
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("policy"), .None).response.status == 204u16
+    let _ = s3_ok(mut s, req(.Delete, "/cfg-bucket", "policy"), 204u16)
     assert s.get_bucket_policy_internal("000000000000", "cfg-bucket") is .None
 
-    // Tagging
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("tagging"), .None).response.status == 404u16
-    let tag_xml = "<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>"
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("tagging").with_body_str(tag_xml), .None).response.status == 204u16
-    let gt = s.handle(req(.Get, "/cfg-bucket").with_query("tagging"), .None)
-    assert gt.response.status == 200u16
-    assert gt.response.body_str().contains("<Key>env</Key><Value>prod</Value>")
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("tagging"), .None).response.status == 204u16
+    assert s.handle(req(.Get, "/cfg-bucket", "tagging"), .None).response.status == 404u16
+    let _ = s3_ok(mut s, req(.Put, "/cfg-bucket", "tagging", "<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>"), 204u16)
+    assert s3_ok(mut s, req(.Get, "/cfg-bucket", "tagging")).body_str().contains("<Key>env</Key><Value>prod</Value>")
+    let _ = s3_ok(mut s, req(.Delete, "/cfg-bucket", "tagging"), 204u16)
 
-    // Lifecycle, Encryption, PublicAccessBlock, OwnershipControls
-    let lc_xml = "<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status></Rule></LifecycleConfiguration>"
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("lifecycle"), .None).response.status == 404u16
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("lifecycle").with_body_str(lc_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("lifecycle"), .None).response.body_str() == lc_xml
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("lifecycle"), .None).response.status == 204u16
-
-    let enc_xml = "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("encryption"), .None).response.status == 404u16
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("encryption").with_body_str(enc_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("encryption"), .None).response.body_str() == enc_xml
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("encryption"), .None).response.status == 204u16
-
-    let pab_xml = "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>"
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("publicAccessBlock"), .None).response.status == 404u16
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("publicAccessBlock").with_body_str(pab_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("publicAccessBlock"), .None).response.body_str() == pab_xml
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("publicAccessBlock"), .None).response.status == 204u16
-
-    let own_xml = "<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>"
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("ownershipControls"), .None).response.status == 404u16
-    assert s.handle(req(.Put, "/cfg-bucket").with_query("ownershipControls").with_body_str(own_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/cfg-bucket").with_query("ownershipControls"), .None).response.body_str() == own_xml
-    assert s.handle(req(.Delete, "/cfg-bucket").with_query("ownershipControls"), .None).response.status == 204u16
-
-    // ACL default + custom
-    let acl_def = s.handle(req(.Get, "/cfg-bucket").with_query("acl"), .None)
-    assert acl_def.response.status == 200u16
-    assert acl_def.response.body_str().contains("FULL_CONTROL")
+    let xml_subs = [
+        ("lifecycle", "<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status></Rule></LifecycleConfiguration>"),
+        ("encryption", "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"),
+        ("publicAccessBlock", "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>"),
+        ("ownershipControls", "<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>"),
+    ]
+    for pair in xml_subs {
+        assert s.handle(req(.Get, "/cfg-bucket", pair.0), .None).response.status == 404u16
+        let _ = s3_ok(mut s, req(.Put, "/cfg-bucket", pair.0, pair.1))
+        assert s3_ok(mut s, req(.Get, "/cfg-bucket", pair.0)).body_str() == pair.1
+        let _ = s3_ok(mut s, req(.Delete, "/cfg-bucket", pair.0), 204u16)
+    }
+    assert s3_ok(mut s, req(.Get, "/cfg-bucket", "acl")).body_str().contains("FULL_CONTROL")
 }
 
 test "path-style and virtual-hosted routing, metadata, checksums, and query overrides" {
-    let s = S3State.new(11u64)
-    mk_bucket(mut s, "files-bucket")
+    let s = S3State.new(11u64); mk_bucket(mut s, "files-bucket")
+    let payload = "hello world from blood-floci"; let pbytes = std.bytes.of_str(payload)
+    let pr = s3_ok(mut s, req(.Put, "/files-bucket/docs/my%20file%2B1.txt", "", payload)
+        .with_header("Content-Type", "text/plain").with_header("Cache-Control", "max-age=60")
+        .with_header("Content-Disposition", "inline").with_header("x-amz-meta-Author", "alice").with_header("x-amz-tagging", "k1=v1&k2=v2"))
+    let exp_etag = "\"${floci_core.md5_hex(pbytes)}\""
+    assert pr.header("ETag") == .Some(exp_etag.clone())
+    assert pr.header("x-amz-checksum-sha256") == .Some(floci_core.sha256_base64(pbytes))
+    assert pr.header("x-amz-checksum-crc32") == .Some(floci_core.crc32_base64(pbytes))
 
-    let payload = "hello world from blood-floci"
-    let put_req = req(.Put, "/files-bucket/docs/my%20file%2B1.txt")
-        .with_header("Content-Type", "text/plain")
-        .with_header("Cache-Control", "max-age=60")
-        .with_header("Content-Disposition", "inline")
-        .with_header("x-amz-meta-Author", "alice")
-        .with_header("x-amz-tagging", "k1=v1&k2=v2")
-        .with_body_str(payload)
-    let put_res = s.handle(put_req, .None)
-    assert put_res.response.status == 200u16
-    let expected_etag = "\"${floci_core.md5_hex(std.bytes.of_str(payload))}\""
-    assert put_res.response.header("ETag") == .Some(expected_etag.clone())
-    assert put_res.response.header("x-amz-checksum-sha256") == .Some(floci_core.sha256_base64(std.bytes.of_str(payload)))
-    assert put_res.response.header("x-amz-checksum-crc32") == .Some(floci_core.crc32_base64(std.bytes.of_str(payload)))
+    let gv = s3_ok(mut s, req(.Get, "/docs/my%20file%2B1.txt", "response-content-type=text/markdown&response-cache-control=no-store"), 200u16, .Some("files-bucket"))
+    assert gv.body_str() == payload && gv.header("Content-Type") == .Some("text/markdown") && gv.header("Cache-Control") == .Some("no-store")
+    assert gv.header("Content-Disposition") == .Some("inline") && gv.header("Accept-Ranges") == .Some("bytes")
+    assert gv.header("x-amz-meta-author") == .Some("alice") && gv.header("x-amz-tagging-count") == .Some("2")
 
-    // Read via virtual-hosted style routing!
-    let get_vhost = s.handle(
-        req(.Get, "/docs/my%20file%2B1.txt").with_query("response-content-type=text/markdown&response-cache-control=no-store"),
-        .Some("files-bucket"),
-    )
-    assert get_vhost.response.status == 200u16
-    assert get_vhost.response.body_str() == payload
-    assert get_vhost.response.header("Content-Type") == .Some("text/markdown")
-    assert get_vhost.response.header("Cache-Control") == .Some("no-store")
-    assert get_vhost.response.header("Content-Disposition") == .Some("inline")
-    assert get_vhost.response.header("Accept-Ranges") == .Some("bytes")
-    assert get_vhost.response.header("x-amz-meta-author") == .Some("alice")
-    assert get_vhost.response.header("x-amz-tagging-count") == .Some("2")
-
-    // HeadObject has same headers and empty body
-    let head_res = s.handle(req(.Head, "/docs/my%20file%2B1.txt"), .Some("files-bucket"))
-    assert head_res.response.status == 200u16
-    assert head_res.response.body.is_empty()
-    assert head_res.response.header("ETag") == .Some(expected_etag)
-    assert head_res.response.header("Content-Length") == .Some("${payload.len()}")
-
-    // Internal bytes lookup (Lambda deployment hook)
-    let .Some(raw_bytes) = s.get_object_bytes_internal("000000000000", "files-bucket", "docs/my file+1.txt") else {
-        assert false
-        return
-    }
+    let hr = s3_ok(mut s, req(.Head, "/docs/my%20file%2B1.txt"), 200u16, .Some("files-bucket"))
+    assert hr.body.is_empty() && hr.header("Content-Length") == .Some("${payload.len()}") && hr.header("ETag") == .Some(exp_etag)
+    let .Some(raw_bytes) = s.get_object_bytes_internal("000000000000", "files-bucket", "docs/my file+1.txt") else { assert false; return }
     assert (std.text.from_utf8(raw_bytes) catch { std.Malformed { .. } => "invalid" }) == payload
 
-    // Object tagging GET/PUT/DELETE
-    let otag = s.handle(req(.Get, "/files-bucket/docs/my%20file%2B1.txt").with_query("tagging"), .None)
-    assert otag.response.status == 200u16
-    assert otag.response.body_str().contains("<Key>k1</Key><Value>v1</Value>")
-    assert s.handle(req(.Delete, "/files-bucket/docs/my%20file%2B1.txt").with_query("tagging"), .None).response.status == 204u16
-
-    // Bad Content-MD5 rejected with 400 BadDigest
-    let bad_md5 = req(.Put, "/files-bucket/bad.txt")
-        .with_header("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")
-        .with_body_str("abc")
-    assert s.handle(bad_md5, .None).response.status == 400u16
+    assert s3_ok(mut s, req(.Get, "/files-bucket/docs/my%20file%2B1.txt", "tagging")).body_str().contains("<Key>k1</Key><Value>v1</Value>")
+    let _ = s3_ok(mut s, req(.Delete, "/files-bucket/docs/my%20file%2B1.txt", "tagging"), 204u16)
+    assert s.handle(req(.Put, "/files-bucket/bad.txt", "", "abc").with_header("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA=="), .None).response.status == 400u16
 }
 
 test "aws-chunked streaming body decoding on PutObject and UploadPart" {
-    let s = S3State.new(12u64)
-    mk_bucket(mut s, "stream-bucket")
+    let s = S3State.new(12u64); mk_bucket(mut s, "stream-bucket")
+    let chunked = "6;chunk-signature=deadbeef\r\nhello \r\n6;chunk-signature=cafebabe\r\nworld!\r\n0;chunk-signature=0000\r\nx-amz-checksum-crc32:abc\r\n\r\n"
+    let r1 = s3_ok(mut s, req(.Put, "/stream-bucket/streamed.txt", "", chunked)
+        .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD").with_header("Content-Encoding", "aws-chunked"))
+    assert r1.header("ETag") == .Some("\"${floci_core.md5_hex(std.bytes.of_str("hello world!"))}\"")
+    let got = s3_ok(mut s, req(.Get, "/stream-bucket/streamed.txt"))
+    assert got.body_str() == "hello world!" && got.header("Content-Encoding") is .None
 
-    // Two chunks: "hello " (6 bytes) + "world!" (6 bytes) + 0 terminator + checksum trailer
-    let chunked_body = "6;chunk-signature=deadbeef\r\nhello \r\n6;chunk-signature=cafebabe\r\nworld!\r\n0;chunk-signature=0000\r\nx-amz-checksum-crc32:abc\r\n\r\n"
-    let put_req = req(.Put, "/stream-bucket/streamed.txt")
-        .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
-        .with_header("Content-Encoding", "aws-chunked")
-        .with_body_str(chunked_body)
-    let res = s.handle(put_req, .None)
-    assert res.response.status == 200u16
-    assert res.response.header("ETag") == .Some("\"${floci_core.md5_hex(std.bytes.of_str("hello world!"))}\"")
-
-    let got = s.handle(req(.Get, "/stream-bucket/streamed.txt"), .None)
-    assert got.response.status == 200u16
-    assert got.response.body_str() == "hello world!"
-    assert got.response.header("Content-Encoding") is .None
-
-    // Unsigned trailer streaming variant
-    let trailer_body = "5\r\n12345\r\n0\r\nx-amz-checksum-sha256:ignored\r\n\r\n"
-    let res2 = s.handle(
-        req(.Put, "/stream-bucket/unsigned.txt")
-            .with_header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
-            .with_body_str(trailer_body),
-        .None,
-    )
-    assert res2.response.status == 200u16
-    assert s.handle(req(.Get, "/stream-bucket/unsigned.txt"), .None).response.body_str() == "12345"
-
-    // Malformed / truncated aws-chunked body returns 400 IncompleteBody
-    let bad = s.handle(
-        req(.Put, "/stream-bucket/broken.txt")
-            .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
-            .with_body_str("10;chunk-signature=aa\r\nshort"),
-        .None,
-    )
-    assert bad.response.status == 400u16
-    assert bad.response.body_str().contains("<Code>IncompleteBody</Code>")
+    let _ = s3_ok(mut s, req(.Put, "/stream-bucket/unsigned.txt", "", "5\r\n12345\r\n0\r\nx-amz-checksum-sha256:ignored\r\n\r\n")
+        .with_header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"))
+    assert s3_ok(mut s, req(.Get, "/stream-bucket/unsigned.txt")).body_str() == "12345"
+    s3_err_chk(mut s, req(.Put, "/stream-bucket/broken.txt", "", "10;chunk-signature=aa\r\nshort")
+        .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"), 400u16, "IncompleteBody")
 }
 
 test "RFC 7233 Range requests (206 Partial Content and 416 InvalidRange)" {
-    let s = S3State.new(13u64)
-    mk_bucket(mut s, "range-bucket")
-    assert s.handle(req(.Put, "/range-bucket/data.bin").with_body_str("0123456789"), .None).response.status == 200u16
-
-    // bytes=0-4
-    let r1 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=0-4"), .None)
-    assert r1.response.status == 206u16
-    assert r1.response.header("Content-Range") == .Some("bytes 0-4/10")
-    assert r1.response.header("Content-Length") == .Some("5")
-    assert r1.response.body_str() == "01234"
-
-    // bytes=6-
-    let r2 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=6-"), .None)
-    assert r2.response.status == 206u16
-    assert r2.response.header("Content-Range") == .Some("bytes 6-9/10")
-    assert r2.response.body_str() == "6789"
-
-    // bytes=-3
-    let r3 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=-3"), .None)
-    assert r3.response.status == 206u16
-    assert r3.response.header("Content-Range") == .Some("bytes 7-9/10")
-    assert r3.response.body_str() == "789"
-
-    // Clamped upper bound bytes=8-500
-    let r4 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=8-500"), .None)
-    assert r4.response.status == 206u16
-    assert r4.response.header("Content-Range") == .Some("bytes 8-9/10")
-    assert r4.response.body_str() == "89"
-
-    // Out-of-bounds 416 InvalidRange
-    let r5 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=10-20"), .None)
-    assert r5.response.status == 416u16
-    assert r5.response.header("Content-Range") == .Some("bytes */10")
-    assert r5.response.body_str().contains("<Code>InvalidRange</Code>")
-
-    // Suffix -0 -> 416
-    let r6 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=-0"), .None)
-    assert r6.response.status == 416u16
+    let s = S3State.new(13u64); mk_bucket(mut s, "range-bucket")
+    let _ = s3_ok(mut s, req(.Put, "/range-bucket/data.bin", "", "0123456789"))
+    let cases = [
+        ("bytes=0-4", "bytes 0-4/10", "5", "01234"),
+        ("bytes=6-", "bytes 6-9/10", "4", "6789"),
+        ("bytes=-3", "bytes 7-9/10", "3", "789"),
+        ("bytes=8-500", "bytes 8-9/10", "2", "89"),
+    ]
+    for c in cases {
+        let r = s3_ok(mut s, req(.Get, "/range-bucket/data.bin").with_header("Range", c.0), 206u16)
+        assert r.header("Content-Range") == .Some(c.1.clone()) && r.header("Content-Length") == .Some(c.2.clone()) && r.body_str() == c.3
+    }
+    let r5 = s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=10-20"), .None).response
+    assert r5.status == 416u16 && r5.header("Content-Range") == .Some("bytes */10") && r5.body_str().contains("<Code>InvalidRange</Code>")
+    assert s.handle(req(.Get, "/range-bucket/data.bin").with_header("Range", "bytes=-0"), .None).response.status == 416u16
 }
 
 test "ETag conditional headers: If-Match and If-None-Match on Put and Get" {
-    let s = S3State.new(14u64)
-    mk_bucket(mut s, "cond-bucket")
-
-    // Put with If-None-Match: * succeeds when absent
-    let p1 = s.handle(req(.Put, "/cond-bucket/k").with_header("If-None-Match", "*").with_body_str("v1"), .None)
-    assert p1.response.status == 200u16
-    let etag1 = p1.response.header("ETag") ?? ""
-
-    // Second Put with If-None-Match: * fails 412 PreconditionFailed
-    let p2 = s.handle(req(.Put, "/cond-bucket/k").with_header("If-None-Match", "*").with_body_str("v2"), .None)
-    assert p2.response.status == 412u16
-    assert p2.response.body_str().contains("<Code>PreconditionFailed</Code>")
-
-    // Put with wrong If-Match fails 412, matching If-Match succeeds 200
-    assert s.handle(req(.Put, "/cond-bucket/k").with_header("If-Match", "\"wrong\"").with_body_str("v2"), .None).response.status == 412u16
-    let p3 = s.handle(req(.Put, "/cond-bucket/k").with_header("If-Match", etag1).with_body_str("v2"), .None)
-    assert p3.response.status == 200u16
-    let etag2 = p3.response.header("ETag") ?? ""
-
-    // Get with matching If-None-Match -> 304 Not Modified
-    let g304 = s.handle(req(.Get, "/cond-bucket/k").with_header("If-None-Match", etag2), .None)
-    assert g304.response.status == 304u16
-    assert g304.response.body.is_empty()
-
-    // Get with wrong If-Match -> 412, matching If-Match -> 200
+    let s = S3State.new(14u64); mk_bucket(mut s, "cond-bucket")
+    let etag1 = s3_ok(mut s, req(.Put, "/cond-bucket/k", "", "v1").with_header("If-None-Match", "*")).header("ETag") ?? ""
+    s3_err_chk(mut s, req(.Put, "/cond-bucket/k", "", "v2").with_header("If-None-Match", "*"), 412u16, "PreconditionFailed")
+    assert s.handle(req(.Put, "/cond-bucket/k", "", "v2").with_header("If-Match", "\"wrong\""), .None).response.status == 412u16
+    let etag2 = s3_ok(mut s, req(.Put, "/cond-bucket/k", "", "v2").with_header("If-Match", etag1)).header("ETag") ?? ""
+    assert s3_ok(mut s, req(.Get, "/cond-bucket/k").with_header("If-None-Match", etag2), 304u16).body.is_empty()
     assert s.handle(req(.Get, "/cond-bucket/k").with_header("If-Match", "\"nope\""), .None).response.status == 412u16
-    let g200 = s.handle(req(.Get, "/cond-bucket/k").with_header("If-Match", etag2), .None)
-    assert g200.response.status == 200u16
-    assert g200.response.body_str() == "v2"
+    assert s3_ok(mut s, req(.Get, "/cond-bucket/k").with_header("If-Match", etag2)).body_str() == "v2"
 }
 
 test "CopyObject with metadata COPY vs REPLACE and URL-encoded source" {
-    let s = S3State.new(15u64)
-    mk_bucket(mut s, "src-b")
-    mk_bucket(mut s, "dst-b")
-
-    let _ = s.handle(
-        req(.Put, "/src-b/dir/orig%20file.txt")
-            .with_header("Content-Type", "text/plain")
-            .with_header("x-amz-meta-owner", "bob")
-            .with_body_str("copied payload"),
-        .None,
-    )
-
-    // Default COPY preserves metadata
-    let cp1 = s.handle(
-        req(.Put, "/dst-b/copy1.txt").with_header("x-amz-copy-source", "/src-b/dir/orig%20file.txt"),
-        .None,
-    )
-    assert cp1.response.status == 200u16
-    assert cp1.response.body_str().contains("<CopyObjectResult")
-    let g1 = s.handle(req(.Get, "/dst-b/copy1.txt"), .None)
-    assert g1.response.body_str() == "copied payload"
-    assert g1.response.header("x-amz-meta-owner") == .Some("bob")
-    assert g1.response.header("Content-Type") == .Some("text/plain")
-
-    // REPLACE overrides metadata and Content-Type
-    let cp2 = s.handle(
-        req(.Put, "/dst-b/copy2.txt")
-            .with_header("x-amz-copy-source", "/src-b/dir/orig%20file.txt")
-            .with_header("x-amz-metadata-directive", "REPLACE")
-            .with_header("Content-Type", "application/json")
-            .with_header("x-amz-meta-owner", "carol"),
-        .None,
-    )
-    assert cp2.response.status == 200u16
-    let g2 = s.handle(req(.Get, "/dst-b/copy2.txt"), .None)
-    assert g2.response.header("Content-Type") == .Some("application/json")
-    assert g2.response.header("x-amz-meta-owner") == .Some("carol")
+    let s = S3State.new(15u64); mk_bucket(mut s, "src-b"); mk_bucket(mut s, "dst-b")
+    let _ = s3_ok(mut s, req(.Put, "/src-b/dir/orig%20file.txt", "", "copied payload").with_header("Content-Type", "text/plain").with_header("x-amz-meta-owner", "bob"))
+    assert s3_ok(mut s, req(.Put, "/dst-b/copy1.txt").with_header("x-amz-copy-source", "/src-b/dir/orig%20file.txt")).body_str().contains("<CopyObjectResult")
+    let g1 = s3_ok(mut s, req(.Get, "/dst-b/copy1.txt"))
+    assert g1.body_str() == "copied payload" && g1.header("x-amz-meta-owner") == .Some("bob") && g1.header("Content-Type") == .Some("text/plain")
+    let _ = s3_ok(mut s, req(.Put, "/dst-b/copy2.txt").with_header("x-amz-copy-source", "/src-b/dir/orig%20file.txt")
+        .with_header("x-amz-metadata-directive", "REPLACE").with_header("Content-Type", "application/json").with_header("x-amz-meta-owner", "carol"))
+    let g2 = s3_ok(mut s, req(.Get, "/dst-b/copy2.txt"))
+    assert g2.header("Content-Type") == .Some("application/json") && g2.header("x-amz-meta-owner") == .Some("carol")
 }
 
 test "versioning, delete markers, permanent version delete, and ListObjectVersions" {
-    let s = S3State.new(16u64)
-    mk_bucket(mut s, "ver-bucket")
+    let s = S3State.new(16u64); mk_bucket(mut s, "ver-bucket")
+    let _ = s3_ok(mut s, req(.Put, "/ver-bucket", "versioning", "<VersioningConfiguration xmlns=\"$S3_XMLNS\"><Status>Enabled</Status></VersioningConfiguration>"))
+    assert s3_ok(mut s, req(.Get, "/ver-bucket", "versioning")).body_str().contains("<Status>Enabled</Status>")
 
-    let en_xml = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>"
-    assert s.handle(req(.Put, "/ver-bucket").with_query("versioning").with_body_str(en_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/ver-bucket").with_query("versioning"), .None).response.body_str().contains("<Status>Enabled</Status>")
-
-    let p1 = s.handle(req(.Put, "/ver-bucket/doc.txt").with_body_str("first"), .None)
-    let p2 = s.handle(req(.Put, "/ver-bucket/doc.txt").with_body_str("second"), .None)
-    let .Some(vid1) = p1.response.header("x-amz-version-id") else { assert false; return }
-    let .Some(vid2) = p2.response.header("x-amz-version-id") else { assert false; return }
+    let .Some(vid1) = s3_ok(mut s, req(.Put, "/ver-bucket/doc.txt", "", "first")).header("x-amz-version-id") else { assert false; return }
+    let .Some(vid2) = s3_ok(mut s, req(.Put, "/ver-bucket/doc.txt", "", "second")).header("x-amz-version-id") else { assert false; return }
     assert vid1 != vid2
+    assert s3_ok(mut s, req(.Get, "/ver-bucket/doc.txt")).body_str() == "second"
+    assert s3_ok(mut s, req(.Get, "/ver-bucket/doc.txt", "versionId=$vid1")).body_str() == "first"
 
-    assert s.handle(req(.Get, "/ver-bucket/doc.txt"), .None).response.body_str() == "second"
-    assert s.handle(req(.Get, "/ver-bucket/doc.txt").with_query("versionId=$vid1"), .None).response.body_str() == "first"
-
-    // Delete without versionId creates DeleteMarker
-    let del = s.handle(req(.Delete, "/ver-bucket/doc.txt"), .None)
-    assert del.response.status == 204u16
-    assert del.response.header("x-amz-delete-marker") == .Some("true")
-    let .Some(dm_vid) = del.response.header("x-amz-version-id") else { assert false; return }
-
-    // GET latest now 404 with delete marker header; GET specific dm version -> 405
-    let g_miss = s.handle(req(.Get, "/ver-bucket/doc.txt"), .None)
-    assert g_miss.response.status == 404u16
-    assert g_miss.response.header("x-amz-delete-marker") == .Some("true")
-    assert s.handle(req(.Get, "/ver-bucket/doc.txt").with_query("versionId=$dm_vid"), .None).response.status == 405u16
+    let del = s3_ok(mut s, req(.Delete, "/ver-bucket/doc.txt"), 204u16)
+    assert del.header("x-amz-delete-marker") == .Some("true")
+    let .Some(dm_vid) = del.header("x-amz-version-id") else { assert false; return }
+    let g_miss = s.handle(req(.Get, "/ver-bucket/doc.txt"), .None).response
+    assert g_miss.status == 404u16 && g_miss.header("x-amz-delete-marker") == .Some("true")
+    assert s.handle(req(.Get, "/ver-bucket/doc.txt", "versionId=$dm_vid"), .None).response.status == 405u16
     assert s.handle(req(.Head, "/ver-bucket/doc.txt"), .None).response.status == 404u16
 
-    // ListObjectVersions reports DeleteMarker + both Versions
-    let lv = s.handle(req(.Get, "/ver-bucket").with_query("versions"), .None)
-    assert lv.response.status == 200u16
-    let lv_xml = lv.response.body_str()
-    assert lv_xml.contains("<DeleteMarker>")
-    assert lv_xml.contains("<VersionId>$dm_vid</VersionId><IsLatest>true</IsLatest>")
-    assert lv_xml.contains("<VersionId>$vid2</VersionId><IsLatest>false</IsLatest>")
-    assert lv_xml.contains("<VersionId>$vid1</VersionId><IsLatest>false</IsLatest>")
+    let lv = s3_ok(mut s, req(.Get, "/ver-bucket", "versions")).body_str()
+    assert lv.contains("<DeleteMarker>") && lv.contains("<VersionId>$dm_vid</VersionId><IsLatest>true</IsLatest>")
+    assert lv.contains("<VersionId>$vid2</VersionId><IsLatest>false</IsLatest>") && lv.contains("<VersionId>$vid1</VersionId><IsLatest>false</IsLatest>")
 
-    // Permanently remove DeleteMarker -> restores vid2 as latest!
-    let del_dm = s.handle(req(.Delete, "/ver-bucket/doc.txt").with_query("versionId=$dm_vid"), .None)
-    assert del_dm.response.status == 204u16
-    assert del_dm.response.header("x-amz-delete-marker") == .Some("true")
-    assert s.handle(req(.Get, "/ver-bucket/doc.txt"), .None).response.body_str() == "second"
+    assert s3_ok(mut s, req(.Delete, "/ver-bucket/doc.txt", "versionId=$dm_vid"), 204u16).header("x-amz-delete-marker") == .Some("true")
+    assert s3_ok(mut s, req(.Get, "/ver-bucket/doc.txt")).body_str() == "second"
 }
 
 test "ListObjectsV2 and v1: prefix, delimiter, CommonPrefixes, pagination, encoding-type=url" {
-    let s = S3State.new(17u64)
-    mk_bucket(mut s, "list-bucket")
-
-    let keys = ["a.txt", "b file.txt", "logs/2025/01.log", "logs/2025/02.log", "logs/2026/01.log", "z.txt"]
-    for k in keys {
-        let enc = floci_core.percent_encode_uri(k, false)
-        assert s.handle(req(.Put, "/list-bucket/$enc").with_body_str(k), .None).response.status == 200u16
+    let s = S3State.new(17u64); mk_bucket(mut s, "list-bucket")
+    for k in ["a.txt", "b file.txt", "logs/2025/01.log", "logs/2025/02.log", "logs/2026/01.log", "z.txt"] {
+        let _ = s3_ok(mut s, req(.Put, "/list-bucket/${floci_core.percent_encode_uri(k, false)}", "", k))
     }
+    let p1 = s3_ok(mut s, req(.Get, "/list-bucket", "list-type=2&delimiter=/&max-keys=2&encoding-type=url"))
+    let p1x = p1.body_str()
+    assert p1x.contains("<KeyCount>2</KeyCount>") && p1x.contains("<IsTruncated>true</IsTruncated>") && p1x.contains("<Key>a.txt</Key>") && p1x.contains("<Key>b+file.txt</Key>")
+    let tok1 = floci_core.percent_encode_uri(xml_tag(p1.body, "NextContinuationToken"), true)
+    let p2x = s3_ok(mut s, req(.Get, "/list-bucket", "list-type=2&delimiter=/&max-keys=2&continuation-token=$tok1")).body_str()
+    assert p2x.contains("<IsTruncated>false</IsTruncated>") && p2x.contains("<CommonPrefixes><Prefix>logs/</Prefix></CommonPrefixes>") && p2x.contains("<Key>z.txt</Key>")
 
-    // ListObjectsV2 with delimiter=/ and max-keys=2 -> pages through [a.txt, b file.txt], [logs/, z.txt]
-    let p1 = s.handle(req(.Get, "/list-bucket").with_query("list-type=2&delimiter=/&max-keys=2&encoding-type=url"), .None)
-    assert p1.response.status == 200u16
-    let p1_xml = p1.response.body_str()
-    assert p1_xml.contains("<KeyCount>2</KeyCount>")
-    assert p1_xml.contains("<IsTruncated>true</IsTruncated>")
-    assert p1_xml.contains("<Key>a.txt</Key>")
-    assert p1_xml.contains("<Key>b+file.txt</Key>")
-    let .Some(root1) = floci_core.parse_xml(p1.response.body) else { assert false; return }
-    let .Some(tok1) = root1.child_text("NextContinuationToken") else { assert false; return }
+    let sub = s3_ok(mut s, req(.Get, "/list-bucket", "list-type=2&prefix=logs/&delimiter=/")).body_str()
+    assert sub.contains("<Prefix>logs/2025/</Prefix>") && sub.contains("<Prefix>logs/2026/</Prefix>")
 
-    let tok1_enc = floci_core.percent_encode_uri(tok1, true)
-    let p2 = s.handle(
-        req(.Get, "/list-bucket").with_query("list-type=2&delimiter=/&max-keys=2&continuation-token=$tok1_enc"),
-        .None,
-    )
-    assert p2.response.status == 200u16
-    let p2_xml = p2.response.body_str()
-    assert p2_xml.contains("<IsTruncated>false</IsTruncated>")
-    assert p2_xml.contains("<CommonPrefixes><Prefix>logs/</Prefix></CommonPrefixes>")
-    assert p2_xml.contains("<Key>z.txt</Key>")
-
-    // Prefix + delimiter inside logs/
-    let sub = s.handle(req(.Get, "/list-bucket").with_query("list-type=2&prefix=logs/&delimiter=/"), .None)
-    let sub_xml = sub.response.body_str()
-    assert sub_xml.contains("<Prefix>logs/2025/</Prefix>")
-    assert sub_xml.contains("<Prefix>logs/2026/</Prefix>")
-
-    // ListObjects v1 with marker & NextMarker
-    let v1_p1 = s.handle(req(.Get, "/list-bucket").with_query("max-keys=2"), .None)
-    let v1_xml = v1_p1.response.body_str()
-    assert v1_xml.contains("<IsTruncated>true</IsTruncated>")
-    assert v1_xml.contains("<NextMarker>b file.txt</NextMarker>")
-    let v1_p2 = s.handle(req(.Get, "/list-bucket").with_query("marker=b%20file.txt&max-keys=10"), .None)
-    assert v1_p2.response.body_str().contains("<Key>logs/2025/01.log</Key>")
-    assert !v1_p2.response.body_str().contains("<Key>a.txt</Key>")
+    let v1x = s3_ok(mut s, req(.Get, "/list-bucket", "max-keys=2")).body_str()
+    assert v1x.contains("<IsTruncated>true</IsTruncated>") && v1x.contains("<NextMarker>b file.txt</NextMarker>")
+    let v1p2 = s3_ok(mut s, req(.Get, "/list-bucket", "marker=b%20file.txt&max-keys=10")).body_str()
+    assert v1p2.contains("<Key>logs/2025/01.log</Key>") && !v1p2.contains("<Key>a.txt</Key>")
 }
 
 test "batch DeleteObjects normal and quiet modes" {
-    let s = S3State.new(18u64)
-    mk_bucket(mut s, "batch-bucket")
-    let _ = s.handle(req(.Put, "/batch-bucket/k1").with_body_str("1"), .None)
-    let _ = s.handle(req(.Put, "/batch-bucket/k2").with_body_str("2"), .None)
-    let _ = s.handle(req(.Put, "/batch-bucket/k3").with_body_str("3"), .None)
-
-    let del_xml = "<Delete><Object><Key>k1</Key></Object><Object><Key>k2</Key></Object></Delete>"
-    let res = s.handle(req(.Post, "/batch-bucket").with_query("delete").with_body_str(del_xml), .None)
-    assert res.response.status == 200u16
-    assert res.response.body_str().contains("<Deleted><Key>k1</Key></Deleted>")
-    assert res.response.body_str().contains("<Deleted><Key>k2</Key></Deleted>")
-    assert s.handle(req(.Get, "/batch-bucket/k1"), .None).response.status == 404u16
-    assert s.handle(req(.Get, "/batch-bucket/k3"), .None).response.status == 200u16
-
-    let quiet_xml = "<Delete><Quiet>true</Quiet><Object><Key>k3</Key></Object></Delete>"
-    let qres = s.handle(req(.Post, "/batch-bucket").with_query("delete").with_body_str(quiet_xml), .None)
-    assert qres.response.status == 200u16
-    assert !qres.response.body_str().contains("<Deleted>")
+    let s = S3State.new(18u64); mk_bucket(mut s, "batch-bucket")
+    for k in ["k1", "k2", "k3"] { let _ = s3_ok(mut s, req(.Put, "/batch-bucket/$k", "", k)) }
+    let b1 = s3_ok(mut s, req(.Post, "/batch-bucket", "delete", "<Delete><Object><Key>k1</Key></Object><Object><Key>k2</Key></Object></Delete>")).body_str()
+    assert b1.contains("<Deleted><Key>k1</Key></Deleted>") && b1.contains("<Deleted><Key>k2</Key></Deleted>")
+    assert s.handle(req(.Get, "/batch-bucket/k1"), .None).response.status == 404u16 && s.handle(req(.Get, "/batch-bucket/k3"), .None).response.status == 200u16
+    assert !s3_ok(mut s, req(.Post, "/batch-bucket", "delete", "<Delete><Quiet>true</Quiet><Object><Key>k3</Key></Object></Delete>")).body_str().contains("<Deleted>")
     assert s.handle(req(.Get, "/batch-bucket/k3"), .None).response.status == 404u16
 }
 
 test "multipart upload: 3 parts, real composite ETag, UploadPartCopy, ListParts, ListUploads, Abort" {
-    let s = S3State.new(19u64)
-    mk_bucket(mut s, "mp-bucket")
-    // Source object for UploadPartCopy
-    let _ = s.handle(req(.Put, "/mp-bucket/src.bin").with_body_str("XXpart-threeYY"), .None)
+    let s = S3State.new(19u64); mk_bucket(mut s, "mp-bucket")
+    let _ = s3_ok(mut s, req(.Put, "/mp-bucket/src.bin", "", "XXpart-threeYY"))
+    let init = s3_ok(mut s, req(.Post, "/mp-bucket/big.bin", "uploads").with_header("Content-Type", "application/octet-stream").with_header("x-amz-meta-kind", "archive"))
+    let uid = xml_tag(init.body, "UploadId")
+    assert s3_ok(mut s, req(.Get, "/mp-bucket", "uploads")).body_str().contains("<UploadId>$uid</UploadId>")
 
-    // 1. Initiate multipart upload
-    let init = s.handle(
-        req(.Post, "/mp-bucket/big.bin")
-            .with_query("uploads")
-            .with_header("Content-Type", "application/octet-stream")
-            .with_header("x-amz-meta-kind", "archive"),
-        .None,
-    )
-    assert init.response.status == 200u16
-    let .Some(init_root) = floci_core.parse_xml(init.response.body) else { assert false; return }
-    let .Some(uid) = init_root.child_text("UploadId") else { assert false; return }
+    let p1 = "part-one-"; let p2 = "part-two-"; let p3 = "part-three"
+    let et1 = s3_ok(mut s, req(.Put, "/mp-bucket/big.bin", "partNumber=1&uploadId=$uid", p1)).header("ETag") ?? ""
+    let et2 = s3_ok(mut s, req(.Put, "/mp-bucket/big.bin", "partNumber=2&uploadId=$uid", "9;chunk-signature=aa\r\npart-two-\r\n0;chunk-signature=bb\r\n\r\n")
+        .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")).header("ETag") ?? ""
+    let up3 = s3_ok(mut s, req(.Put, "/mp-bucket/big.bin", "partNumber=3&uploadId=$uid").with_header("x-amz-copy-source", "/mp-bucket/src.bin").with_header("x-amz-copy-source-range", "bytes=2-11"))
+    let et3 = xml_tag(up3.body, "ETag")
 
-    // ListMultipartUploads shows active upload
-    let lu = s.handle(req(.Get, "/mp-bucket").with_query("uploads"), .None)
-    assert lu.response.status == 200u16
-    assert lu.response.body_str().contains("<UploadId>$uid</UploadId>")
+    let lpx = s3_ok(mut s, req(.Get, "/mp-bucket/big.bin", "uploadId=$uid")).body_str()
+    assert lpx.contains("<PartNumber>1</PartNumber>") && lpx.contains("<PartNumber>2</PartNumber>") && lpx.contains("<PartNumber>3</PartNumber>")
+    assert s.handle(req(.Post, "/mp-bucket/big.bin", "uploadId=$uid", comp_xml_for([(2u64, et2.clone()), (1u64, et1.clone())])), .None).response.status == 400u16
 
-    // 2. Upload 3 parts (part 2 via aws-chunked, part 3 via UploadPartCopy with range!)
-    let p1_bytes = "part-one-"
-    let p2_bytes = "part-two-"
-    let p3_bytes = "part-three"
+    let comp = s3_ok(mut s, req(.Post, "/mp-bucket/big.bin", "uploadId=$uid", comp_xml_for([(1u64, et1), (2u64, et2), (3u64, et3)])))
+    let cm = std.bytes.Bytes.new()
+    for p in [p1, p2, p3] { cm.push_bytes(std.crypto.md5(std.bytes.of_str(p))) }
+    let exp_etag = "\"${floci_core.md5_hex(cm.view_of())}-3\""
+    assert comp.header("ETag") == .Some(exp_etag.clone()) && comp.body_str().contains("<ETag>$exp_etag</ETag>")
 
-    let up1 = s.handle(req(.Put, "/mp-bucket/big.bin").with_query("partNumber=1&uploadId=$uid").with_body_str(p1_bytes), .None)
-    assert up1.response.status == 200u16
-    let et1 = up1.response.header("ETag") ?? ""
+    let got = s3_ok(mut s, req(.Get, "/mp-bucket/big.bin"))
+    assert got.body_str() == "part-one-part-two-part-three" && got.header("ETag") == .Some(exp_etag) && got.header("x-amz-meta-kind") == .Some("archive")
 
-    let up2_chunked = "9;chunk-signature=aa\r\npart-two-\r\n0;chunk-signature=bb\r\n\r\n"
-    let up2 = s.handle(
-        req(.Put, "/mp-bucket/big.bin")
-            .with_query("partNumber=2&uploadId=$uid")
-            .with_header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
-            .with_body_str(up2_chunked),
-        .None,
-    )
-    assert up2.response.status == 200u16
-    let et2 = up2.response.header("ETag") ?? ""
-
-    let up3 = s.handle(
-        req(.Put, "/mp-bucket/big.bin")
-            .with_query("partNumber=3&uploadId=$uid")
-            .with_header("x-amz-copy-source", "/mp-bucket/src.bin")
-            .with_header("x-amz-copy-source-range", "bytes=2-11"),
-        .None,
-    )
-    assert up3.response.status == 200u16
-    let .Some(up3_root) = floci_core.parse_xml(up3.response.body) else { assert false; return }
-    let et3 = up3_root.child_text("ETag") ?? ""
-
-    // ListParts returns all 3 parts
-    let lp = s.handle(req(.Get, "/mp-bucket/big.bin").with_query("uploadId=$uid"), .None)
-    assert lp.response.status == 200u16
-    let lp_xml = lp.response.body_str()
-    assert lp_xml.contains("<PartNumber>1</PartNumber>")
-    assert lp_xml.contains("<PartNumber>2</PartNumber>")
-    assert lp_xml.contains("<PartNumber>3</PartNumber>")
-
-    // Invalid part order rejected
-    let bad_order = "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>$et2</ETag></Part><Part><PartNumber>1</PartNumber><ETag>$et1</ETag></Part></CompleteMultipartUpload>"
-    assert s.handle(req(.Post, "/mp-bucket/big.bin").with_query("uploadId=$uid").with_body_str(bad_order), .None).response.status == 400u16
-
-    // 3. CompleteMultipartUpload and verify real composite S3 ETag!
-    let comp_xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$et1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$et2</ETag></Part><Part><PartNumber>3</PartNumber><ETag>$et3</ETag></Part></CompleteMultipartUpload>"
-    let comp = s.handle(req(.Post, "/mp-bucket/big.bin").with_query("uploadId=$uid").with_body_str(comp_xml), .None)
-    assert comp.response.status == 200u16
-
-    // Expected composite ETag: md5(md5_raw(p1) || md5_raw(p2) || md5_raw(p3)) + "-3"
-    let concat_md5 = std.bytes.Bytes.new()
-    concat_md5.push_bytes(std.crypto.md5(std.bytes.of_str(p1_bytes)))
-    concat_md5.push_bytes(std.crypto.md5(std.bytes.of_str(p2_bytes)))
-    concat_md5.push_bytes(std.crypto.md5(std.bytes.of_str(p3_bytes)))
-    let expected_mp_etag = "\"${floci_core.md5_hex(concat_md5.view_of())}-3\""
-    assert comp.response.header("ETag") == .Some(expected_mp_etag.clone())
-    assert comp.response.body_str().contains("<ETag>$expected_mp_etag</ETag>")
-
-    let got = s.handle(req(.Get, "/mp-bucket/big.bin"), .None)
-    assert got.response.status == 200u16
-    assert got.response.body_str() == "part-one-part-two-part-three"
-    assert got.response.header("ETag") == .Some(expected_mp_etag)
-    assert got.response.header("x-amz-meta-kind") == .Some("archive")
-
-    // 4. AbortMultipartUpload
-    let init2 = s.handle(req(.Post, "/mp-bucket/aborted.bin").with_query("uploads"), .None)
-    let .Some(i2_root) = floci_core.parse_xml(init2.response.body) else { assert false; return }
-    let .Some(uid2) = i2_root.child_text("UploadId") else { assert false; return }
-    assert s.handle(req(.Delete, "/mp-bucket/aborted.bin").with_query("uploadId=$uid2"), .None).response.status == 204u16
-    assert s.handle(req(.Get, "/mp-bucket/aborted.bin").with_query("uploadId=$uid2"), .None).response.status == 404u16
+    let uid2 = xml_tag(s3_ok(mut s, req(.Post, "/mp-bucket/aborted.bin", "uploads")).body, "UploadId")
+    let _ = s3_ok(mut s, req(.Delete, "/mp-bucket/aborted.bin", "uploadId=$uid2"), 204u16)
+    assert s.handle(req(.Get, "/mp-bucket/aborted.bin", "uploadId=$uid2"), .None).response.status == 404u16
 }
 
 test "CORS configuration, OPTIONS preflight, and response headers" {
-    let s = S3State.new(20u64)
-    mk_bucket(mut s, "cors-bucket")
-    let _ = s.handle(req(.Put, "/cors-bucket/item.json").with_body_str("{}"), .None)
+    let s = S3State.new(20u64); mk_bucket(mut s, "cors-bucket")
+    let _ = s3_ok(mut s, req(.Put, "/cors-bucket/item.json", "", "{}"))
+    assert s.handle(req(.Get, "/cors-bucket", "cors"), .None).response.status == 404u16
+    let cors_xml = "<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>Authorization</AllowedHeader><AllowedHeader>x-amz-*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>"
+    let _ = s3_ok(mut s, req(.Put, "/cors-bucket", "cors", cors_xml))
+    let _ = s3_ok(mut s, req(.Get, "/cors-bucket", "cors"))
 
-    assert s.handle(req(.Get, "/cors-bucket").with_query("cors"), .None).response.status == 404u16
+    let pre = s3_ok(mut s, req(.Options, "/cors-bucket/item.json").with_header("Origin", "https://app.example.com")
+        .with_header("Access-Control-Request-Method", "PUT").with_header("Access-Control-Request-Headers", "Authorization, x-amz-date"))
+    assert pre.header("Access-Control-Allow-Origin") == .Some("https://app.example.com") && pre.header("Access-Control-Allow-Credentials") == .Some("true")
+    assert pre.header("Access-Control-Max-Age") == .Some("3600") && pre.header("Access-Control-Expose-Headers") == .Some("ETag")
+    s3_err_chk(mut s, req(.Options, "/cors-bucket/item.json").with_header("Origin", "https://evil.example.com").with_header("Access-Control-Request-Method", "GET"), 403u16, "CORSResponse")
 
-    let cors_xml = """
-<CORSConfiguration>
-  <CORSRule>
-    <AllowedOrigin>https://app.example.com</AllowedOrigin>
-    <AllowedMethod>GET</AllowedMethod>
-    <AllowedMethod>PUT</AllowedMethod>
-    <AllowedHeader>Authorization</AllowedHeader>
-    <AllowedHeader>x-amz-*</AllowedHeader>
-    <ExposeHeader>ETag</ExposeHeader>
-    <MaxAgeSeconds>3600</MaxAgeSeconds>
-  </CORSRule>
-</CORSConfiguration>
-"""
-    assert s.handle(req(.Put, "/cors-bucket").with_query("cors").with_body_str(cors_xml), .None).response.status == 200u16
-    assert s.handle(req(.Get, "/cors-bucket").with_query("cors"), .None).response.status == 200u16
-
-    // Matching OPTIONS preflight -> 200
-    let pre_ok = s.handle(
-        req(.Options, "/cors-bucket/item.json")
-            .with_header("Origin", "https://app.example.com")
-            .with_header("Access-Control-Request-Method", "PUT")
-            .with_header("Access-Control-Request-Headers", "Authorization, x-amz-date"),
-        .None,
-    )
-    assert pre_ok.response.status == 200u16
-    assert pre_ok.response.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
-    assert pre_ok.response.header("Access-Control-Allow-Credentials") == .Some("true")
-    assert pre_ok.response.header("Access-Control-Max-Age") == .Some("3600")
-    assert pre_ok.response.header("Access-Control-Expose-Headers") == .Some("ETag")
-
-    // Disallowed origin -> 403 CORSResponse
-    let pre_bad = s.handle(
-        req(.Options, "/cors-bucket/item.json")
-            .with_header("Origin", "https://evil.example.com")
-            .with_header("Access-Control-Request-Method", "GET"),
-        .None,
-    )
-    assert pre_bad.response.status == 403u16
-    assert pre_bad.response.body_str().contains("<Code>CORSResponse</Code>")
-
-    // Actual GET with Origin attaches Access-Control-Allow-Origin
-    let get_cors = s.handle(
-        req(.Get, "/cors-bucket/item.json").with_header("Origin", "https://app.example.com"),
-        .None,
-    )
-    assert get_cors.response.status == 200u16
-    assert get_cors.response.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
-    assert get_cors.response.header("Vary") == .Some("Origin")
-    assert get_cors.response.header("Access-Control-Expose-Headers") == .Some("ETag")
-
-    // Delete CORS
-    assert s.handle(req(.Delete, "/cors-bucket").with_query("cors"), .None).response.status == 204u16
-    assert s.handle(req(.Get, "/cors-bucket").with_query("cors"), .None).response.status == 404u16
+    let gc = s3_ok(mut s, req(.Get, "/cors-bucket/item.json").with_header("Origin", "https://app.example.com"))
+    assert gc.header("Access-Control-Allow-Origin") == .Some("https://app.example.com") && gc.header("Vary") == .Some("Origin") && gc.header("Access-Control-Expose-Headers") == .Some("ETag")
+    let _ = s3_ok(mut s, req(.Delete, "/cors-bucket", "cors"), 204u16)
+    assert s.handle(req(.Get, "/cors-bucket", "cors"), .None).response.status == 404u16
 }
 
 test "bucket notifications: prefix/suffix filtering, all target kinds, and S3 record JSON" {
-    let s = S3State.new(21u64)
-    mk_bucket(mut s, "notif-bucket")
+    let s = S3State.new(21u64); mk_bucket(mut s, "notif-bucket")
+    let notif_xml = "<NotificationConfiguration><QueueConfiguration><Id>img-queue</Id><Queue>arn:aws:sqs:us-east-1:000000000000:images</Queue><Event>s3:ObjectCreated:*</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>uploads/</Value></FilterRule><FilterRule><Name>suffix</Name><Value>.jpg</Value></FilterRule></S3Key></Filter></QueueConfiguration><TopicConfiguration><Id>del-topic</Id><Topic>arn:aws:sns:us-east-1:000000000000:deletes</Topic><Event>s3:ObjectRemoved:Delete</Event></TopicConfiguration><CloudFunctionConfiguration><Id>fn-hook</Id><CloudFunction>arn:aws:lambda:us-east-1:000000000000:function:on-put</CloudFunction><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>uploads/</Value></FilterRule></S3Key></Filter></CloudFunctionConfiguration><EventBridgeConfiguration/></NotificationConfiguration>"
+    let _ = s3_ok(mut s, req(.Put, "/notif-bucket", "notification", notif_xml))
+    let gnx = s3_ok(mut s, req(.Get, "/notif-bucket", "notification")).body_str()
+    assert gnx.contains("<Queue>arn:aws:sqs:us-east-1:000000000000:images</Queue>") && gnx.contains("<EventBridgeConfiguration/>")
 
-    let notif_xml = """
-<NotificationConfiguration>
-  <QueueConfiguration>
-    <Id>img-queue</Id>
-    <Queue>arn:aws:sqs:us-east-1:000000000000:images</Queue>
-    <Event>s3:ObjectCreated:*</Event>
-    <Filter>
-      <S3Key>
-        <FilterRule><Name>prefix</Name><Value>uploads/</Value></FilterRule>
-        <FilterRule><Name>suffix</Name><Value>.jpg</Value></FilterRule>
-      </S3Key>
-    </Filter>
-  </QueueConfiguration>
-  <TopicConfiguration>
-    <Id>del-topic</Id>
-    <Topic>arn:aws:sns:us-east-1:000000000000:deletes</Topic>
-    <Event>s3:ObjectRemoved:Delete</Event>
-  </TopicConfiguration>
-  <CloudFunctionConfiguration>
-    <Id>fn-hook</Id>
-    <CloudFunction>arn:aws:lambda:us-east-1:000000000000:function:on-put</CloudFunction>
-    <Event>s3:ObjectCreated:Put</Event>
-    <Filter>
-      <S3Key>
-        <FilterRule><Name>prefix</Name><Value>uploads/</Value></FilterRule>
-      </S3Key>
-    </Filter>
-  </CloudFunctionConfiguration>
-  <EventBridgeConfiguration/>
-</NotificationConfiguration>
-"""
+    let rm = s.handle(req(.Put, "/notif-bucket/uploads/cat.jpg", "", "jpeg-bytes"), .None)
+    assert rm.response.status == 200u16 && rm.events.len() == 3u64
+    assert rm.events[0u64].target_kind == "sqs" && rm.events[0u64].event_name == "s3:ObjectCreated:Put"
+    assert rm.events[1u64].target_kind == "lambda" && rm.events[2u64].target_kind == "eventbridge"
 
-    assert s.handle(req(.Put, "/notif-bucket").with_query("notification").with_body_str(notif_xml), .None).response.status == 200u16
-    let gn = s.handle(req(.Get, "/notif-bucket").with_query("notification"), .None)
-    assert gn.response.status == 200u16
-    assert gn.response.body_str().contains("<Queue>arn:aws:sqs:us-east-1:000000000000:images</Queue>")
-    assert gn.response.body_str().contains("<EventBridgeConfiguration/>")
-
-    // Matching uploads/cat.jpg -> sqs + lambda + eventbridge = 3 events!
-    let r_match = s.handle(req(.Put, "/notif-bucket/uploads/cat.jpg").with_body_str("jpeg-bytes"), .None)
-    assert r_match.response.status == 200u16
-    assert r_match.events.len() == 3u64
-    assert r_match.events[0u64].target_kind == "sqs"
-    assert r_match.events[0u64].event_name == "s3:ObjectCreated:Put"
-    assert r_match.events[1u64].target_kind == "lambda"
-    assert r_match.events[2u64].target_kind == "eventbridge"
-
-    // Validate to_s3_record_json wire payload
-    let rec_json = r_match.events[0u64].to_s3_record_json()
-    let .Some(parsed) = floci_core.parse_json_str(rec_json) else { assert false; return }
-    let recs = floci_core.json_list(parsed, "Records")
+    let .Some(parsed) = floci_core.parse_json_str(rm.events[0u64].to_s3_record_json()) else { assert false; return }
+    let recs = floci_core.test_jlist(parsed, "Records")
     assert recs.len() == 1u64
-    assert floci_core.json_str(recs[0u64], "eventVersion") == .Some("2.1")
-    assert floci_core.json_str(recs[0u64], "eventSource") == .Some("aws:s3")
-    assert floci_core.json_str(recs[0u64], "eventName") == .Some("ObjectCreated:Put")
-    let .Some(s3_node) = floci_core.json_get(recs[0u64], "s3") else { assert false; return }
-    let .Some(b_node) = floci_core.json_get(s3_node, "bucket") else { assert false; return }
-    let .Some(o_node) = floci_core.json_get(s3_node, "object") else { assert false; return }
-    assert floci_core.json_str(b_node, "name") == .Some("notif-bucket")
-    assert floci_core.json_str(b_node, "arn") == .Some("arn:aws:s3:::notif-bucket")
-    assert floci_core.json_str(o_node, "key") == .Some("uploads/cat.jpg")
-    assert floci_core.json_u64(o_node, "size") == .Some(10u64)
+    assert floci_core.json_str(recs[0u64], "eventVersion") == .Some("2.1") && floci_core.json_str(recs[0u64], "eventSource") == .Some("aws:s3") && floci_core.json_str(recs[0u64], "eventName") == .Some("ObjectCreated:Put")
+    let s3n = floci_core.test_jget(recs[0u64], "s3"); let bn = floci_core.test_jget(s3n, "bucket"); let on = floci_core.test_jget(s3n, "object")
+    assert floci_core.json_str(bn, "name") == .Some("notif-bucket") && floci_core.json_str(bn, "arn") == .Some("arn:aws:s3:::notif-bucket")
+    assert floci_core.json_str(on, "key") == .Some("uploads/cat.jpg") && floci_core.json_u64(on, "size") == .Some(10u64)
 
-    // Non-matching suffix (uploads/note.txt) -> lambda + eventbridge only (NO sqs!)
-    let r_txt = s.handle(req(.Put, "/notif-bucket/uploads/note.txt").with_body_str("txt"), .None)
-    assert r_txt.events.len() == 2u64
-    assert r_txt.events[0u64].target_kind == "lambda"
-    assert r_txt.events[1u64].target_kind == "eventbridge"
-
-    // Delete -> sns + eventbridge
-    let r_del = s.handle(req(.Delete, "/notif-bucket/uploads/cat.jpg"), .None)
-    assert r_del.events.len() == 2u64
-    assert r_del.events[0u64].target_kind == "sns"
-    assert r_del.events[0u64].event_name == "s3:ObjectRemoved:Delete"
-    assert r_del.events[1u64].target_kind == "eventbridge"
+    let rt = s.handle(req(.Put, "/notif-bucket/uploads/note.txt", "", "txt"), .None)
+    assert rt.events.len() == 2u64 && rt.events[0u64].target_kind == "lambda" && rt.events[1u64].target_kind == "eventbridge"
+    let rd = s.handle(req(.Delete, "/notif-bucket/uploads/cat.jpg"), .None)
+    assert rd.events.len() == 2u64 && rd.events[0u64].target_kind == "sns" && rd.events[0u64].event_name == "s3:ObjectRemoved:Delete" && rd.events[1u64].target_kind == "eventbridge"
 }
 
 test "export_json and import_json roundtrip with binary payloads and clear" {
-    let s1 = S3State.new(99u64)
-    mk_bucket(mut s1, "snap-bucket")
+    let s1 = S3State.new(99u64); mk_bucket(mut s1, "snap-bucket")
     let bin: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
-    assert s1.handle(req(.Put, "/snap-bucket/bin.dat").with_body(move bin), .None).response.status == 200u16
-    assert s1.handle(req(.Put, "/snap-bucket").with_query("policy").with_body_str("{\"Statement\":[]}"), .None).response.status == 204u16
-
-    let snap = s1.export_json()
-    s1.clear()
+    let _ = s3_ok(mut s1, req(.Put, "/snap-bucket/bin.dat").with_body(move bin))
+    let _ = s3_ok(mut s1, req(.Put, "/snap-bucket", "policy", "{\"Statement\":[]}"), 204u16)
+    let snap = s1.export_json(); s1.clear()
     assert s1.handle(req(.Head, "/snap-bucket"), .None).response.status == 404u16
-
-    let s2 = S3State.new(1u64)
-    s2.import_json(snap)
-    let got = s2.handle(req(.Get, "/snap-bucket/bin.dat"), .None)
-    assert got.response.status == 200u16
-    assert got.response.body.len() == 6u64
-    assert got.response.body[0u64] == 0u8
-    assert got.response.body[3u64] == 128u8
-    assert got.response.body[5u64] == 255u8
+    let s2 = S3State.new(1u64); s2.import_json(snap)
+    let got = s3_ok(mut s2, req(.Get, "/snap-bucket/bin.dat"))
+    assert got.body.len() == 6u64 && got.body[0u64] == 0u8 && got.body[3u64] == 128u8 && got.body[5u64] == 255u8
     assert s2.get_bucket_policy_internal("000000000000", "snap-bucket") == .Some("{\"Statement\":[]}")
 }
+
 test "versioning suspended, versioned CopyObject, and versioned CompleteMultipartUpload events" {
-    let s = S3State.new(25u64)
-    mk_bucket(mut s, "v-src")
-    mk_bucket(mut s, "v-dst")
+    let s = S3State.new(25u64); mk_bucket(mut s, "v-src"); mk_bucket(mut s, "v-dst")
+    let en = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+    let _ = s3_ok(mut s, req(.Put, "/v-src", "versioning", en)); let _ = s3_ok(mut s, req(.Put, "/v-dst", "versioning", en))
+    let _ = s3_ok(mut s, req(.Put, "/v-dst", "notification", "<NotificationConfiguration><QueueConfiguration><Id>all-created</Id><Queue>arn:aws:sqs:us-east-1:000000000000:q1</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration></NotificationConfiguration>"))
 
-    let en_xml = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
-    let susp_xml = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
-    assert s.handle(req(.Put, "/v-src").with_query("versioning").with_body_str(en_xml), .None).response.status == 200u16
-    assert s.handle(req(.Put, "/v-dst").with_query("versioning").with_body_str(en_xml), .None).response.status == 200u16
+    let .Some(vid1) = s3_ok(mut s, req(.Put, "/v-src/k.txt", "", "ver-one")).header("x-amz-version-id") else { assert false; return }
+    let _ = s3_ok(mut s, req(.Put, "/v-src/k.txt", "", "ver-two"))
+    let _ = s3_ok(mut s, req(.Put, "/v-src", "versioning", "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"))
+    assert s3_ok(mut s, req(.Put, "/v-src/k.txt", "", "ver-null")).header("x-amz-version-id") is .None
+    assert s3_ok(mut s, req(.Get, "/v-src/k.txt")).body_str() == "ver-null" && s3_ok(mut s, req(.Get, "/v-src/k.txt", "versionId=$vid1")).body_str() == "ver-one"
 
-    // Notification on v-dst for Copy and CompleteMultipartUpload
-    let notif = """
-<NotificationConfiguration>
-  <QueueConfiguration>
-    <Id>all-created</Id>
-    <Queue>arn:aws:sqs:us-east-1:000000000000:q1</Queue>
-    <Event>s3:ObjectCreated:*</Event>
-  </QueueConfiguration>
-</NotificationConfiguration>
-"""
-    assert s.handle(req(.Put, "/v-dst").with_query("notification").with_body_str(notif), .None).response.status == 200u16
+    let cp = s.handle(req(.Put, "/v-dst/copied.txt").with_header("x-amz-copy-source", "/v-src/k.txt?versionId=$vid1"), .None)
+    assert cp.response.status == 200u16 && cp.response.header("x-amz-copy-source-version-id") == .Some(vid1) && cp.response.header("x-amz-version-id") is .Some(_)
+    assert cp.events.len() == 1u64 && cp.events[0u64].event_name == "s3:ObjectCreated:Copy"
+    assert s3_ok(mut s, req(.Get, "/v-dst/copied.txt")).body_str() == "ver-one"
 
-    // Put two versions in v-src then suspend versioning and put a null version
-    let r1 = s.handle(req(.Put, "/v-src/k.txt").with_body_str("ver-one"), .None)
-    let .Some(vid1) = r1.response.header("x-amz-version-id") else { assert false; return }
-    let _ = s.handle(req(.Put, "/v-src/k.txt").with_body_str("ver-two"), .None)
-    assert s.handle(req(.Put, "/v-src").with_query("versioning").with_body_str(susp_xml), .None).response.status == 200u16
-    let r_null = s.handle(req(.Put, "/v-src/k.txt").with_body_str("ver-null"), .None)
-    assert r_null.response.status == 200u16
-    assert r_null.response.header("x-amz-version-id") is .None
-    assert s.handle(req(.Get, "/v-src/k.txt"), .None).response.body_str() == "ver-null"
-    assert s.handle(req(.Get, "/v-src/k.txt").with_query("versionId=$vid1"), .None).response.body_str() == "ver-one"
-
-    // Copy specific older version vid1 into v-dst
-    let cp = s.handle(
-        req(.Put, "/v-dst/copied.txt").with_header("x-amz-copy-source", "/v-src/k.txt?versionId=$vid1"),
-        .None,
-    )
-    assert cp.response.status == 200u16
-    assert cp.response.header("x-amz-copy-source-version-id") == .Some(vid1)
-    assert cp.response.header("x-amz-version-id") is .Some(_)
-    assert cp.events.len() == 1u64
-    assert cp.events[0u64].event_name == "s3:ObjectCreated:Copy"
-    assert s.handle(req(.Get, "/v-dst/copied.txt"), .None).response.body_str() == "ver-one"
-
-    // Versioned multipart upload emits s3:ObjectCreated:CompleteMultipartUpload + returns VersionId
-    let init = s.handle(req(.Post, "/v-dst/mp.txt").with_query("uploads"), .None)
-    let .Some(ir) = floci_core.parse_xml(init.response.body) else { assert false; return }
-    let .Some(uid) = ir.child_text("UploadId") else { assert false; return }
-    let up = s.handle(req(.Put, "/v-dst/mp.txt").with_query("partNumber=1&uploadId=$uid").with_body_str("abc"), .None)
-    let et = up.response.header("ETag") ?? ""
-    let comp = s.handle(
-        req(.Post, "/v-dst/mp.txt")
-            .with_query("uploadId=$uid")
-            .with_body_str("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$et</ETag></Part></CompleteMultipartUpload>"),
-        .None,
-    )
-    assert comp.response.status == 200u16
-    assert comp.response.header("x-amz-version-id") is .Some(_)
-    assert comp.response.body_str().contains("<VersionId>")
-    assert comp.events.len() == 1u64
-    assert comp.events[0u64].event_name == "s3:ObjectCreated:CompleteMultipartUpload"
+    let uid = xml_tag(s3_ok(mut s, req(.Post, "/v-dst/mp.txt", "uploads")).body, "UploadId")
+    let et = s3_ok(mut s, req(.Put, "/v-dst/mp.txt", "partNumber=1&uploadId=$uid", "abc")).header("ETag") ?? ""
+    let comp = s.handle(req(.Post, "/v-dst/mp.txt", "uploadId=$uid", comp_xml_for([(1u64, et)])), .None)
+    assert comp.response.status == 200u16 && comp.response.header("x-amz-version-id") is .Some(_) && comp.response.body_str().contains("<VersionId>")
+    assert comp.events.len() == 1u64 && comp.events[0u64].event_name == "s3:ObjectCreated:CompleteMultipartUpload"
 }
 
 test "virtual-hosted bucket ops and snapshot roundtrip of multipart uploads and notifications" {
-    let s1 = S3State.new(30u64)
-    mk_bucket(mut s1, "vhost-b")
-    assert s1.handle(req(.Put, "/dir/a.txt").with_body_str("hello"), .Some("vhost-b")).response.status == 200u16
-    assert s1.handle(req(.Head, "/"), .Some("vhost-b")).response.status == 200u16
-    let list = s1.handle(req(.Get, "/").with_query("list-type=2"), .Some("vhost-b"))
-    assert list.response.status == 200u16
-    assert list.response.body_str().contains("<Key>dir/a.txt</Key>")
+    let s1 = S3State.new(30u64); mk_bucket(mut s1, "vhost-b")
+    let _ = s3_ok(mut s1, req(.Put, "/dir/a.txt", "", "hello"), 200u16, .Some("vhost-b"))
+    let _ = s3_ok(mut s1, req(.Head, "/"), 200u16, .Some("vhost-b"))
+    assert s3_ok(mut s1, req(.Get, "/", "list-type=2"), 200u16, .Some("vhost-b")).body_str().contains("<Key>dir/a.txt</Key>")
 
-    // Start multipart upload with 1 uploaded part before snapshot
-    let init = s1.handle(req(.Post, "/vhost-b/pending.bin").with_query("uploads"), .None)
-    let .Some(ir) = floci_core.parse_xml(init.response.body) else { assert false; return }
-    let .Some(uid) = ir.child_text("UploadId") else { assert false; return }
-    let up = s1.handle(req(.Put, "/vhost-b/pending.bin").with_query("partNumber=1&uploadId=$uid").with_body_str("chunk1"), .None)
-    let et = up.response.header("ETag") ?? ""
-
-    // Export and import into fresh state, then complete the upload!
-    let json_snap = s1.export_json()
-    let s2 = S3State.new(1u64)
-    s2.import_json(json_snap)
-    let comp = s2.handle(
-        req(.Post, "/vhost-b/pending.bin")
-            .with_query("uploadId=$uid")
-            .with_body_str("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$et</ETag></Part></CompleteMultipartUpload>"),
-        .None,
-    )
-    assert comp.response.status == 200u16
-    assert s2.handle(req(.Get, "/vhost-b/pending.bin"), .None).response.body_str() == "chunk1"
+    let uid = xml_tag(s3_ok(mut s1, req(.Post, "/vhost-b/pending.bin", "uploads")).body, "UploadId")
+    let et = s3_ok(mut s1, req(.Put, "/vhost-b/pending.bin", "partNumber=1&uploadId=$uid", "chunk1")).header("ETag") ?? ""
+    let s2 = S3State.new(1u64); s2.import_json(s1.export_json())
+    let _ = s3_ok(mut s2, req(.Post, "/vhost-b/pending.bin", "uploadId=$uid", comp_xml_for([(1u64, et)])))
+    assert s3_ok(mut s2, req(.Get, "/vhost-b/pending.bin")).body_str() == "chunk1"
 }
 
 test "multipart composite SHA256 and CRC32 checksums, GetObjectAttributes ObjectParts, and CopyObject full-object checksum" {
-    let s = S3State.new(31u64)
-    mk_bucket(mut s, "ck-bucket")
+    let s = S3State.new(31u64); mk_bucket(mut s, "ck-bucket")
+    let parts = ["part-one-payload-alpha", "part-two-payload-beta!", "part-three-payload-gamma"]
+    let full_bytes = std.bytes.of_str("${parts[0]}${parts[1]}${parts[2]}")
+    let uid = xml_tag(s3_ok(mut s, req(.Post, "/ck-bucket/mp.bin", "uploads")).body, "UploadId")
+    let etags: Vec<(u64, str)> = []; let raw_sha = std.bytes.Bytes.new(); let raw_crc = std.bytes.Bytes.new()
+    for i in 0u64..3u64 {
+        let pn = i + 1u64; let pb = std.bytes.of_str(parts[i])
+        let et = s3_ok(mut s, req(.Put, "/ck-bucket/mp.bin", "partNumber=$pn&uploadId=$uid", parts[i])).header("ETag") ?? ""
+        etags.push((pn, et)); raw_sha.push_bytes(std.crypto.sha256(pb)); raw_crc.push_u32_be(floci_core.crc32_u32(pb))
+    }
+    let _ = s3_ok(mut s, req(.Post, "/ck-bucket/mp.bin", "uploadId=$uid", comp_xml_for(etags)))
+    let sha_base = floci_core.sha256_base64(raw_sha.view_of()); let crc_base = floci_core.crc32_base64(raw_crc.view_of())
 
-    let p1 = "part-one-payload-alpha"
-    let p2 = "part-two-payload-beta!"
-    let p3 = "part-three-payload-gamma"
-    let full_str = "$p1$p2$p3"
-    let full_bytes = std.bytes.of_str(full_str)
+    let head = s3_ok(mut s, req(.Head, "/ck-bucket/mp.bin").with_header("x-amz-checksum-mode", "ENABLED"))
+    assert head.header("x-amz-checksum-type") == .Some("COMPOSITE") && head.header("x-amz-checksum-sha256") == .Some("$sha_base-3") && head.header("x-amz-checksum-crc32") == .Some("$crc_base-3")
 
-    let init = s.handle(req(.Post, "/ck-bucket/mp.bin").with_query("uploads"), .None)
-    assert init.response.status == 200u16
-    let .Some(ir) = floci_core.parse_xml(init.response.body) else { assert false; return }
-    let .Some(uid) = ir.child_text("UploadId") else { assert false; return }
+    let ax = s3_ok(mut s, req(.Get, "/ck-bucket/mp.bin", "attributes").with_header("x-amz-object-attributes", "Checksum,ObjectParts")).body_str()
+    assert ax.contains("<ChecksumSHA256>$sha_base</ChecksumSHA256>") && ax.contains("<ChecksumCRC32>$crc_base</ChecksumCRC32>")
+    assert ax.contains("<ChecksumType>COMPOSITE</ChecksumType>") && ax.contains("<PartsCount>3</PartsCount>")
+    assert ax.contains("<ChecksumSHA256>${floci_core.sha256_base64(std.bytes.of_str(parts[0]))}</ChecksumSHA256>")
+    assert ax.contains("<ChecksumCRC32>${floci_core.crc32_base64(std.bytes.of_str(parts[1]))}</ChecksumCRC32>")
 
-    let u1 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=1&uploadId=$uid").with_body_str(p1), .None)
-    let u2 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=2&uploadId=$uid").with_body_str(p2), .None)
-    let u3 = s.handle(req(.Put, "/ck-bucket/mp.bin").with_query("partNumber=3&uploadId=$uid").with_body_str(p3), .None)
-    let et1 = u1.response.header("ETag") ?? ""
-    let et2 = u2.response.header("ETag") ?? ""
-    let et3 = u3.response.header("ETag") ?? ""
+    let full_sha = floci_core.sha256_base64(full_bytes); let full_crc = floci_core.crc32_base64(full_bytes); let full_etag = "\"${floci_core.md5_hex(full_bytes)}\""
+    let cpx = s3_ok(mut s, req(.Put, "/ck-bucket/copy.bin").with_header("x-amz-copy-source", "/ck-bucket/mp.bin")).body_str()
+    assert cpx.contains("<ChecksumSHA256>$full_sha</ChecksumSHA256>") && cpx.contains("<ChecksumCRC32>$full_crc</ChecksumCRC32>")
+    assert cpx.contains("<ChecksumType>FULL_OBJECT</ChecksumType>") && cpx.contains("<ETag>$full_etag</ETag>")
 
-    let comp = s.handle(
-        req(.Post, "/ck-bucket/mp.bin")
-            .with_query("uploadId=$uid")
-            .with_body_str("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$et1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$et2</ETag></Part><Part><PartNumber>3</PartNumber><ETag>$et3</ETag></Part></CompleteMultipartUpload>"),
-        .None,
-    )
-    assert comp.response.status == 200u16
+    let cph = s3_ok(mut s, req(.Head, "/ck-bucket/copy.bin").with_header("x-amz-checksum-mode", "ENABLED"))
+    assert cph.header("x-amz-checksum-sha256") == .Some(full_sha) && cph.header("x-amz-checksum-type") == .Some("FULL_OBJECT") && cph.header("ETag") == .Some(full_etag)
+    let cpax = s3_ok(mut s, req(.Get, "/ck-bucket/copy.bin", "attributes").with_header("x-amz-object-attributes", "Checksum,ObjectParts")).body_str()
+    assert cpax.contains("<ChecksumType>FULL_OBJECT</ChecksumType>") && !cpax.contains("<ObjectParts>")
 
-    // Expected composite SHA256 and CRC32
-    let raw_sha = std.bytes.Bytes.new()
-    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p1)))
-    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p2)))
-    raw_sha.push_bytes(std.crypto.sha256(std.bytes.of_str(p3)))
-    let sha_base = floci_core.sha256_base64(raw_sha.view_of())
-    let exp_sha = "$sha_base-3"
-
-    let raw_crc = std.bytes.Bytes.new()
-    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p1)))
-    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p2)))
-    raw_crc.push_u32_be(floci_core.crc32_u32(std.bytes.of_str(p3)))
-    let crc_base = floci_core.crc32_base64(raw_crc.view_of())
-    let exp_crc = "$crc_base-3"
-
-    let head = s.handle(req(.Head, "/ck-bucket/mp.bin").with_header("x-amz-checksum-mode", "ENABLED"), .None)
-    assert head.response.status == 200u16
-    assert head.response.header("x-amz-checksum-type") == .Some("COMPOSITE")
-    assert head.response.header("x-amz-checksum-sha256") == .Some(exp_sha)
-    assert head.response.header("x-amz-checksum-crc32") == .Some(exp_crc)
-
-    // GetObjectAttributes strips -3 suffix from Checksum and includes ObjectParts with per-part checksums
-    let attr = s.handle(
-        req(.Get, "/ck-bucket/mp.bin")
-            .with_query("attributes")
-            .with_header("x-amz-object-attributes", "Checksum,ObjectParts"),
-        .None,
-    )
-    assert attr.response.status == 200u16
-    let attr_xml = attr.response.body_str()
-    assert attr_xml.contains("<ChecksumSHA256>$sha_base</ChecksumSHA256>")
-    assert attr_xml.contains("<ChecksumCRC32>$crc_base</ChecksumCRC32>")
-    assert attr_xml.contains("<ChecksumType>COMPOSITE</ChecksumType>")
-    assert attr_xml.contains("<PartsCount>3</PartsCount>")
-    assert attr_xml.contains("<ChecksumSHA256>${floci_core.sha256_base64(std.bytes.of_str(p1))}</ChecksumSHA256>")
-    assert attr_xml.contains("<ChecksumCRC32>${floci_core.crc32_base64(std.bytes.of_str(p2))}</ChecksumCRC32>")
-
-    // CopyObject produces a single FULL_OBJECT checksum (no -3 suffix, no ObjectParts)
-    let cp = s.handle(
-        req(.Put, "/ck-bucket/copy.bin").with_header("x-amz-copy-source", "/ck-bucket/mp.bin"),
-        .None,
-    )
-    assert cp.response.status == 200u16
-    let full_sha = floci_core.sha256_base64(full_bytes)
-    let full_crc = floci_core.crc32_base64(full_bytes)
-    let full_etag = "\"${floci_core.md5_hex(full_bytes)}\""
-    let cp_xml = cp.response.body_str()
-    assert cp_xml.contains("<ChecksumSHA256>$full_sha</ChecksumSHA256>")
-    assert cp_xml.contains("<ChecksumCRC32>$full_crc</ChecksumCRC32>")
-    assert cp_xml.contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
-    assert cp_xml.contains("<ETag>$full_etag</ETag>")
-
-    let cp_head = s.handle(req(.Head, "/ck-bucket/copy.bin").with_header("x-amz-checksum-mode", "ENABLED"), .None)
-    assert cp_head.response.header("x-amz-checksum-sha256") == .Some(full_sha)
-    assert cp_head.response.header("x-amz-checksum-type") == .Some("FULL_OBJECT")
-    assert cp_head.response.header("ETag") == .Some(full_etag)
-
-    let cp_attr = s.handle(
-        req(.Get, "/ck-bucket/copy.bin")
-            .with_query("attributes")
-            .with_header("x-amz-object-attributes", "Checksum,ObjectParts"),
-        .None,
-    )
-    assert cp_attr.response.body_str().contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
-    assert !cp_attr.response.body_str().contains("<ObjectParts>")
-
-    // Snapshot roundtrip preserves ObjectParts
-    let snap = s.export_json()
-    let s2 = S3State.new(32u64)
-    s2.import_json(snap)
-    let attr2 = s2.handle(
-        req(.Get, "/ck-bucket/mp.bin").with_query("attributes").with_header("x-amz-object-attributes", "ObjectParts"),
-        .None,
-    )
-    assert attr2.response.body_str().contains("<PartsCount>3</PartsCount>")
+    let s2 = S3State.new(32u64); s2.import_json(s.export_json())
+    assert s3_ok(mut s2, req(.Get, "/ck-bucket/mp.bin", "attributes").with_header("x-amz-object-attributes", "ObjectParts")).body_str().contains("<PartsCount>3</PartsCount>")
 }
-test "s3 warehouse bucket hidden from ListBuckets and supports internal object ops" {
-    let s = S3State.new(99u64)
-    let acct = "000000000000"
-    let cr = s.handle(req(.Put, "/normal-bucket"), .None)
-    assert cr.response.status == 200u16
 
+test "s3 warehouse bucket hidden from ListBuckets and supports internal object ops" {
+    let s = S3State.new(99u64); let acct = "000000000000"
+    mk_bucket(mut s, "normal-bucket")
     let wh = "11111111-2222-3333-4444-555555555555--table-s3"
     s.create_warehouse_bucket_internal(acct, "us-east-1", wh, 1_700_000_000_000i64)
-    let ok = s.put_object_internal(
-        acct,
-        wh,
-        "metadata/00000-test.metadata.json",
-        "application/json",
-        std.bytes.of_str("{\"format-version\":2}"),
-        1_700_000_000_000i64,
-    )
-    assert ok
-
-    let lr = s.handle(req(.Get, "/"), .None)
-    assert lr.response.status == 200u16
-    assert lr.response.body_str().contains("<Name>normal-bucket</Name>")
-    assert !lr.response.body_str().contains(wh)
-
-    let gr = s.handle(req(.Get, "/$wh/metadata/00000-test.metadata.json"), .None)
-    assert gr.response.status == 200u16
-    assert gr.response.body_str().contains("\"format-version\":2")
-
+    assert s.put_object_internal(acct, wh, "metadata/00000-test.metadata.json", "application/json", std.bytes.of_str("{\"format-version\":2}"), 1_700_000_000_000i64)
+    let lr = s3_ok(mut s, req(.Get, "/")).body_str()
+    assert lr.contains("<Name>normal-bucket</Name>") && !lr.contains(wh)
+    assert s3_ok(mut s, req(.Get, "/$wh/metadata/00000-test.metadata.json")).body_str().contains("\"format-version\":2")
     let found = s.list_objects_prefix_internal(acct, wh, "metadata/")
-    assert found.len() == 1u64
-    assert found[0u64].0 == "metadata/00000-test.metadata.json"
-
+    assert found.len() == 1u64 && found[0u64].0 == "metadata/00000-test.metadata.json"
     s.delete_object_internal(acct, wh, "metadata/00000-test.metadata.json")
     assert s.get_object_bytes_internal(acct, wh, "metadata/00000-test.metadata.json") is .None
-
     s.delete_warehouse_bucket_internal(acct, wh)
     assert s.handle(req(.Get, "/$wh/metadata/00000-test.metadata.json"), .None).response.status == 404u16
 }
