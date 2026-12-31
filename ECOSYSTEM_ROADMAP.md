@@ -1,66 +1,52 @@
 # Blood ecosystem reorganization roadmap
 
 Date: 2026-12-31
-Status: Phase 1 in progress.
+Status: **Phase 1 complete** (all 5 community repos extracted, audited, hardened to 0 lint findings, tagged, pushed; `blood-floci` migrated & verified).
 
 ## Locked decisions
 
-- Scope: blood-floci + DuckBlood ecosystem repos first (blood-aws, blood-data, blood-sql, blood-geo, blood-inet, blood-hnsw, blood-bm25, blood-xlsx, duckblood), then the remaining local adonm repos (mail, stt, llama, openpgp, qr, xlsx, woff, just, onnx, zuko).
-- Start with blood-floci extraction into ecosystem/community packages.
-- New monorepos approved: blood-net, blood-crypto, blood-font. Existing ecosystem repos receive domain fits.
-- Target Blood toolchain: latest release (0.0.28).
-- Pure caps:[] reusable cores; I/O/FFI isolated in optional adapter layers or narrow integration forks.
+- Scope: `blood-floci` + DuckBlood ecosystem repos first (`blood-aws`, `blood-data`, `blood-sql`, `blood-geo`, `blood-inet`, `blood-hnsw`, `blood-bm25`, `blood-xlsx`, `duckblood`), then remaining local `adonm` repos (`mail`, `stt`, `llama`, `openpgp`, `qr`, `xlsx`, `woff`, `just`, `onnx`, `zuko`).
+- New monorepos: `blood-net`, `blood-crypto`, `blood-font`. Existing ecosystem repos receive domain fits.
+- Target Blood toolchain: `0.0.28`.
+- Pure `caps: []` reusable cores; I/O/FFI isolated in optional adapter layers or narrow integration forks.
 - Adopt std/first-party packages aggressively; narrow integration forks only where caps/APIs do not fit.
-- AWS base: fork guizmaii-opensource/blood-aws as upstream base; integrate pure/server-side/emulator/S3Tables/cloud additions via narrow fork.
-- Integration forks live under adonm GitHub; upstream PRs/issues are attempted.
-- Break public APIs freely during extraction; independent semver per repo/package.
-- Short generic package names: docker, mqtt, x509, asym, pg_wire, sql_dialect, jsonpath, aws.server, etc.
-- Commit and push directly to main per repo; tag releases as phases complete; add BloodPkg metadata/READMEs.
-- Verification per phase: fast smoke (blood check + targeted tests + build where applicable); full gates before final rollout.
+- AWS base: fork `guizmaii-opensource/blood-aws` as `adonm/blood-aws-sdk`; upstream issue filed (#42); pure server/emulator additions live in `aws/emulator` (`caps: []`).
+- Commit and push directly to `main` per repo; tag releases as phases complete.
 - DuckBlood migration is last; keep its pinned revs stable until extracted packages are stable, then update pins once and verify.
-- No special WIP to preserve.
 
-## Overlaps in roadmap
+## Phase 1 — `blood-floci` extraction & switchover (Complete)
 
-1. AWS stack: blood-floci pkg/core + pkg/universal + pkg/s3tables + adonm/blood-aws vs guizmaii-opensource/blood-aws.
-2. Crypto/X.509: floci_kms/asym, floci_edge/crypto_x509, floci_gateway/tls_ca vs std.crypto, pkg/crypto, pkg/tls. (blood-floci main already extracted internal pkg/crypto_prim; community blood-crypto carries standalone asym + x509.)
-3. Postgres/SQL: floci_rds/pg_client, pg_wire, gateway/pg_server, rds/sql_engine vs official pkg/pg/bsqlite/sql + blood-sql. (main now has pkg/rds/sql_translate.blood + sql_catalog.blood for extraction.)
-4. Iceberg/S3Tables: floci_s3tables vs blood-data/iceberg + blood-aws.
-5. MQTT/Docker: floci_platform MQTT + gateway/mqtt_server, pkg/docker -> blood-net.
-6. JSONPath/ASL: floci_stepfunctions/asl vs blood-data/formats/json_ops.
-7. Data formats: blood-data/formats vs official parquet/arrow/csv/snappy/lz4/bitmap.
-8. Later: blood-stt/llama GGUF/ONNX/speech, blood-mail/mail-parser/simciudev, blood-qr/bqr, blood-xlsx/Blood-Libs/xlsx, blood-inet/blood_netip.
+### Extracted & hardened community repos (all Blood 0.0.28, 0 lint findings)
 
-## Phase 1 — blood-floci extraction (in progress)
+| Repo | Tag | Packages | Caps | Verification |
+|---|---|---|---|---|
+| [`adonm/blood-net`](https://github.com/adonm/blood-net) | `v0.5.0` | `docker`, `mqtt`, `mqtt_broker` | `docker`: `[.Net, .Clock]`; `mqtt`, `mqtt_broker`: `[]` | `check` ok · 0 lint · 18/18 tests |
+| [`adonm/blood-crypto`](https://github.com/adonm/blood-crypto) | `v0.4.2` | `asym`, `x509`, `tls_ca` | `asym`, `x509`: `[]`; `tls_ca`: `[.Fs]` | `check` ok · 0 lint · 10/10 tests (incl. verify/model/mutation/fuzz) |
+| [`adonm/blood-sql`](https://github.com/adonm/blood-sql) | `v0.3.0` | `sql_dialect`, `pg_wire`, `pg_server` (+ existing `sqlparser`, `quack_wire`, `chargewire`) | `sql_dialect`, `pg_wire`: `[]`; `pg_server`: `[.Clock, .Fs, .Net]` | `check` ok · 0 lint · 9/9 tests (AWS IAM decoupled; TLS CA deduplicated via `tls_ca`) |
+| [`adonm/blood-data`](https://github.com/adonm/blood-data) | `v0.2.0` | `jsonpath`, `iceberg_rest` (+ existing 8 data packages) | `jsonpath`, `iceberg_rest`: `[]` | `check` ok · 0 lint · 22/22 tests |
+| [`adonm/blood-aws-sdk`](https://github.com/adonm/blood-aws-sdk) | `emulator-v0.2.0` | `aws.emulator` (fork of `guizmaii-opensource/blood-aws`) | `aws.emulator`: `[]` | `check` ok · 0 lint · 36/36 tests (incl. RDS IAM SigV4 auth; Iceberg REST deduplicated to `blood-data/iceberg_rest`) |
+| [`adonm/blood-font`](https://github.com/adonm/blood-font) | `v0.1.0` | `woff`, `font_raster` | `[]` | `check` ok · 0 lint · 34/34 tests |
 
-Progress:
-- [x] blood-net/pkg/docker extracted from blood-floci/pkg/docker, synced to latest 0.0.28 DockerEngine service layer + HTTP/1.1 wire codec, tested on Blood 0.0.28, released blood-net v0.1.0 -> v0.3.0.
-- [x] blood-crypto/pkg/asym + pkg/x509 extracted (duplicate P-256 removed; x509 depends on asym), tested on Blood 0.0.28, released blood-crypto v0.1.0. Next: sync latest floci_crypto_prim additions (RS256/JWK helpers, verify tests).
-- [x] blood-net/pkg/mqtt pure MQTT 3.1.1/5.0 codec + topic matcher extracted and synced to latest 0.0.28 contracts, released blood-net v0.2.0 -> v0.3.1. Broker extraction pending.
-- [ ] blood-sql: pg_wire / pg_server / sql_dialect; official pkg/pg adoption.
-- [ ] blood-aws: guizmaii fork + pure protocol/catalog/eventstream/SigV4 verify/server dispatch + S3Tables/cloud reconciliation.
-- [ ] blood-data: JSONPath/JSONata + pure Iceberg metadata/REST helpers.
-- [ ] blood-floci switch to extracted packages (main is now on Blood 0.0.28).
-- [ ] blood-font monorepo scaffold (blood-woff + blood-font-raster).
+### `blood-floci` switchover summary (~9,500+ net LOC removed)
 
-Detailed steps:
-1. blood-net/pkg/docker: standalone Docker/Podman Engine HTTP/1.1 client (wire codecs + client + reachability/reconcile + DockerEngine service/layer) with no floci_core dependency; generic labels/helpers.
-2. blood-crypto: pkg/asym (bigint/DER/RSA/ECDSA) + pkg/x509 (X.509 CA/leaf/import/export/PEM/PKCS#8); reuse std.crypto/pkg/crypto; remove duplicate P-256.
-3. blood-net/pkg/mqtt: MQTT 3.1.1/5.0 codec + broker from floci_platform + gateway/mqtt_server.
-4. blood-sql: add pg_wire (PG v3 server protocol), pg_server relay, sql_dialect (PG/MySQL->SQLite translation); replace pg_client usage with official pkg/pg or narrow fork.
-5. blood-aws: fork guizmaii-opensource/blood-aws; add pure AWS protocol/catalog/eventstream/SigV4 verification/server dispatch from floci_core + floci_universal; reconcile adonm/blood-aws S3Tables/cloud/SigV4.
-6. blood-data: extract pure JSONPath/JSONata evaluator from stepfunctions/asl and pure Iceberg metadata/REST server helpers from floci_s3tables.
-7. Update blood-floci to consume extracted packages; remove duplicated implementations; keep floci service behavior passing.
+- `pkg/docker/` deleted -> consumes `blood-net/pkg/docker` (`v0.5.0`) with configurable `ca_container_path` (`/etc/floci/ca.pem`) and Floci AWS container env builder; fixed relative `RuntimeTempDir` bug caught by live Podman E2E test.
+- `pkg/crypto_prim/` deleted & `pkg/gateway/tls_ca.blood` delegated -> consumes `blood-crypto` (`v0.4.2`: `asym`, `x509`, `tls_ca`).
+- `pkg/platform/mqtt.blood` codec/matcher delegated -> consumes `blood-net/pkg/mqtt` (`v0.5.0`), keeping only AWS IoT Shadow topic helpers.
+- `pkg/stepfunctions/jsonpath.blood` delegated -> consumes `blood-data/pkg/jsonpath` (`v0.2.0`), keeping only `AslContext`.
+- `pkg/s3tables/iceberg_meta.blood` delegated -> consumes `blood-data/pkg/iceberg_rest` (`v0.2.0`).
+- `pkg/rds/sql_translate.blood` & `pkg/rds/pg_wire.blood` (RDS IAM) delegated -> consumes `blood-sql/pkg/sql_dialect` (`v0.3.0`) and `blood-aws-sdk/aws/emulator` (`emulator-v0.2.0`).
+- `pkg/core/catalog.blood`, `sigv4.blood`, `protocol.blood` delegated -> consumes `blood-aws-sdk/aws/emulator` (`emulator-v0.2.0`).
+- `bandage.toml` updated with strict per-package allowlists (0 boundary violations, 0.8% duplication).
 
-## Phase 2 — remaining local repos
+### Optional Phase 1 follow-ups (deeper deduplication)
 
-- blood-stt / llama.blood: GGUF -> official pkg/gguf (extend/fork for quantized weights), ONNX -> blood-onnx + pkg/proto, Whisper -> phonema integration fork/decision.
-- blood-mail: evaluate Blood-Libs/mail-parser and simciudev/blood-mail integration; keep IMAP/DeltaChat/Autocrypt unique.
-- blood-qr vs B-Kingston/bqr; blood-xlsx vs Blood-Libs/xlsx; blood-openpgp AES modes; blood-woff + blood-font-raster in blood-font.
-- blood-data formats vs official parquet/arrow/csv/snappy/lz4/bitmap; blood-inet vs blood_netip.
+- Migrate `pkg/gateway/mqtt_server.blood` internals onto `blood-net/pkg/mqtt_broker` (`v0.5.0`).
+- Migrate `pkg/rds/pg_wire.blood` + `pkg/gateway/pg_server.blood` onto `blood-sql/pkg/pg_wire` & `pg_server` (`v0.3.0`) and evaluate replacing `pkg/rds/pg_client.blood` with official Blood `pkg/pg`.
+- Deduplicate `pkg/core/http1_wire.blood` (shared with `pkg/bench`) and `pkg/core/xml_writer.blood` / `query.blood` against `blood-net/pkg/docker` / `blood-aws-sdk/aws/emulator`.
 
-## Phase 3 — DuckBlood rollout
+## Phase 2 — DuckBlood ecosystem & remaining `adonm` repos (Next)
 
-- Update duckblood pinned revs and tools/xtask/ecosystem.blood repo list if new repos are added.
-- Run cross-repo xtask ecosystem verify (full gates before release).
-- Tag releases + BloodPkg metadata + docs.
+1. Reconcile `adonm/blood-aws` with `adonm/blood-aws-sdk` + `blood-data/pkg/iceberg_rest`.
+2. Audit `blood-data/pkg/formats` against official Blood `parquet`, `arrow`, `csv`, `snappy`, `lz4`, `bitmap`.
+3. Audit `blood-inet` vs community `blood_netip`, `blood-qr` vs `bqr`, `blood-xlsx` vs `Blood-Libs/xlsx`, `blood-mail`, `blood-stt`/`llama.blood`.
+4. Update `duckblood` pinned revs once all upstream packages are settled and run full `duckblood` verification.
