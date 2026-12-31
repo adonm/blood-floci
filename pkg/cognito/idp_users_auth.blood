@@ -1,1941 +1,744 @@
 /// Cognito User Pools user lifecycle, authentication flows, challenges, well-known endpoints, and IDP dispatch.
 namespace floci_cognito
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
 priv fn next_six_digit_code(mut rng: floci_core.Rng64) -> str {
-    let n = rng.next_u64() % 1_000_000u64
-    let raw = "$n"
+    let raw = "${rng.next_u64() % 1_000_000u64}"
     let out = std.bytes.Bytes.with_capacity(6u64)
     let pad = if raw.len() < 6u64 { 6u64 - raw.len() } else { 0u64 }
-    for _ in 0u64..pad {
-        out.push_byte('0')
-    }
+    for _ in 0u64..pad { out.push_byte('0') }
     out.push_str(raw)
     out.to_str() catch { std.Malformed => "123456" }
 }
 
-priv fn generate_compliant_temp_password(mut rng: floci_core.Rng64) -> str {
-    let part = rng.next_alnum(10u64)
-    "Tmp!9aZ$part"
-}
-
 priv fn resolve_user_in_pool(s: CognitoState, pool_id: str, identifier: str) -> Option<CognitoUser> {
-    if s.users.lookup_str(user_storage_key(pool_id, identifier)) is .Some(direct) {
-        return .Some(direct)
-    }
-    // Support alias / email / phone_number / sub login lookup
+    if s.users.lookup_str(user_storage_key(pool_id, identifier)) is .Some(direct) { return .Some(direct) }
     for u in s.users.values() {
-        if u.user_pool_id != pool_id {
-            continue
-        }
-        if u.sub == identifier {
-            return .Some(u.clone())
-        }
-        if u.attributes.lookup_str("email") is .Some(email) && floci_core.eq_ascii_ci(email, identifier) {
-            return .Some(u.clone())
-        }
-        if u.attributes.lookup_str("phone_number") is .Some(phone) && phone == identifier {
-            return .Some(u.clone())
-        }
+        if u.user_pool_id != pool_id { continue }
+        if u.sub == identifier { return .Some(u.clone()) }
+        if u.attributes.lookup_str("email") is .Some(e) && floci_core.eq_ascii_ci(e, identifier) { return .Some(u.clone()) }
+        if u.attributes.lookup_str("phone_number") is .Some(p) && p == identifier { return .Some(u.clone()) }
     }
     .None
 }
 
-priv fn write_code_delivery_details(mut w: std.json.Writer, user: CognitoUser) {
-    w.begin_object()
-    if user.attributes.lookup_str("email") is .Some(email) && !email.is_empty() {
-        w.field_str("Destination", email)
-        w.field_str("DeliveryMedium", "EMAIL")
-        w.field_str("AttributeName", "email")
-    } else if user.attributes.lookup_str("phone_number") is .Some(phone) && !phone.is_empty() {
-        w.field_str("Destination", phone)
-        w.field_str("DeliveryMedium", "SMS")
-        w.field_str("AttributeName", "phone_number")
-    } else {
-        w.field_str("Destination", user.username)
-        w.field_str("DeliveryMedium", "EMAIL")
-        w.field_str("AttributeName", "email")
-    }
-    w.end_object()
-}
-
 priv fn is_auth_flow_allowed(client: UserPoolClient, flow: str) -> bool {
-    if client.explicit_auth_flows.is_empty() {
-        return true
+    let f = client.explicit_auth_flows
+    if f.is_empty() { return true }
+    match flow {
+        "USER_PASSWORD_AUTH" => f.contains("ALLOW_USER_PASSWORD_AUTH") || f.contains("USER_PASSWORD_AUTH"),
+        "ADMIN_USER_PASSWORD_AUTH" | "ADMIN_NO_SRP_AUTH" => f.contains("ALLOW_ADMIN_USER_PASSWORD_AUTH") || f.contains("ADMIN_NO_SRP_AUTH") || f.contains("ALLOW_USER_PASSWORD_AUTH"),
+        "USER_SRP_AUTH" => f.contains("ALLOW_USER_SRP_AUTH") || f.contains("USER_SRP_AUTH"),
+        "REFRESH_TOKEN_AUTH" | "REFRESH_TOKEN" => f.contains("ALLOW_REFRESH_TOKEN_AUTH") || f.contains("REFRESH_TOKEN_AUTH") || f.contains("ALLOW_USER_PASSWORD_AUTH") || f.contains("ALLOW_ADMIN_USER_PASSWORD_AUTH") || f.contains("ALLOW_USER_SRP_AUTH"),
+        "CUSTOM_AUTH" => f.contains("ALLOW_CUSTOM_AUTH") || f.contains("CUSTOM_AUTH"),
+        _ => false,
     }
-    let flows = client.explicit_auth_flows
-    if flow == "USER_PASSWORD_AUTH" {
-        return flows.contains("ALLOW_USER_PASSWORD_AUTH") || flows.contains("USER_PASSWORD_AUTH")
-    }
-    if flow == "ADMIN_USER_PASSWORD_AUTH" || flow == "ADMIN_NO_SRP_AUTH" {
-        return flows.contains("ALLOW_ADMIN_USER_PASSWORD_AUTH")
-            || flows.contains("ADMIN_NO_SRP_AUTH")
-            || flows.contains("ALLOW_USER_PASSWORD_AUTH")
-    }
-    if flow == "USER_SRP_AUTH" {
-        return flows.contains("ALLOW_USER_SRP_AUTH") || flows.contains("USER_SRP_AUTH")
-    }
-    if flow == "REFRESH_TOKEN_AUTH" || flow == "REFRESH_TOKEN" {
-        return flows.contains("ALLOW_REFRESH_TOKEN_AUTH")
-            || flows.contains("REFRESH_TOKEN_AUTH")
-            || flows.contains("ALLOW_USER_PASSWORD_AUTH")
-            || flows.contains("ALLOW_ADMIN_USER_PASSWORD_AUTH")
-            || flows.contains("ALLOW_USER_SRP_AUTH")
-    }
-    if flow == "CUSTOM_AUTH" {
-        return flows.contains("ALLOW_CUSTOM_AUTH") || flows.contains("CUSTOM_AUTH")
-    }
-    false
 }
 
-priv fn authenticate_access_token(
-    s: CognitoState,
-    access_token: str,
-    now_secs: i64,
-) -> Result<(UserPool, CognitoUser, str), floci_core.AwsError> {
-    if access_token.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
-    let .Some(claims_unverified) = decode_jwt_payload(access_token) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
-    let iss = floci_core.json_str_or(claims_unverified, "iss", "")
-    let slash_idx: Option<u64> = .None
-    for i in 0u64..iss.len() {
-        if iss.byte(i) == '/' {
-            slash_idx = .Some(i)
-        }
-    }
-    let .Some(pos) = slash_idx else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
-    let pool_id = "${iss[(pos + 1u64)..iss.len()]}"
-    let .Some(pool) = s.pools.lookup_str(pool_id) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
-    let .Some(claims) = verify_jwt_with_seed(access_token, pool.signing_key_seed, pool.signing_kid) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
-    if floci_core.json_str_or(claims, "token_use", "") != "access" {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Access Token"))
-    }
+priv fn set_user_password(mut s: CognitoState, mut user: CognitoUser, password: str, now_secs: i64) {
+    let salt = s.rng.next_hex(16u64)
+    user.password_salt = salt.clone(); user.password_hash = hash_password(salt, password); user.last_modified_date = now_secs
+}
+
+priv fn verify_pool_jwt_and_revocation(
+    s: CognitoState, pool: UserPool, token: str, expected_use: str, label: str, now_secs: i64,
+) -> (std.json.Value, str, str) fails { floci_core.AwsError } {
+    let .Some(claims) = verify_jwt_with_seed(token, pool.signing_key_seed.bytes, pool.signing_kid) else { fail bad("NotAuthorizedException", "Invalid $label") }
+    if floci_core.json_str_or(claims, "token_use", "") != expected_use { fail bad("NotAuthorizedException", "Invalid $label") }
     let exp = floci_core.json_i64(claims, "exp") ?? 0i64
-    if exp > 0i64 && now_secs >= exp {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Access Token has expired"))
+    if exp > 0i64 && now_secs >= exp { fail bad("NotAuthorizedException", "$label has expired") }
+    let (jti, origin_jti) = (floci_core.json_str_or(claims, "jti", ""), floci_core.json_str_or(claims, "origin_jti", ""))
+    if (!jti.is_empty() && s.revoked_jtis.contains_str(jti)) || (!origin_jti.is_empty() && s.revoked_jtis.contains_str(origin_jti)) {
+        fail bad("NotAuthorizedException", "$label has been revoked")
     }
-    let jti = floci_core.json_str_or(claims, "jti", "")
-    let origin_jti = floci_core.json_str_or(claims, "origin_jti", "")
-    if (!jti.is_empty() && s.revoked_jtis.contains_str(jti))
-        || (!origin_jti.is_empty() && s.revoked_jtis.contains_str(origin_jti))
-    {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Access Token has been revoked"))
-    }
-    let username = floci_core.json_str_or(claims, "username", "")
-    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, username)) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User does not exist."))
-    }
-    if !user.enabled {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User is disabled."))
-    }
-    let seq = parse_jti_seq(jti)
-    if seq < user.min_token_seq {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Access Token has been revoked"))
-    }
-    .Ok((pool, user, jti))
+    (move claims, move jti, move origin_jti)
 }
 
-priv fn issue_auth_tokens_json(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    user: CognitoUser,
-    caller: floci_core.CallerContext,
-    include_refresh: bool,
-    existing_origin_jti: Option<str>,
-    auth_time: i64,
-    trigger_source: str,
-    client_metadata: Map<str, str>,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> str {
+priv fn authenticate_access_token(s: CognitoState, access_token: str, now_secs: i64) -> (UserPool, CognitoUser, str) fails { floci_core.AwsError } {
+    if access_token.is_empty() { fail bad("NotAuthorizedException", "Invalid Access Token") }
+    let .Some(unverified) = decode_jwt_payload(access_token) else { fail bad("NotAuthorizedException", "Invalid Access Token") }
+    let .Some(pool_id) = last_segment_after_slash(floci_core.json_str_or(unverified, "iss", "")) else { fail bad("NotAuthorizedException", "Invalid Access Token") }
+    let .Some(pool) = s.pools.lookup_str(pool_id) else { fail bad("NotAuthorizedException", "Invalid Access Token") }
+    let (claims, jti, _) = verify_pool_jwt_and_revocation(s, pool, access_token, "access", "Access Token", now_secs)?
+    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, floci_core.json_str_or(claims, "username", ""))) else { fail bad("NotAuthorizedException", "User does not exist.") }
+    if !user.enabled { fail bad("NotAuthorizedException", "User is disabled.") }
+    if parse_jti_seq(jti) < user.min_token_seq { fail bad("NotAuthorizedException", "Access Token has been revoked") }
+    (move pool, move user, move jti)
+}
+
+priv fn issue_auth_tokens(
+    mut s: CognitoState, pool: UserPool, client: UserPoolClient, user: CognitoUser,
+    caller: floci_core.CallerContext, include_refresh: bool, existing_origin_jti: Option<str>,
+    auth_time: i64, trigger_source: str, client_metadata: Map<str, str>, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse {
     maybe_emit_pre_token_generation(mut triggers, pool, client.client_id, user, trigger_source, client_metadata)
     let now_secs = caller.now_epoch_secs()
     let origin_jti = existing_origin_jti ?? s.rng.next_uuid()
-
-    s.token_seq += 1u64
-    let id_jti = format_jti(s.token_seq, s.rng.next_uuid())
-    s.token_seq += 1u64
-    let access_jti = format_jti(s.token_seq, s.rng.next_uuid())
-
+    s.token_seq += 1u64; let id_jti = format_jti(s.token_seq, s.rng.next_uuid())
+    s.token_seq += 1u64; let acc_jti = format_jti(s.token_seq, s.rng.next_uuid())
     let id_tok = mint_id_token(pool, client, user, caller, id_jti, origin_jti, auth_time, now_secs)
-    let access_tok = mint_access_token(pool, client, user, caller, access_jti, origin_jti, auth_time, now_secs)
-    let expires_in = client.access_token_validity * 3600i64
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("AuthenticationResult")
-    w.begin_object()
-    w.field_str("AccessToken", access_tok)
-    w.field_i64("ExpiresIn", expires_in)
-    w.field_str("TokenType", "Bearer")
-    w.field_str("IdToken", id_tok)
-    if include_refresh {
+    let acc_tok = mint_access_token(pool, client, user, caller, acc_jti, origin_jti, auth_time, now_secs)
+    let ref_tok: Option<str> = if include_refresh {
         s.token_seq += 1u64
-        let ref_jti = format_jti(s.token_seq, s.rng.next_uuid())
-        let refresh_tok = mint_refresh_token(pool, client, user, caller, ref_jti, origin_jti, auth_time, now_secs)
-        w.field_str("RefreshToken", refresh_tok)
-    }
-    w.end_object()
-    w.end_object()
-    w.finish()
+        .Some(mint_refresh_token(pool, client, user, caller, format_jti(s.token_seq, s.rng.next_uuid()), origin_jti, auth_time, now_secs))
+    } else { .None }
+    floci_core.ok_amz11(AuthResultResp {
+        authentication_result: AuthResultWire { access_token: acc_tok, expires_in: client.access_token_validity * 3600i64, token_type: "Bearer", id_token: id_tok, refresh_token: ref_tok },
+    }, caller.request_id)
 }
 
-priv fn build_new_password_challenge(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    user: CognitoUser,
-    now_secs: i64,
-) -> str {
-    let session_id = "sess-${s.rng.next_alnum(40u64)}"
-    let expires = now_secs + client.auth_session_validity * 60i64
-    s.sessions.insert(
-        session_id.clone(),
-        AuthChallengeSession {
-            session_id: session_id.clone(),
-            user_pool_id: pool.id.clone(),
-            client_id: client.client_id.clone(),
-            username: user.username.clone(),
-            challenge_name: "NEW_PASSWORD_REQUIRED",
-            expected_code: "",
-            srp_salt: "",
-            srp_secret_block: "",
-            expires_at: expires,
-        },
-    )
-    let aw = std.json.Writer.new()
-    floci_core.write_str_map(mut aw, user.attributes)
-    let attrs_json = aw.finish()
+priv struct ChallengeSpec { pub username: str, pub challenge_name: str, pub expected_code: str = "", pub srp_salt: str = "", pub srp_secret_block: str = "" }
 
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("ChallengeName", "NEW_PASSWORD_REQUIRED")
-    w.field_str("Session", session_id)
-    w.key("ChallengeParameters")
-    w.begin_object()
-    w.field_str("USER_ID_FOR_SRP", user.username)
-    w.field_str("requiredAttributes", "[]")
-    w.field_str("userAttributes", attrs_json)
-    w.end_object()
-    w.end_object()
-    w.finish()
+priv fn insert_challenge_session(mut s: CognitoState, pool: UserPool, client: UserPoolClient, move spec: ChallengeSpec, now_secs: i64) -> str {
+    let sid = "sess-${s.rng.next_alnum(40u64)}"
+    s.sessions.insert(sid.clone(), AuthChallengeSession {
+        session_id: sid.clone(), user_pool_id: pool.id.clone(), client_id: client.client_id.clone(),
+        username: spec.username, challenge_name: spec.challenge_name, expected_code: spec.expected_code,
+        srp_salt: spec.srp_salt, srp_secret_block: spec.srp_secret_block, expires_at: now_secs + client.auth_session_validity * 60i64,
+    })
+    sid
 }
 
-priv fn build_mfa_challenge(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    mut user: CognitoUser,
-    now_secs: i64,
-) -> str {
-    let challenge_name = if pool.software_token_mfa_enabled == .Some(true) { "SOFTWARE_TOKEN_MFA" } else { "SMS_MFA" }
+priv fn challenge_resp(name: str, session: str, move params: Map<str, str>, req_id: str) -> floci_core.AwsResponse {
+    floci_core.ok_amz11(AuthChallengeResp { challenge_name: name.clone(), session: session.clone(), challenge_parameters: move params }, req_id)
+}
+
+priv fn build_new_password_challenge(mut s: CognitoState, pool: UserPool, client: UserPoolClient, user: CognitoUser, now_secs: i64, req_id: str) -> floci_core.AwsResponse {
+    let sid = insert_challenge_session(mut s, pool, client, move ChallengeSpec { username: user.username.clone(), challenge_name: "NEW_PASSWORD_REQUIRED" }, now_secs)
+    let p: Map<str, str> = Map.new()
+    p.insert("USER_ID_FOR_SRP", user.username.clone()); p.insert("requiredAttributes", "[]"); p.insert("userAttributes", floci_core.json_encode_str(user.attributes))
+    challenge_resp("NEW_PASSWORD_REQUIRED", sid, move p, req_id)
+}
+
+priv fn build_mfa_challenge(mut s: CognitoState, pool: UserPool, client: UserPoolClient, mut user: CognitoUser, now_secs: i64, req_id: str) -> floci_core.AwsResponse {
+    let cname = if pool.software_token_mfa_enabled == .Some(true) { "SOFTWARE_TOKEN_MFA" } else { "SMS_MFA" }
     let code = next_six_digit_code(mut s.rng)
-    user.mfa_code = .Some(code.clone())
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-
-    let session_id = "sess-${s.rng.next_alnum(40u64)}"
-    let expires = now_secs + client.auth_session_validity * 60i64
-    s.sessions.insert(
-        session_id.clone(),
-        AuthChallengeSession {
-            session_id: session_id.clone(),
-            user_pool_id: pool.id.clone(),
-            client_id: client.client_id.clone(),
-            username: user.username.clone(),
-            challenge_name: challenge_name.clone(),
-            expected_code: code,
-            srp_salt: "",
-            srp_secret_block: "",
-            expires_at: expires,
-        },
-    )
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("ChallengeName", challenge_name)
-    w.field_str("Session", session_id)
-    w.key("ChallengeParameters")
-    w.begin_object()
-    w.field_str("USER_ID_FOR_SRP", user.username)
-    if challenge_name == "SMS_MFA" {
-        w.field_str("CODE_DELIVERY_DELIVERY_MEDIUM", "SMS")
-        let dest = user.attributes.lookup_str("phone_number") ?? "+15550100"
-        w.field_str("CODE_DELIVERY_DESTINATION", dest)
-    }
-    w.end_object()
-    w.end_object()
-    w.finish()
-}
-
-// ---------------------------------------------------------------------------
-// ListUsers Filter parser (`attr = "val"` or `attr ^= "prefix"`)
-// ---------------------------------------------------------------------------
-
-priv fn parse_filter_expr(raw: str) -> Option<(str, bool, str)> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
-    let is_prefix = false
-    let op_idx: u64 = 0u64
-    let op_len: u64 = 1u64
-    let prefix_pos: Option<u64> = try { .Some(trimmed.find("^=")?) } catch { std.NotFound => .None }
-    if prefix_pos is .Some(idx) {
-        is_prefix = true
-        op_idx = idx
-        op_len = 2u64
-    } else {
-        let eq_pos: Option<u64> = try { .Some(trimmed.find("=")?) } catch { std.NotFound => .None }
-        let .Some(idx) = eq_pos else { return .None }
-        op_idx = idx
-        op_len = 1u64
-    }
-    let attr_name = "${trimmed[0u64..op_idx]}".trim()
-    let rhs = "${trimmed[(op_idx + op_len)..trimmed.len()]}".trim()
-    let val = if rhs.len() >= 2u64 && rhs.starts_with("\"") && rhs.ends_with("\"") {
-        "${rhs[1u64..(rhs.len() - 1u64)]}"
-    } else {
-        rhs
-    }
-    .Some((attr_name, is_prefix, val))
+    user.mfa_code = .Some(code.clone()); s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    let sid = insert_challenge_session(mut s, pool, client, move ChallengeSpec { username: user.username.clone(), challenge_name: cname.clone(), expected_code: code }, now_secs)
+    let p: Map<str, str> = Map.new(); p.insert("USER_ID_FOR_SRP", user.username.clone())
+    if cname == "SMS_MFA" { p.insert("CODE_DELIVERY_DELIVERY_MEDIUM", "SMS"); p.insert("CODE_DELIVERY_DESTINATION", user.attributes.lookup_str("phone_number") ?? "+15550100") }
+    challenge_resp(cname, sid, move p, req_id)
 }
 
 priv fn user_matches_filter(user: CognitoUser, filter: str) -> bool {
     let trimmed = filter.trim()
-    if trimmed.is_empty() {
-        return true
+    if trimmed.is_empty() { return true }
+    let (is_prefix, op_idx, op_len) = if (try trimmed.find("^=")) is .Ok(i) { (true, i, 2u64) }
+        else if (try trimmed.find("=")) is .Ok(i) { (false, i, 1u64) }
+        else { return false }
+    let (attr, rhs) = ("${trimmed[0u64..op_idx]}".trim(), "${trimmed[(op_idx + op_len)..trimmed.len()]}".trim())
+    let target = if rhs.len() >= 2u64 && rhs.starts_with("\"") && rhs.ends_with("\"") { "${rhs[1u64..(rhs.len() - 1u64)]}" } else { rhs }
+    let candidate: Option<str> = match attr {
+        "username" => .Some(user.username.clone()), "sub" => .Some(user.sub.clone()), "cognito:user_status" => .Some(user.user_status.clone()),
+        "status" => .Some(if user.enabled { "Enabled" } else { "Disabled" }), "enabled" => .Some(if user.enabled { "true" } else { "false" }),
+        _ => user.attributes.lookup_str(attr),
     }
-    let .Some(parsed) = parse_filter_expr(trimmed) else {
-        return false
-    }
-    let attr = parsed.0
-    let is_prefix = parsed.1
-    let target = parsed.2
-
-    let candidate: Option<str> = if attr == "username" {
-        .Some(user.username.clone())
-    } else if attr == "sub" {
-        .Some(user.sub.clone())
-    } else if attr == "cognito:user_status" {
-        .Some(user.user_status.clone())
-    } else if attr == "status" {
-        .Some(if user.enabled { "Enabled" } else { "Disabled" })
-    } else if attr == "enabled" {
-        .Some(if user.enabled { "true" } else { "false" })
-    } else {
-        user.attributes.lookup_str(attr)
-    }
-
     let .Some(actual) = candidate else { return false }
-    if is_prefix {
-        actual.starts_with(target)
-    } else {
-        actual == target
-    }
+    if is_prefix { actual.starts_with(target) } else { actual == target }
 }
 
-// ---------------------------------------------------------------------------
 // User Lifecycle Operations
-// ---------------------------------------------------------------------------
-
-priv fn op_sign_up(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
-    let client = require_client(s, client_id)?
-    let pool = require_pool(s, client.user_pool_id)?
-    let username = floci_core.json_str_or(body, "Username", "")
-    let password = floci_core.json_str_or(body, "Password", "")
-    if username.is_empty() || password.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Username and Password are required."))
-    }
-    verify_client_secret_hash(client, username, floci_core.json_str(body, "SecretHash"))?
-    validate_password_policy(pool.password_policy, password)?
-
-    let ukey = user_storage_key(pool.id, username)
-    if s.users.contains_str(ukey) {
-        return .Err(floci_core.AwsError.bad_request("UsernameExistsException", "User already exists"))
-    }
-    let attrs = parse_attribute_list(body, "UserAttributes")
-    let sub = s.rng.next_uuid()
+priv fn create_user_record(
+    mut s: CognitoState, pool_id: str, username: str, password: str,
+    move attrs: Map<str, str>, user_status: str, confirmation_code: Option<str>, now: i64,
+) -> (str, CognitoUser) {
+    let (sub, salt) = (s.rng.next_uuid(), s.rng.next_hex(16u64))
     attrs.insert("sub", sub.clone())
-    let salt = s.rng.next_hex(16u64)
-    let pwd_hash = hash_password(salt, password)
-    let code = next_six_digit_code(mut s.rng)
-    let now = caller.now_epoch_secs()
-
     let user = CognitoUser {
-        user_pool_id: pool.id.clone(),
-        username: username.clone(),
-        sub: sub.clone(),
-        password_salt: salt,
-        password_hash: pwd_hash,
-        enabled: true,
-        user_status: "UNCONFIRMED",
-        attributes: attrs,
-        groups: [],
-        confirmation_code: .Some(code.clone()),
-        reset_code: .None,
-        mfa_code: .None,
-        min_token_seq: 0u64,
-        creation_date: now,
-        last_modified_date: now,
+        user_pool_id: pool_id.clone(), username: username.clone(), sub: sub.clone(),
+        password_salt: salt.clone(), password_hash: hash_password(salt, password),
+        user_status: user_status.clone(), attributes: move attrs, confirmation_code: confirmation_code.clone(),
+        creation_date: now, last_modified_date: now,
     }
-    s.users.insert(ukey, user.clone())
-
-    let validation_data = parse_attribute_list(body, "ValidationData")
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_pre_sign_up(mut triggers, pool, client_id, user, "PreSignUp_SignUp", validation_data, client_metadata)
-    maybe_emit_custom_email_sender(mut triggers, pool, client_id, user, "CustomEmailSender_SignUp", code, client_metadata)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("UserConfirmed", false)
-    w.field_str("UserSub", sub)
-    w.key("CodeDeliveryDetails")
-    write_code_delivery_details(mut w, user)
-    w.end_object()
-    .Ok(w.finish())
+    s.users.insert(user_storage_key(pool_id, username), user.clone())
+    (sub, user)
 }
 
-priv fn require_client_and_pool_user_fields(
-    s: CognitoState,
-    body: std.json.Value,
-) -> Result<(str, UserPoolClient, UserPool, str), floci_core.AwsError> {
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
+priv fn require_client_and_pool_user_fields(s: CognitoState, r: UserLifecycleReq) -> (str, UserPoolClient, UserPool, str) fails { floci_core.AwsError } {
+    let client_id = r.client_id.clone() ?? ""
     let client = require_client(s, client_id)?
-    let pool = require_pool(s, client.user_pool_id)?
-    let username = floci_core.json_str_or(body, "Username", "")
-    .Ok((move client_id, move client, move pool, move username))
+    (move client_id, move client, require_pool(s, client.user_pool_id)?, r.username.clone() ?? "")
 }
 
-priv fn require_client_verified_user(
-    s: CognitoState,
-    body: std.json.Value,
-) -> Result<(str, UserPoolClient, UserPool, CognitoUser), floci_core.AwsError> {
-    let (client_id, client, pool, username) = require_client_and_pool_user_fields(s, body)?
-    verify_client_secret_hash(client, username, floci_core.json_str(body, "SecretHash"))?
-    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else {
-        return .Err(floci_core.AwsError.bad_request("UserNotFoundException", "Username/client id combination not found."))
-    }
-    .Ok((move client_id, move client, move pool, move user))
+priv fn require_client_verified_user(s: CognitoState, r: UserLifecycleReq) -> (str, UserPoolClient, UserPool, CognitoUser) fails { floci_core.AwsError } {
+    let (client_id, client, pool, username) = require_client_and_pool_user_fields(s, r)?
+    verify_client_secret_hash(client, username, r.secret_hash)?
+    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else { fail bad("UserNotFoundException", "Username/client id combination not found.") }
+    (move client_id, move client, move pool, move user)
 }
 
-priv fn require_pool_and_user(
-    s: CognitoState,
-    body: std.json.Value,
-) -> Result<(str, UserPool, CognitoUser), floci_core.AwsError> {
-    let pool_id = floci_core.json_str_or(body, "UserPoolId", "")
+priv fn require_pool_and_user(s: CognitoState, pool_id: str, username: str) -> (UserPool, CognitoUser) fails { floci_core.AwsError } {
     let pool = require_pool(s, pool_id)?
-    let username = floci_core.json_str_or(body, "Username", "")
-    let .Some(user) = resolve_user_in_pool(s, pool_id, username) else {
-        return .Err(floci_core.AwsError.bad_request("UserNotFoundException", "User does not exist."))
-    }
-    .Ok((move pool_id, move pool, move user))
+    let .Some(user) = resolve_user_in_pool(s, pool_id, username) else { fail bad("UserNotFoundException", "User does not exist.") }
+    (move pool, move user)
 }
 
-priv fn apply_user_attribute_updates(
-    mut user: CognitoUser,
-    body: std.json.Value,
-    now_secs: i64,
-) -> Result<(), floci_core.AwsError> {
-    let updates = parse_attribute_list(body, "UserAttributes")
-    for pair in updates.entries() {
-        if pair.0 == "sub" {
-            return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Attribute sub is not mutable."))
-        }
+priv fn resolve_target_user(s: CognitoState, r: UserLifecycleReq, is_admin: bool, now_secs: i64) -> (UserPool, CognitoUser, str) fails { floci_core.AwsError } {
+    if is_admin { let (pool, user) = require_pool_and_user(s, r.user_pool_id ?? "", r.username ?? "")?; (move pool, move user, "") }
+    else { authenticate_access_token(s, r.access_token ?? "", now_secs)? }
+}
+
+priv fn op_sign_up(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (client_id, client, pool, username) = require_client_and_pool_user_fields(s, r)?
+    let password = r.password ?? ""
+    if username.is_empty() || password.is_empty() { fail bad("InvalidParameterException", "Username and Password are required.") }
+    verify_client_secret_hash(client, username, r.secret_hash)?; validate_password_policy(pool.password_policy, password)?
+    if s.users.contains_str(user_storage_key(pool.id, username)) { fail bad("UsernameExistsException", "User already exists") }
+    let code = next_six_digit_code(mut s.rng)
+    let (sub, user) = create_user_record(mut s, pool.id, username, password, move attr_list_to_map(r.user_attributes), "UNCONFIRMED", .Some(code.clone()), caller.now_epoch_secs())
+    let cm = r.client_metadata ?? Map.new()
+    maybe_emit_pre_sign_up(mut triggers, pool, client_id, user, "PreSignUp_SignUp", attr_list_to_map(r.validation_data), cm)
+    maybe_emit_custom_email_sender(mut triggers, pool, client_id, user, "CustomEmailSender_SignUp", code, cm)
+    floci_core.ok_amz11(SignUpResp { user_confirmed: false, user_sub: sub, code_delivery_details: code_delivery_wire(user) }, caller.request_id)
+}
+
+priv fn op_confirm_sign_up(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (client_id, _, pool, user) = require_client_verified_user(s, r)?
+    if user.confirmation_code is .Some(expected) && (r.confirmation_code ?? "") != expected { fail bad("CodeMismatchException", "Invalid verification code provided, please try again.") }
+    user.user_status = "CONFIRMED"; user.confirmation_code = .None
+    if user.attributes.contains_str("email") { user.attributes.insert("email_verified", "true") }
+    user.last_modified_date = caller.now_epoch_secs()
+    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    maybe_emit_post_confirmation(mut triggers, pool, client_id, user, "PostConfirmation_ConfirmSignUp", r.client_metadata ?? Map.new())
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_resend_or_forgot_code(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_forgot: bool, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (client_id, _, pool, user) = require_client_verified_user(s, r)?
+    let code = next_six_digit_code(mut s.rng)
+    if is_forgot { user.reset_code = .Some(code.clone()) } else { user.confirmation_code = .Some(code.clone()) }
+    user.last_modified_date = caller.now_epoch_secs()
+    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    maybe_emit_custom_email_sender(mut triggers, pool, client_id, user, if is_forgot { "CustomEmailSender_ForgotPassword" } else { "CustomEmailSender_ResendCode" }, code, r.client_metadata ?? Map.new())
+    floci_core.ok_amz11(CodeDeliveryResp { code_delivery_details: code_delivery_wire(user) }, caller.request_id)
+}
+
+priv fn op_admin_create_user(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool_id, username) = (r.user_pool_id ?? "", r.username ?? "")
+    let pool = require_pool(s, pool_id)?
+    if username.is_empty() { fail bad("InvalidParameterException", "Username is required.") }
+    if s.users.contains_str(user_storage_key(pool_id, username)) { fail bad("UsernameExistsException", "User already exists") }
+    let temp_pwd = r.temporary_password ?? "Tmp!9aZ${s.rng.next_alnum(10u64)}"
+    let (_, user) = create_user_record(mut s, pool_id, username, temp_pwd, move attr_list_to_map(r.user_attributes), "FORCE_CHANGE_PASSWORD", .None, caller.now_epoch_secs())
+    let cm = r.client_metadata ?? Map.new()
+    maybe_emit_pre_sign_up(mut triggers, pool, "", user, "PreSignUp_AdminCreateUser", attr_list_to_map(r.validation_data), cm)
+    if (r.message_action ?? "") != "SUPPRESS" { maybe_emit_custom_email_sender(mut triggers, pool, "", user, "CustomEmailSender_AdminCreateUser", temp_pwd, cm) }
+    floci_core.ok_amz11(AdminCreateUserResp { user: user_record_wire(user) }, caller.request_id)
+}
+
+priv fn op_admin_confirm_sign_up(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool, user) = require_pool_and_user(s, r.user_pool_id ?? "", r.username ?? "")?
+    user.user_status = "CONFIRMED"; user.confirmation_code = .None; user.last_modified_date = caller.now_epoch_secs()
+    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    maybe_emit_post_confirmation(mut triggers, pool, "", user, "PostConfirmation_ConfirmSignUp", r.client_metadata ?? Map.new())
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_admin_get_user(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (_, u) = require_pool_and_user(s, r.user_pool_id ?? "", r.username ?? "")?
+    floci_core.ok_amz11(AdminGetUserResp { username: u.username, user_attributes: map_to_attr_list(u.attributes), user_create_date: u.creation_date, user_last_modified_date: u.last_modified_date, enabled: u.enabled, user_status: u.user_status }, req_id)
+}
+
+priv fn op_list_users(s: CognitoState, bytes: [u8], req_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<PoolListReq>(bytes)?
+    let (pool_id, filter) = (r.user_pool_id ?? "", r.filter ?? "")
+    let _ = require_pool(s, pool_id)?
+    let matched: Vec<CognitoUser> = []
+    for u in s.users.values() { if u.user_pool_id == pool_id && user_matches_filter(u, filter) { matched.push(u.clone()) } }
+    encode_paginated_users_response(move matched, r.pagination_token, r.limit, true, req_id)
+}
+
+priv fn op_update_user_attrs(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let now = caller.now_epoch_secs()
+    let (pool, user, _) = resolve_target_user(s, r, is_admin, now)?
+    for pair in attr_list_to_map(r.user_attributes).entries() {
+        if pair.0 == "sub" { fail bad("InvalidParameterException", "Attribute sub is not mutable.") }
         user.attributes.insert(pair.0.clone(), pair.1.clone())
     }
-    user.last_modified_date = now_secs
-    .Ok(())
+    user.last_modified_date = now; s.users.insert(user_storage_key(pool.id, user.username), user)
+    floci_core.ok_amz11_empty(caller.request_id)
 }
 
-priv fn apply_user_attribute_deletes(
-    mut user: CognitoUser,
-    body: std.json.Value,
-    now_secs: i64,
-) -> Result<(), floci_core.AwsError> {
-    for name in floci_core.json_str_list(body, "UserAttributeNames") {
-        if name == "sub" {
-            return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Attribute sub cannot be deleted."))
-        }
+priv fn op_delete_user_attrs(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let now = caller.now_epoch_secs()
+    let (pool, user, _) = resolve_target_user(s, r, is_admin, now)?
+    for name in r.user_attribute_names ?? [] {
+        if name == "sub" { fail bad("InvalidParameterException", "Attribute sub cannot be deleted.") }
         let _ = user.attributes.remove(name)
     }
-    user.last_modified_date = now_secs
-    .Ok(())
+    user.last_modified_date = now; s.users.insert(user_storage_key(pool.id, user.username), user)
+    floci_core.ok_amz11_empty(caller.request_id)
 }
 
-priv fn op_confirm_sign_up(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let code = floci_core.json_str_or(body, "ConfirmationCode", "")
-    let (client_id, _, pool, user) = require_client_verified_user(s, body)?
-    if user.confirmation_code is .Some(expected) && code != expected {
-        return .Err(floci_core.AwsError.bad_request("CodeMismatchException", "Invalid verification code provided, please try again."))
-    }
-    user.user_status = "CONFIRMED"
-    user.confirmation_code = .None
-    if user.attributes.contains_str("email") {
-        user.attributes.insert("email_verified", "true")
-    }
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_post_confirmation(mut triggers, pool, client_id, user, "PostConfirmation_ConfirmSignUp", client_metadata)
-    .Ok("{}")
-}
-
-priv fn op_resend_confirmation_code(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let (client_id, _, pool, user) = require_client_verified_user(s, body)?
-    let code = next_six_digit_code(mut s.rng)
-    user.confirmation_code = .Some(code.clone())
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_custom_email_sender(mut triggers, pool, client_id, user, "CustomEmailSender_ResendCode", code, client_metadata)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("CodeDeliveryDetails")
-    write_code_delivery_details(mut w, user)
-    w.end_object()
-    .Ok(w.finish())
-}
-
-priv fn op_admin_create_user(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let pool_id = floci_core.json_str_or(body, "UserPoolId", "")
-    let pool = require_pool(s, pool_id)?
-    let username = floci_core.json_str_or(body, "Username", "")
-    if username.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Username is required."))
-    }
-    let ukey = user_storage_key(pool_id, username)
-    if s.users.contains_str(ukey) {
-        return .Err(floci_core.AwsError.bad_request("UsernameExistsException", "User already exists"))
-    }
-    let temp_pwd = floci_core.json_str(body, "TemporaryPassword") ?? generate_compliant_temp_password(mut s.rng)
-    let attrs = parse_attribute_list(body, "UserAttributes")
-    let sub = s.rng.next_uuid()
-    attrs.insert("sub", sub.clone())
-    let salt = s.rng.next_hex(16u64)
-    let pwd_hash = hash_password(salt, temp_pwd)
-    let now = caller.now_epoch_secs()
-
-    let user = CognitoUser {
-        user_pool_id: pool_id,
-        username,
-        sub,
-        password_salt: salt,
-        password_hash: pwd_hash,
-        enabled: true,
-        user_status: "FORCE_CHANGE_PASSWORD",
-        attributes: attrs,
-        groups: [],
-        confirmation_code: .None,
-        reset_code: .None,
-        mfa_code: .None,
-        min_token_seq: 0u64,
-        creation_date: now,
-        last_modified_date: now,
-    }
-    s.users.insert(ukey, user.clone())
-
-    let validation_data = parse_attribute_list(body, "ValidationData")
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_pre_sign_up(mut triggers, pool, "", user, "PreSignUp_AdminCreateUser", validation_data, client_metadata)
-    let msg_action = floci_core.json_str_or(body, "MessageAction", "")
-    if msg_action != "SUPPRESS" {
-        maybe_emit_custom_email_sender(mut triggers, pool, "", user, "CustomEmailSender_AdminCreateUser", temp_pwd, client_metadata)
-    }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("User")
-    write_user_record(mut w, user)
-    w.end_object()
-    .Ok(w.finish())
-}
-
-priv fn op_admin_confirm_sign_up(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, pool, user) = require_pool_and_user(s, body)?
-    user.user_status = "CONFIRMED"
-    user.confirmation_code = .None
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool_id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_post_confirmation(mut triggers, pool, "", user, "PostConfirmation_ConfirmSignUp", client_metadata)
-    .Ok("{}")
-}
-
-priv fn op_admin_get_user(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
-    let (_, _, user) = require_pool_and_user(s, body)?
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("Username", user.username)
-    w.key("UserAttributes")
-    write_user_attributes(mut w, user.attributes)
-    w.field_i64("UserCreateDate", user.creation_date)
-    w.field_i64("UserLastModifiedDate", user.last_modified_date)
-    w.field_bool("Enabled", user.enabled)
-    w.field_str("UserStatus", user.user_status)
-    w.end_object()
-    .Ok(w.finish())
-}
-
-priv fn op_list_users(s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
-    let pool_id = floci_core.json_str_or(body, "UserPoolId", "")
-    let _ = require_pool(s, pool_id)?
-    let filter = floci_core.json_str_or(body, "Filter", "")
-    let limit = parse_pagination_limit(body, "Limit", 60u64, 60u64)
-    let offset = parse_pagination_offset(body, "PaginationToken")
-
-    let matched: Vec<CognitoUser> = []
-    for u in s.users.values() {
-        if u.user_pool_id == pool_id && user_matches_filter(u, filter) {
-            matched.push(u.clone())
-        }
-    }
-    .Ok(write_paginated_users_response(move matched, offset, limit, "PaginationToken"))
-}
-
-priv fn op_admin_update_user_attributes(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, _, user) = require_pool_and_user(s, body)?
-    apply_user_attribute_updates(mut user, body, caller.now_epoch_secs())?
-    s.users.insert(user_storage_key(pool_id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_admin_delete_user_attributes(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, _, user) = require_pool_and_user(s, body)?
-    apply_user_attribute_deletes(mut user, body, caller.now_epoch_secs())?
-    s.users.insert(user_storage_key(pool_id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_admin_set_user_enabled(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    enabled: bool,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, _, user) = require_pool_and_user(s, body)?
-    user.enabled = enabled
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool_id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_admin_delete_user(mut s: CognitoState, body: std.json.Value) -> Result<str, floci_core.AwsError> {
-    let (pool_id, _, user) = require_pool_and_user(s, body)?
-    let _ = s.users.remove(user_storage_key(pool_id, user.username))
-    .Ok("{}")
-}
-
-priv fn op_admin_set_user_password(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let pool_id = floci_core.json_str_or(body, "UserPoolId", "")
-    let pool = require_pool(s, pool_id)?
-    let username = floci_core.json_str_or(body, "Username", "")
-    let password = floci_core.json_str_or(body, "Password", "")
-    let permanent = floci_core.json_bool(body, "Permanent") ?? false
-    validate_password_policy(pool.password_policy, password)?
-
-    let .Some(user) = resolve_user_in_pool(s, pool_id, username) else {
-        return .Err(floci_core.AwsError.bad_request("UserNotFoundException", "User does not exist."))
-    }
-    let salt = s.rng.next_hex(16u64)
-    user.password_salt = salt.clone()
-    user.password_hash = hash_password(salt, password)
-    user.user_status = if permanent { "CONFIRMED" } else { "FORCE_CHANGE_PASSWORD" }
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool_id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_admin_reset_user_password(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, pool, user) = require_pool_and_user(s, body)?
-    let code = next_six_digit_code(mut s.rng)
-    user.user_status = "RESET_REQUIRED"
-    user.reset_code = .Some(code.clone())
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool_id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_custom_email_sender(mut triggers, pool, "", user, "CustomEmailSender_ForgotPassword", code, client_metadata)
-    .Ok("{}")
-}
-
-priv fn op_forgot_password(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let (client_id, _, pool, user) = require_client_verified_user(s, body)?
-    let code = next_six_digit_code(mut s.rng)
-    user.reset_code = .Some(code.clone())
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_custom_email_sender(mut triggers, pool, client_id, user, "CustomEmailSender_ForgotPassword", code, client_metadata)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("CodeDeliveryDetails")
-    write_code_delivery_details(mut w, user)
-    w.end_object()
-    .Ok(w.finish())
-}
-
-priv fn op_confirm_forgot_password(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let (client_id, client, pool, username) = require_client_and_pool_user_fields(s, body)?
-    let code = floci_core.json_str_or(body, "ConfirmationCode", "")
-    let new_pwd = floci_core.json_str_or(body, "Password", "")
-    verify_client_secret_hash(client, username, floci_core.json_str(body, "SecretHash"))?
-    validate_password_policy(pool.password_policy, new_pwd)?
-
-    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else {
-        return .Err(floci_core.AwsError.bad_request("UserNotFoundException", "Username/client id combination not found."))
-    }
-    let .Some(expected) = user.reset_code else {
-        return .Err(floci_core.AwsError.bad_request("CodeMismatchException", "Invalid verification code provided, please try again."))
-    }
-    if code != expected {
-        return .Err(floci_core.AwsError.bad_request("CodeMismatchException", "Invalid verification code provided, please try again."))
-    }
-    let salt = s.rng.next_hex(16u64)
-    user.password_salt = salt.clone()
-    user.password_hash = hash_password(salt, new_pwd)
-    user.reset_code = .None
-    user.user_status = "CONFIRMED"
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    maybe_emit_post_confirmation(mut triggers, pool, client_id, user, "PostConfirmation_ConfirmForgotPassword", client_metadata)
-    .Ok("{}")
-}
-
-priv fn op_change_password(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let prev = floci_core.json_str_or(body, "PreviousPassword", "")
-    let proposed = floci_core.json_str_or(body, "ProposedPassword", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let pool = auth.0
-    let user = auth.1
-    if !verify_password(user.password_salt, user.password_hash, prev) {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Incorrect username or password."))
-    }
-    validate_password_policy(pool.password_policy, proposed)?
-    let salt = s.rng.next_hex(16u64)
-    user.password_salt = salt.clone()
-    user.password_hash = hash_password(salt, proposed)
-    user.last_modified_date = caller.now_epoch_secs()
+priv fn op_admin_set_user_enabled(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, enabled: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool, user) = require_pool_and_user(s, r.user_pool_id ?? "", r.username ?? "")?
+    user.enabled = enabled; user.last_modified_date = caller.now_epoch_secs()
     s.users.insert(user_storage_key(pool.id, user.username), user)
-    .Ok("{}")
+    floci_core.ok_amz11_empty(caller.request_id)
 }
 
-priv fn op_get_user(
-    s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let user = auth.1
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("Username", user.username)
-    w.key("UserAttributes")
-    write_user_attributes(mut w, user.attributes)
-    w.end_object()
-    .Ok(w.finish())
-}
-
-priv fn op_update_user_attributes(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let pool = auth.0
-    let user = auth.1
-    apply_user_attribute_updates(mut user, body, caller.now_epoch_secs())?
-    s.users.insert(user_storage_key(pool.id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_delete_user_attributes(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let pool = auth.0
-    let user = auth.1
-    apply_user_attribute_deletes(mut user, body, caller.now_epoch_secs())?
-    s.users.insert(user_storage_key(pool.id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_delete_user(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let pool = auth.0
-    let user = auth.1
+priv fn op_delete_user_common(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool, user, _) = resolve_target_user(s, r, is_admin, caller.now_epoch_secs())?
     let _ = s.users.remove(user_storage_key(pool.id, user.username))
-    .Ok("{}")
+    floci_core.ok_amz11_empty(caller.request_id)
 }
 
-// ---------------------------------------------------------------------------
+priv fn op_admin_set_user_password(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool_id, password) = (r.user_pool_id ?? "", r.password ?? "")
+    let pool = require_pool(s, pool_id)?
+    validate_password_policy(pool.password_policy, password)?
+    let .Some(user) = resolve_user_in_pool(s, pool_id, r.username ?? "") else { fail bad("UserNotFoundException", "User does not exist.") }
+    set_user_password(mut s, mut user, password, caller.now_epoch_secs())
+    user.user_status = if r.permanent ?? false { "CONFIRMED" } else { "FORCE_CHANGE_PASSWORD" }
+    s.users.insert(user_storage_key(pool_id, user.username), user)
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_admin_reset_user_password(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (pool, user) = require_pool_and_user(s, r.user_pool_id ?? "", r.username ?? "")?
+    let code = next_six_digit_code(mut s.rng)
+    user.user_status = "RESET_REQUIRED"; user.reset_code = .Some(code.clone()); user.last_modified_date = caller.now_epoch_secs()
+    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    maybe_emit_custom_email_sender(mut triggers, pool, "", user, "CustomEmailSender_ForgotPassword", code, r.client_metadata ?? Map.new())
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_confirm_forgot_password(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let (client_id, client, pool, username) = require_client_and_pool_user_fields(s, r)?
+    let (code, new_pwd) = (r.confirmation_code ?? "", r.password ?? "")
+    verify_client_secret_hash(client, username, r.secret_hash)?; validate_password_policy(pool.password_policy, new_pwd)?
+    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else { fail bad("UserNotFoundException", "Username/client id combination not found.") }
+    let .Some(expected) = user.reset_code else { fail bad("CodeMismatchException", "Invalid verification code provided, please try again.") }
+    if code != expected { fail bad("CodeMismatchException", "Invalid verification code provided, please try again.") }
+    set_user_password(mut s, mut user, new_pwd, caller.now_epoch_secs())
+    user.reset_code = .None; user.user_status = "CONFIRMED"
+    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
+    maybe_emit_post_confirmation(mut triggers, pool, client_id, user, "PostConfirmation_ConfirmForgotPassword", r.client_metadata ?? Map.new())
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_change_password(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<UserLifecycleReq>(bytes)?
+    let now = caller.now_epoch_secs()
+    let (pool, user, _) = authenticate_access_token(s, r.access_token ?? "", now)?
+    if !verify_password(user.password_salt, user.password_hash, r.previous_password ?? "") { fail bad("NotAuthorizedException", "Incorrect username or password.") }
+    let proposed = r.proposed_password ?? ""
+    validate_password_policy(pool.password_policy, proposed)?
+    set_user_password(mut s, mut user, proposed, now)
+    s.users.insert(user_storage_key(pool.id, user.username), user)
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_get_user(s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let (_, u, _) = authenticate_access_token(s, floci_core.json_decode_body<UserLifecycleReq>(bytes)?.access_token ?? "", caller.now_epoch_secs())?
+    floci_core.ok_amz11(GetUserResp { username: u.username, user_attributes: map_to_attr_list(u.attributes) }, caller.request_id)
+}
+
 // Authentication Flows & Challenges
-// ---------------------------------------------------------------------------
-
-priv fn op_initiate_auth_common(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    is_admin: bool,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let auth_flow = floci_core.json_str_or(body, "AuthFlow", "")
-    let (client, pool) = require_auth_client_and_pool(s, body, is_admin)?
-    if !is_auth_flow_allowed(client, auth_flow) {
-        let msg = if is_admin {
-            "Auth flow not enabled for this client"
-        } else {
-            "$auth_flow flow not enabled for this client"
-        }
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", msg))
-    }
-
-    let params = floci_core.json_str_map(body, "AuthParameters")
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    let now_secs = caller.now_epoch_secs()
-
-    // 1. Refresh Token flows
-    if auth_flow == "REFRESH_TOKEN_AUTH" || auth_flow == "REFRESH_TOKEN" {
-        let refresh_tok = params.lookup_str("REFRESH_TOKEN") ?? ""
-        if refresh_tok.is_empty() {
-            return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Missing required parameter REFRESH_TOKEN"))
-        }
-        return refresh_auth_tokens(
-            mut s,
-            pool,
-            client,
-            refresh_tok,
-            params.lookup_str("SECRET_HASH"),
-            true,
-            caller,
-            now_secs,
-            client_metadata,
-            mut triggers,
-        )
-    }
-
-    let username = params.lookup_str("USERNAME") ?? ""
-    if username.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Missing required parameter USERNAME"))
-    }
-    verify_client_secret_hash(client, username, params.lookup_str("SECRET_HASH"))?
-
-    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Incorrect username or password."))
-    }
-    if !user.enabled {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User is disabled."))
-    }
-    if user.user_status == "UNCONFIRMED" {
-        return .Err(floci_core.AwsError.bad_request("UserNotConfirmedException", "User is not confirmed."))
-    }
-    if user.user_status == "RESET_REQUIRED" {
-        return .Err(floci_core.AwsError.bad_request("PasswordResetRequiredException", "Password reset required for the user"))
-    }
-
-    // 2. Password flows
-    if auth_flow == "USER_PASSWORD_AUTH"
-        || auth_flow == "ADMIN_USER_PASSWORD_AUTH"
-        || auth_flow == "ADMIN_NO_SRP_AUTH"
-    {
-        let password = params.lookup_str("PASSWORD") ?? ""
-        if !verify_password(user.password_salt, user.password_hash, password) {
-            return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Incorrect username or password."))
-        }
-        return complete_password_or_srp_auth(
-            mut s,
-            pool,
-            client,
-            mut user,
-            caller,
-            now_secs,
-            client_metadata,
-            mut triggers,
-        )
-    }
-
-    // 3. USER_SRP_AUTH -> PASSWORD_VERIFIER challenge
-    if auth_flow == "USER_SRP_AUTH" {
-        let salt = s.rng.next_hex(32u64)
-        let secret_block = std.enc.base64_str(s.rng.next_bytes(32u64), .Standard)
-        let srp_b = s.rng.next_hex(64u64)
-        let session_id = "sess-${s.rng.next_alnum(40u64)}"
-        let expires = now_secs + client.auth_session_validity * 60i64
-        s.sessions.insert(
-            session_id.clone(),
-            AuthChallengeSession {
-                session_id: session_id.clone(),
-                user_pool_id: pool.id.clone(),
-                client_id: client.client_id.clone(),
-                username: user.username.clone(),
-                challenge_name: "PASSWORD_VERIFIER",
-                expected_code: "",
-                srp_salt: salt.clone(),
-                srp_secret_block: secret_block.clone(),
-                expires_at: expires,
-            },
-        )
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("ChallengeName", "PASSWORD_VERIFIER")
-        w.field_str("Session", session_id)
-        w.key("ChallengeParameters")
-        w.begin_object()
-        w.field_str("SALT", salt)
-        w.field_str("SECRET_BLOCK", secret_block)
-        w.field_str("SRP_B", srp_b)
-        w.field_str("USER_ID_FOR_SRP", user.username)
-        w.field_str("USERNAME", user.username)
-        w.end_object()
-        w.end_object()
-        return .Ok(w.finish())
-    }
-
-    // 4. CUSTOM_AUTH -> CUSTOM_CHALLENGE
-    if auth_flow == "CUSTOM_AUTH" {
-        maybe_emit_custom_auth_trigger(
-            mut triggers,
-            pool,
-            client.client_id,
-            user,
-            pool.lambda_config.define_auth_challenge,
-            "DefineAuthChallenge_Authentication",
-            "{\"session\":[]}",
-            client_metadata,
-        )
-        maybe_emit_custom_auth_trigger(
-            mut triggers,
-            pool,
-            client.client_id,
-            user,
-            pool.lambda_config.create_auth_challenge,
-            "CreateAuthChallenge_Authentication",
-            "{\"challengeName\":\"CUSTOM_CHALLENGE\",\"session\":[]}",
-            client_metadata,
-        )
-        let session_id = "sess-${s.rng.next_alnum(40u64)}"
-        let expires = now_secs + client.auth_session_validity * 60i64
-        s.sessions.insert(
-            session_id.clone(),
-            AuthChallengeSession {
-                session_id: session_id.clone(),
-                user_pool_id: pool.id.clone(),
-                client_id: client.client_id.clone(),
-                username: user.username.clone(),
-                challenge_name: "CUSTOM_CHALLENGE",
-                expected_code: "",
-                srp_salt: "",
-                srp_secret_block: "",
-                expires_at: expires,
-            },
-        )
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("ChallengeName", "CUSTOM_CHALLENGE")
-        w.field_str("Session", session_id)
-        w.key("ChallengeParameters")
-        w.begin_object()
-        w.field_str("USERNAME", user.username)
-        w.end_object()
-        w.end_object()
-        return .Ok(w.finish())
-    }
-
-    .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Unsupported AuthFlow: $auth_flow"))
-}
-
-priv fn op_respond_to_auth_challenge_common(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    is_admin: bool,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let challenge_name = floci_core.json_str_or(body, "ChallengeName", "")
-    let session_id = floci_core.json_str_or(body, "Session", "")
-    let (client, pool) = require_auth_client_and_pool(s, body, is_admin)?
-    let .Some(sess) = s.sessions.lookup_str(session_id) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid session for the user."))
-    }
-    let now_secs = caller.now_epoch_secs()
-    if now_secs > sess.expires_at {
-        let _ = s.sessions.remove(session_id)
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Session has expired."))
-    }
-    if sess.client_id != client.client_id || sess.challenge_name != challenge_name {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid session for the user."))
-    }
-
-    let responses = floci_core.json_str_map(body, "ChallengeResponses")
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    verify_client_secret_hash(client, sess.username, responses.lookup_str("SECRET_HASH"))?
-
-    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, sess.username)) else {
-        return .Err(floci_core.AwsError.bad_request("UserNotFoundException", "User does not exist."))
-    }
-    if !user.enabled {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User is disabled."))
-    }
-
-    if challenge_name == "NEW_PASSWORD_REQUIRED" {
-        let new_pwd = responses.lookup_str("NEW_PASSWORD") ?? ""
-        validate_password_policy(pool.password_policy, new_pwd)?
-        let salt = s.rng.next_hex(16u64)
-        user.password_salt = salt.clone()
-        user.password_hash = hash_password(salt, new_pwd)
-        user.user_status = "CONFIRMED"
-        // Apply any `userAttributes.<name>` entries supplied during challenge completion
-        for pair in responses.entries() {
-            if pair.0.starts_with("userAttributes.") {
-                let attr_name = "${pair.0[15u64..pair.0.len()]}"
-                if !attr_name.is_empty() && attr_name != "sub" {
-                    user.attributes.insert(attr_name, pair.1.clone())
-                }
-            }
-        }
-        user.last_modified_date = now_secs
-        s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-        let _ = s.sessions.remove(session_id)
-        let json = issue_auth_tokens_json(
-            mut s,
-            pool,
-            client,
-            user,
-            caller,
-            true,
-            .None,
-            now_secs,
-            "TokenGeneration_NewPasswordChallenge",
-            client_metadata,
-            mut triggers,
-        )
-        return .Ok(json)
-    }
-
-    if challenge_name == "SMS_MFA" {
-        let code = responses.lookup_str("SMS_MFA_CODE") ?? ""
-        if !sess.expected_code.is_empty() && code != sess.expected_code {
-            return .Err(floci_core.AwsError.bad_request("CodeMismatchException", "Invalid code or auth state for the user."))
-        }
-        return complete_mfa_challenge(mut s, pool, client, mut user, session_id, caller, now_secs, client_metadata, mut triggers)
-    }
-
-    if challenge_name == "SOFTWARE_TOKEN_MFA" {
-        let code = responses.lookup_str("SOFTWARE_TOKEN_MFA_CODE") ?? ""
-        if code.is_empty() || (!sess.expected_code.is_empty() && code != sess.expected_code) {
-            return .Err(floci_core.AwsError.bad_request("CodeMismatchException", "Invalid code or auth state for the user."))
-        }
-        return complete_mfa_challenge(mut s, pool, client, mut user, session_id, caller, now_secs, client_metadata, mut triggers)
-    }
-
-    if challenge_name == "PASSWORD_VERIFIER" {
-        let sig = responses.lookup_str("PASSWORD_CLAIM_SIGNATURE") ?? ""
-        if sig.is_empty() {
-            return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Incorrect username or password."))
-        }
-        if responses.lookup_str("PASSWORD_CLAIM_SECRET_BLOCK") is .Some(blk)
-            && !sess.srp_secret_block.is_empty()
-            && blk != sess.srp_secret_block
-        {
-            return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Incorrect username or password."))
-        }
-        let _ = s.sessions.remove(session_id)
-        return complete_password_or_srp_auth(
-            mut s,
-            pool,
-            client,
-            mut user,
-            caller,
-            now_secs,
-            client_metadata,
-            mut triggers,
-        )
-    }
-
-    if challenge_name == "CUSTOM_CHALLENGE" {
-        let answer = responses.lookup_str("ANSWER") ?? ""
-        let aw = std.json.Writer.new()
-        aw.begin_object()
-        aw.field_str("challengeAnswer", answer)
-        aw.end_object()
-        maybe_emit_custom_auth_trigger(
-            mut triggers,
-            pool,
-            client.client_id,
-            user,
-            pool.lambda_config.verify_auth_challenge_response,
-            "VerifyAuthChallengeResponse_Authentication",
-            aw.finish(),
-            client_metadata,
-        )
-        let _ = s.sessions.remove(session_id)
-        let json = issue_auth_tokens_json(
-            mut s,
-            pool,
-            client,
-            user,
-            caller,
-            true,
-            .None,
-            now_secs,
-            "TokenGeneration_Authentication",
-            client_metadata,
-            mut triggers,
-        )
-        return .Ok(json)
-    }
-
-    .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Unsupported ChallengeName: $challenge_name"))
-}
-
-priv fn op_get_tokens_from_refresh_token(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
-    let refresh_tok = floci_core.json_str_or(body, "RefreshToken", "")
-    if client_id.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "ClientId is required"))
-    }
-    if refresh_tok.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "RefreshToken is required"))
-    }
-    let client = require_client(s, client_id)?
-    if client.client_secret is .Some(sec) && !sec.is_empty() {
-        let given = floci_core.json_str_or(body, "ClientSecret", "")
-        if !std.crypto.ct_eq(std.bytes.of_str(sec), std.bytes.of_str(given)) {
-            return .Err(floci_core.AwsError.bad_request(
-                "NotAuthorizedException",
-                "Client secret does not match for the client: ${client.client_id}",
-            ))
-        }
-    }
-    let pool = require_pool(s, client.user_pool_id)?
-    let client_metadata = floci_core.json_str_map(body, "ClientMetadata")
-    refresh_auth_tokens(
-        mut s,
-        pool,
-        client,
-        refresh_tok,
-        .None,
-        false,
-        caller,
-        caller.now_epoch_secs(),
-        client_metadata,
-        mut triggers,
-    )
-}
-
-priv fn require_auth_client_and_pool(
-    s: CognitoState,
-    body: std.json.Value,
-    is_admin: bool,
-) -> Result<(UserPoolClient, UserPool), floci_core.AwsError> {
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
-    let client = if is_admin {
-        let pool_id = floci_core.json_str_or(body, "UserPoolId", "")
-        require_client_in_pool(s, pool_id, client_id)?
-    } else {
-        require_client(s, client_id)?
-    }
-    let pool = require_pool(s, client.user_pool_id)?
-    .Ok((move client, move pool))
-}
-
-priv fn refresh_auth_tokens(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    refresh_tok: str,
-    secret_hash_opt: Option<str>,
-    check_secret_hash: bool,
-    caller: floci_core.CallerContext,
-    now_secs: i64,
-    client_metadata: Map<str, str>,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    let .Some(claims) = verify_jwt_with_seed(refresh_tok, pool.signing_key_seed, pool.signing_kid) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
-    }
-    if floci_core.json_str_or(claims, "token_use", "") != "refresh" {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
-    }
-    let tok_client = floci_core.json_str_or(claims, "client_id", "")
-    if tok_client != client.client_id {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has different Client"))
-    }
-    let exp = floci_core.json_i64(claims, "exp") ?? 0i64
-    if exp > 0i64 && now_secs >= exp {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has expired"))
-    }
-    let jti = floci_core.json_str_or(claims, "jti", "")
-    let origin_jti = floci_core.json_str_or(claims, "origin_jti", "")
-    if (!jti.is_empty() && s.revoked_jtis.contains_str(jti))
-        || (!origin_jti.is_empty() && s.revoked_jtis.contains_str(origin_jti))
-    {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has been revoked"))
-    }
-    let username = floci_core.json_str_or(claims, "username", "")
-    if check_secret_hash {
-        verify_client_secret_hash(client, username, secret_hash_opt)?
-    }
-    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, username)) else {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Invalid Refresh Token"))
-    }
-    if !user.enabled {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "User is disabled."))
-    }
-    if parse_jti_seq(jti) < user.min_token_seq {
-        return .Err(floci_core.AwsError.bad_request("NotAuthorizedException", "Refresh Token has been revoked"))
-    }
-    let orig_auth_time = floci_core.json_i64(claims, "auth_time") ?? now_secs
-    let json = issue_auth_tokens_json(
-        mut s,
-        pool,
-        client,
-        user,
-        caller,
-        false,
-        .Some(origin_jti),
-        orig_auth_time,
-        "TokenGeneration_RefreshTokens",
-        client_metadata,
-        mut triggers,
-    )
-    .Ok(json)
+priv fn require_auth_client_and_pool(s: CognitoState, pool_id: str, client_id: str, is_admin: bool) -> (UserPoolClient, UserPool) fails { floci_core.AwsError } {
+    let client = if is_admin { require_client_in_pool(s, pool_id, client_id)? } else { require_client(s, client_id)? }
+    (move client, require_pool(s, client.user_pool_id)?)
 }
 
 priv fn complete_password_or_srp_auth(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    mut user: CognitoUser,
-    caller: floci_core.CallerContext,
-    now_secs: i64,
-    client_metadata: Map<str, str>,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    if user.user_status == "FORCE_CHANGE_PASSWORD" {
-        return .Ok(build_new_password_challenge(mut s, pool, client, user, now_secs))
-    }
-    if pool.mfa_configuration == "ON" {
-        return .Ok(build_mfa_challenge(mut s, pool, client, mut user, now_secs))
-    }
-    let json = issue_auth_tokens_json(
-        mut s,
-        pool,
-        client,
-        user,
-        caller,
-        true,
-        .None,
-        now_secs,
-        "TokenGeneration_Authentication",
-        client_metadata,
-        mut triggers,
-    )
-    .Ok(json)
+    mut s: CognitoState, pool: UserPool, client: UserPoolClient, mut user: CognitoUser,
+    caller: floci_core.CallerContext, now_secs: i64, client_metadata: Map<str, str>, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse {
+    if user.user_status == "FORCE_CHANGE_PASSWORD" { return build_new_password_challenge(mut s, pool, client, user, now_secs, caller.request_id) }
+    if pool.mfa_configuration == "ON" { return build_mfa_challenge(mut s, pool, client, mut user, now_secs, caller.request_id) }
+    issue_auth_tokens(mut s, pool, client, user, caller, true, .None, now_secs, "TokenGeneration_Authentication", client_metadata, mut triggers)
 }
 
-priv fn complete_mfa_challenge(
-    mut s: CognitoState,
-    pool: UserPool,
-    client: UserPoolClient,
-    mut user: CognitoUser,
-    session_id: str,
-    caller: floci_core.CallerContext,
-    now_secs: i64,
-    client_metadata: Map<str, str>,
-    mut triggers: Vec<CognitoLambdaTrigger>,
-) -> Result<str, floci_core.AwsError> {
-    user.mfa_code = .None
-    s.users.insert(user_storage_key(pool.id, user.username), user.clone())
-    let _ = s.sessions.remove(session_id)
-    let json = issue_auth_tokens_json(
-        mut s,
-        pool,
-        client,
-        user,
-        caller,
-        true,
-        .None,
-        now_secs,
-        "TokenGeneration_Authentication",
-        client_metadata,
-        mut triggers,
-    )
-    .Ok(json)
+priv fn op_initiate_auth_common(
+    mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<AuthTokenReq>(bytes)?
+    let auth_flow = r.auth_flow ?? ""
+    let (client, pool) = require_auth_client_and_pool(s, r.user_pool_id ?? "", r.client_id ?? "", is_admin)?
+    if !is_auth_flow_allowed(client, auth_flow) { fail bad("InvalidParameterException", if is_admin { "Auth flow not enabled for this client" } else { "$auth_flow flow not enabled for this client" }) }
+    let (params, cm, now_secs) = (r.auth_parameters ?? Map.new(), r.client_metadata ?? Map.new(), caller.now_epoch_secs())
+    if auth_flow == "REFRESH_TOKEN_AUTH" || auth_flow == "REFRESH_TOKEN" {
+        let rt = params.lookup_str("REFRESH_TOKEN") ?? ""
+        if rt.is_empty() { fail bad("InvalidParameterException", "Missing required parameter REFRESH_TOKEN") }
+        return refresh_auth_tokens(mut s, pool, client, rt, params.lookup_str("SECRET_HASH"), true, caller, now_secs, cm, mut triggers)?
+    }
+    let username = params.lookup_str("USERNAME") ?? ""
+    if username.is_empty() { fail bad("InvalidParameterException", "Missing required parameter USERNAME") }
+    verify_client_secret_hash(client, username, params.lookup_str("SECRET_HASH"))?
+    let .Some(user) = resolve_user_in_pool(s, pool.id, username) else { fail bad("NotAuthorizedException", "Incorrect username or password.") }
+    if !user.enabled { fail bad("NotAuthorizedException", "User is disabled.") }
+    if user.user_status == "UNCONFIRMED" { fail bad("UserNotConfirmedException", "User is not confirmed.") }
+    if user.user_status == "RESET_REQUIRED" { fail bad("PasswordResetRequiredException", "Password reset required for the user") }
+
+    if auth_flow == "USER_PASSWORD_AUTH" || auth_flow == "ADMIN_USER_PASSWORD_AUTH" || auth_flow == "ADMIN_NO_SRP_AUTH" {
+        if !verify_password(user.password_salt, user.password_hash, params.lookup_str("PASSWORD") ?? "") { fail bad("NotAuthorizedException", "Incorrect username or password.") }
+        return complete_password_or_srp_auth(mut s, pool, client, mut user, caller, now_secs, cm, mut triggers)
+    }
+    if auth_flow == "USER_SRP_AUTH" {
+        let (salt, secret_block, srp_b) = (s.rng.next_hex(32u64), std.enc.base64_str(s.rng.next_bytes(32u64), .Standard), s.rng.next_hex(64u64))
+        let sid = insert_challenge_session(mut s, pool, client, move ChallengeSpec { username: user.username.clone(), challenge_name: "PASSWORD_VERIFIER", srp_salt: salt.clone(), srp_secret_block: secret_block.clone() }, now_secs)
+        let cp: Map<str, str> = Map.new()
+        cp.insert("SALT", salt); cp.insert("SECRET_BLOCK", secret_block); cp.insert("SRP_B", srp_b); cp.insert("USER_ID_FOR_SRP", user.username.clone()); cp.insert("USERNAME", user.username)
+        return challenge_resp("PASSWORD_VERIFIER", sid, move cp, caller.request_id)
+    }
+    if auth_flow == "CUSTOM_AUTH" {
+        maybe_emit_custom_auth_trigger(mut triggers, pool, client.client_id, user, pool.lambda_config.define_auth_challenge, "DefineAuthChallenge_Authentication", "{\"session\":[]}", cm)
+        maybe_emit_custom_auth_trigger(mut triggers, pool, client.client_id, user, pool.lambda_config.create_auth_challenge, "CreateAuthChallenge_Authentication", "{\"challengeName\":\"CUSTOM_CHALLENGE\",\"session\":[]}", cm)
+        let sid = insert_challenge_session(mut s, pool, client, move ChallengeSpec { username: user.username.clone(), challenge_name: "CUSTOM_CHALLENGE" }, now_secs)
+        let cp: Map<str, str> = Map.new(); cp.insert("USERNAME", user.username)
+        return challenge_resp("CUSTOM_CHALLENGE", sid, move cp, caller.request_id)
+    }
+    fail bad("InvalidParameterException", "Unsupported AuthFlow: $auth_flow")
 }
 
-priv fn op_global_sign_out(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "AccessToken", "")
-    let auth = authenticate_access_token(s, token, caller.now_epoch_secs())?
-    let pool = auth.0
-    let user = auth.1
-    let jti = auth.2
-    s.token_seq += 1u64
-    user.min_token_seq = s.token_seq
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool.id, user.username), user)
-    if !jti.is_empty() {
-        s.revoked_jtis.insert(jti, caller.now_epoch_secs())
-    }
-    .Ok("{}")
-}
+priv fn op_respond_to_auth_challenge_common(
+    mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<AuthTokenReq>(bytes)?
+    let (cname, sid) = (r.challenge_name ?? "", r.session ?? "")
+    let (client, pool) = require_auth_client_and_pool(s, r.user_pool_id ?? "", r.client_id ?? "", is_admin)?
+    let .Some(sess) = s.sessions.lookup_str(sid) else { fail bad("NotAuthorizedException", "Invalid session for the user.") }
+    let now_secs = caller.now_epoch_secs()
+    if now_secs > sess.expires_at { let _ = s.sessions.remove(sid); fail bad("NotAuthorizedException", "Session has expired.") }
+    if sess.client_id != client.client_id || sess.challenge_name != cname { fail bad("NotAuthorizedException", "Invalid session for the user.") }
+    let (responses, cm) = (r.challenge_responses ?? Map.new(), r.client_metadata ?? Map.new())
+    verify_client_secret_hash(client, sess.username, responses.lookup_str("SECRET_HASH"))?
+    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, sess.username)) else { fail bad("UserNotFoundException", "User does not exist.") }
+    if !user.enabled { fail bad("NotAuthorizedException", "User is disabled.") }
 
-priv fn op_admin_user_global_sign_out(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let (pool_id, _, user) = require_pool_and_user(s, body)?
-    s.token_seq += 1u64
-    user.min_token_seq = s.token_seq
-    user.last_modified_date = caller.now_epoch_secs()
-    s.users.insert(user_storage_key(pool_id, user.username), user)
-    .Ok("{}")
-}
-
-priv fn op_revoke_token(
-    mut s: CognitoState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-) -> Result<str, floci_core.AwsError> {
-    let token = floci_core.json_str_or(body, "Token", "")
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
-    let client_secret = floci_core.json_str(body, "ClientSecret")
-    if token.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "Token is required"))
-    }
-    if client_id.is_empty() {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterException", "ClientId is required"))
-    }
-    let client = require_client(s, client_id)?
-    if client.client_secret is .Some(sec) && !sec.is_empty() {
-        let given = client_secret ?? ""
-        if !std.crypto.ct_eq(std.bytes.of_str(sec), std.bytes.of_str(given)) {
-            return .Err(floci_core.AwsError.new("UnauthorizedException", "Invalid client secret", 403u16))
+    if cname == "NEW_PASSWORD_REQUIRED" {
+        let new_pwd = responses.lookup_str("NEW_PASSWORD") ?? ""
+        validate_password_policy(pool.password_policy, new_pwd)?
+        set_user_password(mut s, mut user, new_pwd, now_secs); user.user_status = "CONFIRMED"
+        for pair in responses.entries() {
+            if pair.0.starts_with("userAttributes.") {
+                let attr = "${pair.0[15u64..pair.0.len()]}"
+                if !attr.is_empty() && attr != "sub" { user.attributes.insert(attr, pair.1.clone()) }
+            }
         }
+        s.users.insert(user_storage_key(pool.id, user.username), user.clone()); let _ = s.sessions.remove(sid)
+        return issue_auth_tokens(mut s, pool, client, user, caller, true, .None, now_secs, "TokenGeneration_NewPasswordChallenge", cm, mut triggers)
     }
-    if !client.enable_token_revocation {
-        return .Err(floci_core.AwsError.bad_request(
-            "UnsupportedOperationException",
-            "Please enable token revocation before revoking tokens for this client",
-        ))
+    if cname == "SMS_MFA" || cname == "SOFTWARE_TOKEN_MFA" {
+        let code = responses.lookup_str(if cname == "SMS_MFA" { "SMS_MFA_CODE" } else { "SOFTWARE_TOKEN_MFA_CODE" }) ?? ""
+        if (cname == "SOFTWARE_TOKEN_MFA" && code.is_empty()) || (!sess.expected_code.is_empty() && code != sess.expected_code) {
+            fail bad("CodeMismatchException", "Invalid code or auth state for the user.")
+        }
+        user.mfa_code = .None; s.users.insert(user_storage_key(pool.id, user.username), user.clone()); let _ = s.sessions.remove(sid)
+        return issue_auth_tokens(mut s, pool, client, user, caller, true, .None, now_secs, "TokenGeneration_Authentication", cm, mut triggers)
     }
-    let pool = require_pool(s, client.user_pool_id)?
-    let .Some(claims) = verify_jwt_with_seed(token, pool.signing_key_seed, pool.signing_kid) else {
-        return .Err(floci_core.AwsError.bad_request("UnsupportedTokenTypeException", "Unsupported token type"))
+    if cname == "PASSWORD_VERIFIER" {
+        if (responses.lookup_str("PASSWORD_CLAIM_SIGNATURE") ?? "").is_empty() { fail bad("NotAuthorizedException", "Incorrect username or password.") }
+        if responses.lookup_str("PASSWORD_CLAIM_SECRET_BLOCK") is .Some(blk) && !sess.srp_secret_block.is_empty() && blk != sess.srp_secret_block {
+            fail bad("NotAuthorizedException", "Incorrect username or password.")
+        }
+        let _ = s.sessions.remove(sid)
+        return complete_password_or_srp_auth(mut s, pool, client, mut user, caller, now_secs, cm, mut triggers)
     }
-    if floci_core.json_str_or(claims, "token_use", "") != "refresh" {
-        return .Err(floci_core.AwsError.bad_request("UnsupportedTokenTypeException", "Unsupported token type"))
+    if cname == "CUSTOM_CHALLENGE" {
+        maybe_emit_custom_auth_trigger(mut triggers, pool, client.client_id, user, pool.lambda_config.verify_auth_challenge_response, "VerifyAuthChallengeResponse_Authentication", floci_core.json_encode_str(CustomChallengeAnswerWire { challenge_answer: responses.lookup_str("ANSWER") ?? "" }), cm)
+        let _ = s.sessions.remove(sid)
+        return issue_auth_tokens(mut s, pool, client, user, caller, true, .None, now_secs, "TokenGeneration_Authentication", cm, mut triggers)
     }
-    let tok_client = floci_core.json_str_or(claims, "client_id", "")
-    if tok_client != client_id {
-        return .Err(floci_core.AwsError.new("UnauthorizedException", "Refresh token was not issued to this client", 403u16))
-    }
-    let now = caller.now_epoch_secs()
-    let jti = floci_core.json_str_or(claims, "jti", "")
-    let origin_jti = floci_core.json_str_or(claims, "origin_jti", "")
-    if !jti.is_empty() {
-        s.revoked_jtis.insert(jti, now)
-    }
-    if !origin_jti.is_empty() {
-        s.revoked_jtis.insert(origin_jti, now)
-    }
-    .Ok("{}")
+    fail bad("InvalidParameterException", "Unsupported ChallengeName: $cname")
 }
 
-// ---------------------------------------------------------------------------
-// Public IDP & Well-Known Dispatchers
-// ---------------------------------------------------------------------------
-
-/// Looks up the active verification/reset code and email address for a Cognito code-emitting operation.
-pub fn CognitoState.verification_email_for_op(
-    s: CognitoState,
-    operation: str,
-    body: std.json.Value,
-) -> Option<(str, str)> {
-    if operation != "SignUp" && operation != "ResendConfirmationCode" && operation != "ForgotPassword" {
-        return .None
+priv fn op_get_tokens_from_refresh_token(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<AuthTokenReq>(bytes)?
+    let (client_id, rt) = (r.client_id ?? "", r.refresh_token ?? "")
+    if client_id.is_empty() { fail bad("InvalidParameterException", "ClientId is required") }
+    if rt.is_empty() { fail bad("InvalidParameterException", "RefreshToken is required") }
+    let client = require_client(s, client_id)?
+    if client.client_secret is .Some(sec) && !sec.is_empty() && !std.crypto.ct_eq(std.bytes.of_str(sec), std.bytes.of_str(r.client_secret ?? "")) {
+        fail bad("NotAuthorizedException", "Client secret does not match for the client: ${client.client_id}")
     }
-    let client_id = floci_core.json_str_or(body, "ClientId", "")
-    let .Some(client) = s.clients.lookup_str(client_id) else { return .None }
-    let username = floci_core.json_str_or(body, "Username", "")
-    let .Some(user) = resolve_user_in_pool(s, client.user_pool_id, username) else { return .None }
+    refresh_auth_tokens(mut s, require_pool(s, client.user_pool_id)?, client, rt, .None, false, caller, caller.now_epoch_secs(), r.client_metadata ?? Map.new(), mut triggers)?
+}
+
+priv fn refresh_auth_tokens(
+    mut s: CognitoState, pool: UserPool, client: UserPoolClient, refresh_tok: str,
+    secret_hash_opt: Option<str>, check_secret_hash: bool, caller: floci_core.CallerContext,
+    now_secs: i64, client_metadata: Map<str, str>, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let (claims, jti, origin_jti) = verify_pool_jwt_and_revocation(s, pool, refresh_tok, "refresh", "Refresh Token", now_secs)?
+    if floci_core.json_str_or(claims, "client_id", "") != client.client_id { fail bad("NotAuthorizedException", "Refresh Token has different Client") }
+    let username = floci_core.json_str_or(claims, "username", "")
+    if check_secret_hash { verify_client_secret_hash(client, username, secret_hash_opt)? }
+    let .Some(user) = s.users.lookup_str(user_storage_key(pool.id, username)) else { fail bad("NotAuthorizedException", "Invalid Refresh Token") }
+    if !user.enabled { fail bad("NotAuthorizedException", "User is disabled.") }
+    if parse_jti_seq(jti) < user.min_token_seq { fail bad("NotAuthorizedException", "Refresh Token has been revoked") }
+    issue_auth_tokens(mut s, pool, client, user, caller, false, .Some(origin_jti), floci_core.json_i64(claims, "auth_time") ?? now_secs, "TokenGeneration_RefreshTokens", client_metadata, mut triggers)
+}
+
+priv fn op_global_sign_out_common(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext, is_admin: bool) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let now = caller.now_epoch_secs()
+    let (pool, user, jti) = resolve_target_user(s, floci_core.json_decode_body<UserLifecycleReq>(bytes)?, is_admin, now)?
+    s.token_seq += 1u64; user.min_token_seq = s.token_seq; user.last_modified_date = now
+    s.users.insert(user_storage_key(pool.id, user.username), user)
+    if !jti.is_empty() { s.revoked_jtis.insert(jti, now) }
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+priv fn op_revoke_token(mut s: CognitoState, bytes: [u8], caller: floci_core.CallerContext) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let r = floci_core.json_decode_body<AuthTokenReq>(bytes)?
+    let (token, client_id) = (r.token ?? "", r.client_id ?? "")
+    if token.is_empty() { fail bad("InvalidParameterException", "Token is required") }
+    if client_id.is_empty() { fail bad("InvalidParameterException", "ClientId is required") }
+    let client = require_client(s, client_id)?
+    if client.client_secret is .Some(sec) && !sec.is_empty() && !std.crypto.ct_eq(std.bytes.of_str(sec), std.bytes.of_str(r.client_secret ?? "")) {
+        fail floci_core.AwsError.new("UnauthorizedException", "Invalid client secret", 403u16)
+    }
+    if !client.enable_token_revocation { fail bad("UnsupportedOperationException", "Please enable token revocation before revoking tokens for this client") }
+    let pool = require_pool(s, client.user_pool_id)?
+    let .Some(claims) = verify_jwt_with_seed(token, pool.signing_key_seed.bytes, pool.signing_kid) else { fail bad("UnsupportedTokenTypeException", "Unsupported token type") }
+    if floci_core.json_str_or(claims, "token_use", "") != "refresh" { fail bad("UnsupportedTokenTypeException", "Unsupported token type") }
+    if floci_core.json_str_or(claims, "client_id", "") != client_id { fail floci_core.AwsError.new("UnauthorizedException", "Refresh token was not issued to this client", 403u16) }
+    let now = caller.now_epoch_secs()
+    for key in ["jti", "origin_jti"] { let v = floci_core.json_str_or(claims, key, ""); if !v.is_empty() { s.revoked_jtis.insert(v, now) } }
+    floci_core.ok_amz11_empty(caller.request_id)
+}
+
+// Public IDP & Well-Known Dispatchers
+pub fn CognitoState.verification_email_for_op(s: CognitoState, operation: str, body: std.json.Value) -> Option<(str, str)> {
+    if operation != "SignUp" && operation != "ResendConfirmationCode" && operation != "ForgotPassword" { return .None }
+    let .Some(client) = s.clients.lookup_str(floci_core.json_str_or(body, "ClientId", "")) else { return .None }
+    let .Some(user) = resolve_user_in_pool(s, client.user_pool_id, floci_core.json_str_or(body, "Username", "")) else { return .None }
     let .Some(email) = user.attributes.lookup_str("email") else { return .None }
-    let code_opt = if operation == "ForgotPassword" { user.reset_code } else { user.confirmation_code }
-    let .Some(code) = code_opt else { return .None }
+    let .Some(code) = (if operation == "ForgotPassword" { user.reset_code } else { user.confirmation_code }) else { return .None }
     .Some((email, code))
 }
 
-/// Dispatches a Cognito User Pools (`AWSCognitoIdentityProviderService.*`, JSON 1.1) operation.
-pub fn CognitoState.handle_idp(
-    mut s: CognitoState,
-    operation: str,
-    req: floci_core.AwsRequest,
-) -> CognitoDispatchResult {
-    let body = floci_core.parse_json_or_empty(req.body)
-    let caller = req.caller
+priv fn CognitoState.dispatch_idp_op(
+    mut s: CognitoState, op: str, body: [u8], caller: floci_core.CallerContext, mut triggers: Vec<CognitoLambdaTrigger>,
+) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let rid = caller.request_id
+    match op {
+        "CreateUserPool" => op_create_user_pool(mut s, body, caller)?,
+        "DescribeUserPool" => op_describe_user_pool(s, body, rid)?,
+        "ListUserPools" => op_list_user_pools(s, body, rid)?,
+        "UpdateUserPool" => op_update_user_pool(mut s, body, caller)?,
+        "DeleteUserPool" => op_delete_user_pool(mut s, body, rid)?,
+        "GetUserPoolMfaConfig" => op_get_user_pool_mfa_config(s, body, rid)?,
+        "SetUserPoolMfaConfig" => op_set_user_pool_mfa_config(mut s, body, caller)?,
+        "TagResource" => op_pool_mutate_tags(mut s, body, rid, false)?,
+        "UntagResource" => op_pool_mutate_tags(mut s, body, rid, true)?,
+        "ListTagsForResource" => op_list_tags_for_resource(s, body, rid)?,
+        "AddCustomAttributes" => op_add_custom_attributes(mut s, body, rid)?,
+        "GetLogDeliveryConfiguration" => op_get_log_delivery_configuration(s, body, rid)?,
+        "SetLogDeliveryConfiguration" => op_set_log_delivery_configuration(mut s, body, rid)?,
+        "CreateIdentityProvider" => op_create_identity_provider(mut s, body, caller)?,
+        "DescribeIdentityProvider" => op_describe_identity_provider(s, body, rid)?,
+        "UpdateIdentityProvider" => op_update_identity_provider(mut s, body, caller)?,
+        "ListIdentityProviders" => op_list_identity_providers(s, body, rid)?,
+        "DeleteIdentityProvider" => op_delete_identity_provider(mut s, body, rid)?,
+        "CreateUserPoolClient" => op_create_user_pool_client(mut s, body, caller)?,
+        "DescribeUserPoolClient" => op_describe_user_pool_client(s, body, rid)?,
+        "ListUserPoolClients" => op_list_user_pool_clients(s, body, rid)?,
+        "UpdateUserPoolClient" => op_update_user_pool_client(mut s, body, caller)?,
+        "DeleteUserPoolClient" => op_delete_user_pool_client(mut s, body, rid)?,
+        "CreateUserPoolDomain" => op_create_user_pool_domain(mut s, body, caller)?,
+        "DescribeUserPoolDomain" => op_describe_user_pool_domain(s, body, rid)?,
+        "DeleteUserPoolDomain" => op_delete_user_pool_domain(mut s, body, rid)?,
+        "CreateResourceServer" => op_create_resource_server(mut s, body, rid)?,
+        "DescribeResourceServer" => op_describe_resource_server(s, body, rid)?,
+        "ListResourceServers" => op_list_resource_servers(s, body, rid)?,
+        "UpdateResourceServer" => op_update_resource_server(mut s, body, rid)?,
+        "DeleteResourceServer" => op_delete_resource_server(mut s, body, rid)?,
+        "CreateGroup" => op_create_group(mut s, body, caller)?,
+        "GetGroup" => op_get_group(s, body, rid)?,
+        "ListGroups" => op_list_groups(s, body, rid)?,
+        "UpdateGroup" => op_update_group(mut s, body, caller)?,
+        "DeleteGroup" => op_delete_group(mut s, body, rid)?,
+        "AdminAddUserToGroup" => op_admin_group_membership(mut s, body, rid, true)?,
+        "AdminRemoveUserFromGroup" => op_admin_group_membership(mut s, body, rid, false)?,
+        "AdminListGroupsForUser" => op_admin_list_groups_for_user(s, body, rid)?,
+        "ListUsersInGroup" => op_list_users_in_group(s, body, rid)?,
+        "SignUp" => op_sign_up(mut s, body, caller, mut triggers)?,
+        "ConfirmSignUp" => op_confirm_sign_up(mut s, body, caller, mut triggers)?,
+        "ResendConfirmationCode" => op_resend_or_forgot_code(mut s, body, caller, false, mut triggers)?,
+        "AdminCreateUser" => op_admin_create_user(mut s, body, caller, mut triggers)?,
+        "AdminConfirmSignUp" => op_admin_confirm_sign_up(mut s, body, caller, mut triggers)?,
+        "AdminGetUser" => op_admin_get_user(s, body, rid)?,
+        "ListUsers" => op_list_users(s, body, rid)?,
+        "AdminUpdateUserAttributes" => op_update_user_attrs(mut s, body, caller, true)?,
+        "AdminDeleteUserAttributes" => op_delete_user_attrs(mut s, body, caller, true)?,
+        "AdminEnableUser" => op_admin_set_user_enabled(mut s, body, caller, true)?,
+        "AdminDisableUser" => op_admin_set_user_enabled(mut s, body, caller, false)?,
+        "AdminDeleteUser" => op_delete_user_common(mut s, body, caller, true)?,
+        "AdminSetUserPassword" => op_admin_set_user_password(mut s, body, caller)?,
+        "AdminResetUserPassword" => op_admin_reset_user_password(mut s, body, caller, mut triggers)?,
+        "ForgotPassword" => op_resend_or_forgot_code(mut s, body, caller, true, mut triggers)?,
+        "ConfirmForgotPassword" => op_confirm_forgot_password(mut s, body, caller, mut triggers)?,
+        "ChangePassword" => op_change_password(mut s, body, caller)?,
+        "GetUser" => op_get_user(s, body, caller)?,
+        "UpdateUserAttributes" => op_update_user_attrs(mut s, body, caller, false)?,
+        "DeleteUserAttributes" => op_delete_user_attrs(mut s, body, caller, false)?,
+        "DeleteUser" => op_delete_user_common(mut s, body, caller, false)?,
+        "InitiateAuth" => op_initiate_auth_common(mut s, body, caller, false, mut triggers)?,
+        "AdminInitiateAuth" => op_initiate_auth_common(mut s, body, caller, true, mut triggers)?,
+        "RespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, false, mut triggers)?,
+        "AdminRespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, true, mut triggers)?,
+        "GetTokensFromRefreshToken" => op_get_tokens_from_refresh_token(mut s, body, caller, mut triggers)?,
+        "GlobalSignOut" => op_global_sign_out_common(mut s, body, caller, false)?,
+        "AdminUserGlobalSignOut" => op_global_sign_out_common(mut s, body, caller, true)?,
+        "RevokeToken" => op_revoke_token(mut s, body, caller)?,
+        _ => fail bad("UnknownOperationException", "Operation $op is not supported by floci_cognito"),
+    }
+}
+
+pub fn CognitoState.handle_idp(mut s: CognitoState, operation: str, req: floci_core.AwsRequest) -> CognitoDispatchResult {
     let triggers: Vec<CognitoLambdaTrigger> = []
-
-    let res: Result<str, floci_core.AwsError> = match operation {
-        // User Pools
-        "CreateUserPool" => op_create_user_pool(mut s, body, caller),
-        "DescribeUserPool" => op_describe_user_pool(s, body),
-        "ListUserPools" => op_list_user_pools(s, body),
-        "UpdateUserPool" => op_update_user_pool(mut s, body, caller),
-        "DeleteUserPool" => op_delete_user_pool(mut s, body),
-        "GetUserPoolMfaConfig" => op_get_user_pool_mfa_config(s, body),
-        "SetUserPoolMfaConfig" => op_set_user_pool_mfa_config(mut s, body, caller),
-        "TagResource" => op_tag_resource(mut s, body),
-        "UntagResource" => op_untag_resource(mut s, body),
-        "ListTagsForResource" => op_list_tags_for_resource(s, body),
-        "AddCustomAttributes" => op_add_custom_attributes(mut s, body),
-        "GetLogDeliveryConfiguration" => op_get_log_delivery_configuration(s, body),
-        "SetLogDeliveryConfiguration" => op_set_log_delivery_configuration(mut s, body),
-        "CreateIdentityProvider" => op_create_identity_provider(mut s, body, caller),
-        "DescribeIdentityProvider" => op_describe_identity_provider(s, body),
-        "UpdateIdentityProvider" => op_update_identity_provider(mut s, body, caller),
-        "ListIdentityProviders" => op_list_identity_providers(s, body),
-        "DeleteIdentityProvider" => op_delete_identity_provider(mut s, body),
-
-        // App Clients
-        "CreateUserPoolClient" => op_create_user_pool_client(mut s, body, caller),
-        "DescribeUserPoolClient" => op_describe_user_pool_client(s, body),
-        "ListUserPoolClients" => op_list_user_pool_clients(s, body),
-        "UpdateUserPoolClient" => op_update_user_pool_client(mut s, body, caller),
-        "DeleteUserPoolClient" => op_delete_user_pool_client(mut s, body),
-
-        // Domains & Resource Servers
-        "CreateUserPoolDomain" => op_create_user_pool_domain(mut s, body, caller),
-        "DescribeUserPoolDomain" => op_describe_user_pool_domain(s, body),
-        "DeleteUserPoolDomain" => op_delete_user_pool_domain(mut s, body),
-        "CreateResourceServer" => op_create_resource_server(mut s, body),
-        "DescribeResourceServer" => op_describe_resource_server(s, body),
-        "ListResourceServers" => op_list_resource_servers(s, body),
-        "UpdateResourceServer" => op_update_resource_server(mut s, body),
-        "DeleteResourceServer" => op_delete_resource_server(mut s, body),
-
-        // Groups
-        "CreateGroup" => op_create_group(mut s, body, caller),
-        "GetGroup" => op_get_group(s, body),
-        "ListGroups" => op_list_groups(s, body),
-        "UpdateGroup" => op_update_group(mut s, body, caller),
-        "DeleteGroup" => op_delete_group(mut s, body),
-        "AdminAddUserToGroup" => op_admin_add_user_to_group(mut s, body),
-        "AdminRemoveUserFromGroup" => op_admin_remove_user_from_group(mut s, body),
-        "AdminListGroupsForUser" => op_admin_list_groups_for_user(s, body),
-        "ListUsersInGroup" => op_list_users_in_group(s, body),
-
-        // Users
-        "SignUp" => op_sign_up(mut s, body, caller, mut triggers),
-        "ConfirmSignUp" => op_confirm_sign_up(mut s, body, caller, mut triggers),
-        "ResendConfirmationCode" => op_resend_confirmation_code(mut s, body, caller, mut triggers),
-        "AdminCreateUser" => op_admin_create_user(mut s, body, caller, mut triggers),
-        "AdminConfirmSignUp" => op_admin_confirm_sign_up(mut s, body, caller, mut triggers),
-        "AdminGetUser" => op_admin_get_user(s, body),
-        "ListUsers" => op_list_users(s, body),
-        "AdminUpdateUserAttributes" => op_admin_update_user_attributes(mut s, body, caller),
-        "AdminDeleteUserAttributes" => op_admin_delete_user_attributes(mut s, body, caller),
-        "AdminEnableUser" => op_admin_set_user_enabled(mut s, body, caller, true),
-        "AdminDisableUser" => op_admin_set_user_enabled(mut s, body, caller, false),
-        "AdminDeleteUser" => op_admin_delete_user(mut s, body),
-        "AdminSetUserPassword" => op_admin_set_user_password(mut s, body, caller),
-        "AdminResetUserPassword" => op_admin_reset_user_password(mut s, body, caller, mut triggers),
-        "ForgotPassword" => op_forgot_password(mut s, body, caller, mut triggers),
-        "ConfirmForgotPassword" => op_confirm_forgot_password(mut s, body, caller, mut triggers),
-        "ChangePassword" => op_change_password(mut s, body, caller),
-        "GetUser" => op_get_user(s, body, caller),
-        "UpdateUserAttributes" => op_update_user_attributes(mut s, body, caller),
-        "DeleteUserAttributes" => op_delete_user_attributes(mut s, body, caller),
-        "DeleteUser" => op_delete_user(mut s, body, caller),
-
-        // Auth & Tokens
-        "InitiateAuth" => op_initiate_auth_common(mut s, body, caller, false, mut triggers),
-        "AdminInitiateAuth" => op_initiate_auth_common(mut s, body, caller, true, mut triggers),
-        "RespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, false, mut triggers),
-        "AdminRespondToAuthChallenge" => op_respond_to_auth_challenge_common(mut s, body, caller, true, mut triggers),
-        "GetTokensFromRefreshToken" => op_get_tokens_from_refresh_token(mut s, body, caller, mut triggers),
-        "GlobalSignOut" => op_global_sign_out(mut s, body, caller),
-        "AdminUserGlobalSignOut" => op_admin_user_global_sign_out(mut s, body, caller),
-        "RevokeToken" => op_revoke_token(mut s, body, caller),
-
-        _ => {
-            let err = floci_core.AwsError.bad_request(
-                "UnknownOperationException",
-                "Operation $operation is not supported by floci_cognito",
-            )
-            return CognitoDispatchResult {
-                response: err.to_json_response(COGNITO_CONTENT_TYPE, caller.request_id),
-                triggers: [],
-                handled: false,
+    let resp = s.dispatch_idp_op(operation, req.body, req.caller, mut triggers) catch {
+        err => {
+            if err.code == "UnknownOperationException" {
+                return CognitoDispatchResult { response: err.to_json_response(COGNITO_CONTENT_TYPE, req.caller.request_id), triggers: [], handled: false }
             }
-        },
-    }
-
-    match res {
-        .Ok(json_body) => dispatch_ok(move ok_json_response(json_body, caller.request_id), move triggers),
-        .Err(err) => dispatch_err(err, caller.request_id),
-    }
-}
-
-priv fn oauth2_error_result(
-    status: u16,
-    error_code: str,
-    description: str,
-    request_id: str,
-) -> CognitoDispatchResult {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("error", error_code)
-    if !description.is_empty() {
-        w.field_str("error_description", description)
-    }
-    w.end_object()
-    let resp = floci_core.AwsResponse.json(status, w.finish())
-        .with_header("cache-control", "no-store")
-        .with_header("pragma", "no-cache")
-        .with_request_id(request_id)
-    CognitoDispatchResult {
-        response: move resp,
-        triggers: [],
-        handled: true,
-    }
-}
-
-priv fn oauth2_param(
-    form: floci_core.QueryParams,
-    query: floci_core.QueryParams,
-    key: str,
-) -> Option<str> {
-    if form.get(key) is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() {
-            return .Some(t)
+            return dispatch_err(err, req.caller.request_id)
         }
     }
-    if query.get(key) is .Some(v) {
-        let t = v.trim()
-        if !t.is_empty() {
-            return .Some(t)
-        }
-    }
+    dispatch_ok(move resp, move triggers)
+}
+
+// OAuth 2.0 `/oauth2/token` & `.well-known` Discovery / JWKS
+priv struct OAuth2Error { pub status: u16, pub code: str, pub desc: str }
+priv fn o2err(status: u16, code: str, desc: str) -> OAuth2Error { OAuth2Error { status, code: code.clone(), desc: desc.clone() } }
+
+priv fn oauth2_param(form: floci_core.QueryParams, query: floci_core.QueryParams, key: str) -> Option<str> {
+    if form.get(key) is .Some(v) { let t = v.trim(); if !t.is_empty() { return .Some(t) } }
+    if query.get(key) is .Some(v) { let t = v.trim(); if !t.is_empty() { return .Some(t) } }
     .None
 }
 
-priv fn extract_oauth2_token_pool(path: str) -> Option<Option<str>> {
-    if path == "/oauth2/token" || path == "/cognito-idp/oauth2/token" {
-        return .Some(.None)
-    }
-    let suffix = "/oauth2/token"
-    if !path.ends_with(suffix) {
-        return .None
-    }
+priv fn strip_pool_prefix(path: str, suffix: str) -> Option<str> {
+    if !path.ends_with(suffix) { return .None }
     let prefix = "${path[0u64..(path.len() - suffix.len())]}"
-    let pool_id = if prefix.starts_with("/") {
-        "${prefix[1u64..prefix.len()]}"
-    } else {
-        prefix
-    }
-    if pool_id.is_empty() || pool_id.contains("/") || !pool_id.contains("_") {
-        return .None
-    }
-    .Some(.Some(pool_id))
+    let pool_id = if prefix.starts_with("/") { "${prefix[1u64..prefix.len()]}" } else { prefix }
+    if pool_id.is_empty() || pool_id.contains("/") || !pool_id.contains("_") { .None } else { .Some(pool_id) }
 }
 
-priv fn decode_base64_standard_lenient(raw: str) -> Option<Vec<u8>> {
-    let trimmed = raw.trim()
-    let bytes = std.bytes.of_str(trimmed)
-    let first: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(bytes, .Standard)?) } catch { std.Malformed => .None }
-    if first is .Some(v) {
-        return .Some(move v)
-    }
-    let second: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(bytes, .StandardNoPad)?) } catch { std.Malformed => .None }
-    second
+priv fn extract_oauth2_token_pool(path: str) -> Option<Option<str>> {
+    if path == "/oauth2/token" || path == "/cognito-idp/oauth2/token" { return .Some(.None) }
+    if strip_pool_prefix(path, "/oauth2/token") is .Some(pid) { .Some(.Some(pid)) } else { .None }
 }
 
-priv fn parse_basic_auth_header(auth_raw: str) -> Result<Option<(str, str)>, str> {
+priv fn parse_basic_auth_header(auth_raw: str) -> Option<(str, str)> fails { OAuth2Error } {
     let trimmed = auth_raw.trim()
-    if trimmed.is_empty() {
-        return .Ok(.None)
-    }
-    if trimmed.len() < 6u64 {
-        return .Err("Invalid Authorization header")
-    }
-    let scheme = "${trimmed[0u64..6u64]}"
-    if !floci_core.eq_ascii_ci(scheme, "Basic ") {
-        return .Ok(.None)
-    }
-    let encoded = "${trimmed[6u64..trimmed.len()]}".trim()
-    let .Some(decoded_bytes) = decode_base64_standard_lenient(encoded) else {
-        return .Err("Invalid Basic Authorization header")
-    }
-    let decoded_str = std.text.from_utf8(decoded_bytes) catch {
-        std.Malformed => return .Err("Invalid Basic Authorization header"),
-    }
-    let colon = decoded_str.find(":") catch {
-        std.NotFound => return .Err("Invalid Basic Authorization header"),
-    }
-    let cid = "${decoded_str[0u64..colon]}"
-    let csec = "${decoded_str[(colon + 1u64)..decoded_str.len()]}"
-    if cid.is_empty() {
-        return .Err("Invalid Basic Authorization header")
-    }
-    .Ok(.Some((cid, csec)))
-}
-
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-priv fn split_oauth_scopes(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        while i < n && is_ascii_ws(raw.byte(i)) {
-            i += 1u64
-        }
-        let start = i
-        while i < n && !is_ascii_ws(raw.byte(i)) {
-            i += 1u64
-        }
-        if i > start {
-            out.push("${raw[start..i]}")
-        }
-    }
-    out
-}
-
-priv fn is_builtin_oauth_scope(scope: str) -> bool {
-    scope == "phone"
-        || scope == "email"
-        || scope == "openid"
-        || scope == "profile"
-        || scope == "aws.cognito.signin.user.admin"
-}
-
-/// Handles OAuth 2.0 token requests (`POST /oauth2/token`, `POST /cognito-idp/oauth2/token`, `POST /{poolId}/oauth2/token`).
-pub fn CognitoState.handle_oauth2_token(
-    mut s: CognitoState,
-    req: floci_core.AwsRequest,
-) -> CognitoDispatchResult {
-    let .Some(required_pool_id) = extract_oauth2_token_pool(req.path) else {
-        return CognitoDispatchResult {
-            response: floci_core.AwsResponse.empty(404u16),
-            triggers: [],
-            handled: false,
-        }
-    }
-    let req_id = req.caller.request_id
-    if req.method != .Post {
-        return oauth2_error_result(405u16, "invalid_request", "Method not allowed", req_id)
-    }
-
-    let form = req.form_params()
-    let query = req.query_params()
-    let .Some(grant_type) = oauth2_param(form, query, "grant_type") else {
-        return oauth2_error_result(400u16, "invalid_request", "grant_type is required", req_id)
-    }
-
-    let basic_opt: Option<(str, str)> = match req.header("authorization") {
-        .Some(h) => match parse_basic_auth_header(h) {
-            .Ok(creds) => creds,
-            .Err(msg) => return oauth2_error_result(400u16, "invalid_request", msg, req_id),
+    if trimmed.is_empty() { return .None }
+    if trimmed.len() < 6u64 { fail o2err(400u16, "invalid_request", "Invalid Authorization header") }
+    if !floci_core.eq_ascii_ci("${trimmed[0u64..6u64]}", "Basic ") { return .None }
+    let raw_bytes = std.bytes.of_str("${trimmed[6u64..trimmed.len()]}".trim())
+    let bytes = std.enc.base64_decode_vec(raw_bytes, .Standard) catch {
+        std.Malformed => std.enc.base64_decode_vec(raw_bytes, .StandardNoPad) catch {
+            std.Malformed => fail o2err(400u16, "invalid_request", "Invalid Basic Authorization header"),
         },
-        .None => .None,
     }
-    let body_cid = oauth2_param(form, query, "client_id")
-    let body_csec = oauth2_param(form, query, "client_secret")
-    let basic_cid: Option<str> = .None
-    let basic_csec: Option<str> = .None
-    if basic_opt is .Some((c, sec)) {
-        basic_cid = .Some(c.clone())
-        if !sec.is_empty() {
-            basic_csec = .Some(sec.clone())
-        }
-    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed => fail o2err(400u16, "invalid_request", "Invalid Basic Authorization header") }
+    let colon = text.find(":") catch { std.NotFound => fail o2err(400u16, "invalid_request", "Invalid Basic Authorization header") }
+    let cid = "${text[0u64..colon]}"
+    if cid.is_empty() { fail o2err(400u16, "invalid_request", "Invalid Basic Authorization header") }
+    .Some((cid, "${text[(colon + 1u64)..text.len()]}"))
+}
 
-    if body_cid is .Some(bc) && basic_cid is .Some(ac) && bc != ac {
-        return oauth2_error_result(400u16, "invalid_request", "client_id does not match Authorization header", req_id)
+priv fn resolve_oauth2_credentials(req: floci_core.AwsRequest, form: floci_core.QueryParams, query: floci_core.QueryParams) -> (str, Option<str>) fails { OAuth2Error } {
+    let basic_opt: Option<(str, str)> = if req.header("authorization") is .Some(h) { parse_basic_auth_header(h)? } else { .None }
+    let (body_cid, body_csec) = (oauth2_param(form, query, "client_id"), oauth2_param(form, query, "client_secret"))
+    let (basic_cid, basic_csec): (Option<str>, Option<str>) = match basic_opt {
+        .Some((c, sec)) => (.Some(c), if sec.is_empty() { .None } else { .Some(sec) }),
+        .None => (.None, .None),
     }
+    if body_cid is .Some(bc) && basic_cid is .Some(ac) && bc != ac { fail o2err(400u16, "invalid_request", "client_id does not match Authorization header") }
     if body_csec is .Some(bs) && basic_csec is .Some(asec) && !std.crypto.ct_eq(std.bytes.of_str(bs), std.bytes.of_str(asec)) {
-        return oauth2_error_result(400u16, "invalid_request", "client_secret does not match Authorization header", req_id)
+        fail o2err(400u16, "invalid_request", "client_secret does not match Authorization header")
     }
-
-    let client_id_opt: Option<str> = if body_cid is .Some(v) { .Some(v) } else { basic_cid }
-    let .Some(client_id) = client_id_opt else {
-        return oauth2_error_result(400u16, "invalid_request", "client_id is required", req_id)
-    }
-    let client_secret: Option<str> = if body_csec is .Some(v) { .Some(v) } else { basic_csec }
-
-    if grant_type != "client_credentials" {
-        return oauth2_error_result(
-            400u16,
-            "unsupported_grant_type",
-            "Only client_credentials is supported on /oauth2/token",
-            req_id,
-        )
-    }
-
-    let .Some(client) = s.clients.lookup_str(client_id) else {
-        return oauth2_error_result(400u16, "invalid_client", "Client not found", req_id)
-    }
-    if required_pool_id is .Some(pid) && client.user_pool_id != pid {
-        return oauth2_error_result(400u16, "invalid_client", "Client not found in user pool", req_id)
-    }
-    let .Some(pool) = s.pools.lookup_str(client.user_pool_id) else {
-        return oauth2_error_result(400u16, "invalid_client", "User pool not found", req_id)
-    }
-
-    if !client.allowed_oauth_flows_user_pool_client {
-        return oauth2_error_result(400u16, "unauthorized_client", "Client is not enabled for OAuth flows", req_id)
-    }
-    if !client.allowed_oauth_flows.contains("client_credentials") {
-        return oauth2_error_result(400u16, "unauthorized_client", "Client is not allowed to use client_credentials", req_id)
-    }
-
-    // client_credentials requires a confidential client with a matching secret
-    let .Some(expected_secret) = client.client_secret else {
-        return oauth2_error_result(400u16, "invalid_client", "Client must have a secret for client_credentials", req_id)
-    }
-    if expected_secret.is_empty() {
-        return oauth2_error_result(400u16, "invalid_client", "Client must have a secret for client_credentials", req_id)
-    }
-    let .Some(supplied_secret) = client_secret else {
-        return oauth2_error_result(400u16, "invalid_client", "Client secret is required", req_id)
-    }
-    if !std.crypto.ct_eq(std.bytes.of_str(expected_secret), std.bytes.of_str(supplied_secret)) {
-        return oauth2_error_result(400u16, "invalid_client", "Client secret is invalid", req_id)
-    }
-
-    // Validate requested scopes against client's allowed scopes and pool's resource servers
-    let allowed_scopes: Vec<str> = []
-    for sc in client.allowed_oauth_scopes {
-        let t = sc.trim()
-        if !t.is_empty() {
-            allowed_scopes.push(t)
-        }
-    }
-    if allowed_scopes.is_empty() {
-        return oauth2_error_result(400u16, "invalid_scope", "Client has no allowed OAuth scopes", req_id)
-    }
-
-    let effective_scopes: Vec<str> = match oauth2_param(form, query, "scope") {
-        .Some(raw_scope) => {
-            let requested = split_oauth_scopes(raw_scope)
-            if requested.is_empty() {
-                allowed_scopes.clone()
-            } else {
-                for sc in requested {
-                    if !allowed_scopes.contains(sc) {
-                        return oauth2_error_result(
-                            400u16,
-                            "invalid_scope",
-                            "Scope is not allowed for this client: $sc",
-                            req_id,
-                        )
-                    }
-                }
-                requested
-            }
-        },
-        .None => allowed_scopes.clone(),
-    }
-
-    let valid_custom_scopes: Vec<str> = []
-    for rs in s.resource_servers.values() {
-        if rs.user_pool_id == pool.id {
-            for rsc in rs.scopes {
-                valid_custom_scopes.push("${rs.identifier}/${rsc.scope_name}")
-            }
-        }
-    }
-    for sc in effective_scopes {
-        if !is_builtin_oauth_scope(sc) && !valid_custom_scopes.contains(sc) {
-            return oauth2_error_result(400u16, "invalid_scope", "Scope is invalid: $sc", req_id)
-        }
-    }
-
-    let scope_str = std.text.join(effective_scopes, " ")
-    let now_secs = req.caller.now_epoch_secs()
-    s.token_seq += 1u64
-    let jti = format_jti(s.token_seq, s.rng.next_uuid())
-    let access_tok = mint_client_credentials_access_token(pool, client, req.caller, scope_str, jti, now_secs)
-    let expires_in = client.access_token_validity * 3600i64
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("access_token", access_tok)
-    w.field_str("token_type", "Bearer")
-    w.field_i64("expires_in", expires_in)
-    w.end_object()
-    let resp = floci_core.AwsResponse.json(200u16, w.finish())
-        .with_header("cache-control", "no-store")
-        .with_header("pragma", "no-cache")
-        .with_request_id(req_id)
-    CognitoDispatchResult {
-        response: move resp,
-        triggers: [],
-        handled: true,
-    }
+    let cid_opt: Option<str> = if body_cid is .Some(v) { .Some(v) } else { basic_cid }
+    let .Some(cid) = cid_opt else { fail o2err(400u16, "invalid_request", "client_id is required") }
+    (cid, if body_csec is .Some(v) { .Some(v) } else { basic_csec })
 }
 
-/// Handles `GET /{poolId}/.well-known/jwks.json`, `GET /{poolId}/.well-known/openid-configuration`,
-/// and OAuth 2.0 token requests (`POST /{poolId}/oauth2/token`, `POST /oauth2/token`, `POST /cognito-idp/oauth2/token`).
-pub fn CognitoState.handle_well_known(
-    mut s: CognitoState,
-    req: floci_core.AwsRequest,
-) -> CognitoDispatchResult {
-    if extract_oauth2_token_pool(req.path) is .Some(_) {
-        return s.handle_oauth2_token(req)
+priv fn parse_requested_scopes(raw: str, allowed: Vec<str>) -> Vec<str> fails { OAuth2Error } {
+    let req_scopes: Vec<str> = []
+    for part in raw.split(" ") { let t = part.trim(); if !t.is_empty() { req_scopes.push(t) } }
+    if req_scopes.is_empty() { return allowed.clone() }
+    for sc in req_scopes { if !allowed.contains(sc) { fail o2err(400u16, "invalid_scope", "Scope is not allowed for this client: $sc") } }
+    req_scopes
+}
+
+priv fn resolve_oauth2_scopes(s: CognitoState, pool_id: str, client: UserPoolClient, raw_scope_opt: Option<str>) -> str fails { OAuth2Error } {
+    let allowed: Vec<str> = []
+    for sc in client.allowed_oauth_scopes { let t = sc.trim(); if !t.is_empty() { allowed.push(t) } }
+    if allowed.is_empty() { fail o2err(400u16, "invalid_scope", "Client has no allowed OAuth scopes") }
+    let effective = if raw_scope_opt is .Some(raw) { parse_requested_scopes(raw, allowed)? } else { allowed.clone() }
+    let valid_custom: Vec<str> = []
+    for rs in s.resource_servers.values() {
+        if rs.user_pool_id == pool_id { for rsc in rs.scopes { valid_custom.push("${rs.identifier}/${rsc.scope_name}") } }
     }
-    if req.method != .Get {
-        return CognitoDispatchResult {
-            response: floci_core.AwsResponse.empty(404u16),
-            triggers: [],
-            handled: false,
-        }
+    for sc in effective {
+        let builtin = sc == "phone" || sc == "email" || sc == "openid" || sc == "profile" || sc == "aws.cognito.signin.user.admin"
+        if !builtin && !valid_custom.contains(sc) { fail o2err(400u16, "invalid_scope", "Scope is invalid: $sc") }
     }
-    let path = req.path
-    let jwks_suffix = "/.well-known/jwks.json"
-    let oidc_suffix = "/.well-known/openid-configuration"
-    let is_jwks = path.ends_with(jwks_suffix)
-    let is_oidc = path.ends_with(oidc_suffix)
-    if !is_jwks && !is_oidc {
-        return CognitoDispatchResult {
-            response: floci_core.AwsResponse.empty(404u16),
-            triggers: [],
-            handled: false,
-        }
+    std.text.join(effective, " ")
+}
+
+priv fn CognitoState.oauth2_token_inner(mut s: CognitoState, req: floci_core.AwsRequest, required_pool_id: Option<str>) -> floci_core.AwsResponse fails { OAuth2Error } {
+    if req.method != .Post { fail o2err(405u16, "invalid_request", "Method not allowed") }
+    let (form, query) = (req.form_params(), req.query_params())
+    let .Some(grant) = oauth2_param(form, query, "grant_type") else { fail o2err(400u16, "invalid_request", "grant_type is required") }
+    let (client_id, client_secret) = resolve_oauth2_credentials(req, form, query)?
+    if grant != "client_credentials" { fail o2err(400u16, "unsupported_grant_type", "Only client_credentials is supported on /oauth2/token") }
+
+    let .Some(client) = s.clients.lookup_str(client_id) else { fail o2err(400u16, "invalid_client", "Client not found") }
+    if required_pool_id is .Some(pid) && client.user_pool_id != pid { fail o2err(400u16, "invalid_client", "Client not found in user pool") }
+    let .Some(pool) = s.pools.lookup_str(client.user_pool_id) else { fail o2err(400u16, "invalid_client", "User pool not found") }
+    if !client.allowed_oauth_flows_user_pool_client { fail o2err(400u16, "unauthorized_client", "Client is not enabled for OAuth flows") }
+    if !client.allowed_oauth_flows.contains("client_credentials") { fail o2err(400u16, "unauthorized_client", "Client is not allowed to use client_credentials") }
+
+    let .Some(expected_sec) = client.client_secret else { fail o2err(400u16, "invalid_client", "Client must have a secret for client_credentials") }
+    if expected_sec.is_empty() { fail o2err(400u16, "invalid_client", "Client must have a secret for client_credentials") }
+    let .Some(given_sec) = client_secret else { fail o2err(400u16, "invalid_client", "Client secret is required") }
+    if !std.crypto.ct_eq(std.bytes.of_str(expected_sec), std.bytes.of_str(given_sec)) { fail o2err(400u16, "invalid_client", "Client secret is invalid") }
+
+    let scope_str = resolve_oauth2_scopes(s, pool.id, client, oauth2_param(form, query, "scope"))?
+    s.token_seq += 1u64
+    let tok = mint_client_credentials_access_token(pool, client, req.caller, scope_str, format_jti(s.token_seq, s.rng.next_uuid()), req.caller.now_epoch_secs())
+    floci_core.ok_rest(200u16, OAuth2TokenResp { access_token: tok, token_type: "Bearer", expires_in: client.access_token_validity * 3600i64 }, req.caller.request_id)
+        .with_header("cache-control", "no-store").with_header("pragma", "no-cache")
+}
+
+pub fn CognitoState.handle_oauth2_token(mut s: CognitoState, req: floci_core.AwsRequest) -> CognitoDispatchResult {
+    let .Some(req_pool) = extract_oauth2_token_pool(req.path) else {
+        return CognitoDispatchResult { response: floci_core.AwsResponse.empty(404u16), triggers: [], handled: false }
     }
-    let suffix_len = if is_jwks { jwks_suffix.len() } else { oidc_suffix.len() }
-    let prefix = "${path[0u64..(path.len() - suffix_len)]}"
-    let pool_id = if prefix.starts_with("/") {
-        "${prefix[1u64..prefix.len()]}"
-    } else {
-        prefix
+    let resp = s.oauth2_token_inner(req, req_pool) catch {
+        e => floci_core.ok_rest(e.status, OAuth2ErrorResp { error: e.code, error_description: e.desc }, req.caller.request_id)
+            .with_header("cache-control", "no-store").with_header("pragma", "no-cache")
     }
-    // Real Cognito UserPool IDs contain `_` (region_suffix) and no `/`; avoids S3 bucket collisions.
-    if pool_id.is_empty() || pool_id.contains("/") || !pool_id.contains("_") {
-        return CognitoDispatchResult {
-            response: floci_core.AwsResponse.empty(404u16),
-            triggers: [],
-            handled: false,
-        }
+    dispatch_ok(move resp, [])
+}
+
+pub fn CognitoState.handle_well_known(mut s: CognitoState, req: floci_core.AwsRequest) -> CognitoDispatchResult {
+    if extract_oauth2_token_pool(req.path) is .Some(_) { return s.handle_oauth2_token(req) }
+    if req.method != .Get { return CognitoDispatchResult { response: floci_core.AwsResponse.empty(404u16), triggers: [], handled: false } }
+    let (is_jwks, suffix) = if req.path.ends_with("/.well-known/jwks.json") { (true, "/.well-known/jwks.json") }
+        else if req.path.ends_with("/.well-known/openid-configuration") { (false, "/.well-known/openid-configuration") }
+        else { return CognitoDispatchResult { response: floci_core.AwsResponse.empty(404u16), triggers: [], handled: false } }
+    let .Some(pool_id) = strip_pool_prefix(req.path, suffix) else {
+        return CognitoDispatchResult { response: floci_core.AwsResponse.empty(404u16), triggers: [], handled: false }
     }
     let .Some(pool) = s.pools.lookup_str(pool_id) else {
-        let err = floci_core.AwsError.not_found(
-            "ResourceNotFoundException",
-            "User pool $pool_id does not exist.",
-        )
-        return CognitoDispatchResult {
-            response: err.to_json_response("application/json", req.caller.request_id),
-            triggers: [],
-            handled: true,
-        }
+        return dispatch_ok(move floci_core.AwsError.not_found("ResourceNotFoundException", "User pool $pool_id does not exist.").to_json_response("application/json", req.caller.request_id), [])
     }
-    let body = if is_jwks {
-        build_jwks_json(pool)
-    } else {
-        build_openid_config_json(req.caller, pool)
-    }
-    CognitoDispatchResult {
-        response: floci_core.AwsResponse.json(200u16, body).with_request_id(req.caller.request_id),
-        triggers: [],
-        handled: true,
-    }
+    let body = if is_jwks { build_jwks_json(pool) } else { build_openid_config_json(req.caller, pool) }
+    dispatch_ok(move floci_core.AwsResponse.json(200u16, body).with_request_id(req.caller.request_id), [])
 }

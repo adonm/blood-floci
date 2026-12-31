@@ -1,108 +1,99 @@
-/// Shared pure service layer for CloudWatch Metrics, Alarms, Dashboards, and Tagging
-/// (used by both AWS Query XML and Smithy rpc-v2-cbor transports).
+/// Shared pure service layer for CloudWatch Metrics, Alarms, Dashboards, Metric Streams, and Tagging.
 namespace floci_cloudwatch
 
 priv fn put_metric_data_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    metric_ns: str,
-    datums: Vec<MetricDatumInput>,
-    now_ms: i64,
+    mut s: CloudWatchState, acct: str, reg: str, metric_ns: str, datums: Vec<MetricDatumInput>, now_ms: i64,
 ) {
-    let touched_names: Vec<str> = []
+    let touched: Vec<str> = []
     for d in datums {
         let norm_dims = normalize_dimensions(d.dimensions)
         let dkey = dims_canonical_key(norm_dims)
-        let skey = metric_series_key(acct, aws_region, metric_ns, d.metric_name)
+        let skey = metric_series_key(acct, reg, metric_ns, d.metric_name)
         let series = s.samples.lookup_str(skey) ?? MetricSeries {
-            account_id: acct.clone(),
-            aws_region: aws_region.clone(),
-            metric_namespace: metric_ns.clone(),
-            metric_name: d.metric_name.clone(),
-            dim_defs: Map.new(),
-            points: MetricPoint.SoA.new(),
+            account_id: acct.clone(), aws_region: reg.clone(),
+            metric_namespace: metric_ns.clone(), metric_name: d.metric_name.clone(),
+            dim_defs: Map.new(), points: MetricPoint.SoA.new(),
         }
-        if !series.dim_defs.contains_str(dkey) {
-            let _ = series.dim_defs.put(dkey.clone(), move norm_dims)
-        }
+        if !series.dim_defs.contains_str(dkey) { let _ = series.dim_defs.put(dkey.clone(), move norm_dims) }
         series.points.push(MetricPoint {
-            dim_key: dkey,
-            timestamp_ms: d.timestamp_ms,
-            sample_count: d.sample_count,
-            sum: d.sum,
-            min_val: d.min_val,
-            max_val: d.max_val,
+            dim_key: dkey, timestamp_ms: d.timestamp_ms, sample_count: d.sample_count,
+            sum: d.sum, min_val: d.min_val, max_val: d.max_val,
             unit: if d.unit.is_empty() { "None" } else { d.unit.clone() },
         })
         let _ = s.samples.put(skey, move series)
-        if !touched_names.contains(d.metric_name) {
-            touched_names.push(d.metric_name.clone())
+        if !touched.contains(d.metric_name) { touched.push(d.metric_name.clone()) }
+    }
+    for mname in touched { evaluate_alarms_for_metric(mut s, acct, reg, metric_ns, mname, now_ms) }
+}
+
+priv fn exec_put_metric_data(
+    mut s: CloudWatchState, req: PutMetricDataReqDto, c: floci_core.CallerContext,
+) fails { floci_core.AwsError } {
+    let ns = req.metric_namespace.trim()
+    if ns.is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "Namespace is required.") }
+    let default_ts = (c.now_epoch_ms / 1000i64) * 1000i64
+    let datums: Vec<MetricDatumInput> = []
+    for item in req.metric_data {
+        if item.metric_name.is_empty() { continue }
+        let dims = dims_from_dto(item.dimensions)
+        let ts_ms = match item.timestamp { .Some(t) => t.ms, .None => default_ts }
+        let unit = match item.unit { .Some(u) => u.clone(), .None => "None" }
+        if item.statistic_values is .Some(sv) {
+            datums.push(MetricDatumInput {
+                metric_name: item.metric_name.clone(), dimensions: dims, timestamp_ms: ts_ms,
+                sample_count: sv.sample_count, sum: sv.sum, min_val: sv.minimum, max_val: sv.maximum, unit,
+            })
+        } else if !item.values.is_empty() {
+            if datum_from_values_counts(item.metric_name, dims, ts_ms, unit, item.values, item.counts) is .Some(d) {
+                datums.push(move d)
+            }
+        } else {
+            let val = item.value ?? 0.0
+            datums.push(MetricDatumInput {
+                metric_name: item.metric_name.clone(), dimensions: dims, timestamp_ms: ts_ms,
+                sample_count: 1.0, sum: val, min_val: val, max_val: val, unit,
+            })
         }
     }
-    for mname in touched_names {
-        evaluate_alarms_for_metric(mut s, acct, aws_region, metric_ns, mname, now_ms)
-    }
+    put_metric_data_internal(mut s, c.account_id, c.aws_region, ns, datums, c.now_epoch_ms)
 }
 
 priv fn dims_match_filters(actual: Vec<Dimension>, filters: Vec<Dimension>) -> bool {
     for flt in filters {
         let found = for d in actual {
-            let name_ok = d.name == flt.name
-            let val_ok = flt.value.is_empty() || d.value == flt.value
-            if name_ok && val_ok { break true }
+            if d.name == flt.name && (flt.value.is_empty() || d.value == flt.value) { break true }
         } else { false }
-        if !found {
-            return false
-        }
+        if !found { return false }
     }
     true
 }
 
-priv fn list_metrics_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    ns_filter: Option<str>,
-    name_filter: Option<str>,
-    dim_filters: Vec<Dimension>,
-) -> Vec<MetricIdentity> {
-    let seen: Map<str, MetricIdentity> = Map.new()
+priv fn opt_eq(flt: Option<str>, actual: str) -> bool { match flt { .Some(f) if !f.is_empty() => actual == f, _ => true } }
+priv fn opt_pfx(flt: Option<str>, actual: str) -> bool { match flt { .Some(f) if !f.is_empty() => actual.starts_with(f), _ => true } }
+
+priv fn exec_list_metrics(s: CloudWatchState, req: ListMetricsReqDto, c: floci_core.CallerContext) -> ListMetricsRespDto {
+    let dim_filters = dims_from_dto(req.dimensions)
+    let seen: Map<str, CwMetricDto> = Map.new()
     for pair in s.samples.entries() {
         let ser = pair.1
-        if ser.account_id != acct || ser.aws_region != aws_region { continue }
-        if ns_filter is .Some(nf) {
-            if !nf.is_empty() && ser.metric_namespace != nf { continue }
-        }
-        if name_filter is .Some(mn) {
-            if !mn.is_empty() && ser.metric_name != mn { continue }
-        }
-        for dpair in ser.dim_defs.entries() {
-            if !dim_filters.is_empty() && !dims_match_filters(dpair.1, dim_filters) {
-                continue
-            }
-            let id_key = "${ser.metric_namespace}\n${ser.metric_name}\n${dpair.0}"
+        if ser.account_id != c.account_id || ser.aws_region != c.aws_region || !opt_eq(req.metric_namespace, ser.metric_namespace) || !opt_eq(req.metric_name, ser.metric_name) { continue }
+        for dp in ser.dim_defs.entries() {
+            if !dim_filters.is_empty() && !dims_match_filters(dp.1, dim_filters) { continue }
+            let id_key = "${ser.metric_namespace}\n${ser.metric_name}\n${dp.0}"
             if !seen.contains_str(id_key) {
-                let _ = seen.put(id_key, MetricIdentity {
-                    metric_namespace: ser.metric_namespace.clone(),
-                    metric_name: ser.metric_name.clone(),
-                    dimensions: dpair.1.clone(),
-                })
+                let _ = seen.put(id_key, CwMetricDto { metric_namespace: ser.metric_namespace.clone(), metric_name: ser.metric_name.clone(), dimensions: dims_to_dto(dp.1) })
             }
         }
     }
-    let out: Vec<MetricIdentity> = []
-    for pair in seen.entries() {
-        out.push(pair.1.clone())
-    }
-    out.sort_by({ a, b =>
+    let metrics = map_vec(seen.entries(), { p => p.1.clone() })
+    metrics.sort_by({ a, b =>
         let c1 = a.metric_namespace.cmp(b.metric_namespace)
         if c1 != .Equal { return c1 }
         let c2 = a.metric_name.cmp(b.metric_name)
         if c2 != .Equal { return c2 }
-        dims_canonical_key(a.dimensions).cmp(dims_canonical_key(b.dimensions))
+        dims_canonical_key(dims_from_dto(a.dimensions)).cmp(dims_canonical_key(dims_from_dto(b.dimensions)))
     })
-    out
+    ListMetricsRespDto { metrics }
 }
 
 priv struct BucketAcc {
@@ -115,19 +106,10 @@ priv struct BucketAcc {
 }
 
 priv fn get_metric_statistics_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    metric_ns: str,
-    metric_name: str,
-    dims: Vec<Dimension>,
-    start_ms: i64,
-    end_ms: i64,
-    period_sec: i64,
-    unit_filter: Option<str>,
+    s: CloudWatchState, acct: str, reg: str, metric_ns: str, metric_name: str,
+    dims: Vec<Dimension>, start_ms: i64, end_ms: i64, period_sec: i64, unit_filter: Option<str>,
 ) -> Vec<Datapoint> {
-    let skey = metric_series_key(acct, aws_region, metric_ns, metric_name)
-    let .Some(series) = s.samples.lookup_str(skey) else { return [] }
+    let .Some(series) = s.samples.lookup_str(metric_series_key(acct, reg, metric_ns, metric_name)) else { return [] }
     let want_dkey = dims_canonical_key(dims)
     let p_sec = if period_sec > 0i64 { period_sec } else { 60i64 }
     let buckets: Map<i64, BucketAcc> = Map.new()
@@ -140,33 +122,17 @@ priv fn get_metric_statistics_internal(
         if ts_ms < start_ms || ts_ms > end_ms { continue }
         if cols.dim_key[i] != want_dkey { continue }
         let unit = cols.unit[i]
-        if unit_filter is .Some(uf) {
-            if !uf.is_empty() && uf != "None" && unit != uf { continue }
-        }
-        let ts_sec = ts_ms / 1000i64
-        let bucket_sec = (ts_sec / p_sec) * p_sec
-        let bucket_ms = bucket_sec * 1000i64
-        let sc = cols.sample_count[i]
-        let sv = cols.sum[i]
-        let mn = cols.min_val[i]
-        let mx = cols.max_val[i]
+        if unit_filter is .Some(uf) { if !uf.is_empty() && uf != "None" && unit != uf { continue } }
+        let bucket_ms = ((ts_ms / 1000i64) / p_sec) * p_sec * 1000i64
+        let (sc, sv, mn, mx) = (cols.sample_count[i], cols.sum[i], cols.min_val[i], cols.max_val[i])
         let acc = match buckets.lookup(bucket_ms) {
             .Some(prev) => BucketAcc {
-                timestamp_ms: bucket_ms,
-                sample_count: prev.sample_count + sc,
-                sum: prev.sum + sv,
+                timestamp_ms: bucket_ms, sample_count: prev.sample_count + sc, sum: prev.sum + sv,
                 min_val: if mn < prev.min_val { mn } else { prev.min_val },
                 max_val: if mx > prev.max_val { mx } else { prev.max_val },
                 unit: if prev.unit != "None" { prev.unit } else { unit.clone() },
             },
-            .None => BucketAcc {
-                timestamp_ms: bucket_ms,
-                sample_count: sc,
-                sum: sv,
-                min_val: mn,
-                max_val: mx,
-                unit: unit.clone(),
-            },
+            .None => BucketAcc { timestamp_ms: bucket_ms, sample_count: sc, sum: sv, min_val: mn, max_val: mx, unit: unit.clone() },
         }
         let _ = buckets.put(bucket_ms, move acc)
     }
@@ -176,678 +142,456 @@ priv fn get_metric_statistics_internal(
         let b = pair.1
         let avg = if b.sample_count > 0.0 { b.sum / b.sample_count } else { 0.0 }
         out.push(Datapoint {
-            timestamp_ms: b.timestamp_ms,
-            sample_count: b.sample_count,
-            sum: b.sum,
-            average: avg,
-            min_val: b.min_val,
-            max_val: b.max_val,
-            unit: b.unit.clone(),
+            timestamp_ms: b.timestamp_ms, sample_count: b.sample_count, sum: b.sum,
+            average: avg, min_val: b.min_val, max_val: b.max_val, unit: b.unit.clone(),
         })
     }
     out.sort_by({ a, b => a.timestamp_ms.cmp(b.timestamp_ms) })
     out
 }
 
-priv fn extract_stat_value(dp: Datapoint, stat: str) -> f64 {
-    if stat == "Sum" { dp.sum }
-    else if stat == "Minimum" { dp.min_val }
-    else if stat == "Maximum" { dp.max_val }
-    else if stat == "SampleCount" { dp.sample_count }
-    else { dp.average }
+priv fn exec_get_metric_statistics(
+    s: CloudWatchState, req: GetMetricStatisticsReqDto, c: floci_core.CallerContext, require_keys: bool,
+) -> GetMetricStatisticsRespDto fails { floci_core.AwsError } {
+    let (ns, mname) = (req.metric_namespace.trim(), req.metric_name.trim())
+    if require_keys && (ns.is_empty() || mname.is_empty()) {
+        fail floci_core.AwsError.bad_request("MissingParameter", "Namespace and MetricName are required.")
+    }
+    let start_ms = match req.start_time { .Some(t) => t.ms, .None => 0i64 }
+    let end_ms = match req.end_time { .Some(t) => t.ms, .None => c.now_epoch_ms + 60_000i64 }
+    let dps = get_metric_statistics_internal(
+        s, c.account_id, c.aws_region, ns, mname, dims_from_dto(req.dimensions), start_ms, end_ms, req.period, req.unit,
+    )
+    GetMetricStatisticsRespDto {
+        label: mname,
+        datapoints: map_vec(dps, { dp => datapoint_to_dto(dp, req.statistics) }),
+    }
 }
 
-priv fn get_metric_data_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    queries: Vec<MetricDataQuerySpec>,
-    start_ms: i64,
-    end_ms: i64,
-    scan_by: str,
-) -> Vec<MetricDataResultItem> {
-    let asc = scan_by == "TimestampAscending"
-    let out: Vec<MetricDataResultItem> = []
-    for q in queries {
+priv fn extract_stat_value(dp: Datapoint, stat: str) -> f64 {
+    match stat {
+        "Sum" => dp.sum,
+        "Minimum" => dp.min_val,
+        "Maximum" => dp.max_val,
+        "SampleCount" => dp.sample_count,
+        _ => dp.average,
+    }
+}
+
+priv fn exec_get_metric_data(s: CloudWatchState, req: GetMetricDataReqDto, c: floci_core.CallerContext) -> GetMetricDataRespDto {
+    let start_ms = match req.start_time { .Some(t) => t.ms, .None => 0i64 }
+    let end_ms = match req.end_time { .Some(t) => t.ms, .None => c.now_epoch_ms + 60_000i64 }
+    let asc = req.scan_by == "TimestampAscending"
+    let out: Vec<CwMetricDataResultDto> = []
+    for q in req.metric_data_queries {
         if !q.return_data { continue }
-        let dps = get_metric_statistics_internal(s, 
-            acct, aws_region, q.metric_namespace, q.metric_name, q.dimensions,
-            start_ms, end_ms, q.period, q.unit,
+        let .Some(ms) = q.metric_stat else { continue }
+        let .Some(m) = ms.metric else { continue }
+        if q.id.is_empty() || m.metric_namespace.is_empty() || m.metric_name.is_empty() { continue }
+        let dps = get_metric_statistics_internal(
+            s, c.account_id, c.aws_region, m.metric_namespace, m.metric_name,
+            dims_from_dto(m.dimensions), start_ms, end_ms, ms.period, ms.unit,
         )
-        let timestamps: Vec<i64> = []
+        let timestamps: Vec<CwTimestamp> = []
         let values: Vec<f64> = []
         let n = dps.len()
-        if asc {
-            for i in 0..n {
-                timestamps.push(dps[i].timestamp_ms)
-                values.push(extract_stat_value(dps[i], q.stat))
-            }
-        } else {
-            let idx = n
-            while idx > 0u64 {
-                idx -= 1u64
-                timestamps.push(dps[idx].timestamp_ms)
-                values.push(extract_stat_value(dps[idx], q.stat))
-            }
+        for i in 0..n {
+            let dp = dps[if asc { i } else { n - 1u64 - i }]
+            timestamps.push(CwTimestamp { ms: dp.timestamp_ms })
+            values.push(extract_stat_value(dp, ms.stat))
         }
-        let label = match q.label {
-            .Some(l) => if !l.is_empty() { l.clone() } else { q.metric_name.clone() },
-            .None => q.metric_name.clone(),
-        }
-        out.push(MetricDataResultItem {
-            id: q.id.clone(),
-            label,
-            timestamps_ms: timestamps,
-            values,
-            status_code: "Complete",
-        })
+        let label = match q.label { .Some(l) if !l.is_empty() => l.clone(), _ => m.metric_name.clone() }
+        out.push(CwMetricDataResultDto { id: q.id.clone(), label, timestamps, values, status_code: "Complete" })
     }
-    out
+    GetMetricDataRespDto { metric_data_results: out }
 }
 
 // ──────────────────────────── Metric Alarms & Evaluation ────────────────────────────
 
 priv fn breaches_threshold(val: f64, op: str, threshold: f64) -> bool {
-    if op == "GreaterThanThreshold" { val > threshold }
-    else if op == "GreaterThanOrEqualToThreshold" { val >= threshold }
-    else if op == "LessThanThreshold" { val < threshold }
-    else if op == "LessThanOrEqualToThreshold" { val <= threshold }
-    else { false }
+    match op {
+        "GreaterThanThreshold" => val > threshold,
+        "GreaterThanOrEqualToThreshold" => val >= threshold,
+        "LessThanThreshold" => val < threshold,
+        "LessThanOrEqualToThreshold" => val <= threshold,
+        _ => false,
+    }
 }
 
-priv fn evaluate_alarm_state(
-    s: CloudWatchState,
-    alarm: MetricAlarm,
-) -> (str, str) {
+priv fn evaluate_alarm_state(s: CloudWatchState, alarm: MetricAlarm) -> (str, str) {
     if alarm.metric_namespace.is_empty() || alarm.metric_name.is_empty() || alarm.comparison_operator.is_empty() {
         return (alarm.state_value.clone(), alarm.state_reason.clone())
     }
-    let dps = get_metric_statistics_internal(s, 
-        alarm.account_id,
-        alarm.aws_region,
-        alarm.metric_namespace,
-        alarm.metric_name,
-        alarm.dimensions,
-        0i64,
-        9_000_000_000_000i64,
-        alarm.period,
-        alarm.unit,
+    let dps = get_metric_statistics_internal(
+        s, alarm.account_id, alarm.aws_region, alarm.metric_namespace, alarm.metric_name,
+        alarm.dimensions, 0i64, 9_000_000_000_000i64, alarm.period, alarm.unit,
     )
     let eval_periods = if alarm.evaluation_periods > 0i64 { alarm.evaluation_periods } else { 1i64 }
-    let need = match alarm.datapoints_to_alarm {
-        .Some(m) => if m > 0i64 { m } else { eval_periods },
-        .None => eval_periods,
-    }
+    let need = match alarm.datapoints_to_alarm { .Some(m) if m > 0i64 => m, _ => eval_periods }
 
     if dps.is_empty() {
-        if alarm.treat_missing_data == "breaching" {
-            return ("ALARM", "Threshold Crossed: missing data treated as breaching")
+        return match alarm.treat_missing_data {
+            "breaching" => ("ALARM", "Threshold Crossed: missing data treated as breaching"),
+            "notBreaching" => ("OK", "Threshold Not Crossed: missing data treated as notBreaching"),
+            "ignore" => (alarm.state_value.clone(), alarm.state_reason.clone()),
+            _ => ("INSUFFICIENT_DATA", "Insufficient Data: no datapoints were received for this metric."),
         }
-        if alarm.treat_missing_data == "notBreaching" {
-            return ("OK", "Threshold Not Crossed: missing data treated as notBreaching")
-        }
-        if alarm.treat_missing_data == "ignore" {
-            return (alarm.state_value.clone(), alarm.state_reason.clone())
-        }
-        return ("INSUFFICIENT_DATA", "Insufficient Data: no datapoints were received for this metric.")
     }
 
     let n = dps.len()
     let window = eval_periods.to_u64()
     let start_i = if n > window { n - window } else { 0u64 }
-    let breaching: i64 = 0i64
-    let last_val = 0.0
+    let (breaching, last_val) = (0i64, 0.0f64)
     for i in start_i..n {
         let v = extract_stat_value(dps[i], alarm.statistic)
         last_val = v
-        if breaches_threshold(v, alarm.comparison_operator, alarm.threshold) {
-            breaching += 1i64
-        }
+        if breaches_threshold(v, alarm.comparison_operator, alarm.threshold) { breaching += 1i64 }
     }
-    let val_str = format_f64(last_val)
-    let thr_str = format_f64(alarm.threshold)
+    let (val_s, thr_s) = (format_f64(last_val), format_f64(alarm.threshold))
     if breaching >= need {
-        ("ALARM", "Threshold Crossed: $breaching out of the last $eval_periods datapoints [$val_str] crossed threshold ($thr_str).")
+        ("ALARM", "Threshold Crossed: $breaching out of the last $eval_periods datapoints [$val_s] crossed threshold ($thr_s).")
     } else {
-        ("OK", "Threshold Not Crossed: $breaching out of the last $eval_periods datapoints [$val_str] crossed threshold ($thr_str).")
+        ("OK", "Threshold Not Crossed: $breaching out of the last $eval_periods datapoints [$val_s] crossed threshold ($thr_s).")
     }
 }
 
-priv fn evaluate_alarms_for_metric(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    metric_ns: str,
-    metric_name: str,
-    now_ms: i64,
-) {
-    let keys = s.alarms.keys()
-    for akey in keys {
+priv fn evaluate_alarms_for_metric(mut s: CloudWatchState, acct: str, reg: str, ns: str, mname: str, now_ms: i64) {
+    for akey in s.alarms.keys() {
         if s.alarms.lookup_str(akey) is .Some(alarm) {
-            if alarm.account_id == acct
-                && alarm.aws_region == aws_region
-                && alarm.metric_namespace == metric_ns
-                && alarm.metric_name == metric_name
-            {
+            if alarm.account_id == acct && alarm.aws_region == reg && alarm.metric_namespace == ns && alarm.metric_name == mname {
                 let (new_state, new_reason) = evaluate_alarm_state(s, alarm)
-                let updated = alarm
-                if updated.state_value != new_state {
-                    updated.state_value = new_state
-                    updated.state_reason = new_reason
-                    updated.state_updated_ms = now_ms
-                    let _ = s.alarms.put(akey.clone(), move updated)
+                if alarm.state_value != new_state {
+                    alarm.state_value = new_state; alarm.state_reason = new_reason; alarm.state_updated_ms = now_ms
+                    let _ = s.alarms.put(akey.clone(), move alarm)
                 }
             }
         }
     }
 }
 
-priv fn put_metric_alarm_internal(
-    mut s: CloudWatchState,
-    move alarm: MetricAlarm,
-    now_ms: i64,
-) -> Option<floci_core.AwsError> {
-    if alarm.alarm_name.trim().is_empty() {
-        return .Some(floci_core.AwsError.bad_request("ValidationError", "AlarmName is required."))
-    }
-    let akey = alarm_key(alarm.account_id, alarm.aws_region, alarm.alarm_name)
-    let merged = move alarm
-    if s.alarms.lookup_str(akey) is .Some(prev) {
-        if merged.tags.is_empty() {
-            merged.tags = prev.tags
-        }
+priv fn exec_put_metric_alarm(
+    mut s: CloudWatchState, req: PutMetricAlarmReqDto, c: floci_core.CallerContext,
+) fails { floci_core.AwsError } {
+    let name = req.alarm_name.trim()
+    if name.is_empty() { fail floci_core.AwsError.bad_request("ValidationError", "AlarmName is required.") }
+    let akey = alarm_key(c.account_id, c.aws_region, name)
+    let tags = tags_from_dto(req.tags)
+    if tags.is_empty() { if s.alarms.lookup_str(akey) is .Some(prev) { tags = prev.tags } }
+    let merged = MetricAlarm {
+        account_id: c.account_id.clone(), aws_region: c.aws_region.clone(),
+        alarm_name: name.clone(), alarm_arn: build_alarm_arn(c.account_id, c.aws_region, name),
+        alarm_description: req.alarm_description.clone(), actions_enabled: req.actions_enabled,
+        alarm_actions: req.alarm_actions.clone(), ok_actions: req.ok_actions.clone(),
+        insufficient_data_actions: req.insufficient_data_actions.clone(),
+        metric_namespace: req.metric_namespace.clone(), metric_name: req.metric_name.clone(),
+        dimensions: normalize_dimensions(dims_from_dto(req.dimensions)),
+        statistic: req.statistic.clone(), period: req.period, unit: req.unit.clone(),
+        evaluation_periods: req.evaluation_periods, datapoints_to_alarm: req.datapoints_to_alarm,
+        threshold: req.threshold, comparison_operator: req.comparison_operator.clone(),
+        treat_missing_data: req.treat_missing_data.clone(),
+        state_value: "INSUFFICIENT_DATA", state_reason: "Unchecked: Initial alarm creation",
+        state_reason_data: .None, state_updated_ms: c.now_epoch_ms, config_updated_ms: c.now_epoch_ms, tags,
     }
     let (ev_state, ev_reason) = evaluate_alarm_state(s, merged)
-    merged.state_value = ev_state
-    merged.state_reason = ev_reason
-    merged.state_updated_ms = now_ms
-    merged.config_updated_ms = now_ms
+    merged.state_value = ev_state; merged.state_reason = ev_reason
     let _ = s.alarms.put(akey, move merged)
-    .None
 }
 
-priv fn describe_alarms_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    alarm_names: Vec<str>,
-    name_prefix: Option<str>,
-    state_value: Option<str>,
-    action_prefix: Option<str>,
-) -> Vec<MetricAlarm> {
+priv fn alarm_has_action_pfx(actions: Vec<str>, ap: Option<str>) -> bool {
+    let .Some(p) = ap else { return true }
+    if p.is_empty() { return true }
+    for act in actions { if act.starts_with(p) { return true } }
+    false
+}
+
+priv fn exec_describe_alarms(s: CloudWatchState, req: DescribeAlarmsReqDto, c: floci_core.CallerContext) -> DescribeAlarmsRespDto {
     let out: Vec<MetricAlarm> = []
     for pair in s.alarms.entries() {
         let a = pair.1
-        if a.account_id != acct || a.aws_region != aws_region { continue }
-        if !alarm_names.is_empty() && !alarm_names.contains(a.alarm_name) { continue }
-        if name_prefix is .Some(pfx) {
-            if !pfx.is_empty() && !a.alarm_name.starts_with(pfx) { continue }
-        }
-        if state_value is .Some(sv) {
-            if !sv.is_empty() && a.state_value != sv { continue }
-        }
-        if action_prefix is .Some(ap) {
-            if !ap.is_empty() {
-                let has_act = for act in a.alarm_actions {
-                    if act.starts_with(ap) { break true }
-                } else { false }
-                if !has_act { continue }
-            }
-        }
-        out.push(a.clone())
+        let ok = a.account_id == c.account_id && a.aws_region == c.aws_region
+            && (req.alarm_names.is_empty() || req.alarm_names.contains(a.alarm_name))
+            && opt_pfx(req.alarm_name_prefix, a.alarm_name) && opt_eq(req.state_value, a.state_value)
+            && alarm_has_action_pfx(a.alarm_actions, req.action_prefix)
+        if ok { out.push(a.clone()) }
     }
     out.sort_by({ a, b => a.alarm_name.cmp(b.alarm_name) })
-    out
+    let limit = if req.max_records <= 0i64 { 100u64 } else { req.max_records.to_u64() }
+    let page = floci_core.paginate_vec(out, req.next_token, limit, 100u64, 100u64)
+    DescribeAlarmsRespDto {
+        metric_alarms: map_vec(page.items, { a => alarm_to_dto(a) }),
+        composite_alarms: [], log_alarms: [], next_token: page.next_token,
+    }
 }
 
-priv fn describe_alarms_for_metric_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    metric_ns: str,
-    metric_name: str,
-    dims: Vec<Dimension>,
-    statistic: Option<str>,
-    period: Option<i64>,
-    unit: Option<str>,
-) -> Vec<MetricAlarm> {
+priv fn exec_describe_alarms_for_metric(
+    s: CloudWatchState, req: DescribeAlarmsForMetricReqDto, c: floci_core.CallerContext,
+) -> DescribeAlarmsForMetricRespDto {
+    let dims = dims_from_dto(req.dimensions)
     let want_dkey = dims_canonical_key(dims)
-    let has_dims = !dims.is_empty()
     let out: Vec<MetricAlarm> = []
     for pair in s.alarms.entries() {
         let a = pair.1
-        if a.account_id != acct || a.aws_region != aws_region { continue }
-        if a.metric_namespace != metric_ns || a.metric_name != metric_name { continue }
-        if has_dims && dims_canonical_key(a.dimensions) != want_dkey { continue }
-        if statistic is .Some(st) {
-            if !st.is_empty() && a.statistic != st { continue }
-        }
-        if period is .Some(p) {
-            if p > 0i64 && a.period != p { continue }
-        }
-        if unit is .Some(u) {
-            if !u.is_empty() && a.unit != .Some(u.clone()) { continue }
-        }
-        out.push(a.clone())
+        let period_ok = match req.period { .Some(p) if p > 0i64 => a.period == p, _ => true }
+        let unit_ok = match req.unit { .Some(u) if !u.is_empty() => a.unit == .Some(u.clone()), _ => true }
+        let ok = a.account_id == c.account_id && a.aws_region == c.aws_region
+            && a.metric_namespace == req.metric_namespace && a.metric_name == req.metric_name
+            && (dims.is_empty() || dims_canonical_key(a.dimensions) == want_dkey)
+            && opt_eq(req.statistic, a.statistic) && period_ok && unit_ok
+        if ok { out.push(a.clone()) }
     }
     out.sort_by({ a, b => a.alarm_name.cmp(b.alarm_name) })
-    out
+    DescribeAlarmsForMetricRespDto { metric_alarms: map_vec(out, { a => alarm_to_dto(a) }) }
 }
 
-priv fn delete_alarms_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    alarm_names: Vec<str>,
-) {
-    for name in alarm_names {
-        let _ = s.alarms.remove(alarm_key(acct, aws_region, name))
-    }
+priv fn exec_delete_alarms(mut s: CloudWatchState, names: Vec<str>, c: floci_core.CallerContext) {
+    for name in names { let _ = s.alarms.remove(alarm_key(c.account_id, c.aws_region, name)) }
 }
 
-priv fn set_alarm_state_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    alarm_name: str,
-    state_value: str,
-    state_reason: str,
-    state_reason_data: Option<str>,
-    now_ms: i64,
-) -> Option<floci_core.AwsError> {
-    if state_value != "OK" && state_value != "ALARM" && state_value != "INSUFFICIENT_DATA" {
-        return .Some(floci_core.AwsError.bad_request(
-            "ValidationError",
-            "StateValue must be one of OK, ALARM, or INSUFFICIENT_DATA.",
-        ))
+priv fn exec_set_alarm_state(
+    mut s: CloudWatchState, req: SetAlarmStateReqDto, c: floci_core.CallerContext,
+) fails { floci_core.AwsError } {
+    if req.state_value != "OK" && req.state_value != "ALARM" && req.state_value != "INSUFFICIENT_DATA" {
+        fail floci_core.AwsError.bad_request("ValidationError", "StateValue must be one of OK, ALARM, or INSUFFICIENT_DATA.")
     }
-    let akey = alarm_key(acct, aws_region, alarm_name)
+    let name = req.alarm_name.trim()
+    let akey = alarm_key(c.account_id, c.aws_region, name)
     let .Some(alarm) = s.alarms.lookup_str(akey) else {
-        return .Some(floci_core.AwsError.not_found("ResourceNotFound", "Alarm $alarm_name does not exist."))
+        fail floci_core.AwsError.not_found("ResourceNotFound", "Alarm $name does not exist.")
     }
-    let updated = alarm
-    updated.state_value = state_value.clone()
-    updated.state_reason = state_reason.clone()
-    updated.state_reason_data = state_reason_data.clone()
-    updated.state_updated_ms = now_ms
-    let _ = s.alarms.put(akey, move updated)
-    .None
+    alarm.state_value = req.state_value.clone()
+    alarm.state_reason = req.state_reason.clone()
+    alarm.state_reason_data = req.state_reason_data.clone()
+    alarm.state_updated_ms = c.now_epoch_ms
+    let _ = s.alarms.put(akey, move alarm)
 }
 
 // ──────────────────────────── Dashboards ────────────────────────────
 
-priv fn put_dashboard_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    name: str,
-    body: str,
-    now_ms: i64,
-) -> Option<floci_core.AwsError> {
-    let trimmed = name.trim()
-    if trimmed.is_empty() {
-        return .Some(floci_core.AwsError.bad_request("InvalidParameterInput", "DashboardName is required."))
+priv fn exec_put_dashboard(
+    mut s: CloudWatchState, req: PutDashboardReqDto, c: floci_core.CallerContext,
+) -> PutDashboardRespDto fails { floci_core.AwsError } {
+    let trimmed = req.dashboard_name.trim()
+    if trimmed.is_empty() { fail floci_core.AwsError.bad_request("InvalidParameterInput", "DashboardName is required.") }
+    if floci_core.parse_json_str(req.dashboard_body) is .None {
+        fail floci_core.AwsError.bad_request("InvalidParameterInput", "DashboardBody must be valid JSON.")
     }
-    if floci_core.parse_json_str(body) is .None {
-        return .Some(floci_core.AwsError.bad_request("InvalidParameterInput", "DashboardBody must be valid JSON."))
-    }
-    let dkey = dashboard_key(acct, trimmed)
-    let existing_tags: Map<str, str> = match s.dashboards.lookup_str(dkey) {
-        .Some(prev) => prev.tags,
-        .None => Map.new(),
-    }
-    let dash = Dashboard {
-        account_id: acct.clone(),
-        name: trimmed.clone(),
-        arn: build_dashboard_arn(acct, aws_region, trimmed),
-        body: body.clone(),
-        last_modified_ms: now_ms,
-        size: body.len(),
-        tags: existing_tags,
-    }
-    let _ = s.dashboards.put(dkey, move dash)
-    .None
+    let dkey = dashboard_key(c.account_id, trimmed)
+    let tags = match s.dashboards.lookup_str(dkey) { .Some(prev) => prev.tags, .None => Map.new() }
+    let _ = s.dashboards.put(dkey, Dashboard {
+        account_id: c.account_id.clone(), name: trimmed.clone(),
+        arn: build_dashboard_arn(c.account_id, c.aws_region, trimmed),
+        body: req.dashboard_body.clone(), last_modified_ms: c.now_epoch_ms, size: req.dashboard_body.len(), tags,
+    })
+    PutDashboardRespDto { dashboard_validation_messages: [] }
 }
 
-priv fn get_dashboard_internal(
-    s: CloudWatchState,
-    acct: str,
-    name: str,
-) -> Result<Dashboard, floci_core.AwsError> {
-    let dkey = dashboard_key(acct, name.trim())
-    match s.dashboards.lookup_str(dkey) {
-        .Some(d) => .Ok(move d),
-        .None => .Err(floci_core.AwsError.not_found("ResourceNotFound", "Dashboard $name does not exist.")),
+priv fn exec_get_dashboard(s: CloudWatchState, name: str, acct: str) -> GetDashboardRespDto fails { floci_core.AwsError } {
+    let .Some(d) = s.dashboards.lookup_str(dashboard_key(acct, name.trim())) else {
+        fail floci_core.AwsError.not_found("ResourceNotFound", "Dashboard $name does not exist.")
     }
+    GetDashboardRespDto { dashboard_arn: d.arn, dashboard_body: d.body, dashboard_name: d.name }
 }
 
-priv fn list_dashboards_internal(
-    s: CloudWatchState,
-    acct: str,
-    prefix: Option<str>,
-) -> Vec<Dashboard> {
+priv fn exec_list_dashboards(s: CloudWatchState, prefix: Option<str>, acct: str) -> ListDashboardsRespDto {
     let out: Vec<Dashboard> = []
     for pair in s.dashboards.entries() {
         let d = pair.1
         if d.account_id != acct { continue }
-        if prefix is .Some(pfx) {
-            if !pfx.is_empty() && !d.name.starts_with(pfx) { continue }
-        }
+        if prefix is .Some(pfx) { if !pfx.is_empty() && !d.name.starts_with(pfx) { continue } }
         out.push(d.clone())
     }
     out.sort_by({ a, b => a.name.cmp(b.name) })
-    out
+    ListDashboardsRespDto {
+        dashboard_entries: map_vec(out, { d => CwDashboardEntryDto {
+            dashboard_name: d.name.clone(), dashboard_arn: d.arn.clone(),
+            last_modified: CwTimestamp { ms: d.last_modified_ms }, size: d.size,
+        } }),
+    }
 }
 
-priv fn delete_dashboards_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    names: Vec<str>,
-) -> Option<floci_core.AwsError> {
+priv fn exec_delete_dashboards(mut s: CloudWatchState, names: Vec<str>, acct: str) fails { floci_core.AwsError } {
     if names.is_empty() {
-        return .Some(floci_core.AwsError.bad_request(
-            "InvalidParameterValue",
-            "Field DashboardNames is required and has to contain at least 1 element.",
-        ))
+        fail floci_core.AwsError.bad_request("InvalidParameterValue", "Field DashboardNames is required and has to contain at least 1 element.")
     }
-    for name in names {
-        let _ = s.dashboards.remove(dashboard_key(acct, name.trim()))
-    }
-    .None
+    for name in names { let _ = s.dashboards.remove(dashboard_key(acct, name.trim())) }
 }
 
 // ──────────────────────────── CloudWatch Metrics Resource Tags ────────────────────────────
 
 priv fn matches_dashboard_arn(candidate: str, stored_arn: str) -> bool {
-    if candidate == stored_arn {
-        return true
-    }
+    if candidate == stored_arn { return true }
     if floci_core.Arn.parse(candidate) is .Some(p) {
         if p.service == "cloudwatch" && p.resource.starts_with("dashboard/") {
-            let norm = floci_core.build_arn(p.partition, p.service, "", p.account_id, p.resource)
-            return norm == stored_arn
+            return floci_core.build_arn(p.partition, p.service, "", p.account_id, p.resource) == stored_arn
         }
     }
     false
 }
 
-priv fn tag_cw_resource_internal(
-    mut s: CloudWatchState,
-    arn: str,
-    new_tags: Map<str, str>,
-) -> Option<floci_core.AwsError> {
-    for pair in s.alarms.entries() {
-        if pair.1.alarm_arn == arn {
-            let a = pair.1.clone()
-            for tp in new_tags.entries() {
-                let _ = a.tags.put(tp.0.clone(), tp.1.clone())
-            }
-            let _ = s.alarms.put(pair.0.clone(), move a)
-            return .None
-        }
-    }
-    for pair in s.dashboards.entries() {
-        if matches_dashboard_arn(arn, pair.1.arn) {
-            let d = pair.1.clone()
-            for tp in new_tags.entries() {
-                let _ = d.tags.put(tp.0.clone(), tp.1.clone())
-            }
-            let _ = s.dashboards.put(pair.0.clone(), move d)
-            return .None
-        }
-    }
-    for pair in s.metric_streams.entries() {
-        if pair.1.arn == arn {
-            let ms = pair.1.clone()
-            for tp in new_tags.entries() {
-                let _ = ms.tags.put(tp.0.clone(), tp.1.clone())
-            }
-            let _ = s.metric_streams.put(pair.0.clone(), move ms)
-            return .None
-        }
-    }
-    .Some(floci_core.AwsError.not_found("ResourceNotFoundException", "Resource $arn does not exist."))
+priv enum CwTagTarget { Alarm { key: str }, Dash { key: str }, Stream { key: str } }
+
+priv fn find_cw_tag_target(s: CloudWatchState, arn: str) -> CwTagTarget fails { floci_core.AwsError } {
+    for p in s.alarms.entries() { if p.1.alarm_arn == arn { return .Alarm { key: p.0.clone() } } }
+    for p in s.dashboards.entries() { if matches_dashboard_arn(arn, p.1.arn) { return .Dash { key: p.0.clone() } } }
+    for p in s.metric_streams.entries() { if p.1.arn == arn { return .Stream { key: p.0.clone() } } }
+    fail floci_core.AwsError.not_found("ResourceNotFoundException", "Resource $arn does not exist.")
 }
 
-priv fn untag_cw_resource_internal(
-    mut s: CloudWatchState,
-    arn: str,
-    tag_keys: Vec<str>,
-) -> Option<floci_core.AwsError> {
-    for pair in s.alarms.entries() {
-        if pair.1.alarm_arn == arn {
-            let a = pair.1.clone()
-            for k in tag_keys {
-                let _ = a.tags.remove(k)
-            }
-            let _ = s.alarms.put(pair.0.clone(), move a)
-            return .None
-        }
+priv fn exec_tag_resource(mut s: CloudWatchState, req: TagResourceReqDto) fails { floci_core.AwsError } {
+    let incoming = tags_from_dto(req.tags)
+    match find_cw_tag_target(s, req.resource_arn)? {
+        .Alarm { key } => if s.alarms.lookup_str(key) is .Some(a) { floci_core.tags_apply_map(mut a.tags, incoming); let _ = s.alarms.put(key, move a) },
+        .Dash { key } => if s.dashboards.lookup_str(key) is .Some(d) { floci_core.tags_apply_map(mut d.tags, incoming); let _ = s.dashboards.put(key, move d) },
+        .Stream { key } => if s.metric_streams.lookup_str(key) is .Some(ms) { floci_core.tags_apply_map(mut ms.tags, incoming); let _ = s.metric_streams.put(key, move ms) },
     }
-    for pair in s.dashboards.entries() {
-        if matches_dashboard_arn(arn, pair.1.arn) {
-            let d = pair.1.clone()
-            for k in tag_keys {
-                let _ = d.tags.remove(k)
-            }
-            let _ = s.dashboards.put(pair.0.clone(), move d)
-            return .None
-        }
-    }
-    for pair in s.metric_streams.entries() {
-        if pair.1.arn == arn {
-            let ms = pair.1.clone()
-            for k in tag_keys {
-                let _ = ms.tags.remove(k)
-            }
-            let _ = s.metric_streams.put(pair.0.clone(), move ms)
-            return .None
-        }
-    }
-    .Some(floci_core.AwsError.not_found("ResourceNotFoundException", "Resource $arn does not exist."))
 }
 
-priv fn list_cw_tags_internal(
-    s: CloudWatchState,
-    arn: str,
-) -> Result<Map<str, str>, floci_core.AwsError> {
-    for pair in s.alarms.entries() {
-        if pair.1.alarm_arn == arn {
-            return .Ok(pair.1.tags.clone())
-        }
+priv fn exec_untag_resource(mut s: CloudWatchState, req: UntagResourceReqDto) fails { floci_core.AwsError } {
+    match find_cw_tag_target(s, req.resource_arn)? {
+        .Alarm { key } => if s.alarms.lookup_str(key) is .Some(a) { floci_core.tags_remove_keys(mut a.tags, req.tag_keys); let _ = s.alarms.put(key, move a) },
+        .Dash { key } => if s.dashboards.lookup_str(key) is .Some(d) { floci_core.tags_remove_keys(mut d.tags, req.tag_keys); let _ = s.dashboards.put(key, move d) },
+        .Stream { key } => if s.metric_streams.lookup_str(key) is .Some(ms) { floci_core.tags_remove_keys(mut ms.tags, req.tag_keys); let _ = s.metric_streams.put(key, move ms) },
     }
-    for pair in s.dashboards.entries() {
-        if matches_dashboard_arn(arn, pair.1.arn) {
-            return .Ok(pair.1.tags.clone())
-        }
+}
+
+priv fn exec_list_tags(s: CloudWatchState, arn: str) -> ListTagsRespDto fails { floci_core.AwsError } {
+    let tags = match find_cw_tag_target(s, arn)? {
+        .Alarm { key } => match s.alarms.lookup_str(key) { .Some(a) => a.tags, .None => Map.new() },
+        .Dash { key } => match s.dashboards.lookup_str(key) { .Some(d) => d.tags, .None => Map.new() },
+        .Stream { key } => match s.metric_streams.lookup_str(key) { .Some(ms) => ms.tags, .None => Map.new() },
     }
-    for pair in s.metric_streams.entries() {
-        if pair.1.arn == arn {
-            return .Ok(pair.1.tags.clone())
-        }
-    }
-    .Err(floci_core.AwsError.not_found("ResourceNotFoundException", "Resource $arn does not exist."))
+    ListTagsRespDto { tags: map_vec(floci_core.tags_to_sorted_kvs(tags), { kv => CwTagDto { key: kv.key.clone(), value: kv.value.clone() } }) }
 }
 
 // ──────────────────────────── CloudWatch Metric Streams ────────────────────────────
 
 priv fn is_valid_metric_stream_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 255u64 {
-        return false
-    }
+    if name.is_empty() || name.len() > 255u64 { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '-'
-            || b == '_'
-        if !ok {
-            return false
-        }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
     }
     true
 }
 
-priv fn put_metric_stream_internal(
-    mut s: CloudWatchState,
-    move stream: MetricStream,
-    now_ms: i64,
-) -> Result<MetricStream, floci_core.AwsError> {
-    let ms = move stream
-    if ms.name.trim().is_empty() {
-        return .Err(floci_core.AwsError.bad_request("MissingParameter", "The parameter Name is required."))
+priv fn validate_stream_name(name: str, check_chars: bool) fails { floci_core.AwsError } {
+    if name.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "The parameter Name is required.") }
+    if check_chars && !is_valid_metric_stream_name(name) { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Invalid Name") }
+}
+
+priv fn exec_put_metric_stream(
+    mut s: CloudWatchState, req: PutMetricStreamReqDto, c: floci_core.CallerContext,
+) -> PutMetricStreamRespDto fails { floci_core.AwsError } {
+    validate_stream_name(req.name, true)?
+    if req.firehose_arn.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "The parameter FirehoseArn is required.") }
+    if req.role_arn.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "The parameter RoleArn is required.") }
+    if req.output_format.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "The parameter OutputFormat is required.") }
+    if req.output_format != "json" && req.output_format != "opentelemetry0.7" && req.output_format != "opentelemetry1.0" {
+        fail floci_core.AwsError.bad_request("InvalidParameterValue", "OutputFormat must be one of json, opentelemetry0.7 or opentelemetry1.0.")
     }
-    if !is_valid_metric_stream_name(ms.name) {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterValue", "Invalid Name"))
+    if !req.include_filters.is_empty() && !req.exclude_filters.is_empty() {
+        fail floci_core.AwsError.bad_request("InvalidParameterCombination", "IncludeFilters and ExcludeFilters cannot both be specified.")
     }
-    if ms.firehose_arn.trim().is_empty() {
-        return .Err(floci_core.AwsError.bad_request("MissingParameter", "The parameter FirehoseArn is required."))
-    }
-    if ms.role_arn.trim().is_empty() {
-        return .Err(floci_core.AwsError.bad_request("MissingParameter", "The parameter RoleArn is required."))
-    }
-    if ms.output_format.trim().is_empty() {
-        return .Err(floci_core.AwsError.bad_request("MissingParameter", "The parameter OutputFormat is required."))
-    }
-    if ms.output_format != "json" && ms.output_format != "opentelemetry0.7" && ms.output_format != "opentelemetry1.0" {
-        return .Err(floci_core.AwsError.bad_request(
-            "InvalidParameterValue",
-            "OutputFormat must be one of json, opentelemetry0.7 or opentelemetry1.0.",
-        ))
-    }
-    if !ms.include_filters.is_empty() && !ms.exclude_filters.is_empty() {
-        return .Err(floci_core.AwsError.bad_request(
-            "InvalidParameterCombination",
-            "IncludeFilters and ExcludeFilters cannot both be specified.",
-        ))
-    }
-    for f in ms.include_filters {
-        if f.metric_namespace.trim().is_empty() {
-            return .Err(floci_core.AwsError.bad_request("MissingParameter", "Each member of IncludeFilters requires a Namespace."))
-        }
-    }
-    for f in ms.exclude_filters {
-        if f.metric_namespace.trim().is_empty() {
-            return .Err(floci_core.AwsError.bad_request("MissingParameter", "Each member of ExcludeFilters requires a Namespace."))
-        }
-    }
-    for sc in ms.statistics_configurations {
-        if sc.include_metrics.is_empty() {
-            return .Err(floci_core.AwsError.bad_request(
-                "InvalidParameterValue",
-                "Each member of StatisticsConfigurations requires at least one IncludeMetrics entry.",
-            ))
-        }
-        if sc.additional_statistics.is_empty() {
-            return .Err(floci_core.AwsError.bad_request(
-                "InvalidParameterValue",
-                "Each member of StatisticsConfigurations requires at least one AdditionalStatistics entry.",
-            ))
-        }
+    for f in req.include_filters { if f.metric_namespace.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "Each member of IncludeFilters requires a Namespace.") } }
+    for f in req.exclude_filters { if f.metric_namespace.trim().is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "Each member of ExcludeFilters requires a Namespace.") } }
+    for sc in req.statistics_configurations {
+        if sc.include_metrics.is_empty() { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Each member of StatisticsConfigurations requires at least one IncludeMetrics entry.") }
+        if sc.additional_statistics.is_empty() { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Each member of StatisticsConfigurations requires at least one AdditionalStatistics entry.") }
         for im in sc.include_metrics {
             if im.metric_namespace.trim().is_empty() || im.metric_name.trim().is_empty() {
-                return .Err(floci_core.AwsError.bad_request(
-                    "MissingParameter",
-                    "Each IncludeMetrics entry requires a Namespace and a MetricName.",
-                ))
+                fail floci_core.AwsError.bad_request("MissingParameter", "Each IncludeMetrics entry requires a Namespace and a MetricName.")
             }
         }
     }
-
-    let key = metric_stream_key(ms.account_id, ms.aws_region, ms.name)
-    if s.metric_streams.lookup_str(key) is .Some(existing) {
-        ms.creation_date_ms = existing.creation_date_ms
-        ms.state = existing.state
-        ms.tags = existing.tags
-    } else {
-        ms.creation_date_ms = now_ms
-        ms.state = "running"
+    let key = metric_stream_key(c.account_id, c.aws_region, req.name)
+    let (created_ms, state, tags) = match s.metric_streams.lookup_str(key) {
+        .Some(ex) => (ex.creation_date_ms, ex.state, ex.tags),
+        .None => (c.now_epoch_ms, "running", tags_from_dto(req.tags)),
     }
-    ms.last_update_date_ms = now_ms
-    ms.arn = build_metric_stream_arn(ms.account_id, ms.aws_region, ms.name)
-    let ret = ms.clone()
+    let arn = build_metric_stream_arn(c.account_id, c.aws_region, req.name)
+    let ms = MetricStream {
+        account_id: c.account_id.clone(), aws_region: c.aws_region.clone(),
+        name: req.name.clone(), arn: arn.clone(), firehose_arn: req.firehose_arn.clone(),
+        role_arn: req.role_arn.clone(), state, output_format: req.output_format.clone(),
+        creation_date_ms: created_ms, last_update_date_ms: c.now_epoch_ms,
+        include_linked_accounts_metrics: req.include_linked_accounts_metrics,
+        include_filters: map_vec(req.include_filters, { f => MetricStreamFilter { metric_namespace: f.metric_namespace.clone(), metric_names: f.metric_names.clone() } }),
+        exclude_filters: map_vec(req.exclude_filters, { f => MetricStreamFilter { metric_namespace: f.metric_namespace.clone(), metric_names: f.metric_names.clone() } }),
+        statistics_configurations: map_vec(req.statistics_configurations, { cfg => MetricStreamStatsConfig {
+            include_metrics: map_vec(cfg.include_metrics, { m => MetricStreamStatInclude { metric_namespace: m.metric_namespace.clone(), metric_name: m.metric_name.clone() } }),
+            additional_statistics: cfg.additional_statistics.clone(),
+        } }),
+        tags,
+    }
     let _ = s.metric_streams.put(key, move ms)
-    .Ok(move ret)
+    PutMetricStreamRespDto { arn }
 }
 
-priv fn get_metric_stream_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    name: str,
-) -> Result<MetricStream, floci_core.AwsError> {
-    if name.trim().is_empty() {
-        return .Err(floci_core.AwsError.bad_request("MissingParameter", "The parameter Name is required."))
+priv fn exec_get_metric_stream(
+    s: CloudWatchState, name: str, c: floci_core.CallerContext,
+) -> GetMetricStreamRespDto fails { floci_core.AwsError } {
+    validate_stream_name(name, true)?
+    let .Some(ms) = s.metric_streams.lookup_str(metric_stream_key(c.account_id, c.aws_region, name)) else {
+        fail floci_core.AwsError.not_found("ResourceNotFoundException", "The specified metric stream does not exist.")
     }
-    if !is_valid_metric_stream_name(name) {
-        return .Err(floci_core.AwsError.bad_request("InvalidParameterValue", "Invalid Name"))
-    }
-    let key = metric_stream_key(acct, aws_region, name)
-    match s.metric_streams.lookup_str(key) {
-        .Some(ms) => .Ok(move ms),
-        .None => .Err(floci_core.AwsError.not_found("ResourceNotFoundException", "The specified metric stream does not exist.")),
+    GetMetricStreamRespDto {
+        arn: ms.arn, name: ms.name, firehose_arn: ms.firehose_arn, role_arn: ms.role_arn,
+        state: ms.state, output_format: ms.output_format,
+        creation_date: CwTimestamp { ms: ms.creation_date_ms },
+        last_update_date: CwTimestamp { ms: ms.last_update_date_ms },
+        include_linked_accounts_metrics: ms.include_linked_accounts_metrics,
+        include_filters: map_vec(ms.include_filters, { f => CwStreamFilterDto { metric_namespace: f.metric_namespace.clone(), metric_names: f.metric_names.clone() } }),
+        exclude_filters: map_vec(ms.exclude_filters, { f => CwStreamFilterDto { metric_namespace: f.metric_namespace.clone(), metric_names: f.metric_names.clone() } }),
+        statistics_configurations: map_vec(ms.statistics_configurations, { cfg => CwStreamStatsConfigDto {
+            include_metrics: map_vec(cfg.include_metrics, { m => CwStreamStatIncludeDto { metric_namespace: m.metric_namespace.clone(), metric_name: m.metric_name.clone() } }),
+            additional_statistics: cfg.additional_statistics.clone(),
+        } }),
     }
 }
 
-priv fn list_metric_streams_internal(
-    s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-) -> Vec<MetricStream> {
-    let out: Vec<MetricStream> = []
-    for pair in s.metric_streams.entries() {
-        let ms = pair.1
-        if ms.account_id != acct || ms.aws_region != aws_region { continue }
-        out.push(ms.clone())
+priv fn exec_list_metric_streams(
+    s: CloudWatchState, req: ListMetricStreamsReqDto, c: floci_core.CallerContext,
+) -> ListMetricStreamsRespDto {
+    let items: Vec<MetricStream> = []
+    for p in s.metric_streams.entries() {
+        if p.1.account_id == c.account_id && p.1.aws_region == c.aws_region { items.push(p.1.clone()) }
     }
-    out.sort_by({ a, b => a.name.cmp(b.name) })
-    out
+    items.sort_by({ a, b => a.name.cmp(b.name) })
+    let limit = if req.max_results <= 0i64 { 500u64 } else { req.max_results.to_u64() }
+    let page = floci_core.paginate_vec(items, req.next_token, limit, 500u64, 500u64)
+    ListMetricStreamsRespDto {
+        entries: map_vec(page.items, { ms => CwMetricStreamEntryDto {
+            arn: ms.arn.clone(), name: ms.name.clone(), firehose_arn: ms.firehose_arn.clone(),
+            state: ms.state.clone(), output_format: ms.output_format.clone(),
+            creation_date: CwTimestamp { ms: ms.creation_date_ms },
+            last_update_date: CwTimestamp { ms: ms.last_update_date_ms },
+        } }),
+        next_token: page.next_token,
+    }
 }
 
-priv fn delete_metric_stream_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    name: str,
-) -> Option<floci_core.AwsError> {
-    if name.trim().is_empty() {
-        return .Some(floci_core.AwsError.bad_request("MissingParameter", "The parameter Name is required."))
-    }
-    let _ = s.metric_streams.remove(metric_stream_key(acct, aws_region, name))
-    .None
+priv fn exec_delete_metric_stream(mut s: CloudWatchState, name: str, c: floci_core.CallerContext) fails { floci_core.AwsError } {
+    validate_stream_name(name, false)?
+    let _ = s.metric_streams.remove(metric_stream_key(c.account_id, c.aws_region, name))
 }
 
-priv fn set_metric_streams_state_internal(
-    mut s: CloudWatchState,
-    acct: str,
-    aws_region: str,
-    names_opt: Option<Vec<str>>,
-    target_state: str,
-    now_ms: i64,
-    validation_code: str,
-) -> Option<floci_core.AwsError> {
+priv fn exec_set_metric_streams_state(
+    mut s: CloudWatchState, names_opt: Option<Vec<str>>, target_state: str, c: floci_core.CallerContext, val_code: str,
+) fails { floci_core.AwsError } {
     let .Some(names) = names_opt else {
-        return .Some(floci_core.AwsError.bad_request(
-            validation_code,
-            "1 validation error detected: Value null at 'names' failed to satisfy constraint: Member must not be null",
-        ))
+        fail floci_core.AwsError.bad_request(val_code, "1 validation error detected: Value null at 'names' failed to satisfy constraint: Member must not be null")
     }
     for n in names {
         if n.is_empty() || n.len() > 255u64 {
-            return .Some(floci_core.AwsError.bad_request(
-                validation_code,
-                "1 validation error detected: Value at 'names' failed to satisfy constraint: Member must have length between 1 and 255",
-            ))
+            fail floci_core.AwsError.bad_request(val_code, "1 validation error detected: Value at 'names' failed to satisfy constraint: Member must have length between 1 and 255")
         }
     }
     for n in names {
-        let key = metric_stream_key(acct, aws_region, n)
+        let key = metric_stream_key(c.account_id, c.aws_region, n)
         if s.metric_streams.lookup_str(key) is .Some(ms) {
             ms.state = target_state.clone()
-            ms.last_update_date_ms = now_ms
+            ms.last_update_date_ms = c.now_epoch_ms
             let _ = s.metric_streams.put(key, move ms)
         }
     }
-    .None
 }

@@ -1,0 +1,86 @@
+/// Shared non-blocking TCP, poller, TX-buffer, and TLS 1.3 helpers for `mux_server`, `pg_server`, and `mqtt_server`.
+namespace floci_gateway
+
+const NET_TLS_SEAL_CHUNK: u64 = 16_384u64
+const NET_TX_COMPACT_THRESHOLD: u64 = 65_536u64
+
+fn net_append_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if !src.is_empty() { dst.push_bytes(src) }
+}
+
+fn net_consume_front(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0u64 { return }
+    let cur = buf.len()
+    if n >= cur { buf.clear(); return }
+    let tmp = std.bytes.Bytes.with_capacity(cur - n)
+    let v = buf.view_of()
+    tmp.push_bytes(v[n..cur])
+    buf.clear()
+    buf.push_bytes(tmp.view_of())
+}
+
+fn net_tx_has_pending(buf: std.bytes.Bytes, off: u64) -> bool { off < buf.len() }
+
+fn net_flush_fd_tx(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut off: u64) -> bool needs { std.sys.Net } {
+    while off < buf.len() {
+        match try std.sys.Net.send_from(fd, buf, off) {
+            .Ok(n) => { if n == 0u64 { return false }; off += n },
+            .Err(e) => { if e.kind is .WouldBlock { break }; return false },
+        }
+    }
+    if off >= buf.len() { buf.clear(); off = 0u64 }
+    else if off >= NET_TX_COMPACT_THRESHOLD { net_consume_front(mut buf, off); off = 0u64 }
+    true
+}
+
+fn net_sync_fd_interest(
+    mut poller: std.sys.Poller, fd: std.os.Fd, token: u64, want_w: bool, mut cur_w: bool,
+) needs { std.sys.Poll } {
+    if want_w == cur_w { return }
+    let intr = if want_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, intr)) is .Ok(_) {
+        cur_w = want_w
+    }
+}
+
+fn net_register_readable(mut poller: std.sys.Poller, fd: std.os.Fd, token: u64) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))) is .Ok(_)
+}
+
+fn net_deregister_and_close(mut poller: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Seals plaintext bytes into TLS 1.3 records (<= 16 KiB per RFC 8446) onto `tx_buf`.
+fn net_seal_and_queue(mut sess: tls.Session, plain: [u8], mut tx_buf: std.bytes.Bytes) -> bool {
+    let (off, total) = (0u64, plain.len())
+    while off < total {
+        let step = if total - off > NET_TLS_SEAL_CHUNK { NET_TLS_SEAL_CHUNK } else { total - off }
+        let chunk = plain[off..off + step]
+        let need = tls.sealed_len(chunk.len())
+        let sealed = std.bytes.Bytes.with_capacity(need)
+        if sealed.cap() - sealed.len() < need { return false }
+        match sess.seal(chunk, mut sealed) {
+            .Ok(_) => net_append_bytes(mut tx_buf, sealed.view_of()),
+            .Err(_) => return false,
+        }
+        off += step
+    }
+    true
+}
+
+fn net_make_tls_seed(mut rng: floci_core.Rng64) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0u64..4u64 {
+        let v = rng.next_u64()
+        let base = i * 8u64
+        for j in 0u64..8u64 { out[base + j] = ((v >> (j * 8u64)) & 0xffu64).to_u8() }
+    }
+    out
+}
+
+fn net_seed_from_u64(seed_val: u64) -> [u8; 32] {
+    let rng = floci_core.Rng64.new(seed_val)
+    net_make_tls_seed(mut rng)
+}

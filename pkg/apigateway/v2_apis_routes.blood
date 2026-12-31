@@ -1,1454 +1,494 @@
-/// AWS API Gateway v2 (HTTP & WebSocket APIs) handler for `/v2/...` REST-JSON and `AmazonApiGatewayV2.*` JSON 1.1.
+/// AWS API Gateway v2 (HTTP & WebSocket) control-plane router (REST-JSON & JSON 1.1) and API/route handlers.
 namespace floci_apigateway
 
-priv fn begin_v2_items_array(pascal: bool) -> std.json.Writer {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key(if pascal { "Items" } else { "items" })
-    w.begin_array()
-    w
-}
-
-/// Dispatches an AWS API Gateway v2 request (REST-JSON `/v2/...` or `X-Amz-Target: AmazonApiGatewayV2.<Action>`).
+/// Dispatches an AWS API Gateway v2 request (both `/v2/...` REST-JSON and `AmazonApiGatewayV2.*` JSON 1.1).
 pub fn ApiGatewayState.handle_v2(mut s: ApiGatewayState, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
-    // 1. Check X-Amz-Target: AmazonApiGatewayV2.<Action>
+    let req_id = req.caller.request_id.clone()
     if req.x_amz_target() is .Some(target) {
         if target.starts_with("AmazonApiGatewayV2.") {
             let action = target[19u64..target.len()].clone()
-            return dispatch_v2_json_target(mut s, action, req)
+            return dispatch_v2_json_target(mut s, action, req) catch { e => err_to_dispatch(e, req_id) }
         }
     }
-
-    // 2. REST-JSON under /v2/...
     let segs = split_path_segments(req.path)
-    if segs.len() < 2u64 || segs[0] != "v2" {
-        return ApiGatewayDispatchResult.unhandled()
-    }
+    if segs.len() < 2u64 || segs[0] != "v2" { return ApiGatewayDispatchResult.unhandled() }
+    dispatch_v2_rest(mut s, req, segs) catch { e => err_to_dispatch(e, req_id) }
+}
 
-    let req_id = req.caller.request_id.clone()
-    let resource = segs[1]
+priv fn dispatch_v2_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let res = segs[1]
+    if res == "apis" { return dispatch_v2_apis_rest(mut s, req, segs)? }
+    if res == "domainnames" { return dispatch_v2_domains_rest(mut s, req, segs)? }
+    if res == "vpclinks" { return dispatch_v2_vpclinks_rest(mut s, req, segs)? }
+    if res == "tags" && segs.len() >= 3u64 { return dispatch_tags_for_arn(mut s, req, segs, 2u64, true)? }
+    fail apigw_not_found("Unknown API Gateway v2 path")
+}
 
-    if resource == "apis" {
-        return dispatch_v2_apis_rest(mut s, req, segs)
-    }
-    if resource == "domainnames" {
-        return dispatch_v2_domains_rest(mut s, req, segs)
-    }
-    if resource == "vpclinks" {
-        return dispatch_v2_vpclinks_rest(mut s, req, segs)
-    }
-    if resource == "tags" && segs.len() >= 3u64 {
-        return dispatch_v2_tags_rest(mut s, req, segs)
-    }
+// ────────────────────────── Shared v2 Lookups ──────────────────────────
 
-    not_found_response("Unknown API Gateway v2 path", req_id)
+priv fn v2_api(s: ApiGatewayState, api_id: str) -> HttpApiV2 fails { floci_core.AwsError } {
+    let .Some(api) = s.v2_apis.get_cloned(api_id) else { fail apigw_not_found("Invalid API identifier specified") }
+    api
+}
+
+priv fn v2_route(s: ApiGatewayState, api_id: str, route_id: str) -> (HttpApiV2, RouteV2) fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    let .Some(r) = api.routes.get_cloned(route_id) else { fail apigw_not_found("Invalid Route identifier specified") }
+    (api, r)
+}
+
+priv fn v2_integration(s: ApiGatewayState, api_id: str, int_id: str) -> (HttpApiV2, IntegrationV2) fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    let .Some(i) = api.integrations.get_cloned(int_id) else { fail apigw_not_found("Invalid Integration identifier specified") }
+    (api, i)
+}
+
+priv fn v2_domain(s: ApiGatewayState, domain: str) -> DomainNameV2 fails { floci_core.AwsError } {
+    let .Some(d) = s.v2_domain_names.get_cloned(domain) else { fail apigw_not_found("Invalid domain name identifier specified") }
+    d
 }
 
 // ────────────────────────── JSON 1.1 Target Dispatch ──────────────────────────
 
-priv fn dispatch_v2_json_target(mut s: ApiGatewayState, action: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult {
+priv fn jb(body: std.json.Value, k: str) -> str { floci_core.json_str_or(body, k, "") }
+
+priv fn dispatch_v2_json_target(mut s: ApiGatewayState, action: str, req: floci_core.AwsRequest) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
-    let body = floci_core.parse_json_or_empty(req.body)
-
-    if action == "CreateApi" { return v2_create_api(mut s, body, req.caller, true) }
-    if action == "GetApis" { return v2_get_apis(s, req.caller, true) }
-    if action == "GetApi" {
-        return v2_get_api(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
+    let body = v2_lower_keys(floci_core.parse_json_or_empty(req.body), 0u8)
+    let aid = jb(body, "apiId"); let rid = jb(body, "routeId"); let iid = jb(body, "integrationId")
+    let dom = jb(body, "domainName"); let vlid = jb(body, "vpcLinkId")
+    match action {
+        "CreateApi" => v2_create_api(mut s, body, req.caller, true)?,
+        "GetApis" => v2_get_apis(s, req.caller, true),
+        "GetApi" => v2_dto_resp(200u16, to_v2_api_dto(v2_api(s, aid)?, true), req_id, true),
+        "UpdateApi" => v2_update_api(mut s, aid, body, req_id, true)?,
+        "DeleteApi" => v2_delete_api(mut s, aid, req_id)?,
+        "DeleteCorsConfiguration" => v2_delete_cors(mut s, aid, req_id)?,
+        "CreateRoute" => v2_create_route(mut s, aid, body, req_id, true)?,
+        "GetRoutes" => v2_get_routes(s, aid, req_id, true)?,
+        "GetRoute" => { let (_a, r) = v2_route(s, aid, rid)?; v2_dto_resp(200u16, to_v2_route_dto(r), req_id, true) },
+        "UpdateRoute" => v2_update_route(mut s, aid, rid, body, req_id, true)?,
+        "DeleteRoute" => v2_delete_route(mut s, aid, rid, req_id)?,
+        "CreateRouteResponse" => v2_create_route_response(mut s, aid, rid, body, req_id, true)?,
+        "GetRouteResponses" => v2_get_route_responses(s, aid, rid, req_id, true)?,
+        "GetRouteResponse" => v2_get_route_response(s, aid, rid, jb(body, "routeResponseId"), req_id, true)?,
+        "UpdateRouteResponse" => v2_update_route_response(mut s, aid, rid, jb(body, "routeResponseId"), body, req_id, true)?,
+        "DeleteRouteResponse" => v2_delete_route_response(mut s, aid, rid, jb(body, "routeResponseId"), req_id)?,
+        "CreateIntegration" => v2_create_integration(mut s, aid, body, req_id, true)?,
+        "GetIntegrations" => v2_get_integrations(s, aid, req_id, true)?,
+        "GetIntegration" => { let (_a, i) = v2_integration(s, aid, iid)?; v2_dto_resp(200u16, to_v2_integration_dto(i), req_id, true) },
+        "UpdateIntegration" => v2_update_integration(mut s, aid, iid, body, req_id, true)?,
+        "DeleteIntegration" => v2_delete_integration(mut s, aid, iid, req_id)?,
+        "CreateIntegrationResponse" => v2_create_integration_response(mut s, aid, iid, body, req_id, true)?,
+        "GetIntegrationResponses" => v2_get_integration_responses(s, aid, iid, req_id, true)?,
+        "GetIntegrationResponse" => v2_get_integration_response(s, aid, iid, jb(body, "integrationResponseId"), req_id, true)?,
+        "UpdateIntegrationResponse" => v2_update_integration_response(mut s, aid, iid, jb(body, "integrationResponseId"), body, req_id, true)?,
+        "DeleteIntegrationResponse" => v2_delete_integration_response(mut s, aid, iid, jb(body, "integrationResponseId"), req_id)?,
+        "CreateStage" => v2_create_stage(mut s, aid, body, req.caller, true)?,
+        "GetStages" => v2_get_stages(s, aid, req_id, true)?,
+        "GetStage" => v2_get_stage(s, aid, jb(body, "stageName"), req_id, true)?,
+        "UpdateStage" => v2_update_stage(mut s, aid, jb(body, "stageName"), body, req.caller, true)?,
+        "DeleteStage" => v2_delete_stage(mut s, aid, jb(body, "stageName"), req_id)?,
+        "CreateDeployment" => v2_create_deployment(mut s, aid, body, req.caller, true)?,
+        "GetDeployments" => v2_get_deployments(s, aid, req_id, true)?,
+        "GetDeployment" => v2_get_deployment(s, aid, jb(body, "deploymentId"), req_id, true)?,
+        "UpdateDeployment" => v2_update_deployment(mut s, aid, jb(body, "deploymentId"), body, req_id, true)?,
+        "DeleteDeployment" => v2_delete_deployment(mut s, aid, jb(body, "deploymentId"), req_id)?,
+        "CreateAuthorizer" => v2_create_authorizer(mut s, aid, body, req_id, true)?,
+        "GetAuthorizers" => v2_get_authorizers(s, aid, req_id, true)?,
+        "GetAuthorizer" => v2_get_authorizer(s, aid, jb(body, "authorizerId"), req_id, true)?,
+        "UpdateAuthorizer" => v2_update_authorizer(mut s, aid, jb(body, "authorizerId"), body, req_id, true)?,
+        "DeleteAuthorizer" => v2_delete_authorizer(mut s, aid, jb(body, "authorizerId"), req_id)?,
+        "CreateModel" => v2_create_model(mut s, aid, body, req_id, true)?,
+        "GetModels" => v2_get_models(s, aid, req_id, true)?,
+        "GetModel" => v2_get_model(s, aid, jb(body, "modelId"), req_id, true)?,
+        "UpdateModel" => v2_update_model(mut s, aid, jb(body, "modelId"), body, req_id, true)?,
+        "DeleteModel" => v2_delete_model(mut s, aid, jb(body, "modelId"), req_id)?,
+        "CreateDomainName" => v2_create_domain(mut s, body, req.caller, true)?,
+        "GetDomainNames" => v2_get_domains(s, req_id, true),
+        "GetDomainName" => v2_dto_resp(200u16, to_v2_domain_dto(v2_domain(s, dom)?), req_id, true),
+        "UpdateDomainName" => v2_update_domain(mut s, dom, body, req_id, true)?,
+        "DeleteDomainName" => v2_delete_domain(mut s, dom, req_id)?,
+        "CreateApiMapping" => v2_create_api_mapping(mut s, dom, body, req_id, true)?,
+        "GetApiMappings" => v2_get_api_mappings(s, dom, req_id, true)?,
+        "GetApiMapping" => v2_get_api_mapping(s, dom, jb(body, "apiMappingId"), req_id, true)?,
+        "UpdateApiMapping" => v2_update_api_mapping(mut s, dom, jb(body, "apiMappingId"), body, req_id, true)?,
+        "DeleteApiMapping" => v2_delete_api_mapping(mut s, dom, jb(body, "apiMappingId"), req_id)?,
+        "CreateVpcLink" => v2_create_vpc_link(mut s, body, req.caller, true),
+        "GetVpcLinks" => v2_get_vpc_links(s, req_id, true),
+        "GetVpcLink" => v2_get_vpc_link(s, vlid, req_id, true)?,
+        "UpdateVpcLink" => v2_update_vpc_link(mut s, vlid, body, req_id, true)?,
+        "DeleteVpcLink" => v2_delete_vpc_link(mut s, vlid, req_id)?,
+        "GetTags" => v2_dto_resp(200u16, V1TagsRespDto { tags: floci_core.sorted_map_copy<str>(access_tags_for_arn(mut s, jb(body, "resourceArn"), Map.new(), [], false)) }, req_id, true),
+        "TagResource" => { let _ = access_tags_for_arn(mut s, jb(body, "resourceArn"), floci_core.json_str_map(body, "tags"), [], true); ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(201u16, "{}").with_request_id(req_id)) },
+        "UntagResource" => { let _ = access_tags_for_arn(mut s, jb(body, "resourceArn"), Map.new(), floci_core.json_str_list(body, "tagKeys"), true); empty_resp(204u16, req_id) },
+        _ => fail apigw_bad_request("Unsupported API Gateway v2 action: $action"),
     }
-    if action == "UpdateApi" {
-        return v2_update_api(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req_id, true)
-    }
-    if action == "DeleteApi" {
-        return v2_delete_api(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id)
-    }
-    if action == "DeleteCorsConfiguration" {
-        return v2_delete_cors(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id)
-    }
-    if action == "CreateRoute" {
-        return v2_create_route(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req_id, true)
-    }
-    if action == "GetRoutes" {
-        return v2_get_routes(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetRoute" {
-        return v2_get_route(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateRoute" {
-        return v2_update_route(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteRoute" {
-        return v2_delete_route(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateRouteResponse" {
-        return v2_create_route_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "GetRouteResponses" {
-        return v2_get_route_responses(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "GetRouteResponse" {
-        return v2_get_route_response(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            json_str_ci(body, "routeResponseId", "RouteResponseId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateRouteResponse" {
-        return v2_update_route_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            json_str_ci(body, "routeResponseId", "RouteResponseId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteRouteResponse" {
-        return v2_delete_route_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "routeId", "RouteId") ?? "",
-            json_str_ci(body, "routeResponseId", "RouteResponseId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateIntegration" {
-        return v2_create_integration(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req_id, true)
-    }
-    if action == "GetIntegrations" {
-        return v2_get_integrations(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetIntegration" {
-        return v2_get_integration(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateIntegration" {
-        return v2_update_integration(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteIntegration" {
-        return v2_delete_integration(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateIntegrationResponse" {
-        return v2_create_integration_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "GetIntegrationResponses" {
-        return v2_get_integration_responses(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "GetIntegrationResponse" {
-        return v2_get_integration_response(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            json_str_ci(body, "integrationResponseId", "IntegrationResponseId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateIntegrationResponse" {
-        return v2_update_integration_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            json_str_ci(body, "integrationResponseId", "IntegrationResponseId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteIntegrationResponse" {
-        return v2_delete_integration_response(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "integrationId", "IntegrationId") ?? "",
-            json_str_ci(body, "integrationResponseId", "IntegrationResponseId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateStage" {
-        return v2_create_stage(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req.caller, true)
-    }
-    if action == "GetStages" {
-        return v2_get_stages(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetStage" {
-        return v2_get_stage(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "stageName", "StageName") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateStage" {
-        return v2_update_stage(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "stageName", "StageName") ?? "",
-            body,
-            req.caller,
-            true,
-        )
-    }
-    if action == "DeleteStage" {
-        return v2_delete_stage(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "stageName", "StageName") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateDeployment" {
-        return v2_create_deployment(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req.caller, true)
-    }
-    if action == "GetDeployments" {
-        return v2_get_deployments(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetDeployment" {
-        return v2_get_deployment(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "deploymentId", "DeploymentId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateDeployment" {
-        return v2_update_deployment(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "deploymentId", "DeploymentId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteDeployment" {
-        return v2_delete_deployment(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "deploymentId", "DeploymentId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateAuthorizer" {
-        return v2_create_authorizer(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req_id, true)
-    }
-    if action == "GetAuthorizers" {
-        return v2_get_authorizers(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetAuthorizer" {
-        return v2_get_authorizer(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "authorizerId", "AuthorizerId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateAuthorizer" {
-        return v2_update_authorizer(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "authorizerId", "AuthorizerId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteAuthorizer" {
-        return v2_delete_authorizer(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "authorizerId", "AuthorizerId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateModel" {
-        return v2_create_model(mut s, json_str_ci(body, "apiId", "ApiId") ?? "", body, req_id, true)
-    }
-    if action == "GetModels" {
-        return v2_get_models(s, json_str_ci(body, "apiId", "ApiId") ?? "", req_id, true)
-    }
-    if action == "GetModel" {
-        return v2_get_model(
-            s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "modelId", "ModelId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateModel" {
-        return v2_update_model(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "modelId", "ModelId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteModel" {
-        return v2_delete_model(
-            mut s,
-            json_str_ci(body, "apiId", "ApiId") ?? "",
-            json_str_ci(body, "modelId", "ModelId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateDomainName" { return v2_create_domain(mut s, body, req.caller, true) }
-    if action == "GetDomainNames" { return v2_get_domains(s, req_id, true) }
-    if action == "GetDomainName" {
-        return v2_get_domain(s, json_str_ci(body, "domainName", "DomainName") ?? "", req_id, true)
-    }
-    if action == "UpdateDomainName" {
-        return v2_update_domain(mut s, json_str_ci(body, "domainName", "DomainName") ?? "", body, req_id, true)
-    }
-    if action == "DeleteDomainName" {
-        return v2_delete_domain(mut s, json_str_ci(body, "domainName", "DomainName") ?? "", req_id)
-    }
-    if action == "CreateApiMapping" {
-        return v2_create_api_mapping(mut s, json_str_ci(body, "domainName", "DomainName") ?? "", body, req_id, true)
-    }
-    if action == "GetApiMappings" {
-        return v2_get_api_mappings(s, json_str_ci(body, "domainName", "DomainName") ?? "", req_id, true)
-    }
-    if action == "GetApiMapping" {
-        return v2_get_api_mapping(
-            s,
-            json_str_ci(body, "domainName", "DomainName") ?? "",
-            json_str_ci(body, "apiMappingId", "ApiMappingId") ?? "",
-            req_id,
-            true,
-        )
-    }
-    if action == "UpdateApiMapping" {
-        return v2_update_api_mapping(
-            mut s,
-            json_str_ci(body, "domainName", "DomainName") ?? "",
-            json_str_ci(body, "apiMappingId", "ApiMappingId") ?? "",
-            body,
-            req_id,
-            true,
-        )
-    }
-    if action == "DeleteApiMapping" {
-        return v2_delete_api_mapping(
-            mut s,
-            json_str_ci(body, "domainName", "DomainName") ?? "",
-            json_str_ci(body, "apiMappingId", "ApiMappingId") ?? "",
-            req_id,
-        )
-    }
-    if action == "CreateVpcLink" { return v2_create_vpc_link(mut s, body, req.caller, true) }
-    if action == "GetVpcLinks" { return v2_get_vpc_links(s, req_id, true) }
-    if action == "GetVpcLink" {
-        return v2_get_vpc_link(s, json_str_ci(body, "vpcLinkId", "VpcLinkId") ?? "", req_id, true)
-    }
-    if action == "UpdateVpcLink" {
-        return v2_update_vpc_link(mut s, json_str_ci(body, "vpcLinkId", "VpcLinkId") ?? "", body, req_id, true)
-    }
-    if action == "DeleteVpcLink" {
-        return v2_delete_vpc_link(mut s, json_str_ci(body, "vpcLinkId", "VpcLinkId") ?? "", req_id)
-    }
-    if action == "GetTags" {
-        let arn = json_str_ci(body, "resourceArn", "ResourceArn") ?? ""
-        let tags = lookup_tags_for_arn(s, arn)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("Tags")
-        floci_core.write_secure_str_map(mut w, tags)
-        w.end_object()
-        return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-    }
-    if action == "TagResource" {
-        let arn = json_str_ci(body, "resourceArn", "ResourceArn") ?? ""
-        put_tags_for_arn(mut s, arn, json_str_map_ci(body, "tags", "Tags"))
-        return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(201u16, "{}").with_request_id(req_id))
-    }
-    if action == "UntagResource" {
-        let arn = json_str_ci(body, "resourceArn", "ResourceArn") ?? ""
-        delete_tags_for_arn(mut s, arn, json_str_list_ci(body, "tagKeys", "TagKeys"))
-        return ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
-    }
-
-    bad_request_response("Unsupported API Gateway v2 action: $action", req_id)
 }
 
 // ────────────────────────── REST-JSON /v2/... Routers ──────────────────────────
 
-priv fn dispatch_v2_apis_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
+priv fn dispatch_v2_apis_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
     let n = segs.len()
-    let body = floci_core.parse_json_or_empty(req.body)
-
-    // /v2/apis
+    let body = v2_lower_keys(floci_core.parse_json_or_empty(req.body), 0u8)
     if n == 2u64 {
         return match req.method {
-            .Post => v2_create_api(mut s, body, req.caller, false),
+            .Post => v2_create_api(mut s, body, req.caller, false)?,
             .Get => v2_get_apis(s, req.caller, false),
-            _ => bad_request_response("Unsupported method on /v2/apis", req_id),
+            _ => fail apigw_bad_request("Unsupported method on /v2/apis"),
         }
     }
-
-    let api_id = floci_core.percent_decode_str(segs[2])
-
-    // /v2/apis/{apiId}
+    let aid = floci_core.percent_decode_str(segs[2])
     if n == 3u64 {
         return match req.method {
-            .Get => v2_get_api(s, api_id, req_id, false),
-            .Patch => v2_update_api(mut s, api_id, body, req_id, false),
-            .Delete => v2_delete_api(mut s, api_id, req_id),
-            _ => bad_request_response("Unsupported method on /v2/apis/{apiId}", req_id),
+            .Get => v2_dto_resp(200u16, to_v2_api_dto(v2_api(s, aid)?, false), req_id, false),
+            .Patch => v2_update_api(mut s, aid, body, req_id, false)?,
+            .Delete => v2_delete_api(mut s, aid, req_id)?,
+            _ => fail apigw_bad_request("Unsupported method on /v2/apis/{apiId}"),
         }
     }
-
     let sub = segs[3]
-
-    // /v2/apis/{apiId}/cors
-    if n == 4u64 && sub == "cors" && req.method is .Delete {
-        return v2_delete_cors(mut s, api_id, req_id)
-    }
-
-    // /v2/apis/{apiId}/routes[/{routeId}[/routeresponses[/{rrId}]]]
+    if n == 4u64 && sub == "cors" && req.method is .Delete { return v2_delete_cors(mut s, aid, req_id)? }
     if sub == "routes" {
         if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_route(mut s, api_id, body, req_id, false),
-                .Get => v2_get_routes(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /routes", req_id),
-            }
+            return match req.method { .Post => v2_create_route(mut s, aid, body, req_id, false)?, .Get => v2_get_routes(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /routes") }
         }
-        let route_id = floci_core.percent_decode_str(segs[4])
+        let rid = floci_core.percent_decode_str(segs[4])
         if n == 5u64 {
             return match req.method {
-                .Get => v2_get_route(s, api_id, route_id, req_id, false),
-                .Patch => v2_update_route(mut s, api_id, route_id, body, req_id, false),
-                .Delete => v2_delete_route(mut s, api_id, route_id, req_id),
-                _ => bad_request_response("Unsupported method on /routes/{routeId}", req_id),
+                .Get => { let (_a, r) = v2_route(s, aid, rid)?; v2_dto_resp(200u16, to_v2_route_dto(r), req_id, false) },
+                .Patch => v2_update_route(mut s, aid, rid, body, req_id, false)?,
+                .Delete => v2_delete_route(mut s, aid, rid, req_id)?,
+                _ => fail apigw_bad_request("Unsupported method on /routes/{routeId}"),
             }
         }
         if n >= 6u64 && segs[5] == "routeresponses" {
             if n == 6u64 {
-                return match req.method {
-                    .Post => v2_create_route_response(mut s, api_id, route_id, body, req_id, false),
-                    .Get => v2_get_route_responses(s, api_id, route_id, req_id, false),
-                    _ => bad_request_response("Unsupported method on /routeresponses", req_id),
-                }
+                return match req.method { .Post => v2_create_route_response(mut s, aid, rid, body, req_id, false)?, .Get => v2_get_route_responses(s, aid, rid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /routeresponses") }
             }
             if n == 7u64 {
-                let rr_id = floci_core.percent_decode_str(segs[6])
+                let rrid = floci_core.percent_decode_str(segs[6])
                 return match req.method {
-                    .Get => v2_get_route_response(s, api_id, route_id, rr_id, req_id, false),
-                    .Patch => v2_update_route_response(mut s, api_id, route_id, rr_id, body, req_id, false),
-                    .Delete => v2_delete_route_response(mut s, api_id, route_id, rr_id, req_id),
-                    _ => bad_request_response("Unsupported method on /routeresponses/{id}", req_id),
+                    .Get => v2_get_route_response(s, aid, rid, rrid, req_id, false)?,
+                    .Patch => v2_update_route_response(mut s, aid, rid, rrid, body, req_id, false)?,
+                    .Delete => v2_delete_route_response(mut s, aid, rid, rrid, req_id)?,
+                    _ => fail apigw_bad_request("Unsupported method on /routeresponses/{id}"),
                 }
             }
         }
     }
-
-    // /v2/apis/{apiId}/integrations[/{integrationId}[/integrationresponses[/{irId}]]]
     if sub == "integrations" {
         if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_integration(mut s, api_id, body, req_id, false),
-                .Get => v2_get_integrations(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /integrations", req_id),
-            }
+            return match req.method { .Post => v2_create_integration(mut s, aid, body, req_id, false)?, .Get => v2_get_integrations(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /integrations") }
         }
-        let int_id = floci_core.percent_decode_str(segs[4])
+        let iid = floci_core.percent_decode_str(segs[4])
         if n == 5u64 {
             return match req.method {
-                .Get => v2_get_integration(s, api_id, int_id, req_id, false),
-                .Patch => v2_update_integration(mut s, api_id, int_id, body, req_id, false),
-                .Delete => v2_delete_integration(mut s, api_id, int_id, req_id),
-                _ => bad_request_response("Unsupported method on /integrations/{id}", req_id),
+                .Get => { let (_a, i) = v2_integration(s, aid, iid)?; v2_dto_resp(200u16, to_v2_integration_dto(i), req_id, false) },
+                .Patch => v2_update_integration(mut s, aid, iid, body, req_id, false)?,
+                .Delete => v2_delete_integration(mut s, aid, iid, req_id)?,
+                _ => fail apigw_bad_request("Unsupported method on /integrations/{id}"),
             }
         }
         if n >= 6u64 && segs[5] == "integrationresponses" {
             if n == 6u64 {
-                return match req.method {
-                    .Post => v2_create_integration_response(mut s, api_id, int_id, body, req_id, false),
-                    .Get => v2_get_integration_responses(s, api_id, int_id, req_id, false),
-                    _ => bad_request_response("Unsupported method on /integrationresponses", req_id),
-                }
+                return match req.method { .Post => v2_create_integration_response(mut s, aid, iid, body, req_id, false)?, .Get => v2_get_integration_responses(s, aid, iid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /integrationresponses") }
             }
             if n == 7u64 {
-                let ir_id = floci_core.percent_decode_str(segs[6])
+                let irid = floci_core.percent_decode_str(segs[6])
                 return match req.method {
-                    .Get => v2_get_integration_response(s, api_id, int_id, ir_id, req_id, false),
-                    .Patch => v2_update_integration_response(mut s, api_id, int_id, ir_id, body, req_id, false),
-                    .Delete => v2_delete_integration_response(mut s, api_id, int_id, ir_id, req_id),
-                    _ => bad_request_response("Unsupported method on /integrationresponses/{id}", req_id),
+                    .Get => v2_get_integration_response(s, aid, iid, irid, req_id, false)?,
+                    .Patch => v2_update_integration_response(mut s, aid, iid, irid, body, req_id, false)?,
+                    .Delete => v2_delete_integration_response(mut s, aid, iid, irid, req_id)?,
+                    _ => fail apigw_bad_request("Unsupported method on /integrationresponses/{id}"),
                 }
             }
         }
     }
-
-    // /v2/apis/{apiId}/stages[/{stageName}]
     if sub == "stages" {
-        if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_stage(mut s, api_id, body, req.caller, false),
-                .Get => v2_get_stages(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /stages", req_id),
-            }
-        }
-        let stage_name = floci_core.percent_decode_str(segs[4])
+        if n == 4u64 { return match req.method { .Post => v2_create_stage(mut s, aid, body, req.caller, false)?, .Get => v2_get_stages(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /stages") } }
         if n == 5u64 {
-            return match req.method {
-                .Get => v2_get_stage(s, api_id, stage_name, req_id, false),
-                .Patch => v2_update_stage(mut s, api_id, stage_name, body, req.caller, false),
-                .Delete => v2_delete_stage(mut s, api_id, stage_name, req_id),
-                _ => bad_request_response("Unsupported method on /stages/{stageName}", req_id),
-            }
+            let st = floci_core.percent_decode_str(segs[4])
+            return match req.method { .Get => v2_get_stage(s, aid, st, req_id, false)?, .Patch => v2_update_stage(mut s, aid, st, body, req.caller, false)?, .Delete => v2_delete_stage(mut s, aid, st, req_id)?, _ => fail apigw_bad_request("Unsupported method on /stages/{stageName}") }
         }
     }
-
-    // /v2/apis/{apiId}/deployments[/{depId}]
     if sub == "deployments" {
-        if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_deployment(mut s, api_id, body, req.caller, false),
-                .Get => v2_get_deployments(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /deployments", req_id),
-            }
-        }
+        if n == 4u64 { return match req.method { .Post => v2_create_deployment(mut s, aid, body, req.caller, false)?, .Get => v2_get_deployments(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /deployments") } }
         if n == 5u64 {
-            let dep_id = floci_core.percent_decode_str(segs[4])
-            return match req.method {
-                .Get => v2_get_deployment(s, api_id, dep_id, req_id, false),
-                .Patch => v2_update_deployment(mut s, api_id, dep_id, body, req_id, false),
-                .Delete => v2_delete_deployment(mut s, api_id, dep_id, req_id),
-                _ => bad_request_response("Unsupported method on /deployments/{id}", req_id),
-            }
+            let did = floci_core.percent_decode_str(segs[4])
+            return match req.method { .Get => v2_get_deployment(s, aid, did, req_id, false)?, .Patch => v2_update_deployment(mut s, aid, did, body, req_id, false)?, .Delete => v2_delete_deployment(mut s, aid, did, req_id)?, _ => fail apigw_bad_request("Unsupported method on /deployments/{id}") }
         }
     }
-
-    // /v2/apis/{apiId}/authorizers[/{authId}]
     if sub == "authorizers" {
-        if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_authorizer(mut s, api_id, body, req_id, false),
-                .Get => v2_get_authorizers(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /authorizers", req_id),
-            }
-        }
+        if n == 4u64 { return match req.method { .Post => v2_create_authorizer(mut s, aid, body, req_id, false)?, .Get => v2_get_authorizers(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /authorizers") } }
         if n == 5u64 {
-            let auth_id = floci_core.percent_decode_str(segs[4])
-            return match req.method {
-                .Get => v2_get_authorizer(s, api_id, auth_id, req_id, false),
-                .Patch => v2_update_authorizer(mut s, api_id, auth_id, body, req_id, false),
-                .Delete => v2_delete_authorizer(mut s, api_id, auth_id, req_id),
-                _ => bad_request_response("Unsupported method on /authorizers/{id}", req_id),
-            }
+            let auid = floci_core.percent_decode_str(segs[4])
+            return match req.method { .Get => v2_get_authorizer(s, aid, auid, req_id, false)?, .Patch => v2_update_authorizer(mut s, aid, auid, body, req_id, false)?, .Delete => v2_delete_authorizer(mut s, aid, auid, req_id)?, _ => fail apigw_bad_request("Unsupported method on /authorizers/{id}") }
         }
     }
-
-    // /v2/apis/{apiId}/models[/{modelId}]
     if sub == "models" {
-        if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_model(mut s, api_id, body, req_id, false),
-                .Get => v2_get_models(s, api_id, req_id, false),
-                _ => bad_request_response("Unsupported method on /models", req_id),
-            }
-        }
+        if n == 4u64 { return match req.method { .Post => v2_create_model(mut s, aid, body, req_id, false)?, .Get => v2_get_models(s, aid, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /models") } }
         if n == 5u64 {
-            let model_id = floci_core.percent_decode_str(segs[4])
-            return match req.method {
-                .Get => v2_get_model(s, api_id, model_id, req_id, false),
-                .Patch => v2_update_model(mut s, api_id, model_id, body, req_id, false),
-                .Delete => v2_delete_model(mut s, api_id, model_id, req_id),
-                _ => bad_request_response("Unsupported method on /models/{id}", req_id),
-            }
+            let mid = floci_core.percent_decode_str(segs[4])
+            return match req.method { .Get => v2_get_model(s, aid, mid, req_id, false)?, .Patch => v2_update_model(mut s, aid, mid, body, req_id, false)?, .Delete => v2_delete_model(mut s, aid, mid, req_id)?, _ => fail apigw_bad_request("Unsupported method on /models/{id}") }
         }
         if n == 6u64 && segs[5] == "template" && req.method is .Get {
-            let model_id = floci_core.percent_decode_str(segs[4])
-            let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-                return not_found_response("Invalid API identifier specified", req_id)
-            }
-            if !api.models.contains(model_id) {
-                return not_found_response("Invalid Model identifier specified", req_id)
-            }
-            return respond_default_model_template(req_id)
+            let api = v2_api(s, aid)?
+            if !api.models.contains(floci_core.percent_decode_str(segs[4])) { fail apigw_not_found("Invalid Model identifier specified") }
+            return v1_json_resp(200u16, V1TemplateValueDto { value: "{}" }, req_id)
         }
     }
-
-    not_found_response("Unknown API Gateway v2 resource", req_id)
+    fail apigw_not_found("Unknown API Gateway v2 resource")
 }
 
-priv fn dispatch_v2_domains_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
+priv fn dispatch_v2_domains_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
     let n = segs.len()
-    let body = floci_core.parse_json_or_empty(req.body)
-
+    let body = v2_lower_keys(floci_core.parse_json_or_empty(req.body), 0u8)
     if n == 2u64 {
-        return match req.method {
-            .Post => v2_create_domain(mut s, body, req.caller, false),
-            .Get => v2_get_domains(s, req_id, false),
-            _ => bad_request_response("Unsupported method on /v2/domainnames", req_id),
-        }
+        return match req.method { .Post => v2_create_domain(mut s, body, req.caller, false)?, .Get => v2_get_domains(s, req_id, false), _ => fail apigw_bad_request("Unsupported method on /v2/domainnames") }
     }
-
-    let domain = floci_core.percent_decode_str(segs[2])
-
+    let dom = floci_core.percent_decode_str(segs[2])
     if n == 3u64 {
         return match req.method {
-            .Get => v2_get_domain(s, domain, req_id, false),
-            .Patch => v2_update_domain(mut s, domain, body, req_id, false),
-            .Delete => v2_delete_domain(mut s, domain, req_id),
-            _ => bad_request_response("Unsupported method on /v2/domainnames/{domainName}", req_id),
+            .Get => v2_dto_resp(200u16, to_v2_domain_dto(v2_domain(s, dom)?), req_id, false),
+            .Patch => v2_update_domain(mut s, dom, body, req_id, false)?,
+            .Delete => v2_delete_domain(mut s, dom, req_id)?,
+            _ => fail apigw_bad_request("Unsupported method on /v2/domainnames/{domainName}"),
         }
     }
-
     if n >= 4u64 && segs[3] == "apimappings" {
-        if n == 4u64 {
-            return match req.method {
-                .Post => v2_create_api_mapping(mut s, domain, body, req_id, false),
-                .Get => v2_get_api_mappings(s, domain, req_id, false),
-                _ => bad_request_response("Unsupported method on /apimappings", req_id),
-            }
-        }
+        if n == 4u64 { return match req.method { .Post => v2_create_api_mapping(mut s, dom, body, req_id, false)?, .Get => v2_get_api_mappings(s, dom, req_id, false)?, _ => fail apigw_bad_request("Unsupported method on /apimappings") } }
         if n == 5u64 {
-            let mapping_id = floci_core.percent_decode_str(segs[4])
-            return match req.method {
-                .Get => v2_get_api_mapping(s, domain, mapping_id, req_id, false),
-                .Patch => v2_update_api_mapping(mut s, domain, mapping_id, body, req_id, false),
-                .Delete => v2_delete_api_mapping(mut s, domain, mapping_id, req_id),
-                _ => bad_request_response("Unsupported method on /apimappings/{id}", req_id),
-            }
+            let mid = floci_core.percent_decode_str(segs[4])
+            return match req.method { .Get => v2_get_api_mapping(s, dom, mid, req_id, false)?, .Patch => v2_update_api_mapping(mut s, dom, mid, body, req_id, false)?, .Delete => v2_delete_api_mapping(mut s, dom, mid, req_id)?, _ => fail apigw_bad_request("Unsupported method on /apimappings/{id}") }
         }
     }
-
-    not_found_response("Invalid domain name identifier specified", req_id)
+    fail apigw_not_found("Invalid domain name identifier specified")
 }
 
-priv fn dispatch_v2_vpclinks_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
+priv fn dispatch_v2_vpclinks_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
     let req_id = req.caller.request_id.clone()
     let n = segs.len()
-    let body = floci_core.parse_json_or_empty(req.body)
-
-    if n == 2u64 {
-        return match req.method {
-            .Post => v2_create_vpc_link(mut s, body, req.caller, false),
-            .Get => v2_get_vpc_links(s, req_id, false),
-            _ => bad_request_response("Unsupported method on /v2/vpclinks", req_id),
-        }
-    }
+    let body = v2_lower_keys(floci_core.parse_json_or_empty(req.body), 0u8)
+    if n == 2u64 { return match req.method { .Post => v2_create_vpc_link(mut s, body, req.caller, false), .Get => v2_get_vpc_links(s, req_id, false), _ => fail apigw_bad_request("Unsupported method on /v2/vpclinks") } }
     if n == 3u64 {
-        let link_id = floci_core.percent_decode_str(segs[2])
-        return match req.method {
-            .Get => v2_get_vpc_link(s, link_id, req_id, false),
-            .Patch => v2_update_vpc_link(mut s, link_id, body, req_id, false),
-            .Delete => v2_delete_vpc_link(mut s, link_id, req_id),
-            _ => bad_request_response("Unsupported method on /v2/vpclinks/{id}", req_id),
-        }
+        let vlid = floci_core.percent_decode_str(segs[2])
+        return match req.method { .Get => v2_get_vpc_link(s, vlid, req_id, false)?, .Patch => v2_update_vpc_link(mut s, vlid, body, req_id, false)?, .Delete => v2_delete_vpc_link(mut s, vlid, req_id)?, _ => fail apigw_bad_request("Unsupported method on /v2/vpclinks/{id}") }
     }
-    not_found_response("Invalid VpcLink identifier specified", req_id)
+    fail apigw_not_found("Invalid VpcLink identifier specified")
 }
 
-priv fn dispatch_v2_tags_rest(mut s: ApiGatewayState, req: floci_core.AwsRequest, segs: Vec<str>) -> ApiGatewayDispatchResult {
-    dispatch_tags_for_arn(mut s, req, segs, 2u64, true)
-}
-
-// ────────────────────────── API Gateway v2 Operations ──────────────────────────
+// ────────────────────────── API Gateway v2 API & Route Operations ──────────────────────────
 
 priv fn parse_cors_v2(v: std.json.Value) -> Option<CorsConfigV2> {
-    let .Some(c) = json_get_ci(v, "corsConfiguration", "CorsConfiguration") else {
-        return .None
-    }
-    if !c.is_object() {
-        return .None
-    }
+    let .Some(c) = floci_core.json_get(v, "corsConfiguration") else { return .None }
+    if !c.is_object() { return .None }
     .Some(CorsConfigV2 {
-        allow_credentials: json_bool_ci(c, "allowCredentials", "AllowCredentials") ?? false,
-        allow_headers: json_str_list_ci(c, "allowHeaders", "AllowHeaders"),
-        allow_methods: json_str_list_ci(c, "allowMethods", "AllowMethods"),
-        allow_origins: json_str_list_ci(c, "allowOrigins", "AllowOrigins"),
-        expose_headers: json_str_list_ci(c, "exposeHeaders", "ExposeHeaders"),
-        max_age: json_i64_ci(c, "maxAge", "MaxAge"),
+        allow_credentials: floci_core.json_bool(c, "allowCredentials") ?? false,
+        allow_headers: floci_core.json_str_list(c, "allowHeaders"),
+        allow_methods: floci_core.json_str_list(c, "allowMethods"),
+        allow_origins: floci_core.json_str_list(c, "allowOrigins"),
+        expose_headers: floci_core.json_str_list(c, "exposeHeaders"),
+        max_age: floci_core.json_i64(c, "maxAge"),
     })
 }
 
-priv fn v2_create_api(
-    mut s: ApiGatewayState,
-    body: std.json.Value,
-    caller: floci_core.CallerContext,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let req_id = caller.request_id.clone()
-    let name = json_str_ci(body, "name", "Name") ?? ""
-    if name.trim().is_empty() {
-        return bad_request_response("Api name cannot be empty", req_id)
+priv fn v2_create_api(mut s: ApiGatewayState, body: std.json.Value, caller: floci_core.CallerContext, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let name = jb(body, "name")
+    if name.trim().is_empty() { fail apigw_bad_request("Api name cannot be empty") }
+    let proto = floci_core.ascii_upper(floci_core.json_str_or(body, "protocolType", "HTTP"))
+    if proto != "HTTP" && proto != "WEBSOCKET" { fail apigw_bad_request("Invalid protocolType: $proto") }
+    let raw_rse = floci_core.json_str(body, "routeSelectionExpression")
+    if proto == "WEBSOCKET" {
+        let missing = if raw_rse is .Some(v) { v.trim().is_empty() } else { true }
+        if missing { fail apigw_bad_request("RouteSelectionExpression is required for WEBSOCKET APIs") }
     }
-    let proto = floci_core.ascii_upper(json_str_ci(body, "protocolType", "ProtocolType") ?? "HTTP")
-    if proto != "HTTP" && proto != "WEBSOCKET" {
-        return bad_request_response("Invalid protocolType: $proto", req_id)
-    }
-
     let api_id = next_apigw_id(mut s.rng, 10u64)
     let now_ms = caller.now_epoch_ms
-    let raw_rse = json_str_ci(body, "routeSelectionExpression", "RouteSelectionExpression")
-    if proto == "WEBSOCKET" {
-        let missing = match raw_rse {
-            .Some(v) => v.trim().is_empty(),
-            .None => true,
-        }
-        if missing {
-            return bad_request_response("RouteSelectionExpression is required for WEBSOCKET APIs", req_id)
-        }
-    }
-    let default_rse = if proto == "HTTP" { r"${request.method} ${request.path}" } else { r"$request.body.action" }
-    let rse = raw_rse ?? default_rse
-    let akse = json_str_ci(body, "apiKeySelectionExpression", "ApiKeySelectionExpression") ?? r"$request.header.x-api-key"
+    let rse = raw_rse ?? (if proto == "HTTP" { r"${request.method} ${request.path}" } else { r"$request.body.action" })
+    let akse = floci_core.json_str(body, "apiKeySelectionExpression") ?? r"$request.header.x-api-key"
     let scheme = if proto == "WEBSOCKET" { "wss" } else { "https" }
-    let endpoint = "$scheme://$api_id.execute-api.${caller.aws_region}.amazonaws.com"
 
-    let routes: std.SecureMap<str, RouteV2> = std.SecureMap.with_key(floci_core.default_sip_key())
-    let integrations: std.SecureMap<str, IntegrationV2> = std.SecureMap.with_key(floci_core.default_sip_key())
-    let stages: std.SecureMap<str, StageV2> = std.SecureMap.with_key(floci_core.default_sip_key())
-
-    // Quick-create support for HTTP APIs with `target` (+ optional `routeKey`).
+    let routes: Map<str, RouteV2> = Map.new()
+    let integrations: Map<str, IntegrationV2> = Map.new()
+    let stages: Map<str, StageV2> = Map.new()
     if proto == "HTTP" {
-        if json_str_ci(body, "target", "Target") is .Some(target_uri) {
+        if floci_core.json_str(body, "target") is .Some(target_uri) {
             if !target_uri.trim().is_empty() {
-                let int_id = next_apigw_id(mut s.rng, 7u64)
-                let is_http_target = target_uri.starts_with("http://") || target_uri.starts_with("https://")
-                let int_type = if is_http_target { "HTTP_PROXY" } else { "AWS_PROXY" }
-                let int_method: Option<str> = if is_http_target { .Some("ANY") } else { .Some("POST") }
-                let pfv = if is_http_target { "1.0" } else { "2.0" }
-                let _ = integrations.put(int_id.clone(), IntegrationV2 {
-                    integration_id: int_id.clone(),
-                    integration_type: int_type,
-                    integration_subtype: .None,
-                    integration_method: int_method,
-                    integration_uri: .Some(target_uri),
-                    connection_type: "INTERNET",
-                    connection_id: .None,
-                    credentials_arn: json_str_ci(body, "credentialsArn", "CredentialsArn"),
-                    description: .None,
-                    passthrough_behavior: .None,
-                    payload_format_version: pfv,
-                    content_handling_strategy: .None,
-                    template_selection_expression: .None,
-                    timeout_in_millis: 30000i64,
-                    request_parameters: std.SecureMap.with_key(floci_core.default_sip_key()),
-                    request_templates: std.SecureMap.with_key(floci_core.default_sip_key()),
-                    response_parameters_json: .None,
-                    integration_responses: std.SecureMap.with_key(floci_core.default_sip_key()),
+                let iid = next_apigw_id(mut s.rng, 7u64)
+                let is_http = target_uri.starts_with("http://") || target_uri.starts_with("https://")
+                integrations.insert(iid.clone(), IntegrationV2 {
+                    integration_id: iid.clone(), integration_type: if is_http { "HTTP_PROXY" } else { "AWS_PROXY" },
+                    integration_subtype: .None, integration_method: .Some(if is_http { "ANY" } else { "POST" }),
+                    integration_uri: .Some(target_uri), connection_type: "INTERNET", connection_id: .None,
+                    credentials_arn: floci_core.json_str(body, "credentialsArn"), description: .None, passthrough_behavior: .None,
+                    payload_format_version: if is_http { "1.0" } else { "2.0" }, content_handling_strategy: .None,
+                    template_selection_expression: .None, timeout_in_millis: 30000i64,
+                    request_parameters: Map.new(), request_templates: Map.new(), response_parameters_json: .None, integration_responses: Map.new(),
                 })
-
-                let route_id = next_apigw_id(mut s.rng, 7u64)
-                let route_key = json_str_ci(body, "routeKey", "RouteKey") ?? r"$default"
-                let _ = routes.put(route_id.clone(), RouteV2 {
-                    route_id,
-                    route_key,
-                    authorization_type: "NONE",
-                    authorizer_id: .None,
-                    authorization_scopes: [],
-                    api_key_required: false,
-                    operation_name: .None,
-                    model_selection_expression: .None,
-                    route_response_selection_expression: .None,
-                    target: .Some("integrations/$int_id"),
-                    request_models: std.SecureMap.with_key(floci_core.default_sip_key()),
-                    request_parameters: std.SecureMap.with_key(floci_core.default_sip_key()),
-                    route_responses: std.SecureMap.with_key(floci_core.default_sip_key()),
+                let rid = next_apigw_id(mut s.rng, 7u64)
+                routes.insert(rid.clone(), RouteV2 {
+                    route_id: rid, route_key: floci_core.json_str(body, "routeKey") ?? r"$default",
+                    authorization_type: "NONE", authorizer_id: .None, authorization_scopes: [], api_key_required: false,
+                    operation_name: .None, model_selection_expression: .None, route_response_selection_expression: .None,
+                    target: .Some("integrations/$iid"), request_models: Map.new(), request_parameters: Map.new(), route_responses: Map.new(),
                 })
-
-                let _ = stages.put(r"$default", StageV2 {
-                    stage_name: r"$default",
-                    deployment_id: .None,
-                    description: .None,
-                    auto_deploy: true,
-                    stage_variables: std.SecureMap.with_key(floci_core.default_sip_key()),
-                    access_log_destination_arn: .None,
-                    access_log_format: .None,
-                    created_date_ms: now_ms,
-                    last_updated_date_ms: now_ms,
-                    tags: std.SecureMap.with_key(floci_core.default_sip_key()),
+                stages.insert(r"$default", StageV2 {
+                    stage_name: r"$default", deployment_id: .None, description: .None, auto_deploy: true,
+                    stage_variables: Map.new(), access_log_destination_arn: .None, access_log_format: .None,
+                    created_date_ms: now_ms, last_updated_date_ms: now_ms, tags: Map.new(),
                 })
             }
         }
     }
 
     let api = HttpApiV2 {
-        api_id: api_id.clone(),
-        account_id: caller.account_id.clone(),
-        aws_region: caller.aws_region.clone(),
-        name,
-        protocol_type: proto,
-        description: json_str_ci(body, "description", "Description"),
-        version: json_str_ci(body, "version", "Version"),
-        api_endpoint: endpoint,
-        api_key_selection_expression: akse,
-        route_selection_expression: rse,
-        disable_execute_api_endpoint: json_bool_ci(body, "disableExecuteApiEndpoint", "DisableExecuteApiEndpoint") ?? false,
-        disable_schema_validation: json_bool_ci(body, "disableSchemaValidation", "DisableSchemaValidation") ?? false,
-        created_date_ms: now_ms,
-        cors_configuration: parse_cors_v2(body),
-        tags: json_str_map_ci(body, "tags", "Tags"),
-        routes,
-        integrations,
-        stages,
-        deployments: std.SecureMap.with_key(floci_core.default_sip_key()),
-        authorizers: std.SecureMap.with_key(floci_core.default_sip_key()),
-        models: std.SecureMap.with_key(floci_core.default_sip_key()),
+        api_id: api_id.clone(), account_id: caller.account_id.clone(), aws_region: caller.aws_region.clone(),
+        name, protocol_type: proto, description: floci_core.json_str(body, "description"), version: floci_core.json_str(body, "version"),
+        api_endpoint: "$scheme://$api_id.execute-api.${caller.aws_region}.amazonaws.com",
+        api_key_selection_expression: akse, route_selection_expression: rse,
+        disable_execute_api_endpoint: floci_core.json_bool(body, "disableExecuteApiEndpoint") ?? false,
+        disable_schema_validation: floci_core.json_bool(body, "disableSchemaValidation") ?? false,
+        created_date_ms: now_ms, cors_configuration: parse_cors_v2(body), tags: floci_core.json_str_map(body, "tags"),
+        routes, integrations, stages, deployments: Map.new(), authorizers: Map.new(), models: Map.new(),
     }
-
-    let w = std.json.Writer.new()
-    write_v2_api(mut w, api, pascal)
-    let json_out = w.finish()
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(201u16, json_out).with_request_id(req_id))
+    let out = to_v2_api_dto(api, pascal)
+    s.v2_apis.insert(api_id, move api)
+    v2_dto_resp(201u16, out, caller.request_id, pascal)
 }
 
 priv fn v2_get_apis(s: ApiGatewayState, caller: floci_core.CallerContext, pascal: bool) -> ApiGatewayDispatchResult {
-    let pairs = floci_core.secure_map_entries(s.v2_apis)
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    let w = begin_v2_items_array(pascal)
-    for pair in pairs {
-        if pair.1.aws_region == caller.aws_region && pair.1.account_id == caller.account_id {
-            write_v2_api(mut w, pair.1, pascal)
-        }
+    let items: Vec<V2ApiDto> = []
+    for api in floci_core.sorted_map_values<HttpApiV2>(s.v2_apis) {
+        if api.aws_region == caller.aws_region && api.account_id == caller.account_id { items.push(to_v2_api_dto(api, pascal)) }
     }
-    w.end_array()
-    w.end_object()
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(caller.request_id))
+    v2_items_resp(move items, caller.request_id, pascal)
 }
 
-priv fn v2_get_api(s: ApiGatewayState, api_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
-    let w = std.json.Writer.new()
-    write_v2_api(mut w, api, pascal)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+priv fn v2_update_api(mut s: ApiGatewayState, api_id: str, body: std.json.Value, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    if floci_core.json_str(body, "name") is .Some(v) { api.name = v }
+    if floci_core.json_str(body, "description") is .Some(v) { api.description = .Some(v) }
+    if floci_core.json_str(body, "version") is .Some(v) { api.version = .Some(v) }
+    if floci_core.json_str(body, "routeSelectionExpression") is .Some(v) { api.route_selection_expression = v }
+    if floci_core.json_str(body, "apiKeySelectionExpression") is .Some(v) { api.api_key_selection_expression = v }
+    if floci_core.json_bool(body, "disableExecuteApiEndpoint") is .Some(b) { api.disable_execute_api_endpoint = b }
+    if floci_core.json_bool(body, "disableSchemaValidation") is .Some(b) { api.disable_schema_validation = b }
+    if parse_cors_v2(body) is .Some(cors) { api.cors_configuration = .Some(move cors) }
+    let out = to_v2_api_dto(api, pascal)
+    s.v2_apis.insert(api_id.clone(), move api)
+    v2_dto_resp(200u16, out, req_id, pascal)
 }
 
-priv fn v2_update_api(
-    mut s: ApiGatewayState,
-    api_id: str,
-    body: std.json.Value,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
-    if json_str_ci(body, "name", "Name") is .Some(v) { api.name = v }
-    if json_str_ci(body, "description", "Description") is .Some(v) { api.description = .Some(v) }
-    if json_str_ci(body, "version", "Version") is .Some(v) { api.version = .Some(v) }
-    if json_str_ci(body, "routeSelectionExpression", "RouteSelectionExpression") is .Some(v) {
-        api.route_selection_expression = v
-    }
-    if json_str_ci(body, "apiKeySelectionExpression", "ApiKeySelectionExpression") is .Some(v) {
-        api.api_key_selection_expression = v
-    }
-    if json_bool_ci(body, "disableExecuteApiEndpoint", "DisableExecuteApiEndpoint") is .Some(b) {
-        api.disable_execute_api_endpoint = b
-    }
-    if json_bool_ci(body, "disableSchemaValidation", "DisableSchemaValidation") is .Some(b) {
-        api.disable_schema_validation = b
-    }
-    if parse_cors_v2(body) is .Some(cors) {
-        api.cors_configuration = .Some(move cors)
-    }
-    let w = std.json.Writer.new()
-    write_v2_api(mut w, api, pascal)
-    let json_out = w.finish()
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(json_out).with_request_id(req_id))
+priv fn v2_delete_api(mut s: ApiGatewayState, api_id: str, req_id: str) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    if s.v2_apis.remove(api_id) is .None { fail apigw_not_found("Invalid API identifier specified") }
+    empty_resp(204u16, req_id)
 }
 
-priv fn v2_delete_api(mut s: ApiGatewayState, api_id: str, req_id: str) -> ApiGatewayDispatchResult {
-    if s.v2_apis.remove(api_id) is .None {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
-}
-
-priv fn v2_delete_cors(mut s: ApiGatewayState, api_id: str, req_id: str) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
+priv fn v2_delete_cors(mut s: ApiGatewayState, api_id: str, req_id: str) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
     api.cors_configuration = .None
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
+    s.v2_apis.insert(api_id.clone(), move api)
+    empty_resp(204u16, req_id)
 }
 
-// ────────────────────────── v2 Routes & Route Responses ──────────────────────────
-
-priv fn v2_create_route(
-    mut s: ApiGatewayState,
-    api_id: str,
-    body: std.json.Value,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
+priv fn v2_create_route(mut s: ApiGatewayState, api_id: str, body: std.json.Value, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    let rk = jb(body, "routeKey")
+    if rk.trim().is_empty() { fail apigw_bad_request("RouteKey is required") }
+    let rid = next_apigw_id(mut s.rng, 7u64)
+    let r = RouteV2 {
+        route_id: rid.clone(), route_key: rk,
+        authorization_type: floci_core.json_str_or(body, "authorizationType", "NONE"),
+        authorizer_id: floci_core.json_str(body, "authorizerId"),
+        authorization_scopes: floci_core.json_str_list(body, "authorizationScopes"),
+        api_key_required: floci_core.json_bool(body, "apiKeyRequired") ?? false,
+        operation_name: floci_core.json_str(body, "operationName"),
+        model_selection_expression: floci_core.json_str(body, "modelSelectionExpression"),
+        route_response_selection_expression: floci_core.json_str(body, "routeResponseSelectionExpression"),
+        target: floci_core.json_str(body, "target"),
+        request_models: floci_core.json_str_map(body, "requestModels"),
+        request_parameters: json_v2_req_params(body), route_responses: Map.new(),
     }
-    let route_key = json_str_ci(body, "routeKey", "RouteKey") ?? ""
-    if route_key.trim().is_empty() {
-        return bad_request_response("RouteKey is required", req_id)
-    }
-    let route_id = next_apigw_id(mut s.rng, 7u64)
-    let route = RouteV2 {
-        route_id: route_id.clone(),
-        route_key,
-        authorization_type: json_str_ci(body, "authorizationType", "AuthorizationType") ?? "NONE",
-        authorizer_id: json_str_ci(body, "authorizerId", "AuthorizerId"),
-        authorization_scopes: json_str_list_ci(body, "authorizationScopes", "AuthorizationScopes"),
-        api_key_required: json_bool_ci(body, "apiKeyRequired", "ApiKeyRequired") ?? false,
-        operation_name: json_str_ci(body, "operationName", "OperationName"),
-        model_selection_expression: json_str_ci(body, "modelSelectionExpression", "ModelSelectionExpression"),
-        route_response_selection_expression: json_str_ci(body, "routeResponseSelectionExpression", "RouteResponseSelectionExpression"),
-        target: json_str_ci(body, "target", "Target"),
-        request_models: json_str_map_ci(body, "requestModels", "RequestModels"),
-        request_parameters: json_v2_req_params(body),
-        route_responses: std.SecureMap.with_key(floci_core.default_sip_key()),
-    }
-    v2_save_route(mut s, api_id, move api, route_id, move route, 201u16, req_id, pascal)
+    let out = to_v2_route_dto(r)
+    api.routes.insert(rid, move r); s.v2_apis.insert(api_id.clone(), move api)
+    v2_dto_resp(201u16, out, req_id, pascal)
 }
 
-priv fn v2_get_routes(s: ApiGatewayState, api_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
-    let pairs = floci_core.secure_map_entries(api.routes)
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    let w = begin_v2_items_array(pascal)
-    for pair in pairs {
-        write_v2_route(mut w, pair.1, pascal)
-    }
-    w.end_array()
-    w.end_object()
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+priv fn v2_get_routes(s: ApiGatewayState, api_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    let items: Vec<V2RouteDto> = []
+    for r in floci_core.sorted_map_values<RouteV2>(api.routes) { items.push(to_v2_route_dto(r)) }
+    v2_items_resp(move items, req_id, pascal)
 }
 
-priv fn v2_resolve_route(
-    s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, RouteV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(route) = api.routes.get_cloned(route_id) else {
-        return .Err(not_found_response("Invalid Route identifier specified", req_id))
-    }
-    .Ok((api, route))
+priv fn v2_update_route(mut s: ApiGatewayState, api_id: str, route_id: str, body: std.json.Value, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, r) = v2_route(s, api_id, route_id)?
+    if floci_core.json_str(body, "routeKey") is .Some(v) { r.route_key = v }
+    if floci_core.json_str(body, "authorizationType") is .Some(v) { r.authorization_type = v }
+    if floci_core.json_str(body, "authorizerId") is .Some(v) { r.authorizer_id = .Some(v) }
+    if floci_core.json_get(body, "authorizationScopes") is .Some(_) { r.authorization_scopes = floci_core.json_str_list(body, "authorizationScopes") }
+    if floci_core.json_bool(body, "apiKeyRequired") is .Some(b) { r.api_key_required = b }
+    if floci_core.json_str(body, "operationName") is .Some(v) { r.operation_name = .Some(v) }
+    if floci_core.json_str(body, "modelSelectionExpression") is .Some(v) { r.model_selection_expression = .Some(v) }
+    if floci_core.json_str(body, "routeResponseSelectionExpression") is .Some(v) { r.route_response_selection_expression = .Some(v) }
+    if floci_core.json_str(body, "target") is .Some(v) { r.target = .Some(v) }
+    if floci_core.json_get(body, "requestModels") is .Some(_) { r.request_models = floci_core.json_str_map(body, "requestModels") }
+    if floci_core.json_get(body, "requestParameters") is .Some(_) { r.request_parameters = json_v2_req_params(body) }
+    let out = to_v2_route_dto(r)
+    api.routes.insert(route_id.clone(), move r); s.v2_apis.insert(api_id.clone(), move api)
+    v2_dto_resp(200u16, out, req_id, pascal)
 }
 
-priv fn v2_save_route(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    route_id: str,
-    move route: RouteV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_route(mut w, route, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.routes.put(route_id.clone(), move route)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
+priv fn v2_delete_route(mut s: ApiGatewayState, api_id: str, route_id: str, req_id: str) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let api = v2_api(s, api_id)?
+    if api.routes.remove(route_id) is .None { fail apigw_not_found("Invalid Route identifier specified") }
+    s.v2_apis.insert(api_id.clone(), move api)
+    empty_resp(204u16, req_id)
 }
 
-priv fn v2_resolve_route_response(
-    s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    rr_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, RouteV2, RouteResponseV2), ApiGatewayDispatchResult> {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(rr) = route.route_responses.get_cloned(rr_id) else {
-        return .Err(not_found_response("Invalid RouteResponse identifier specified", req_id))
-    }
-    .Ok((api, route, rr))
-}
-
-priv fn v2_save_route_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    route_id: str,
-    move route_in: RouteV2,
-    rr_id: str,
-    move rr: RouteResponseV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_route_response(mut w, rr, route_id, pascal)
-    let json_out = w.finish()
-    let route = move route_in
-    let _ = route.route_responses.put(rr_id.clone(), move rr)
-    let api = move api_in
-    let _ = api.routes.put(route_id.clone(), move route)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_integration(
-    s: ApiGatewayState,
-    api_id: str,
-    int_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, IntegrationV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(integ) = api.integrations.get_cloned(int_id) else {
-        return .Err(not_found_response("Invalid Integration identifier specified", req_id))
-    }
-    .Ok((api, integ))
-}
-
-priv fn v2_save_integration(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    int_id: str,
-    move integ: IntegrationV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_integration(mut w, integ, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.integrations.put(int_id.clone(), move integ)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_integration_response(
-    s: ApiGatewayState,
-    api_id: str,
-    int_id: str,
-    ir_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, IntegrationV2, IntegrationResponseV2), ApiGatewayDispatchResult> {
-    let (api, integ) = match v2_resolve_integration(s, api_id, int_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(ir) = integ.integration_responses.get_cloned(ir_id) else {
-        return .Err(not_found_response("Invalid IntegrationResponse identifier specified", req_id))
-    }
-    .Ok((api, integ, ir))
-}
-
-priv fn v2_save_integration_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    int_id: str,
-    move integ_in: IntegrationV2,
-    ir_id: str,
-    move ir: IntegrationResponseV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_integration_response(mut w, ir, int_id, pascal)
-    let json_out = w.finish()
-    let integ = move integ_in
-    let _ = integ.integration_responses.put(ir_id.clone(), move ir)
-    let api = move api_in
-    let _ = api.integrations.put(int_id.clone(), move integ)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_stage(
-    s: ApiGatewayState,
-    api_id: str,
-    stage_name: str,
-    req_id: str,
-) -> Result<(HttpApiV2, StageV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(st) = api.stages.get_cloned(stage_name) else {
-        return .Err(not_found_response("Invalid Stage identifier specified", req_id))
-    }
-    .Ok((api, st))
-}
-
-priv fn v2_save_stage(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    stage_name: str,
-    move st: StageV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_stage(mut w, st, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.stages.put(stage_name.clone(), move st)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_deployment(
-    s: ApiGatewayState,
-    api_id: str,
-    dep_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, DeploymentV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(dep) = api.deployments.get_cloned(dep_id) else {
-        return .Err(not_found_response("Invalid Deployment identifier specified", req_id))
-    }
-    .Ok((api, dep))
-}
-
-priv fn v2_save_deployment(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    dep_id: str,
-    move dep: DeploymentV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_deployment(mut w, dep, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.deployments.put(dep_id.clone(), move dep)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_authorizer(
-    s: ApiGatewayState,
-    api_id: str,
-    auth_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, AuthorizerV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(auth) = api.authorizers.get_cloned(auth_id) else {
-        return .Err(not_found_response("Invalid Authorizer identifier specified", req_id))
-    }
-    .Ok((api, auth))
-}
-
-priv fn v2_save_authorizer(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    auth_id: str,
-    move auth: AuthorizerV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_authorizer(mut w, auth, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.authorizers.put(auth_id.clone(), move auth)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_model(
-    s: ApiGatewayState,
-    api_id: str,
-    model_id: str,
-    req_id: str,
-) -> Result<(HttpApiV2, ModelV2), ApiGatewayDispatchResult> {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return .Err(not_found_response("Invalid API identifier specified", req_id))
-    }
-    let .Some(model) = api.models.get_cloned(model_id) else {
-        return .Err(not_found_response("Invalid Model identifier specified", req_id))
-    }
-    .Ok((api, model))
-}
-
-priv fn v2_save_model(
-    mut s: ApiGatewayState,
-    api_id: str,
-    move api_in: HttpApiV2,
-    model_id: str,
-    move model: ModelV2,
-    status: u16,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let w = std.json.Writer.new()
-    write_v2_model(mut w, model, pascal)
-    let json_out = w.finish()
-    let api = move api_in
-    let _ = api.models.put(model_id.clone(), move model)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.json(status, json_out).with_request_id(req_id))
-}
-
-priv fn v2_resolve_api_mapping(
-    s: ApiGatewayState,
-    domain: str,
-    mapping_id: str,
-    req_id: str,
-) -> Result<(DomainNameV2, ApiMappingV2), ApiGatewayDispatchResult> {
-    let .Some(rec) = s.v2_domain_names.get_cloned(domain) else {
-        return .Err(not_found_response("Invalid domain name identifier specified", req_id))
-    }
-    let .Some(m) = rec.api_mappings.get_cloned(mapping_id) else {
-        return .Err(not_found_response("Invalid ApiMapping identifier specified", req_id))
-    }
-    .Ok((rec, m))
-}
-
-priv fn v2_get_route(s: ApiGatewayState, api_id: str, route_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let w = std.json.Writer.new()
-    write_v2_route(mut w, route, pascal)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
-}
-
-priv fn v2_update_route(
-    mut s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    body: std.json.Value,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if json_str_ci(body, "routeKey", "RouteKey") is .Some(v) { route.route_key = v }
-    if json_str_ci(body, "authorizationType", "AuthorizationType") is .Some(v) { route.authorization_type = v }
-    if json_str_ci(body, "authorizerId", "AuthorizerId") is .Some(v) { route.authorizer_id = .Some(v) }
-    if json_get_ci(body, "authorizationScopes", "AuthorizationScopes") is .Some(_) {
-        route.authorization_scopes = json_str_list_ci(body, "authorizationScopes", "AuthorizationScopes")
-    }
-    if json_bool_ci(body, "apiKeyRequired", "ApiKeyRequired") is .Some(b) { route.api_key_required = b }
-    if json_str_ci(body, "operationName", "OperationName") is .Some(v) { route.operation_name = .Some(v) }
-    if json_str_ci(body, "modelSelectionExpression", "ModelSelectionExpression") is .Some(v) {
-        route.model_selection_expression = .Some(v)
-    }
-    if json_str_ci(body, "routeResponseSelectionExpression", "RouteResponseSelectionExpression") is .Some(v) {
-        route.route_response_selection_expression = .Some(v)
-    }
-    if json_str_ci(body, "target", "Target") is .Some(v) { route.target = .Some(v) }
-    if json_get_ci(body, "requestModels", "RequestModels") is .Some(_) {
-        route.request_models = json_str_map_ci(body, "requestModels", "RequestModels")
-    }
-    if json_get_ci(body, "requestParameters", "RequestParameters") is .Some(_) {
-        route.request_parameters = json_v2_req_params(body)
-    }
-    v2_save_route(mut s, api_id, move api, route_id, move route, 200u16, req_id, pascal)
-}
-
-priv fn v2_delete_route(mut s: ApiGatewayState, api_id: str, route_id: str, req_id: str) -> ApiGatewayDispatchResult {
-    let .Some(api) = s.v2_apis.get_cloned(api_id) else {
-        return not_found_response("Invalid API identifier specified", req_id)
-    }
-    if api.routes.remove(route_id) is .None {
-        return not_found_response("Invalid Route identifier specified", req_id)
-    }
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
-}
-
-priv fn v2_create_route_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    body: std.json.Value,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let rr_id = next_apigw_id(mut s.rng, 7u64)
+priv fn v2_create_route_response(mut s: ApiGatewayState, api_id: str, route_id: str, body: std.json.Value, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, r) = v2_route(s, api_id, route_id)?
+    let rrid = next_apigw_id(mut s.rng, 7u64)
     let rr = RouteResponseV2 {
-        route_response_id: rr_id.clone(),
-        route_response_key: json_str_ci(body, "routeResponseKey", "RouteResponseKey") ?? r"$default",
-        model_selection_expression: json_str_ci(body, "modelSelectionExpression", "ModelSelectionExpression"),
-        response_models: json_str_map_ci(body, "responseModels", "ResponseModels"),
-        response_parameters: std.SecureMap.with_key(floci_core.default_sip_key()),
+        route_response_id: rrid.clone(), route_response_key: floci_core.json_str(body, "routeResponseKey") ?? r"$default",
+        model_selection_expression: floci_core.json_str(body, "modelSelectionExpression"),
+        response_models: floci_core.json_str_map(body, "responseModels"), response_parameters: Map.new(),
     }
-    v2_save_route_response(mut s, api_id, move api, route_id, move route, rr_id, move rr, 201u16, req_id, pascal)
+    let out = to_v2_route_response_dto(rr, route_id)
+    r.route_responses.insert(rrid, move rr); api.routes.insert(route_id.clone(), move r); s.v2_apis.insert(api_id.clone(), move api)
+    v2_dto_resp(201u16, out, req_id, pascal)
 }
 
-priv fn v2_get_route_responses(
-    s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let pairs = floci_core.secure_map_entries(route.route_responses)
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    let w = begin_v2_items_array(pascal)
-    for pair in pairs {
-        write_v2_route_response(mut w, pair.1, route_id, pascal)
-    }
-    w.end_array()
-    w.end_object()
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+priv fn v2_get_route_responses(s: ApiGatewayState, api_id: str, route_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (_api, r) = v2_route(s, api_id, route_id)?
+    let items: Vec<V2RouteResponseDto> = []
+    for rr in floci_core.sorted_map_values<RouteResponseV2>(r.route_responses) { items.push(to_v2_route_response_dto(rr, route_id)) }
+    v2_items_resp(move items, req_id, pascal)
 }
 
-priv fn v2_get_route_response(
-    s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    rr_id: str,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let (_api, _route, rr) = match v2_resolve_route_response(s, api_id, route_id, rr_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    let w = std.json.Writer.new()
-    write_v2_route_response(mut w, rr, route_id, pascal)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+priv fn v2_get_route_response(s: ApiGatewayState, api_id: str, route_id: str, rr_id: str, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (_api, r) = v2_route(s, api_id, route_id)?
+    let .Some(rr) = r.route_responses.get_cloned(rr_id) else { fail apigw_not_found("Invalid RouteResponse identifier specified") }
+    v2_dto_resp(200u16, to_v2_route_response_dto(rr, route_id), req_id, pascal)
 }
 
-priv fn v2_update_route_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    rr_id: str,
-    body: std.json.Value,
-    req_id: str,
-    pascal: bool,
-) -> ApiGatewayDispatchResult {
-    let (api, route, rr) = match v2_resolve_route_response(s, api_id, route_id, rr_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if json_str_ci(body, "routeResponseKey", "RouteResponseKey") is .Some(v) { rr.route_response_key = v }
-    if json_str_ci(body, "modelSelectionExpression", "ModelSelectionExpression") is .Some(v) {
-        rr.model_selection_expression = .Some(v)
-    }
-    if json_get_ci(body, "responseModels", "ResponseModels") is .Some(_) {
-        rr.response_models = json_str_map_ci(body, "responseModels", "ResponseModels")
-    }
-    v2_save_route_response(mut s, api_id, move api, route_id, move route, rr_id, move rr, 200u16, req_id, pascal)
+priv fn v2_update_route_response(mut s: ApiGatewayState, api_id: str, route_id: str, rr_id: str, body: std.json.Value, req_id: str, pascal: bool) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, r) = v2_route(s, api_id, route_id)?
+    let .Some(rr) = r.route_responses.get_cloned(rr_id) else { fail apigw_not_found("Invalid RouteResponse identifier specified") }
+    if floci_core.json_str(body, "routeResponseKey") is .Some(v) { rr.route_response_key = v }
+    if floci_core.json_str(body, "modelSelectionExpression") is .Some(v) { rr.model_selection_expression = .Some(v) }
+    if floci_core.json_get(body, "responseModels") is .Some(_) { rr.response_models = floci_core.json_str_map(body, "responseModels") }
+    let out = to_v2_route_response_dto(rr, route_id)
+    r.route_responses.insert(rr_id.clone(), move rr); api.routes.insert(route_id.clone(), move r); s.v2_apis.insert(api_id.clone(), move api)
+    v2_dto_resp(200u16, out, req_id, pascal)
 }
 
-priv fn v2_delete_route_response(
-    mut s: ApiGatewayState,
-    api_id: str,
-    route_id: str,
-    rr_id: str,
-    req_id: str,
-) -> ApiGatewayDispatchResult {
-    let (api, route) = match v2_resolve_route(s, api_id, route_id, req_id) {
-        .Ok(t) => t,
-        .Err(e) => return e,
-    }
-    if route.route_responses.remove(rr_id) is .None {
-        return not_found_response("Invalid RouteResponse identifier specified", req_id)
-    }
-    let _ = api.routes.put(route_id.clone(), move route)
-    let _ = s.v2_apis.put(api_id.clone(), move api)
-    ApiGatewayDispatchResult.responded(floci_core.AwsResponse.empty(204u16).with_request_id(req_id))
+priv fn v2_delete_route_response(mut s: ApiGatewayState, api_id: str, route_id: str, rr_id: str, req_id: str) -> ApiGatewayDispatchResult fails { floci_core.AwsError } {
+    let (api, r) = v2_route(s, api_id, route_id)?
+    if r.route_responses.remove(rr_id) is .None { fail apigw_not_found("Invalid RouteResponse identifier specified") }
+    api.routes.insert(route_id.clone(), move r); s.v2_apis.insert(api_id.clone(), move api)
+    empty_resp(204u16, req_id)
 }

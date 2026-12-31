@@ -7,93 +7,33 @@ priv const BENCH_TABLE: str = "bench-tbl"
 priv const BENCH_QUEUE: str = "bench-q"
 
 @derive(Eq, Show, Copy)
-priv enum WorkloadKind {
-    S3Put1k,
-    S3Get1k,
-    S3Put64k,
-    S3Get64k,
-    DdbPutItem,
-    DdbGetItem,
-    SqsSendRecv,
-}
-
-priv struct WorkerArgs {
-    port: u16,
-    kind: WorkloadKind,
-    start_idx: u64,
-    end_idx: u64,
-    queue_url: str,
-}
+priv enum WorkloadKind { S3Put1k, S3Get1k, S3Put64k, S3Get64k, DdbPutItem, DdbGetItem, SqsSendRecv }
+priv struct WorkerArgs { port: u16, kind: WorkloadKind, start_idx: u64, end_idx: u64, queue_url: str }
 
 priv fn ensure_2xx(op: str, resp: HttpResponse) fails { Error } {
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        let preview = std.text.from_utf8_lossy(resp.body)
-        fail Error.Http("$op failed with HTTP ${resp.status}: $preview")
-    }
+    if resp.status < 200u16 || resp.status >= 300u16 { fail Error.Http("$op failed with HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}") }
 }
 
-priv fn s3_put(
-    mut client: HttpClient,
-    bucket: str,
-    key: str,
-    body: [u8],
-) needs { std.sys.Net } fails { Error } {
-    let path = "/$bucket/$key"
-    let req = build_sigv4_request(
-        SigV4Request {
-            method: "PUT",
-            path: path.clone(),
-            host_header: client.host_header.clone(),
-            service: "s3",
-            sign_payload: false,
-        },
-        body,
-    )
+priv fn s3_call(mut client: HttpClient, method: str, path: str, body: [u8], op: str) -> HttpResponse needs { std.sys.Net } fails { Error } {
+    let req = build_sigv4_request(SigV4Request { method: method.clone(), path: path.clone(), host_header: client.host_header.clone(), service: "s3", sign_payload: false }, body)
     let resp = client.send_raw(req)?
-    ensure_2xx("S3 PutObject $path", resp)?
+    ensure_2xx(op, resp)?
+    resp
 }
 
-priv fn s3_get(
-    mut client: HttpClient,
-    bucket: str,
-    key: str,
-    expected_len: u64,
-) needs { std.sys.Net } fails { Error } {
-    let path = "/$bucket/$key"
-    let empty: [u8; 0] = []
-    let req = build_sigv4_request(
-        SigV4Request {
-            method: "GET",
-            path: path.clone(),
-            host_header: client.host_header.clone(),
-            service: "s3",
-            sign_payload: false,
-        },
-        empty,
-    )
-    let resp = client.send_raw(req)?
-    ensure_2xx("S3 GetObject $path", resp)?
-    if resp.body.len() != expected_len {
-        fail Error.Http("S3 GetObject $path returned ${resp.body.len()} bytes, expected $expected_len")
-    }
+priv fn s3_put(mut client: HttpClient, key: str, body: [u8]) needs { std.sys.Net } fails { Error } {
+    let p = "/$BENCH_BUCKET/$key"; let _ = s3_call(mut client, "PUT", p, body, "S3 PutObject $p")?
 }
 
-priv fn aws_json_post(
-    mut client: HttpClient,
-    service: str,
-    target: str,
-    json_body: str,
-) -> HttpResponse needs { std.sys.Net } fails { Error } {
+priv fn s3_get(mut client: HttpClient, key: str, expected_len: u64) needs { std.sys.Net } fails { Error } {
+    let p = "/$BENCH_BUCKET/$key"; let empty: [u8; 0] = []
+    let resp = s3_call(mut client, "GET", p, empty, "S3 GetObject $p")?
+    if resp.body.len() != expected_len { fail Error.Http("S3 GetObject $p returned ${resp.body.len()} bytes, expected $expected_len") }
+}
+
+priv fn aws_json_post(mut client: HttpClient, service: str, target: str, json_body: str) -> HttpResponse needs { std.sys.Net } fails { Error } {
     let req = build_sigv4_request(
-        SigV4Request {
-            method: "POST",
-            path: "/",
-            host_header: client.host_header.clone(),
-            service: service.clone(),
-            amz_target: .Some(target.clone()),
-            content_type: .Some(AMZ_JSON_10),
-            sign_payload: true,
-        },
+        SigV4Request { method: "POST", path: "/", host_header: client.host_header.clone(), service: service.clone(), amz_target: .Some(target.clone()), content_type: .Some(AMZ_JSON_10), sign_payload: true },
         std.bytes.of_str(json_body),
     )
     let resp = client.send_raw(req)?
@@ -101,272 +41,110 @@ priv fn aws_json_post(
     resp
 }
 
-priv fn sqs_send_body(queue_url: str, msg_body: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("QueueUrl", queue_url)
-    w.field_str("MessageBody", msg_body)
-    w.end_object()
-    w.finish()
+priv fn ddb_post(mut client: HttpClient, op: str, body: str) needs { std.sys.Net } fails { Error } {
+    let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.$op", body)?
 }
 
-priv fn sqs_recv_body(queue_url: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("QueueUrl", queue_url)
-    w.field_u64("MaxNumberOfMessages", 1u64)
-    w.end_object()
-    w.finish()
+priv fn sqs_json(qurl: str, extra: Option<(str, str)> = .None, max_n: u64 = 0u64) -> str {
+    let w = std.json.Writer.new(); w.begin_object(); w.field_str("QueueUrl", qurl)
+    if extra is .Some((k, v)) { w.field_str(k, v) }
+    if max_n > 0u64 { w.field_u64("MaxNumberOfMessages", max_n) }
+    w.end_object(); w.finish()
 }
 
-priv fn sqs_delete_body(queue_url: str, receipt_handle: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("QueueUrl", queue_url)
-    w.field_str("ReceiptHandle", receipt_handle)
-    w.end_object()
-    w.finish()
-}
-
-priv fn sqs_extract_receipt_handles(body: [u8]) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(doc) = floci_core.parse_json(body) else {
-        return out
-    }
-    let msgs = floci_core.json_list(doc, "Messages")
-    for m in msgs {
-        if floci_core.json_str(m, "ReceiptHandle") is .Some(rh) {
-            out.push(rh)
+priv fn sqs_send_recv_delete(mut client: HttpClient, queue_url: str, msg_body: str) needs { std.sys.Net } fails { Error } {
+    let _ = aws_json_post(mut client, "sqs", "AmazonSQS.SendMessage", sqs_json(queue_url, .Some(("MessageBody", msg_body.clone()))))?
+    let recv_resp = aws_json_post(mut client, "sqs", "AmazonSQS.ReceiveMessage", sqs_json(queue_url, .None, 1u64))?
+    if floci_core.parse_json(recv_resp.body) is .Some(doc) {
+        for m in floci_core.json_list(doc, "Messages") {
+            if floci_core.json_str(m, "ReceiptHandle") is .Some(rh) {
+                let _ = aws_json_post(mut client, "sqs", "AmazonSQS.DeleteMessage", sqs_json(queue_url, .Some(("ReceiptHandle", rh))))?
+            }
         }
-    }
-    out
-}
-
-priv fn sqs_send_recv_delete(
-    mut client: HttpClient,
-    queue_url: str,
-    msg_body: str,
-) needs { std.sys.Net } fails { Error } {
-    let _ = aws_json_post(mut client, "sqs", "AmazonSQS.SendMessage", sqs_send_body(queue_url, msg_body))?
-    let recv_resp = aws_json_post(mut client, "sqs", "AmazonSQS.ReceiveMessage", sqs_recv_body(queue_url))?
-    let handles = sqs_extract_receipt_handles(recv_resp.body)
-    for rh in handles {
-        let _ = aws_json_post(mut client, "sqs", "AmazonSQS.DeleteMessage", sqs_delete_body(queue_url, rh))?
     }
 }
 
 priv fn setup_and_warmup(port: u16) -> str needs { std.sys.Net } fails { Error } {
-    let client = HttpClient.new(port)
-    defer client.close()
-
-    // 1. S3 CreateBucket
+    let client = HttpClient.new(port); defer client.close()
     let empty: [u8; 0] = []
-    let create_bkt = build_sigv4_request(
-        SigV4Request {
-            method: "PUT",
-            path: "/$BENCH_BUCKET",
-            host_header: client.host_header.clone(),
-            service: "s3",
-            sign_payload: false,
-        },
-        empty,
-    )
-    let r_bkt = client.send_raw(create_bkt)?
-    ensure_2xx("S3 CreateBucket", r_bkt)?
-
-    // 2. DynamoDB CreateTable
-    let create_tbl = "{\"TableName\":\"$BENCH_TABLE\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}"
-    let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.CreateTable", create_tbl)?
-
-    // 3. SQS CreateQueue
-    let create_q = "{\"QueueName\":\"$BENCH_QUEUE\"}"
-    let r_q = aws_json_post(mut client, "sqs", "AmazonSQS.CreateQueue", create_q)?
-    let .Some(q_doc) = floci_core.parse_json(r_q.body) else {
-        fail Error.Http("SQS CreateQueue returned non-JSON response")
-    }
-    let .Some(qurl) = floci_core.json_str(q_doc, "QueueUrl") else {
-        fail Error.Http("SQS CreateQueue response missing QueueUrl")
-    }
-
-    // 4. Warmup: 10 iterations across S3 1K, DynamoDB, SQS
+    let _ = s3_call(mut client, "PUT", "/$BENCH_BUCKET", empty, "S3 CreateBucket")?
+    ddb_post(mut client, "CreateTable", "{\"TableName\":\"$BENCH_TABLE\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}")?
+    let r_q = aws_json_post(mut client, "sqs", "AmazonSQS.CreateQueue", "{\"QueueName\":\"$BENCH_QUEUE\"}")?
+    let .Some(q_doc) = floci_core.parse_json(r_q.body) else { fail Error.Http("SQS CreateQueue returned non-JSON response") }
+    let .Some(qurl) = floci_core.json_str(q_doc, "QueueUrl") else { fail Error.Http("SQS CreateQueue response missing QueueUrl") }
     let payload_1k = Vec.filled<u8>(1024u64, 'x')
     for i in 0..10u64 {
-        s3_put(mut client, BENCH_BUCKET, "warm-$i", payload_1k)?
-        s3_get(mut client, BENCH_BUCKET, "warm-$i", 1024u64)?
-        let put_item = "{\"TableName\":\"$BENCH_TABLE\",\"Item\":{\"pk\":{\"S\":\"w$i\"},\"v\":{\"S\":\"hello\"}}}"
-        let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.PutItem", put_item)?
-        let get_item = "{\"TableName\":\"$BENCH_TABLE\",\"Key\":{\"pk\":{\"S\":\"w$i\"}}}"
-        let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.GetItem", get_item)?
+        s3_put(mut client, "warm-$i", payload_1k)?; s3_get(mut client, "warm-$i", 1024u64)?
+        ddb_post(mut client, "PutItem", "{\"TableName\":\"$BENCH_TABLE\",\"Item\":{\"pk\":{\"S\":\"w$i\"},\"v\":{\"S\":\"hello\"}}}")?
+        ddb_post(mut client, "GetItem", "{\"TableName\":\"$BENCH_TABLE\",\"Key\":{\"pk\":{\"S\":\"w$i\"}}}")?
         sqs_send_recv_delete(mut client, qurl, "warm")?
     }
     qurl
 }
 
-priv fn payload_size_for_kind(kind: WorkloadKind) -> u64 {
-    match kind {
-        .S3Put1k | .S3Get1k => 1024u64,
-        .S3Put64k | .S3Get64k => 65536u64,
-        .DdbPutItem | .DdbGetItem => 128u64,
-        .SqsSendRecv => 64u64,
-    }
-}
-
 priv fn run_worker_slice(args: WorkerArgs) -> LatencySample.SoA needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    let client = HttpClient.new(args.port)
-    defer client.close()
-
-    let payload_1k: Vec<u8> = match args.kind {
-        .S3Put1k => Vec.filled<u8>(1024u64, 'x'),
-        _ => [],
-    }
-    let payload_64k: Vec<u8> = match args.kind {
-        .S3Put64k => Vec.filled<u8>(65536u64, 'y'),
-        _ => [],
-    }
-
-    let count = if args.end_idx > args.start_idx { args.end_idx - args.start_idx } else { 0u64 }
-    let samples = LatencySample.SoA.with_capacity(count)
-    let pbytes = payload_size_for_kind(args.kind)
-    let i = args.start_idx
-    while i < args.end_idx {
-        let ts = std.time.Instant { ns: std.sys.Clock.now() }
+    let client = HttpClient.new(args.port); defer client.close()
+    let payload: Vec<u8> = match args.kind { .S3Put1k => Vec.filled<u8>(1024u64, 'x'), .S3Put64k => Vec.filled<u8>(65536u64, 'y'), _ => [] }
+    let pbytes = match args.kind { .S3Put1k | .S3Get1k => 1024u64, .S3Put64k | .S3Get64k => 65536u64, .DdbPutItem | .DdbGetItem => 128u64, .SqsSendRecv => 64u64 }
+    let samples = LatencySample.SoA.with_capacity(if args.end_idx > args.start_idx { args.end_idx - args.start_idx } else { 0u64 })
+    for i in args.start_idx..args.end_idx {
+        let ts = now_instant()
         match args.kind {
-            .S3Put1k => s3_put(mut client, BENCH_BUCKET, "k1-$i", payload_1k)?,
-            .S3Get1k => s3_get(mut client, BENCH_BUCKET, "k1-$i", 1024u64)?,
-            .S3Put64k => s3_put(mut client, BENCH_BUCKET, "k64-$i", payload_64k)?,
-            .S3Get64k => s3_get(mut client, BENCH_BUCKET, "k64-$i", 65536u64)?,
-            .DdbPutItem => {
-                let body = "{\"TableName\":\"$BENCH_TABLE\",\"Item\":{\"pk\":{\"S\":\"item-$i\"},\"num\":{\"N\":\"$i\"},\"payload\":{\"S\":\"bench-value\"}}}"
-                let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.PutItem", body)?
-            },
-            .DdbGetItem => {
-                let body = "{\"TableName\":\"$BENCH_TABLE\",\"Key\":{\"pk\":{\"S\":\"item-$i\"}}}"
-                let _ = aws_json_post(mut client, "dynamodb", "DynamoDB_20120810.GetItem", body)?
-            },
-            .SqsSendRecv => {
-                sqs_send_recv_delete(mut client, args.queue_url, "msg-$i")?
-            },
+            .S3Put1k => s3_put(mut client, "k1-$i", payload)?,
+            .S3Get1k => s3_get(mut client, "k1-$i", 1024u64)?,
+            .S3Put64k => s3_put(mut client, "k64-$i", payload)?,
+            .S3Get64k => s3_get(mut client, "k64-$i", 65536u64)?,
+            .DdbPutItem => ddb_post(mut client, "PutItem", "{\"TableName\":\"$BENCH_TABLE\",\"Item\":{\"pk\":{\"S\":\"item-$i\"},\"num\":{\"N\":\"$i\"},\"payload\":{\"S\":\"bench-value\"}}}")?,
+            .DdbGetItem => ddb_post(mut client, "GetItem", "{\"TableName\":\"$BENCH_TABLE\",\"Key\":{\"pk\":{\"S\":\"item-$i\"}}}")?,
+            .SqsSendRecv => sqs_send_recv_delete(mut client, args.queue_url, "msg-$i")?,
         }
-        let te = std.time.Instant { ns: std.sys.Clock.now() }
-        let dt_ms = std.time.since(ts, te).ns.to_f64() / 1_000_000.0
-        samples.push(LatencySample { op_index: i, latency_ms: dt_ms, payload_bytes: pbytes })
-        i += 1u64
+        samples.push(LatencySample { op_index: i, latency_ms: elapsed_ms(ts), payload_bytes: pbytes })
     }
     samples
 }
 
-priv fn worker_thread_entry(move args: WorkerArgs) -> Result<LatencySample.SoA, Error> needs { std.sys.Net, std.sys.Clock } {
-    try run_worker_slice(args)
-}
-
-priv fn run_parallel_workload(
-    port: u16,
-    kind: WorkloadKind,
-    total: u64,
-    concurrency: u64,
-    queue_url: str,
-) -> LatencySummary needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { Error } {
-    if total == 0u64 {
-        return summarize_latencies([], 0.0)
-    }
-    let workers = if concurrency <= 1u64 {
-        1u64
-    } else if concurrency > total {
-        total
-    } else {
-        concurrency
-    }
-
-    let t0 = std.time.Instant { ns: std.sys.Clock.now() }
+priv fn run_parallel_workload(port: u16, kind: WorkloadKind, total: u64, concurrency: u64, queue_url: str) -> LatencySummary needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { Error } {
+    if total == 0u64 { return summarize_latencies([], 0.0) }
+    let workers = if concurrency <= 1u64 { 1u64 } else if concurrency > total { total } else { concurrency }
+    let t0 = now_instant()
     if workers == 1u64 {
-        let samples = run_worker_slice(WorkerArgs {
-            port,
-            kind,
-            start_idx: 0u64,
-            end_idx: total,
-            queue_url: queue_url.clone(),
-        })?
-        let t1 = std.time.Instant { ns: std.sys.Clock.now() }
-        let elapsed_s = std.time.since(t0, t1).ns.to_f64() / 1_000_000_000.0
-        return summarize_sample_buffer(samples, elapsed_s)
+        return summarize_sample_buffer(run_worker_slice(WorkerArgs { port, kind, start_idx: 0u64, end_idx: total, queue_url: queue_url.clone() })?, elapsed_ms(t0) / 1000.0)
     }
-
-    let base = total / workers
-    let extra = total % workers
+    let (base, extra, cursor) = (total / workers, total % workers, 0u64)
     let threads: Vec<std.sys.Thread<Result<LatencySample.SoA, Error>>> = Vec.with_capacity(workers)
-    let cursor: u64 = 0u64
-    let spawn_err: Option<Error> = .None
+    let first_err: Option<Error> = .None
     for w in 0..workers {
         let share = base + (if w < extra { 1u64 } else { 0u64 })
-        let wargs = WorkerArgs {
-            port,
-            kind,
-            start_idx: cursor,
-            end_idx: cursor + share,
-            queue_url: queue_url.clone(),
-        }
+        let wargs = WorkerArgs { port, kind, start_idx: cursor, end_idx: cursor + share, queue_url: queue_url.clone() }
         cursor += share
-        let res = std.sys.Thread.spawn<WorkerArgs, Result<LatencySample.SoA, Error>>(
-            move wargs,
-            std.sys.Thread.Options {},
-            { move a => worker_thread_entry(move a) },
-        )
-        match move res {
+        match std.sys.Thread.spawn<WorkerArgs, Result<LatencySample.SoA, Error>>(move wargs, std.sys.Thread.Options {}, { move a => try run_worker_slice(a) }) {
             .Ok(t) => threads.push(move t),
-            .Err(_) => {
-                spawn_err = .Some(Error.Process("failed to spawn benchmark worker thread"))
-                break
-            },
+            .Err(_) => { first_err = .Some(Error.Process("failed to spawn benchmark worker thread")); break },
         }
     }
-
-    let all_samples = LatencySample.SoA.with_capacity(total)
-    let first_err: Option<Error> = spawn_err
+    let all = LatencySample.SoA.with_capacity(total)
     std.Vec.drain_with(move threads) { move t =>
-        let outcome = std.sys.Thread.join(move t)
-        match outcome {
+        match std.sys.Thread.join(move t) {
             .Ok(part) => {
                 let cols = part.view_of()
-                let n = part.len()
-                for idx in 0u64..n {
-                    all_samples.push(LatencySample {
-                        op_index: cols.op_index[idx],
-                        latency_ms: cols.latency_ms[idx],
-                        payload_bytes: cols.payload_bytes[idx],
-                    })
-                }
+                for idx in 0u64..part.len() { all.push(LatencySample { op_index: cols.op_index[idx], latency_ms: cols.latency_ms[idx], payload_bytes: cols.payload_bytes[idx] }) }
             },
-            .Err(e) => {
-                if first_err is .None {
-                    first_err = .Some(e)
-                }
-            },
+            .Err(e) => if first_err is .None { first_err = .Some(e) },
         }
     }
-    if first_err is .Some(e) {
-        fail e
-    }
-    let t1 = std.time.Instant { ns: std.sys.Clock.now() }
-    let elapsed_s = std.time.since(t0, t1).ns.to_f64() / 1_000_000_000.0
-    summarize_sample_buffer(all_samples, elapsed_s)
+    if first_err is .Some(e) { fail e }
+    summarize_sample_buffer(all, elapsed_ms(t0) / 1000.0)
 }
 
 /// Runs setup, warmup, and all 7 HTTP workloads (S3 1K/64K, DynamoDB, SQS) against `127.0.0.1:<port>`.
-pub fn run_http_workloads(
-    port: u16,
-    n_ops: u64,
-    concurrency: u64,
-) -> Vec<(str, LatencySummary)> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { Error } {
+pub fn run_http_workloads(port: u16, n_ops: u64, concurrency: u64) -> Vec<(str, LatencySummary)> needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { Error } {
     let qurl = setup_and_warmup(port)?
     let n_64k = if n_ops / 4u64 > 50u64 { n_ops / 4u64 } else { 50u64 }
-
+    let specs: [(str, WorkloadKind, u64); 7] = [
+        ("s3_put_1k", .S3Put1k, n_ops), ("s3_get_1k", .S3Get1k, n_ops), ("s3_put_64k", .S3Put64k, n_64k),
+        ("s3_get_64k", .S3Get64k, n_64k), ("ddb_put_item", .DdbPutItem, n_ops), ("ddb_get_item", .DdbGetItem, n_ops), ("sqs_send_recv", .SqsSendRecv, n_ops),
+    ]
     let out: Vec<(str, LatencySummary)> = Vec.with_capacity(8u64)
-    out.push(("s3_put_1k", run_parallel_workload(port, .S3Put1k, n_ops, concurrency, qurl)?))
-    out.push(("s3_get_1k", run_parallel_workload(port, .S3Get1k, n_ops, concurrency, qurl)?))
-    out.push(("s3_put_64k", run_parallel_workload(port, .S3Put64k, n_64k, concurrency, qurl)?))
-    out.push(("s3_get_64k", run_parallel_workload(port, .S3Get64k, n_64k, concurrency, qurl)?))
-    out.push(("ddb_put_item", run_parallel_workload(port, .DdbPutItem, n_ops, concurrency, qurl)?))
-    out.push(("ddb_get_item", run_parallel_workload(port, .DdbGetItem, n_ops, concurrency, qurl)?))
-    out.push(("sqs_send_recv", run_parallel_workload(port, .SqsSendRecv, n_ops, concurrency, qurl)?))
+    for s in specs { out.push((s.0.clone(), run_parallel_workload(port, s.1, s.2, concurrency, qurl)?)) }
     out
 }
