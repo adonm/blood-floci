@@ -308,3 +308,468 @@ test "property cloudwatch snapshot json roundtrip" {
         decoded == dto
     }
 }
+// =============================================================================
+// Tri-Protocol Differential Verification (`verify.compare`: CBOR vs JSON vs Query XML)
+// =============================================================================
+
+@derive(Eq, Show)
+priv enum CwProtoOp {
+    PutMetricData { ns: str, name: str, dim_val: str, val: i64, ts_offset_s: i64 },
+    ListMetrics { ns: str },
+    GetMetricStatistics { ns: str, name: str, dim_val: str },
+    PutMetricAlarm { alarm_name: str, ns: str, name: str, dim_val: str, threshold: i64 },
+    DescribeAlarms { prefix: str },
+    SetAlarmState { alarm_name: str, state: str },
+    PutDashboard { name: str, body: str },
+    GetDashboard { name: str },
+}
+
+@derive(Eq, Show)
+priv struct CwProtoTrace {
+    pub ops: Vec<CwProtoOp>,
+}
+
+@derive(Eq, Show)
+priv struct CwProtoOutcome {
+    pub statuses: Vec<u16>,
+    pub list_metrics: Vec<ListMetricsRespDto>,
+    pub metric_stats: Vec<GetMetricStatisticsRespDto>,
+    pub alarms: Vec<DescribeAlarmsRespDto>,
+    pub dashboards: Vec<GetDashboardRespDto>,
+    pub final_state_json: str,
+}
+
+priv const CW_DIFF_NOW_MS: i64 = 1_735_689_600_000i64
+
+priv fn cw_diff_caller() -> floci_core.CallerContext {
+    let c = floci_core.AwsRequest.new(.Post, "/").caller
+    c.now_epoch_ms = CW_DIFF_NOW_MS
+    c
+}
+
+priv fn draw_cw_proto_trace(mut t: std.Tape) -> CwProtoTrace {
+    let nss: Vec<str> = ["AppA", "AppB"]
+    let names: Vec<str> = ["Latency", "Errors"]
+    let dims: Vec<str> = ["prod", "stage"]
+    let alarms: Vec<str> = ["al-1", "al-2"]
+    let dashes: Vec<str> = ["dash-1", "dash-2"]
+    let states: Vec<str> = ["OK", "ALARM", "INSUFFICIENT_DATA"]
+
+    let count = t.uint_span(4u64, 14u64)
+    let ops: Vec<CwProtoOp> = []
+    for _ in 0u64..count {
+        let kind = t.pick(8u64)
+        if kind == 0u64 {
+            ops.push(.PutMetricData {
+                ns: nss[t.pick(nss.len())].clone(),
+                name: names[t.pick(names.len())].clone(),
+                dim_val: dims[t.pick(dims.len())].clone(),
+                val: t.int_span(1i64, 200i64),
+                ts_offset_s: t.int_span(0i64, 120i64),
+            })
+        } else if kind == 1u64 {
+            ops.push(.ListMetrics { ns: nss[t.pick(nss.len())].clone() })
+        } else if kind == 2u64 {
+            ops.push(.GetMetricStatistics {
+                ns: nss[t.pick(nss.len())].clone(),
+                name: names[t.pick(names.len())].clone(),
+                dim_val: dims[t.pick(dims.len())].clone(),
+            })
+        } else if kind == 3u64 {
+            ops.push(.PutMetricAlarm {
+                alarm_name: alarms[t.pick(alarms.len())].clone(),
+                ns: nss[t.pick(nss.len())].clone(),
+                name: names[t.pick(names.len())].clone(),
+                dim_val: dims[t.pick(dims.len())].clone(),
+                threshold: t.int_span(20i64, 150i64),
+            })
+        } else if kind == 4u64 {
+            ops.push(.DescribeAlarms { prefix: if t.bool() { "al-" } else { "" } })
+        } else if kind == 5u64 {
+            ops.push(.SetAlarmState {
+                alarm_name: alarms[t.pick(alarms.len())].clone(),
+                state: states[t.pick(states.len())].clone(),
+            })
+        } else if kind == 6u64 {
+            let v = t.int_span(1i64, 50i64)
+            ops.push(.PutDashboard {
+                name: dashes[t.pick(dashes.len())].clone(),
+                body: "{\"widgets\":[{\"id\":$v}]}",
+            })
+        } else {
+            ops.push(.GetDashboard { name: dashes[t.pick(dashes.len())].clone() })
+        }
+    }
+    CwProtoTrace { ops }
+}
+
+priv fn xml_parse_cw_dims(parent: floci_core.XmlNode) -> Vec<CwDimensionDto> {
+    let out: Vec<CwDimensionDto> = []
+    if parent.child("Dimensions") is .Some(dn) {
+        for m in dn.children_named("member") {
+            out.push(CwDimensionDto {
+                name: m.child_text("Name") ?? "",
+                value: m.child_text("Value") ?? "",
+            })
+        }
+    }
+    out
+}
+
+priv fn xml_parse_cw_str_members(parent: floci_core.XmlNode, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if parent.child(tag) is .Some(n) {
+        for m in n.children_named("member") {
+            out.push(m.text.clone())
+        }
+    }
+    out
+}
+
+priv fn xml_parse_f64_opt(opt: Option<str>) -> Option<f64> {
+    let .Some(s) = opt else { return .None }
+    let v = std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => return .None }
+    .Some(v)
+}
+
+priv fn xml_parse_i64_opt(opt: Option<str>) -> Option<i64> {
+    let .Some(s) = opt else { return .None }
+    let v = std.num.parse_i64(s.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+priv fn xml_parse_list_metrics(body: [u8]) -> ListMetricsRespDto {
+    let .Some(doc) = floci_core.parse_xml(body) else { return ListMetricsRespDto {} }
+    let .Some(res) = doc.child("ListMetricsResult") else { return ListMetricsRespDto {} }
+    let metrics: Vec<CwMetricDto> = []
+    if res.child("Metrics") is .Some(mn) {
+        for m in mn.children_named("member") {
+            metrics.push(CwMetricDto {
+                metric_namespace: m.child_text("Namespace") ?? "",
+                metric_name: m.child_text("MetricName") ?? "",
+                dimensions: xml_parse_cw_dims(m),
+            })
+        }
+    }
+    ListMetricsRespDto { metrics }
+}
+
+priv fn xml_parse_get_metric_stats(body: [u8]) -> GetMetricStatisticsRespDto {
+    let .Some(doc) = floci_core.parse_xml(body) else { return GetMetricStatisticsRespDto {} }
+    let .Some(res) = doc.child("GetMetricStatisticsResult") else { return GetMetricStatisticsRespDto {} }
+    let dps: Vec<CwDatapointDto> = []
+    if res.child("Datapoints") is .Some(dn) {
+        for m in dn.children_named("member") {
+            let ts_ms = match m.child_text("Timestamp") {
+                .Some(s) => parse_timestamp_str_ms(s) ?? 0i64,
+                .None => 0i64,
+            }
+            dps.push(CwDatapointDto {
+                timestamp: CwTimestamp { ms: ts_ms },
+                sample_count: xml_parse_f64_opt(m.child_text("SampleCount")),
+                average: xml_parse_f64_opt(m.child_text("Average")),
+                sum: xml_parse_f64_opt(m.child_text("Sum")),
+                minimum: xml_parse_f64_opt(m.child_text("Minimum")),
+                maximum: xml_parse_f64_opt(m.child_text("Maximum")),
+                unit: m.child_text("Unit") ?? "None",
+            })
+        }
+    }
+    GetMetricStatisticsRespDto { label: res.child_text("Label") ?? "", datapoints: dps }
+}
+
+priv fn xml_parse_describe_alarms(body: [u8]) -> DescribeAlarmsRespDto {
+    let .Some(doc) = floci_core.parse_xml(body) else { return DescribeAlarmsRespDto {} }
+    let .Some(res) = doc.child("DescribeAlarmsResult") else { return DescribeAlarmsRespDto {} }
+    let alarms: Vec<CwMetricAlarmDto> = []
+    if res.child("MetricAlarms") is .Some(an) {
+        for m in an.children_named("member") {
+            let cfg_ts = match m.child_text("AlarmConfigurationUpdatedTimestamp") {
+                .Some(s) => parse_timestamp_str_ms(s) ?? 0i64,
+                .None => 0i64,
+            }
+            let st_ts = match m.child_text("StateUpdatedTimestamp") {
+                .Some(s) => parse_timestamp_str_ms(s) ?? 0i64,
+                .None => 0i64,
+            }
+            alarms.push(CwMetricAlarmDto {
+                alarm_name: m.child_text("AlarmName") ?? "",
+                alarm_arn: m.child_text("AlarmArn") ?? "",
+                alarm_description: m.child_text("AlarmDescription"),
+                alarm_configuration_updated_timestamp: CwTimestamp { ms: cfg_ts },
+                actions_enabled: (m.child_text("ActionsEnabled") ?? "true") == "true",
+                ok_actions: xml_parse_cw_str_members(m, "OKActions"),
+                alarm_actions: xml_parse_cw_str_members(m, "AlarmActions"),
+                insufficient_data_actions: xml_parse_cw_str_members(m, "InsufficientDataActions"),
+                state_value: m.child_text("StateValue") ?? "",
+                state_reason: m.child_text("StateReason") ?? "",
+                state_reason_data: m.child_text("StateReasonData"),
+                state_updated_timestamp: CwTimestamp { ms: st_ts },
+                metric_name: m.child_text("MetricName") ?? "",
+                metric_namespace: m.child_text("Namespace") ?? "",
+                statistic: m.child_text("Statistic") ?? "",
+                dimensions: xml_parse_cw_dims(m),
+                period: xml_parse_i64_opt(m.child_text("Period")) ?? 60i64,
+                unit: m.child_text("Unit"),
+                evaluation_periods: xml_parse_i64_opt(m.child_text("EvaluationPeriods")) ?? 1i64,
+                datapoints_to_alarm: xml_parse_i64_opt(m.child_text("DatapointsToAlarm")),
+                threshold: xml_parse_f64_opt(m.child_text("Threshold")) ?? 0.0,
+                comparison_operator: m.child_text("ComparisonOperator") ?? "",
+                treat_missing_data: m.child_text("TreatMissingData") ?? "",
+            })
+        }
+    }
+    DescribeAlarmsRespDto {
+        metric_alarms: alarms,
+        composite_alarms: xml_parse_cw_str_members(res, "CompositeAlarms"),
+        log_alarms: xml_parse_cw_str_members(res, "LogAlarms"),
+        next_token: res.child_text("NextToken"),
+    }
+}
+
+priv fn xml_parse_get_dashboard(body: [u8]) -> GetDashboardRespDto {
+    let .Some(doc) = floci_core.parse_xml(body) else { return GetDashboardRespDto {} }
+    let .Some(res) = doc.child("GetDashboardResult") else { return GetDashboardRespDto {} }
+    GetDashboardRespDto {
+        dashboard_arn: res.child_text("DashboardArn") ?? "",
+        dashboard_body: res.child_text("DashboardBody") ?? "",
+        dashboard_name: res.child_text("DashboardName") ?? "",
+    }
+}
+
+priv fn run_cw_proto_trace(trace: CwProtoTrace, mode: u8) -> CwProtoOutcome {
+    // mode: 0 = CBOR, 1 = JSON 1.0, 2 = Query XML
+    let cw = CloudWatchState.new(777u64)
+    let caller = cw_diff_caller()
+    let statuses: Vec<u16> = []
+    let list_metrics: Vec<ListMetricsRespDto> = []
+    let metric_stats: Vec<GetMetricStatisticsRespDto> = []
+    let alarms: Vec<DescribeAlarmsRespDto> = []
+    let dashboards: Vec<GetDashboardRespDto> = []
+
+    for op in trace.ops {
+        match op {
+            .PutMetricData { ns, name, dim_val, val, ts_offset_s } => {
+                let ts_ms = CW_DIFF_NOW_MS + ts_offset_s * 1000i64
+                let dto = PutMetricDataReqDto {
+                    metric_namespace: ns.clone(),
+                    metric_data: [CwMetricDatumReqDto {
+                        metric_name: name.clone(),
+                        dimensions: [CwDimensionDto { name: "Env", value: dim_val.clone() }],
+                        timestamp: .Some(CwTimestamp { ms: ts_ms }),
+                        value: .Some(val.to_f64()),
+                        unit: .Some("Milliseconds"),
+                    }],
+                }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/service/GraniteServiceVersion20100801/operation/PutMetricData")
+                        .with_body(floci_core.cbor_encode(dto))
+                        .with_caller(caller.clone())
+                    cw.handle_metrics_cbor("PutMetricData", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/")
+                        .with_body_str(floci_core.json_encode_str(dto))
+                        .with_caller(caller.clone())
+                    cw.handle_metrics_json("PutMetricData", req)
+                } else {
+                    let iso = floci_core.format_iso8601(ts_ms)
+                    let form = "Namespace=$ns&MetricData.member.1.MetricName=$name&MetricData.member.1.Value=$val&MetricData.member.1.Unit=Milliseconds&MetricData.member.1.Timestamp=$iso&MetricData.member.1.Dimensions.member.1.Name=Env&MetricData.member.1.Dimensions.member.1.Value=$dim_val"
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("PutMetricData", req)
+                }
+                statuses.push(resp.status)
+            },
+            .ListMetrics { ns } => {
+                let dto = ListMetricsReqDto { metric_namespace: .Some(ns.clone()) }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("ListMetrics", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("ListMetrics", req)
+                } else {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str("Namespace=$ns").with_caller(caller.clone())
+                    cw.handle_metrics_query("ListMetrics", req)
+                }
+                statuses.push(resp.status)
+                let decoded = if mode == 0u8 {
+                    floci_core.cbor_decode<ListMetricsRespDto>(resp.body) catch { floci_core.AwsError { .. } => ListMetricsRespDto {} }
+                } else if mode == 1u8 {
+                    floci_core.json_decode_str<ListMetricsRespDto>(resp.body_str()) ?? ListMetricsRespDto {}
+                } else {
+                    xml_parse_list_metrics(resp.body)
+                }
+                list_metrics.push(move decoded)
+            },
+            .GetMetricStatistics { ns, name, dim_val } => {
+                let start_ms = CW_DIFF_NOW_MS
+                let end_ms = CW_DIFF_NOW_MS + 180_000i64
+                let dto = GetMetricStatisticsReqDto {
+                    metric_namespace: ns.clone(),
+                    metric_name: name.clone(),
+                    dimensions: [CwDimensionDto { name: "Env", value: dim_val.clone() }],
+                    start_time: .Some(CwTimestamp { ms: start_ms }),
+                    end_time: .Some(CwTimestamp { ms: end_ms }),
+                    period: 60i64,
+                    statistics: ["SampleCount", "Sum", "Average", "Minimum", "Maximum"],
+                }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("GetMetricStatistics", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("GetMetricStatistics", req)
+                } else {
+                    let st = floci_core.format_iso8601(start_ms)
+                    let en = floci_core.format_iso8601(end_ms)
+                    let form = "Namespace=$ns&MetricName=$name&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=$dim_val&StartTime=$st&EndTime=$en&Period=60&Statistics.member.1=SampleCount&Statistics.member.2=Sum&Statistics.member.3=Average&Statistics.member.4=Minimum&Statistics.member.5=Maximum"
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("GetMetricStatistics", req)
+                }
+                statuses.push(resp.status)
+                let decoded = if mode == 0u8 {
+                    floci_core.cbor_decode<GetMetricStatisticsRespDto>(resp.body) catch { floci_core.AwsError { .. } => GetMetricStatisticsRespDto {} }
+                } else if mode == 1u8 {
+                    floci_core.json_decode_str<GetMetricStatisticsRespDto>(resp.body_str()) ?? GetMetricStatisticsRespDto {}
+                } else {
+                    xml_parse_get_metric_stats(resp.body)
+                }
+                metric_stats.push(move decoded)
+            },
+            .PutMetricAlarm { alarm_name, ns, name, dim_val, threshold } => {
+                let dto = PutMetricAlarmReqDto {
+                    alarm_name: alarm_name.clone(),
+                    metric_namespace: ns.clone(),
+                    metric_name: name.clone(),
+                    dimensions: [CwDimensionDto { name: "Env", value: dim_val.clone() }],
+                    statistic: "Average",
+                    period: 60i64,
+                    evaluation_periods: 1i64,
+                    threshold: threshold.to_f64(),
+                    comparison_operator: "GreaterThanThreshold",
+                }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("PutMetricAlarm", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("PutMetricAlarm", req)
+                } else {
+                    let form = "AlarmName=$alarm_name&Namespace=$ns&MetricName=$name&Dimensions.member.1.Name=Env&Dimensions.member.1.Value=$dim_val&Statistic=Average&Period=60&EvaluationPeriods=1&Threshold=$threshold&ComparisonOperator=GreaterThanThreshold"
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("PutMetricAlarm", req)
+                }
+                statuses.push(resp.status)
+            },
+            .DescribeAlarms { prefix } => {
+                let pfx_opt: Option<str> = if prefix.is_empty() { .None } else { .Some(prefix.clone()) }
+                let dto = DescribeAlarmsReqDto { alarm_name_prefix: pfx_opt }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("DescribeAlarms", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("DescribeAlarms", req)
+                } else {
+                    let form = if prefix.is_empty() { "" } else { "AlarmNamePrefix=$prefix" }
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("DescribeAlarms", req)
+                }
+                statuses.push(resp.status)
+                let decoded = if mode == 0u8 {
+                    floci_core.cbor_decode<DescribeAlarmsRespDto>(resp.body) catch { floci_core.AwsError { .. } => DescribeAlarmsRespDto {} }
+                } else if mode == 1u8 {
+                    floci_core.json_decode_str<DescribeAlarmsRespDto>(resp.body_str()) ?? DescribeAlarmsRespDto {}
+                } else {
+                    xml_parse_describe_alarms(resp.body)
+                }
+                alarms.push(move decoded)
+            },
+            .SetAlarmState { alarm_name, state } => {
+                let dto = SetAlarmStateReqDto {
+                    alarm_name: alarm_name.clone(),
+                    state_value: state.clone(),
+                    state_reason: "diff-override",
+                }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("SetAlarmState", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("SetAlarmState", req)
+                } else {
+                    let form = "AlarmName=$alarm_name&StateValue=$state&StateReason=diff-override"
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("SetAlarmState", req)
+                }
+                statuses.push(resp.status)
+            },
+            .PutDashboard { name, body } => {
+                let dto = PutDashboardReqDto { dashboard_name: name.clone(), dashboard_body: body.clone() }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("PutDashboard", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("PutDashboard", req)
+                } else {
+                    let form = "DashboardName=$name&DashboardBody=${floci_core.percent_encode_uri(body, true)}"
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(form).with_caller(caller.clone())
+                    cw.handle_metrics_query("PutDashboard", req)
+                }
+                statuses.push(resp.status)
+            },
+            .GetDashboard { name } => {
+                let dto = GetDashboardReqDto { dashboard_name: name.clone() }
+                let resp = if mode == 0u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body(floci_core.cbor_encode(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_cbor("GetDashboard", req)
+                } else if mode == 1u8 {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str(floci_core.json_encode_str(dto)).with_caller(caller.clone())
+                    cw.handle_metrics_json("GetDashboard", req)
+                } else {
+                    let req = floci_core.AwsRequest.new(.Post, "/").with_body_str("DashboardName=$name").with_caller(caller.clone())
+                    cw.handle_metrics_query("GetDashboard", req)
+                }
+                statuses.push(resp.status)
+                if resp.status == 200u16 {
+                    let decoded = if mode == 0u8 {
+                        floci_core.cbor_decode<GetDashboardRespDto>(resp.body) catch { floci_core.AwsError { .. } => GetDashboardRespDto {} }
+                    } else if mode == 1u8 {
+                        floci_core.json_decode_str<GetDashboardRespDto>(resp.body_str()) ?? GetDashboardRespDto {}
+                    } else {
+                        xml_parse_get_dashboard(resp.body)
+                    }
+                    dashboards.push(move decoded)
+                }
+            },
+        }
+    }
+
+    CwProtoOutcome {
+        statuses,
+        list_metrics,
+        metric_stats,
+        alarms,
+        dashboards,
+        final_state_json: cw.export_json(),
+    }
+}
+
+test "verify.compare: CloudWatch CBOR vs JSON 1.0 tri-protocol parity" {
+    verify.compare<CwProtoTrace, CwProtoOutcome>(
+        .{ name: "cloudwatch_cbor_vs_json", seed: 9201u64, trials: 40u64, shrink_replays: 64u64 },
+        { mut t => draw_cw_proto_trace(mut t) },
+        { trace => run_cw_proto_trace(trace, 0u8) },
+        { trace => run_cw_proto_trace(trace, 1u8) },
+    )
+}
+
+test "verify.compare: CloudWatch CBOR vs Query XML tri-protocol parity" {
+    verify.compare<CwProtoTrace, CwProtoOutcome>(
+        .{ name: "cloudwatch_cbor_vs_query_xml", seed: 9202u64, trials: 40u64, shrink_replays: 64u64 },
+        { mut t => draw_cw_proto_trace(mut t) },
+        { trace => run_cw_proto_trace(trace, 0u8) },
+        { trace => run_cw_proto_trace(trace, 2u8) },
+    )
+}
