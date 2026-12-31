@@ -46,10 +46,12 @@ mise run test-fast   # 283 pure VM tests + 69 fast native tests (--skip-tag slow
 | `mise run test-vm` | All `21` pure `caps: []` packages on the Blood VM lane (`283` tests) |
 | `mise run test-native-fast` | Fast native I/O & fake-layer tests (`69` tests, `--skip-tag slow`) |
 | `mise run test-native` | All `6` native packages including `@tag("slow")` live TCP/Podman suites (`85` tests) |
-| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `352` tests) |
-| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `368` tests) |
+| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `375` tests) |
+| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `392` tests) |
 | `mise run test-fuzz` | `12` VM fuzz roots (`--seeds 16` + `--fuzz 2s`) |
-| `mise run bench-micro` | `20` Blood `-O3` microbenchmarks across `7` packages |
+| `mise run bench-micro` | `38` Blood `-O3` microbenchmarks across `13` packages (including `@derive(std.SoA)` scans) |
+| `mise run profile` | Run `blood profile --prove`, `--static`, and `--alloc --heap-live --save` baseline capture |
+| `mise run profile-compare` | Compare current binary size & allocations against saved profile baseline (exits 2 on regression) |
 | `mise run build` | Build release `build/blood-floci` binary |
 | `mise run build-dev` | Build fast development `build-dev/blood-floci` binary |
 | `mise run build-bench` | Build standalone pure-Blood `build/floci-bench` runner |

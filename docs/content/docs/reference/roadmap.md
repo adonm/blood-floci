@@ -33,10 +33,10 @@ icon: list
 - **Structured concurrency for auxiliary protocol servers:** Migrate `pg_server.blood` and `mqtt_server.blood` from raw `std.sys.Threads` stop loops to `std.tasks.scope` / `CancelToken` / `Channel` under `PoolTasks`.
 - **Remove the 12-segment HTTP router workaround:** Replace the 12×7 wildcard route registration in `pkg/gateway/server.blood` with catch-all prefix routing once available in upstream `pkg/http`.
 
-### Track B3 — Fine-Grained Persistence & Blood Performance Idioms
+### Track B3 — Fine-Grained Persistence & Blood Performance Idioms *(Complete)*
 
-- **Per-entity KV persistence & external S3 blob store:** Replace full-service `_snap/<service>` JSON rewrites with per-entity keys (`<service>/<account>/<region>/<id>`) in `kv.KvDb` and binary blob files for S3 bodies, giving distinct semantics to `memory | wal | hybrid | persistent`.
-- **Hot/cold splitting, `@derive(std.SoA)` & `blood profile` budgets:** Mark error paths `@cold`, benchmark `@derive(std.SoA)` on columnar scans, add `mise run profile` CI ratchets, and refresh head-to-head benchmarks on `v0.4+` binaries.
+- **Per-entity KV persistence & external S3 blob store (Done):** All 7 core services (`s3`, `dynamodb`, `sqs`, `sns`, `ssm`, `secretsmanager`, `kms`) persist fine-grained per-entity KV keys (`<service>/<account>/<region>/<id>`) via hash-diffed `StateStore.sync_entities`, with content-addressed SHA-256 external binary blobs + dedup + GC for S3 object payloads and distinct semantics for `memory` / `wal` / `hybrid` / `persistent` (verified via MemFs and `TempDir` suites).
+- **Hot/cold splitting, `@derive(std.SoA)` & `blood profile` budgets (Done):** Added `@cold` across multi-protocol error builders, adopted & benchmarked `@derive(std.SoA)` on CloudWatch `MetricPoint.SoA`, DynamoDB `ScanItemMeta.SoA`, and `floci_bench` `LatencySample.SoA`, added `mise run profile` / `profile-compare` CI ratchets, expanded `blood bench` + `@budget` to **38** `-O3` microbenchmarks across **13** packages, and refreshed head-to-head benchmarks against upstream Floci `v2.7.0`.
 
 ## Wave 3 — Code Consolidation, Upstream `.Blood` Adoption & Verification (`v0.6.0`)
 

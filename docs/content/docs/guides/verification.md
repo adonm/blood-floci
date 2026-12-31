@@ -49,8 +49,8 @@ Every push and PR to `main` runs `.github/workflows/ci.yml`:
 2. `blood check --all-errors` across all 27 packages
 3. `blood lint` (`allow: []`, `lexicon: true`, strict `0` warnings / `0` errors check)
 4. `bandage audit` (0 new findings, 0 baseline suppressions)
-5. Pure VM test suite (`283` tests) + seeded & coverage-guided VM fuzzing (`12` fuzz roots)
-6. Native I/O & integration test suite (`85` tests)
-7. `blood bench --samples 2 --min-ms 10` microbenchmark smoke check
+5. Pure VM test suite (`289` tests) + seeded & coverage-guided VM fuzzing (`12` fuzz roots)
+6. Native I/O & integration test suite (`103` tests)
+7. `blood bench --samples 2 --min-ms 10` microbenchmark smoke check (38 benchmarks across 13 packages) + `blood profile` (`--prove`, `--static`, `--alloc --heap-live --save/--compare`) ratchet
 8. Release builds of `blood-floci` and `floci-bench` plus live CLI, `/_floci/health`, `/_floci/info`, and `floci-bench` smoke tests
 9. Bloody documentation check (`bloody check --strict && bloody build`)

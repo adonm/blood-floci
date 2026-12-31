@@ -30,8 +30,8 @@ icon: layers
 ## Persistence & State Model
 
 - **`pkg/storage` (`StateStore`):** Wraps either an in-memory `Map<str, str>` (`StorageMode.Memory`) or a crash-safe pure-Blood `kv.KvDb` LSM write-ahead log (`PersistentStore`).
-- **Snapshot Granularity:** Today, `StorageMode.Persistent`, `.Hybrid`, and `.Wal` all construct the same `PersistentStore` (`kv.KvDb`) backend, and `FlociGateway` persists full-service JSON snapshots under `_snap/<service>` keys on mutating operations (including S3 object payloads encoded within `_snap/s3`).
-- **Startup & Reset:** On startup, `FlociGateway.open` replays `_snap/*` into each service's in-memory state; `POST /_floci/state/reset` clears all in-memory state, persisted keys, and managed containers.
+- **Per-Entity KV & External Binary Blobs (Track B3):** All 7 core high-churn services (`s3`, `dynamodb`, `sqs`, `sns`, `ssm`, `secretsmanager`, `kms`) persist per-entity KV records (`<service>/<account>/<region>/<id>`) via hash-diffed `StateStore.sync_entities`, with content-addressed SHA-256 external binary blobs + dedup + GC for S3 object/part payloads and legacy `_snap/*` read fallback.
+- **Distinct Storage Modes & Reset:** `memory` (zero disk writes), `wal` (`Durability.Async`, `auto_compact: false`), `hybrid` (in-memory read/write fast path + dirty buffering flushing atomically on threshold/flush/close), and `persistent` (synchronous `Durability.Stable` commits + durable blobs). `POST /_floci/state/reset` clears all in-memory state, persisted keys/blobs, and managed containers.
 
 ## Known Architectural Constraints
 
