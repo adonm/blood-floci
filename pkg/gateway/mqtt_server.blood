@@ -1,15 +1,7 @@
-/// Pure-Blood live TCP MQTT 3.1.1 & MQTT 5.0 broker for AWS IoT Core (`port 1883` by default).
-///
-/// Runs as a structured task under `std.tasks.Tasks` (`PoolTasks`) driven by `std.sys.Poll` + non-blocking `std.sys.Net` with cooperative `CancelSource`/`CancelToken` shutdown,
-/// supporting:
-/// - MQTT 3.1.1 (protocol level 4) and MQTT 5.0 (protocol level 5) CONNECT/CONNACK
-/// - SUBSCRIBE/SUBACK, UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP, DISCONNECT
-/// - PUBLISH QoS 0 & QoS 1 (with PUBACK), topic wildcards (`+`, `#`), retained messages
-/// - Persistent sessions (`clean_session = false`, `session_present = true`) with offline QoS 1 queuing
-/// - Last Will & Testament (LWT) on unexpected disconnect or `DeleteConnection`
-/// - AWS IoT lifecycle presence events (`$aws/events/presence/connected/{clientId}` and `disconnected/{clientId}`)
-/// - AWS IoT reserved Shadow topics (`$aws/things/{thing}/shadow[/name/{shadow}]/{update|get|delete}`)
-/// - Synchronous HTTP `DeleteConnection` (`preventWillMessage`, `cleanSession`) and `Publish` fan-out
+/// Pure-Blood live TCP MQTT 3.1.1 & MQTT 5.0 broker for AWS IoT Core (`port 1883` by default),
+/// delegating the MQTT broker state machine to `blood-net/pkg/mqtt_broker` while retaining
+/// AWS IoT Core presence events, reserved Shadow topic dispatch, HTTP `iotdata` bridge commands,
+/// and WAL snapshot export/import.
 namespace floci_gateway
 
 /// Command forwarded from the HTTP gateway (`iotdata`) to the live MQTT broker thread.
@@ -38,8 +30,8 @@ pub struct MqttGatewayBridge {
     pub shadows: Map<str, floci_platform.IotShadow>,
     pub subscriptions: Map<str, Vec<(str, u8)>>,
     pub connected_clients: Map<str, bool>,
-    pub persisted_sessions: Map<str, MqttPersistentSession>,
-    pub persisted_retained: Map<str, MqttRetainedEntry>,
+    pub persisted_sessions: Map<str, mqtt_broker.Session>,
+    pub persisted_retained: Map<str, mqtt_broker.RetainedMessage>,
     pub default_account_id: str,
     pub default_region: str,
 }
@@ -96,16 +88,16 @@ pub fn MqttGatewayBridge.export_json(b: MqttGatewayBridge) -> str {
         w.field_str("client_id", cid)
         w.key("subs")
         w.begin_array()
-        for sub in sess.subs {
+        for sub in sess.subscriptions {
             w.begin_object()
-            w.field_str("filter", sub.0)
-            w.field_u64("qos", sub.1.to_u64())
+            w.field_str("filter", sub.filter)
+            w.field_u64("qos", sub.qos.to_u64())
             w.end_object()
         }
         w.end_array()
         w.key("offline_queue")
         w.begin_array()
-        for msg in sess.offline_queue {
+        for msg in sess.queued {
             w.begin_object()
             w.field_str("topic", msg.topic)
             w.field_str("payload_b64", std.enc.base64_str(msg.payload, .Standard))
@@ -133,19 +125,19 @@ pub fn MqttGatewayBridge.import_json(mut b: MqttGatewayBridge, data: str) {
             std.Malformed { .. } => [],
         }
         let qos = (floci_core.json_i64(rv, "qos") ?? 0i64).to_u64().to_u8()
-        let _ = b.persisted_retained.put(topic.clone(), MqttRetainedEntry { topic, payload, qos })
+        let _ = b.persisted_retained.put(topic.clone(), mqtt_broker.RetainedMessage { topic, payload, qos })
     }
     for sv in floci_core.json_list(root, "sessions") {
         let cid = floci_core.json_str_or(sv, "client_id", "")
         if cid.is_empty() { continue }
-        let subs: Vec<(str, u8)> = []
+        let subs: Vec<mqtt_broker.Subscription> = []
         for sub_v in floci_core.json_list(sv, "subs") {
             let flt = floci_core.json_str_or(sub_v, "filter", "")
             if flt.is_empty() { continue }
             let sq = (floci_core.json_i64(sub_v, "qos") ?? 0i64).to_u64().to_u8()
-            subs.push((flt, sq))
+            subs.push(mqtt_broker.Subscription { filter: flt, qos: sq })
         }
-        let q: Vec<MqttQueuedMsg> = []
+        let q: Vec<mqtt_broker.QueuedMessage> = []
         for mv in floci_core.json_list(sv, "offline_queue") {
             let mt = floci_core.json_str_or(mv, "topic", "")
             if mt.is_empty() { continue }
@@ -154,14 +146,17 @@ pub fn MqttGatewayBridge.import_json(mut b: MqttGatewayBridge, data: str) {
                 std.Malformed { .. } => [],
             }
             let mq = (floci_core.json_i64(mv, "qos") ?? 1i64).to_u64().to_u8()
-            q.push(MqttQueuedMsg { topic: mt, payload: mp, qos: mq })
+            q.push(mqtt_broker.QueuedMessage { topic: mt, payload: mp, qos: mq })
         }
-        let _ = b.persisted_sessions.put(cid, MqttPersistentSession { subs, offline_queue: q })
+        let _ = b.persisted_sessions.put(cid.clone(), mqtt_broker.Session {
+            client_id: cid,
+            subscriptions: subs,
+            queued: q,
+        })
     }
 }
 
-/// Bound linear MQTT TCP broker ready to run inside a structured `scope { fork { ... } }` task
-/// with cooperative `CancelSource` shutdown.
+/// Bound TCP MQTT broker ready to execute inside a structured `scope { fork { ... } }` task.
 pub linear struct BoundMqttBroker {
     pub port: u16,
     priv listener: std.os.Fd,
@@ -177,157 +172,28 @@ pub fn BoundMqttBroker.close(move b: BoundMqttBroker) needs { std.sys.Net } {
     std.sync.Shared.release_mutex<MqttGatewayBridge>(move bridge)
 }
 
-
-pub struct MqttQueuedMsg {
-    pub topic: str,
-    pub payload: Vec<u8>,
-    pub qos: u8,
-}
-
-pub struct MqttPersistentSession {
-    pub subs: Vec<(str, u8)>,
-    pub offline_queue: Vec<MqttQueuedMsg>,
-}
-
-pub struct MqttRetainedEntry {
-    pub topic: str,
-    pub payload: Vec<u8>,
-    pub qos: u8,
-}
-
-priv linear struct MqttConn {
-    priv token: u64,
+priv linear struct MqttTcpConn {
+    priv id: u64,
     priv fd: std.os.Fd,
-    priv rx_buf: Vec<u8>,
-    priv tx_buf: Vec<u8>,
-    priv connected: bool,
-    priv protocol_level: u8,
-    priv client_id: str,
-    priv clean_session: bool,
-    priv will_topic: Option<str>,
-    priv will_payload: Vec<u8>,
-    priv will_qos: u8,
-    priv will_retain: bool,
-    priv subs: Vec<(str, u8)>,
-    priv next_pkt_id: u16,
-    priv clean_disconnect: bool,
 }
 
-priv linear struct MqttBrokerState {
-    priv next_token: u64,
-    priv conns: Vec<MqttConn>,
-    priv sessions: Map<str, MqttPersistentSession>,
-    priv retained: Map<str, MqttRetainedEntry>,
-    priv account_id: str,
-    priv aws_region: str,
-}
-
-priv fn MqttBrokerState.new(account_id: str, aws_region: str) -> MqttBrokerState {
-    MqttBrokerState {
-        next_token: 1u64,
-        conns: [],
-        sessions: Map.new(),
-        retained: Map.new(),
-        account_id: account_id.clone(),
-        aws_region: aws_region.clone(),
-    }
-}
-
-priv fn close_mqtt_conn(move conn: MqttConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    let MqttConn { fd, .. } = move conn
+priv fn close_mqtt_conn(move conn: MqttTcpConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let MqttTcpConn { id: _, fd } = move conn
     match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) { .Ok(_) => (), .Err(_) => () }
     match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () }
 }
 
-priv fn MqttBrokerState.close_all(move st: MqttBrokerState, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    let MqttBrokerState { conns, .. } = move st
-    std.Vec.drain_with<MqttConn>(move conns, { move c => close_mqtt_conn(move c, mut poller) })
+priv fn close_all_mqtt_conns(move conns: Vec<MqttTcpConn>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with<MqttTcpConn>(move conns, { move c => close_mqtt_conn(move c, mut poller) })
 }
 
-priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
-    for i in 0u64..src.len() {
-        dst.push(src[i])
-    }
-}
-
-priv fn next_packet_id(mut conn: MqttConn) -> u16 {
-    let pid = conn.next_pkt_id
-    conn.next_pkt_id = if pid == 0xFFFFu16 || pid == 0u16 { 1u16 } else { pid + 1u16 }
-    if pid == 0u16 { 1u16 } else { pid }
-}
-
-priv fn upsert_sub(mut subs: Vec<(str, u8)>, filter: str, qos: u8) {
-    for i in 0u64..subs.len() {
-        if subs[i].0 == filter {
-            subs[i] = (filter.clone(), qos)
-            return
+priv fn find_conn_by_id(conns: [MqttTcpConn], id: u64) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i].id == id {
+            return .Some(i)
         }
     }
-    subs.push((filter.clone(), qos))
-}
-
-priv fn remove_sub(mut subs: Vec<(str, u8)>, filter: str) {
-    let keep: Vec<(str, u8)> = []
-    for item in subs {
-        if item.0 != filter {
-            keep.push(item.clone())
-        }
-    }
-    subs = keep
-}
-
-priv fn matching_sub_qos(subs: [(str, u8)], topic: str) -> Option<u8> {
-    let best: Option<u8> = .None
-    for i in 0u64..subs.len() {
-        if floci_platform.mqtt_topic_matches(subs[i].0, topic) {
-            let q = subs[i].1
-            best = match best {
-                .Some(prev) => if q > prev { .Some(q) } else { .Some(prev) },
-                .None => .Some(q),
-            }
-        }
-    }
-    best
-}
-
-priv fn persist_and_sync_conn_subs(
-    mut st: MqttBrokerState,
-    cur_idx: u64,
-    bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-) {
-    let cid = st.conns[cur_idx].client_id.clone()
-    let cur_subs = st.conns[cur_idx].subs.clone()
-    if !st.conns[cur_idx].clean_session && !cid.is_empty() {
-        let existing_q = match st.sessions.lookup_str(cid) {
-            .Some(s) => s.offline_queue.clone(),
-            .None => [],
-        }
-        let _ = st.sessions.put(cid.clone(), MqttPersistentSession {
-            subs: cur_subs.clone(),
-            offline_queue: existing_q,
-        })
-    }
-    sync_client_subs_to_bridge(bridge, cid, cur_subs, false)
-}
-
-priv fn sync_client_subs_to_bridge(
-    bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    client_id: str,
-    subs: Vec<(str, u8)>,
-    remove_entry: bool,
-) {
-    if client_id.is_empty() {
-        return
-    }
-    std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
-        if remove_entry {
-            let _ = b.subscriptions.remove(client_id)
-            let _ = b.connected_clients.remove(client_id)
-        } else {
-            let _ = b.subscriptions.put(client_id.clone(), subs.clone())
-            let _ = b.connected_clients.put(client_id.clone(), true)
-        }
-    })
+    .None
 }
 
 priv fn mqtt_now_secs() -> i64 needs { std.sys.Clock } {
@@ -338,126 +204,26 @@ priv fn mqtt_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn is_client_online(st: MqttBrokerState, client_id: str) -> bool {
-    for i in 0u64..st.conns.len() {
-        if st.conns[i].connected && st.conns[i].client_id == client_id {
-            return true
-        }
+priv fn disconnect_reason_str(reason: mqtt_broker.DisconnectReason) -> str {
+    match reason {
+        .ClientInitiated => "CLIENT_INITIATED_DISCONNECT",
+        .ServerInitiated => "CLIENT_INITIATED_DISCONNECT",
+        .ConnectionLost => "CONNECTION_LOST",
+        .ProtocolError => "PROTOCOL_ERROR",
+        .DuplicateClientId => "DUPLICATE_CLIENT_ID",
     }
-    false
 }
 
-/// Publishes a message to all matching online subscribers, queues QoS 1 messages for matching
-/// offline persistent sessions, updates retained storage when `retain` is set, and triggers
-/// AWS IoT reserved Shadow handlers when `handle_shadow` is true.
-priv fn broker_publish(
-    mut st: MqttBrokerState,
-    bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    topic: str,
-    payload: [u8],
-    qos: u8,
-    retain: bool,
-    handle_shadow: bool,
-) needs { std.sys.Clock } {
-    if retain {
-        if payload.is_empty() {
-            let _ = st.retained.remove(topic)
-        } else {
-            let copy_p: Vec<u8> = []
-            append_bytes(mut copy_p, payload)
-            let _ = st.retained.put(topic.clone(), MqttRetainedEntry {
-                topic: topic.clone(),
-                payload: copy_p,
-                qos,
-            })
-        }
+priv fn subs_to_pairs(subs: [mqtt_broker.Subscription]) -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = []
+    for s in subs {
+        out.push((s.filter.clone(), s.qos))
     }
-
-    // 1. Fan-out to online subscribers
-    for i in 0u64..st.conns.len() {
-        if !st.conns[i].connected {
-            continue
-        }
-        if matching_sub_qos(st.conns[i].subs, topic) is .Some(sub_qos) {
-            let eff_qos: u8 = if qos < sub_qos { qos } else { sub_qos }
-            let pid: u16 = if eff_qos > 0u8 { next_packet_id(mut st.conns[i]) } else { 0u16 }
-            let pkt = floci_platform.mqtt_encode_publish(
-                st.conns[i].protocol_level,
-                topic,
-                payload,
-                eff_qos,
-                false,
-                pid,
-            )
-            append_bytes(mut st.conns[i].tx_buf, pkt)
-        }
-    }
-
-    // 2. Queue QoS 1 messages for offline persistent sessions
-    if qos >= 1u8 {
-        let sess_keys: Vec<str> = []
-        for pair in st.sessions.entries() {
-            sess_keys.push(pair.0.clone())
-        }
-        for cid in sess_keys {
-            if is_client_online(st, cid) {
-                continue
-            }
-            if st.sessions.lookup_str(cid) is .Some(sess) {
-                if matching_sub_qos(sess.subs, topic) is .Some(sub_qos) {
-                    if sub_qos >= 1u8 {
-                        let copy_p: Vec<u8> = []
-                        append_bytes(mut copy_p, payload)
-                        let updated = sess.clone()
-                        updated.offline_queue.push(MqttQueuedMsg {
-                            topic: topic.clone(),
-                            payload: copy_p,
-                            qos: 1u8,
-                        })
-                        let _ = st.sessions.put(cid.clone(), updated)
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Reserved AWS IoT Shadow topics
-    if handle_shadow && topic.starts_with("$$aws/things/") {
-        let now_s = mqtt_now_secs()
-        let acct = st.account_id.clone()
-        let reg = st.aws_region.clone()
-        let payload_vec: Vec<u8> = []
-        append_bytes(mut payload_vec, payload)
-        let shadow_reply: Option<(str, str)> = std.sync.Shared.with_mutex<MqttGatewayBridge, Option<(str, str)>>(
-            bridge,
-            { mut b =>
-                floci_platform.apply_mqtt_shadow_request(
-                    mut b.shadows,
-                    acct,
-                    reg,
-                    topic,
-                    payload_vec,
-                    now_s,
-                )
-            },
-        )
-        if shadow_reply is .Some((reply_topic, reply_json)) {
-            broker_publish(
-                mut st,
-                bridge,
-                reply_topic,
-                std.bytes.of_str(reply_json),
-                0u8,
-                false,
-                false,
-            )
-        }
-    }
+    out
 }
 
 priv fn publish_presence_event(
-    mut st: MqttBrokerState,
-    bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
+    mut broker: mqtt_broker.Broker,
     client_id: str,
     connected: bool,
     reason: str,
@@ -477,288 +243,187 @@ priv fn publish_presence_event(
     }
     w.end_object()
     let body = w.finish()
-    broker_publish(mut st, bridge, topic, std.bytes.of_str(body), 0u8, false, false)
+    broker.publish(topic, std.bytes.of_str(body), 0u8, false)
 }
 
-/// Removes connection at `idx`, closes its fd, optionally publishes Will, and publishes presence disconnected event.
-priv fn disconnect_conn_at(
-    mut st: MqttBrokerState,
-    mut poller: std.sys.Poller,
+/// Drains `mqtt_broker.Broker` events and translates them into AWS IoT Core presence events,
+/// reserved Shadow topic replies, and `MqttGatewayBridge` client/subscription state updates.
+priv fn process_broker_events(
+    mut broker: mqtt_broker.Broker,
     bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    idx: u64,
-    publish_will: bool,
-    publish_presence: bool,
-    reason: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Ok(conn) = try st.conns.swap_remove(idx) else { return }
-    let was_connected = conn.connected
-    let cid = conn.client_id.clone()
-    let clean = conn.clean_session
-    let will_topic = conn.will_topic.clone()
-    let will_payload = conn.will_payload.clone()
-    let will_qos = conn.will_qos
-    let will_retain = conn.will_retain
-    let saved_subs = conn.subs.clone()
-    close_mqtt_conn(move conn, mut poller)
-
-    if !was_connected || cid.is_empty() {
-        return
-    }
-    if clean {
-        let _ = st.sessions.remove(cid)
-        sync_client_subs_to_bridge(bridge, cid, [], true)
-    } else {
-        let existing_q = match st.sessions.lookup_str(cid) {
-            .Some(s) => s.offline_queue.clone(),
-            .None => [],
+    account_id: str,
+    aws_region: str,
+) needs { std.sys.Clock } {
+    loop {
+        let events = broker.drain_events()
+        if events.is_empty() {
+            return
         }
-        let _ = st.sessions.put(cid.clone(), MqttPersistentSession {
-            subs: saved_subs,
-            offline_queue: existing_q,
-        })
-    }
-    if publish_will {
-        if will_topic is .Some(wt) && !wt.is_empty() {
-            broker_publish(mut st, bridge, wt, will_payload, will_qos, will_retain, true)
+        for ev in events {
+            match ev {
+                .Connected { client_id, .. } => {
+                    if !client_id.is_empty() {
+                        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
+                            let _ = b.connected_clients.put(client_id.clone(), true)
+                        })
+                        publish_presence_event(mut broker, client_id, true, "")
+                    }
+                },
+                .Disconnected { client_id, clean_session, reason, .. } => {
+                    if !client_id.is_empty() {
+                        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
+                            let _ = b.connected_clients.remove(client_id)
+                            if clean_session {
+                                let _ = b.subscriptions.remove(client_id)
+                            }
+                        })
+                        publish_presence_event(mut broker, client_id, false, disconnect_reason_str(reason))
+                    }
+                },
+                .SubscriptionsChanged { client_id, subscriptions, online } => {
+                    if !client_id.is_empty() {
+                        let pairs = subs_to_pairs(subscriptions)
+                        let has_session = broker.session(client_id) is .Some
+                        std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
+                            if online {
+                                let _ = b.subscriptions.put(client_id.clone(), pairs.clone())
+                                let _ = b.connected_clients.put(client_id.clone(), true)
+                            } else if has_session {
+                                let _ = b.subscriptions.put(client_id.clone(), pairs.clone())
+                                let _ = b.connected_clients.remove(client_id)
+                            } else {
+                                let _ = b.subscriptions.remove(client_id)
+                                let _ = b.connected_clients.remove(client_id)
+                            }
+                        })
+                    }
+                },
+                .Published { topic, payload, origin, .. } => {
+                    if !(origin is .External) && topic.starts_with("$$aws/things/") {
+                        let now_s = mqtt_now_secs()
+                        let acct = account_id.clone()
+                        let reg = aws_region.clone()
+                        let shadow_reply: Option<(str, str)> = std.sync.Shared.with_mutex<MqttGatewayBridge, Option<(str, str)>>(
+                            bridge,
+                            { mut b =>
+                                floci_platform.apply_mqtt_shadow_request(
+                                    mut b.shadows,
+                                    acct,
+                                    reg,
+                                    topic,
+                                    payload,
+                                    now_s,
+                                )
+                            },
+                        )
+                        if shadow_reply is .Some((reply_topic, reply_json)) {
+                            broker.publish(reply_topic, std.bytes.of_str(reply_json), 0u8, false)
+                        }
+                    }
+                },
+            }
         }
-    }
-    if publish_presence {
-        publish_presence_event(mut st, bridge, cid, false, reason)
     }
 }
 
-priv fn find_conn_by_token(st: MqttBrokerState, token: u64) -> Option<u64> {
-    for i in 0u64..st.conns.len() {
-        if st.conns[i].token == token {
-            return .Some(i)
+priv fn reap_closed_conns(
+    mut broker: mqtt_broker.Broker,
+    mut conns: Vec<MqttTcpConn>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    for id in broker.take_closed() {
+        if find_conn_by_id(conns, id) is .Some(idx) {
+            match try conns.swap_remove(idx) {
+                .Ok(conn) => close_mqtt_conn(move conn, mut poller),
+                .Err(_) => (),
+            }
         }
     }
-    .None
-}
-
-priv fn find_conn_by_client_id(st: MqttBrokerState, client_id: str) -> Option<u64> {
-    for i in 0u64..st.conns.len() {
-        if st.conns[i].connected && st.conns[i].client_id == client_id {
-            return .Some(i)
-        }
-    }
-    .None
 }
 
 priv fn flush_all_tx(
-    mut st: MqttBrokerState,
+    mut broker: mqtt_broker.Broker,
+    mut conns: Vec<MqttTcpConn>,
     mut poller: std.sys.Poller,
     bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
+    account_id: str,
+    aws_region: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    reap_closed_conns(mut broker, mut conns, mut poller)
     let i: u64 = 0u64
-    while i < st.conns.len() {
-        if st.conns[i].tx_buf.is_empty() {
-            i += 1u64
-            continue
-        }
-        let to_send = st.conns[i].tx_buf.clone()
-        let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(st.conns[i].fd, to_send)
-        match send_res {
-            .Ok(_) => {
-                st.conns[i].tx_buf.clear()
-                i += 1u64
-            },
-            .Err(err) => {
-                if err.kind is .WouldBlock {
-                    i += 1u64
-                } else {
-                    let pub_will = !st.conns[i].clean_disconnect
-                    disconnect_conn_at(mut st, mut poller, bridge, i, pub_will, true, "CONNECTION_LOST")
-                }
-            },
-        }
-    }
-}
-
-priv fn process_conn_packets(
-    mut st: MqttBrokerState,
-    mut poller: std.sys.Poller,
-    bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    token: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    loop {
-        let .Some(idx) = find_conn_by_token(st, token) else { return }
-        let level = st.conns[idx].protocol_level
-        let decoded = floci_platform.mqtt_try_decode_packet(st.conns[idx].rx_buf, level)
-        match decoded {
-            .NeedMore => return,
-            .Invalid(_) => {
-                let pub_will = !st.conns[idx].clean_disconnect
-                disconnect_conn_at(mut st, mut poller, bridge, idx, pub_will, true, "PROTOCOL_ERROR")
-                return
-            },
-            .Decoded { packet, consumed } => {
-                // Consume bytes from rx_buf
-                let rem: Vec<u8> = []
-                for k in consumed..st.conns[idx].rx_buf.len() {
-                    rem.push(st.conns[idx].rx_buf[k])
-                }
-                st.conns[idx].rx_buf = rem
-
-                match packet {
-                    .Connect {
-                        protocol_level,
-                        client_id,
-                        clean_session,
-                        keep_alive: _,
-                        will_topic,
-                        will_payload,
-                        will_qos,
-                        will_retain,
-                    } => {
-                        let eff_cid = if client_id.is_empty() { "floci-anon-$token" } else { client_id }
-                        // Close any existing connection with the same client_id
-                        if find_conn_by_client_id(st, eff_cid) is .Some(old_idx) {
-                            if st.conns[old_idx].token != token {
-                                disconnect_conn_at(mut st, mut poller, bridge, old_idx, false, true, "DUPLICATE_CLIENT_ID")
-                            }
-                        }
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        st.conns[cur_idx].connected = true
-                        st.conns[cur_idx].protocol_level = protocol_level
-                        st.conns[cur_idx].client_id = eff_cid.clone()
-                        st.conns[cur_idx].clean_session = clean_session
-                        st.conns[cur_idx].will_topic = will_topic
-                        st.conns[cur_idx].will_payload = will_payload
-                        st.conns[cur_idx].will_qos = will_qos
-                        st.conns[cur_idx].will_retain = will_retain
-
-                        let session_present = false
-                        let queued: Vec<MqttQueuedMsg> = []
-                        if clean_session {
-                            let _ = st.sessions.remove(eff_cid)
-                            st.conns[cur_idx].subs = []
-                        } else if st.sessions.lookup_str(eff_cid) is .Some(prev_sess) {
-                            session_present = true
-                            st.conns[cur_idx].subs = prev_sess.subs.clone()
-                            queued = prev_sess.offline_queue.clone()
-                            let _ = st.sessions.put(eff_cid.clone(), MqttPersistentSession {
-                                subs: prev_sess.subs.clone(),
-                                offline_queue: [],
-                            })
+    while i < conns.len() {
+        let id = conns[i].id
+        let removed = false
+        let done = false
+        while !done {
+            let bytes = broker.outbound(id)
+            let total = bytes.len()
+            if total == 0u64 {
+                done = true
+            } else {
+                let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(conns[i].fd, std.bytes.Bytes.from_vec(move bytes), 0u64)
+                match sent {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            done = true
                         } else {
-                            let _ = st.sessions.put(eff_cid.clone(), MqttPersistentSession {
-                                subs: [],
-                                offline_queue: [],
-                            })
-                        }
-
-                        sync_client_subs_to_bridge(bridge, eff_cid, st.conns[cur_idx].subs.clone(), false)
-
-                        let ack = floci_platform.mqtt_encode_connack(protocol_level, session_present, 0u8)
-                        append_bytes(mut st.conns[cur_idx].tx_buf, ack)
-
-                        // Flush queued offline QoS 1 messages
-                        for qm in queued {
-                            let pid = next_packet_id(mut st.conns[cur_idx])
-                            let pkt = floci_platform.mqtt_encode_publish(
-                                protocol_level,
-                                qm.topic,
-                                qm.payload,
-                                qm.qos,
-                                false,
-                                pid,
-                            )
-                            append_bytes(mut st.conns[cur_idx].tx_buf, pkt)
-                        }
-                        publish_presence_event(mut st, bridge, eff_cid, true, "")
-                    },
-                    .Subscribe { packet_id, filters } => {
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        let granted: Vec<u8> = []
-                        for f in filters {
-                            upsert_sub(mut st.conns[cur_idx].subs, f.0.clone(), f.1)
-                            granted.push(f.1)
-                        }
-                        persist_and_sync_conn_subs(mut st, cur_idx, bridge)
-                        let suback = floci_platform.mqtt_encode_suback(st.conns[cur_idx].protocol_level, packet_id, granted)
-                        append_bytes(mut st.conns[cur_idx].tx_buf, suback)
-
-                        // Deliver any matching retained messages
-                        for f in filters {
-                            for pair in st.retained.entries() {
-                                let ent = pair.1
-                                if floci_platform.mqtt_topic_matches(f.0, ent.topic) {
-                                    let eff_qos: u8 = if ent.qos < f.1 { ent.qos } else { f.1 }
-                                    let pid: u16 = if eff_qos > 0u8 { next_packet_id(mut st.conns[cur_idx]) } else { 0u16 }
-                                    let pkt = floci_platform.mqtt_encode_publish(
-                                        st.conns[cur_idx].protocol_level,
-                                        ent.topic,
-                                        ent.payload,
-                                        eff_qos,
-                                        true,
-                                        pid,
-                                    )
-                                    append_bytes(mut st.conns[cur_idx].tx_buf, pkt)
-                                }
+                            broker.consume_outbound(id, n)
+                            if n >= total {
+                                done = true
                             }
                         }
                     },
-                    .Unsubscribe { packet_id, filters } => {
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        for flt in filters {
-                            remove_sub(mut st.conns[cur_idx].subs, flt)
+                    .Err(err) => {
+                        if err.kind is .WouldBlock {
+                            done = true
+                        } else {
+                            broker.detach(id, .ConnectionLost)
+                            process_broker_events(mut broker, bridge, account_id, aws_region)
+                            match try conns.swap_remove(i) {
+                                .Ok(conn) => close_mqtt_conn(move conn, mut poller),
+                                .Err(_) => (),
+                            }
+                            removed = true
+                            done = true
                         }
-                        persist_and_sync_conn_subs(mut st, cur_idx, bridge)
-                        let unsuback = floci_platform.mqtt_encode_unsuback(
-                            st.conns[cur_idx].protocol_level,
-                            packet_id,
-                            filters.len(),
-                        )
-                        append_bytes(mut st.conns[cur_idx].tx_buf, unsuback)
-                    },
-                    .Publish { topic, qos, retain, dup: _, packet_id, payload } => {
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        if qos == 1u8 {
-                            let puback = floci_platform.mqtt_encode_puback(packet_id)
-                            append_bytes(mut st.conns[cur_idx].tx_buf, puback)
-                        }
-                        broker_publish(mut st, bridge, topic, payload, qos, retain, true)
-                    },
-                    .PubAck { packet_id: _ } => {},
-                    .PingReq => {
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        append_bytes(mut st.conns[cur_idx].tx_buf, floci_platform.mqtt_encode_pingresp())
-                    },
-                    .Disconnect { reason_code: _ } => {
-                        let .Some(cur_idx) = find_conn_by_token(st, token) else { return }
-                        st.conns[cur_idx].clean_disconnect = true
-                        disconnect_conn_at(mut st, mut poller, bridge, cur_idx, false, true, "CLIENT_INITIATED_DISCONNECT")
-                        return
                     },
                 }
-            },
+            }
+        }
+        if !removed {
+            i += 1u64
         }
     }
+    reap_closed_conns(mut broker, mut conns, mut poller)
 }
 
 priv fn handle_conn_event(
-    mut st: MqttBrokerState,
-    mut poller: std.sys.Poller,
+    mut broker: mqtt_broker.Broker,
+    mut conns: Vec<MqttTcpConn>,
     bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    token: u64,
+    account_id: str,
+    aws_region: str,
+    id: u64,
     is_readable: bool,
     is_closed: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Clock } {
     let eof = false
     if is_readable {
         loop {
-            let .Some(idx) = find_conn_by_token(st, token) else { return }
+            let .Some(idx) = find_conn_by_id(conns, id) else { break }
             let chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(st.conns[idx].fd, mut chunk, 4096u64)
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(conns[idx].fd, mut chunk, 4096u64)
             match got {
                 .Ok(n) => {
                     if n == 0u64 {
                         eof = true
                         break
                     }
-                    append_bytes(mut st.conns[idx].rx_buf, chunk.view_of())
-                    process_conn_packets(mut st, mut poller, bridge, token)
+                    broker.feed(id, chunk.view_of())
+                    process_broker_events(mut broker, bridge, account_id, aws_region)
+                    if !broker.is_attached(id) {
+                        break
+                    }
                 },
                 .Err(err) => {
                     if err.kind is .WouldBlock {
@@ -770,17 +435,16 @@ priv fn handle_conn_event(
             }
         }
     }
-    if eof || is_closed {
-        if find_conn_by_token(st, token) is .Some(idx) {
-            let pub_will = !st.conns[idx].clean_disconnect
-            disconnect_conn_at(mut st, mut poller, bridge, idx, pub_will, true, "CONNECTION_LOST")
-        }
+    if (eof || is_closed) && broker.is_attached(id) {
+        broker.detach(id, .ConnectionLost)
+        process_broker_events(mut broker, bridge, account_id, aws_region)
     }
 }
 
 priv fn accept_pending_mqtt(
     listener: std.os.Fd,
-    mut st: MqttBrokerState,
+    mut broker: mqtt_broker.Broker,
+    mut conns: Vec<MqttTcpConn>,
     mut poller: std.sys.Poller,
 ) needs { std.sys.Net, std.sys.Poll } {
     loop {
@@ -788,32 +452,18 @@ priv fn accept_pending_mqtt(
         match move acc {
             .Ok(client_fd) => {
                 match try std.sys.Net.set_nonblocking(client_fd, true) { .Ok(_) => (), .Err(_) => () }
-                let tok = st.next_token
-                st.next_token += 1u64
+                let id = broker.attach()
                 if (try std.sys.Poll.register_fd(
                     mut poller,
                     client_fd.borrow(),
-                    std.sys.Token { raw: tok },
+                    std.sys.Token { raw: id },
                     std.sys.Interest.of(.Readable),
                 )) is .Ok(_) {
-                    st.conns.push(MqttConn {
-                        token: tok,
-                        fd: move client_fd,
-                        rx_buf: [],
-                        tx_buf: [],
-                        connected: false,
-                        protocol_level: 4u8,
-                        client_id: "",
-                        clean_session: true,
-                        will_topic: .None,
-                        will_payload: [],
-                        will_qos: 0u8,
-                        will_retain: false,
-                        subs: [],
-                        next_pkt_id: 1u16,
-                        clean_disconnect: false,
-                    })
+                    conns.push(MqttTcpConn { id, fd: move client_fd })
                 } else {
+                    broker.detach(id, .ConnectionLost)
+                    let _ = broker.take_closed()
+                    let _ = broker.drain_events()
                     match try std.sys.Net.close(move client_fd) { .Ok(_) => (), .Err(_) => () }
                 }
             },
@@ -823,34 +473,26 @@ priv fn accept_pending_mqtt(
 }
 
 priv fn handle_bridge_cmd(
-    mut st: MqttBrokerState,
+    mut broker: mqtt_broker.Broker,
+    mut conns: Vec<MqttTcpConn>,
     mut poller: std.sys.Poller,
     bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
+    account_id: str,
+    aws_region: str,
     cmd: MqttBridgeCmd,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match cmd {
         .Publish { topic, payload, retain, qos } => {
-            broker_publish(mut st, bridge, topic, payload, qos, retain, false)
+            broker.publish(topic, payload, qos, retain)
+            process_broker_events(mut broker, bridge, account_id, aws_region)
         },
         .DeleteConnection { id, client_id, clean_session, prevent_will } => {
-            if clean_session {
-                let _ = st.sessions.remove(client_id)
-            }
-            if find_conn_by_client_id(st, client_id) is .Some(idx) {
-                if clean_session {
-                    st.conns[idx].clean_session = true
-                }
-                disconnect_conn_at(
-                    mut st,
-                    mut poller,
-                    bridge,
-                    idx,
-                    !prevent_will,
-                    true,
-                    "CLIENT_INITIATED_DISCONNECT",
-                )
-            }
-            flush_all_tx(mut st, mut poller, bridge)
+            let _ = broker.disconnect_client(client_id, mqtt_broker.DisconnectOptions {
+                clean_session,
+                prevent_will,
+            })
+            process_broker_events(mut broker, bridge, account_id, aws_region)
+            flush_all_tx(mut broker, mut conns, mut poller, bridge, account_id, aws_region)
             std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
                 b.completed_cmds.push(id)
             })
@@ -861,10 +503,10 @@ priv fn handle_bridge_cmd(
 /// Runs the bound MQTT broker loop cooperatively until `cancel` is triggered, the enclosing
 /// task scope is cancelled, or `bridge.stop` is set.
 pub fn BoundMqttBroker.run(
-    move broker: BoundMqttBroker,
+    move bound: BoundMqttBroker,
     cancel: std.tasks.CancelSource,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let BoundMqttBroker { port: _, listener, bridge, account_id, aws_region } = move broker
+    let BoundMqttBroker { port: _, listener, bridge, account_id, aws_region } = move bound
     defer std.sync.Shared.release_mutex<MqttGatewayBridge>(move bridge)
 
     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
@@ -883,17 +525,19 @@ pub fn BoundMqttBroker.run(
         std.sys.Interest.of(.Readable),
     ) { .Ok(_) => (), .Err(_) => () }
 
-    let st = MqttBrokerState.new(account_id, aws_region)
-    let (init_sessions, init_retained): (Map<str, MqttPersistentSession>, Map<str, MqttRetainedEntry>) =
-        std.sync.Shared.with_mutex<MqttGatewayBridge, (Map<str, MqttPersistentSession>, Map<str, MqttRetainedEntry>)>(
-            bridge,
-            { mut b =>
-                b.stop = false
-                (b.persisted_sessions.clone(), b.persisted_retained.clone())
-            },
-        )
-    st.sessions = init_sessions
-    st.retained = init_retained
+    let broker = mqtt_broker.Broker.new()
+    let conns: Vec<MqttTcpConn> = []
+    let init_snap: mqtt_broker.Snapshot = std.sync.Shared.with_mutex<MqttGatewayBridge, mqtt_broker.Snapshot>(
+        bridge,
+        { mut b =>
+            b.stop = false
+            mqtt_broker.Snapshot {
+                sessions: b.persisted_sessions.clone(),
+                retained: b.persisted_retained.clone(),
+            }
+        },
+    )
+    broker.restore(init_snap)
     let events: Vec<std.sys.PollEvent> = []
     let cancel_tok = cancel.token()
 
@@ -909,17 +553,16 @@ pub fn BoundMqttBroker.run(
                 (b.stop, rst, taken)
             })
         if should_reset {
-            st.sessions.clear()
-            st.retained.clear()
+            broker.restore(mqtt_broker.Snapshot { sessions: Map.new(), retained: Map.new() })
         }
         if should_stop {
             break
         }
         let had_activity = !cmds.is_empty()
         for cmd in cmds {
-            handle_bridge_cmd(mut st, mut poller, bridge, cmd)
+            handle_bridge_cmd(mut broker, mut conns, mut poller, bridge, account_id, aws_region, cmd)
         }
-        flush_all_tx(mut st, mut poller, bridge)
+        flush_all_tx(mut broker, mut conns, mut poller, bridge, account_id, aws_region)
 
         events.clear()
         match try std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000u64)) { .Ok(_) => (), .Err(_) => () }
@@ -928,36 +571,36 @@ pub fn BoundMqttBroker.run(
         }
         for ev in events {
             if ev.token.raw == 0u64 {
-                accept_pending_mqtt(listener, mut st, mut poller)
+                accept_pending_mqtt(listener, mut broker, mut conns, mut poller)
             } else {
                 handle_conn_event(
-                    mut st,
-                    mut poller,
+                    mut broker,
+                    mut conns,
                     bridge,
+                    account_id,
+                    aws_region,
                     ev.token.raw,
                     ev.readable,
                     ev.hangup || ev.error,
                 )
             }
         }
-        flush_all_tx(mut st, mut poller, bridge)
+        flush_all_tx(mut broker, mut conns, mut poller, bridge, account_id, aws_region)
         if had_activity {
-            let sess_snap = st.sessions.clone()
-            let ret_snap = st.retained.clone()
+            let snap = broker.snapshot()
             std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
-                b.persisted_sessions = sess_snap.clone()
-                b.persisted_retained = ret_snap.clone()
+                b.persisted_sessions = snap.sessions.clone()
+                b.persisted_retained = snap.retained.clone()
             })
         }
     }
 
-    let final_sessions = st.sessions.clone()
-    let final_retained = st.retained.clone()
+    let final_snap = broker.snapshot()
     std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
-        b.persisted_sessions = final_sessions.clone()
-        b.persisted_retained = final_retained.clone()
+        b.persisted_sessions = final_snap.sessions.clone()
+        b.persisted_retained = final_snap.retained.clone()
     })
-    st.close_all(mut poller)
+    close_all_mqtt_conns(move conns, mut poller)
     match try std.sys.Poll.deregister_fd(mut poller, listener.borrow()) { .Ok(_) => (), .Err(_) => () }
     match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }
     match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
