@@ -332,3 +332,409 @@ test "fuzz sns filter policy parser and evaluator on arbitrary inputs" (seed: u6
     let s2 = evaluate_filter_policy(structured_pol, scope, body_doc, attrs)
     assert s1 == s2
 }
+
+// =============================================================================
+// 3. Property Test: Typed @derive(std.Json, std.Draw) Snapshot Roundtrip
+// =============================================================================
+
+test "sns snapshot json roundtrip property and empty defaults" {
+    let .Some(empty_snap) = floci_core.json_decode_str<SnsSnapshot>("{}") else {
+        assert false
+        return
+    }
+    assert empty_snap.rng_state == .None
+    assert empty_snap.topics.is_empty()
+    assert empty_snap.subscriptions.is_empty()
+    assert empty_snap.platform_apps.is_empty()
+    assert empty_snap.platform_endpoints.is_empty()
+
+    verify.property(name: "sns_snapshot_json_roundtrip", seed: 7301u64, trials: 50u64) { mut t =>
+        let snap = std.Draw.draw<SnsSnapshot>(mut t)
+        let encoded = floci_core.json_encode_str<SnsSnapshot>(snap)
+        let .Some(decoded) = floci_core.json_decode_str<SnsSnapshot>(encoded) else { return false }
+        decoded == snap
+    }
+
+    // Verify per-entity KV export_entities / import_entities roundtrip
+    let s1 = SnsState.new(92u64)
+    let caller = floci_core.CallerContext.default().with_now(1_700_000_000_000i64)
+    let t1 = s1.create_topic("ent-topic", std.SecureMap.with_key(floci_core.default_sip_key()), std.SecureMap.with_key(floci_core.default_sip_key()), caller)?
+    let _ = s1.subscribe(t1.arn, "sqs", "arn:aws:sqs:us-east-1:000000000000:q1", std.SecureMap.with_key(floci_core.default_sip_key()), caller)?
+    let recs = s1.export_entities()
+    let s2 = SnsState.new(1u64)
+    s2.import_entities(recs)
+    assert s2.export_json() == s1.export_json()
+}
+
+// =============================================================================
+// 4. Stateful Model Verification (`verify.spec`) + Conformance + Mutation Gate
+//    (FIFO Topic Lifecycle, Cascade Delete, Filter Policy, FIFO Deduplication)
+// =============================================================================
+
+// sub_state:
+//   0 = NoSub, 1 = ActiveNoFilter, 2 = ActiveFilterMatch, 3 = ActiveFilterBlock
+@derive(Copy, Eq, Hash)
+priv struct SnsModelState {
+    pub topic_exists: bool,
+    pub sub_state: u8,
+    pub dedup_live: bool,
+    pub delivered: u8,
+}
+
+@derive(Copy, Eq)
+priv enum SnsAct {
+    CreateTopic,
+    DeleteTopic,
+    Subscribe,
+    Unsubscribe,
+    SetFilter { matches: bool },
+    ClearFilter,
+    Publish,
+    ExpireDedup,
+}
+
+@derive(Copy)
+priv struct SnsTopicModel {
+    pub max_deliveries: u8,
+}
+
+impl verify.Model<SnsModelState, SnsAct> for SnsTopicModel {
+    fn init(_m: Self, mut out: Vec<SnsModelState>) {
+        out.push(SnsModelState {
+            topic_exists: false,
+            sub_state: 0u8,
+            dedup_live: false,
+            delivered: 0u8,
+        })
+    }
+
+    fn actions(m: Self, s: SnsModelState, mut out: Vec<SnsAct>) {
+        if !s.topic_exists {
+            out.push(.CreateTopic)
+            return
+        }
+        out.push(.DeleteTopic)
+        if s.sub_state == 0u8 {
+            out.push(.Subscribe)
+        } else {
+            out.push(.Unsubscribe)
+            if s.sub_state != 2u8 {
+                out.push(.SetFilter { matches: true })
+            }
+            if s.sub_state != 3u8 {
+                out.push(.SetFilter { matches: false })
+            }
+            if s.sub_state != 1u8 {
+                out.push(.ClearFilter)
+            }
+        }
+        if s.delivered < m.max_deliveries || s.dedup_live || s.sub_state == 0u8 || s.sub_state == 3u8 {
+            out.push(.Publish)
+        }
+        if s.dedup_live {
+            out.push(.ExpireDedup)
+        }
+    }
+
+    fn step(m: Self, s: SnsModelState, a: SnsAct) -> Option<SnsModelState> {
+        match a {
+            .CreateTopic => {
+                if s.topic_exists { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: 0u8,
+                    dedup_live: false,
+                    delivered: s.delivered,
+                })
+            },
+            .DeleteTopic => {
+                if !s.topic_exists { return .None }
+                .Some(SnsModelState {
+                    topic_exists: false,
+                    sub_state: 0u8,
+                    dedup_live: false,
+                    delivered: s.delivered,
+                })
+            },
+            .Subscribe => {
+                if !s.topic_exists || s.sub_state != 0u8 { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: 1u8,
+                    dedup_live: s.dedup_live,
+                    delivered: s.delivered,
+                })
+            },
+            .Unsubscribe => {
+                if !s.topic_exists || s.sub_state == 0u8 { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: 0u8,
+                    dedup_live: s.dedup_live,
+                    delivered: s.delivered,
+                })
+            },
+            .SetFilter { matches } => {
+                if !s.topic_exists || s.sub_state == 0u8 { return .None }
+                let next_sub: u8 = if matches { 2u8 } else { 3u8 }
+                if s.sub_state == next_sub { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: next_sub,
+                    dedup_live: s.dedup_live,
+                    delivered: s.delivered,
+                })
+            },
+            .ClearFilter => {
+                if !s.topic_exists || s.sub_state == 0u8 || s.sub_state == 1u8 { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: 1u8,
+                    dedup_live: s.dedup_live,
+                    delivered: s.delivered,
+                })
+            },
+            .Publish => {
+                if !s.topic_exists { return .None }
+                if s.dedup_live {
+                    return .Some(s)
+                }
+                let will_deliver = s.sub_state == 1u8 || s.sub_state == 2u8
+                if will_deliver && s.delivered >= m.max_deliveries {
+                    return .None
+                }
+                let next_deliv = if will_deliver { s.delivered + 1u8 } else { s.delivered }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: s.sub_state,
+                    dedup_live: true,
+                    delivered: next_deliv,
+                })
+            },
+            .ExpireDedup => {
+                if !s.topic_exists || !s.dedup_live { return .None }
+                .Some(SnsModelState {
+                    topic_exists: true,
+                    sub_state: s.sub_state,
+                    dedup_live: false,
+                    delivered: s.delivered,
+                })
+            },
+        }
+    }
+
+    fn check(m: Self, s: SnsModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.topic_exists && s.sub_state != 0u8 {
+            broken.push(verify.FailureId.invariant("cascade", .Custom("orphan_subscription_without_topic")))
+        }
+        if !s.topic_exists && s.dedup_live {
+            broken.push(verify.FailureId.invariant("cascade", .Custom("dedup_live_without_topic")))
+        }
+        if s.delivered > m.max_deliveries {
+            broken.push(verify.FailureId.invariant("delivery", .Custom("delivered_exceeds_cap")))
+        }
+    }
+}
+
+impl verify.Named<SnsAct> for SnsTopicModel {
+    fn action_name(_m: Self, a: SnsAct) -> str {
+        match a {
+            .CreateTopic => "CreateTopic",
+            .DeleteTopic => "DeleteTopic",
+            .Subscribe => "Subscribe",
+            .Unsubscribe => "Unsubscribe",
+            .SetFilter { matches } => if matches { "SetFilterMatch" } else { "SetFilterBlock" },
+            .ClearFilter => "ClearFilter",
+            .Publish => "Publish",
+            .ExpireDedup => "ExpireDedup",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SnsSutFault {
+    None,
+    IgnoreFilterBlock,
+    BypassFifoDedup,
+    SkipCascadeDelete,
+}
+
+priv struct SnsTopicSut {
+    pub state: SnsState,
+    pub topic_arn: str,
+    pub sub_arn: Option<str>,
+    pub now_ms: i64,
+    pub delivered: u8,
+    pub pub_seq: u64,
+    pub fault: SnsSutFault,
+}
+
+priv fn sns_init_sut(fault: SnsSutFault) -> SnsTopicSut {
+    SnsTopicSut {
+        state: SnsState.new(88u64),
+        topic_arn: "arn:aws:sns:us-east-1:000000000000:orders.fifo",
+        sub_arn: .None,
+        now_ms: 1_700_000_000_000i64,
+        delivered: 0u8,
+        pub_seq: 0u64,
+        fault,
+    }
+}
+
+impl verify.Sut<SnsModelState, SnsAct> for SnsTopicSut {
+    fn reset(mut sut: Self) {
+        sut.state = SnsState.new(88u64)
+        sut.sub_arn = .None
+        sut.now_ms = 1_700_000_000_000i64
+        sut.delivered = 0u8
+        sut.pub_seq = 0u64
+    }
+
+    fn apply(mut sut: Self, a: SnsAct) fails { verify.Refused } {
+        let caller = floci_core.CallerContext.default().with_now(sut.now_ms)
+        match a {
+            .CreateTopic => {
+                let attrs: std.SecureMap<str, str> = std.SecureMap.with_key(floci_core.default_sip_key())
+                let _ = attrs.put("FifoTopic", "true")
+                let topic = sut.state.create_topic(
+                    "orders.fifo",
+                    attrs,
+                    std.SecureMap.with_key(floci_core.default_sip_key()),
+                    caller,
+                ) catch { floci_core.AwsError { .. } => fail verify.Refused {} }
+                sut.topic_arn = topic.arn
+            },
+            .DeleteTopic => {
+                if sut.fault is .SkipCascadeDelete {
+                    // Fault: remove topic without cascading subscriptions
+                    let _ = sut.state.topics.remove(sut.topic_arn)
+                } else {
+                    sut.state.delete_topic(sut.topic_arn) catch { floci_core.AwsError { .. } => fail verify.Refused {} }
+                    sut.sub_arn = .None
+                }
+            },
+            .Subscribe => {
+                let (sub, _deliv) = sut.state.subscribe(
+                    sut.topic_arn,
+                    "sqs",
+                    "arn:aws:sqs:us-east-1:000000000000:orders.fifo",
+                    std.SecureMap.with_key(floci_core.default_sip_key()),
+                    caller,
+                ) catch { floci_core.AwsError { .. } => fail verify.Refused {} }
+                sut.sub_arn = .Some(sub.subscription_arn)
+            },
+            .Unsubscribe => {
+                let .Some(sarn) = sut.sub_arn else { fail verify.Refused {} }
+                sut.state.unsubscribe(sarn) catch { floci_core.AwsError { .. } => fail verify.Refused {} }
+                sut.sub_arn = .None
+            },
+            .SetFilter { matches } => {
+                let .Some(sarn) = sut.sub_arn else { fail verify.Refused {} }
+                let pol = if matches || (sut.fault is .IgnoreFilterBlock) {
+                    "{\"env\":[\"prod\"]}"
+                } else {
+                    "{\"env\":[\"staging\"]}"
+                }
+                sut.state.set_subscription_attributes(sarn, "FilterPolicy", pol) catch {
+                    floci_core.AwsError { .. } => fail verify.Refused {}
+                }
+            },
+            .ClearFilter => {
+                let .Some(sarn) = sut.sub_arn else { fail verify.Refused {} }
+                sut.state.set_subscription_attributes(sarn, "FilterPolicy", "") catch {
+                    floci_core.AwsError { .. } => fail verify.Refused {}
+                }
+            },
+            .Publish => {
+                sut.pub_seq += 1u64
+                let dedup_id = if sut.fault is .BypassFifoDedup {
+                    "dedup-${sut.pub_seq}"
+                } else {
+                    "dedup-fixed"
+                }
+                let attrs: std.SecureMap<str, SnsMessageAttribute> = std.SecureMap.with_key(floci_core.default_sip_key())
+                let _ = attrs.put("env", sns_v_str_attr("prod"))
+                let res = sut.state.publish(
+                    .Some(sut.topic_arn.clone()),
+                    .None,
+                    .None,
+                    "order-event",
+                    .None,
+                    .None,
+                    attrs,
+                    .Some("grp-1"),
+                    .Some(dedup_id),
+                    caller,
+                ) catch { floci_core.AwsError { .. } => fail verify.Refused {} }
+                sut.delivered += res.deliveries.len().to_u8()
+            },
+            .ExpireDedup => {
+                sut.now_ms += SNS_DEDUP_WINDOW_MS + 1_000i64
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> SnsModelState {
+        let topic_opt = sut.state.topics.get_cloned_str(sut.topic_arn)
+        let topic_exists = topic_opt is .Some(_)
+        let dedup_live = match topic_opt {
+            .Some(t) => match t.dedup_cache.get_cloned_str("dedup-fixed") {
+                .Some(e) => e.expires_at_ms > sut.now_ms,
+                .None => false,
+            },
+            .None => false,
+        }
+        let sub_state: u8 = if sut.state.subscriptions.is_empty() {
+            0u8
+        } else {
+            let entries = floci_core.secure_map_entries(sut.state.subscriptions)
+            let sub = entries[0u64].1
+            match sub.attributes.get_cloned_str("FilterPolicy") {
+                .None => 1u8,
+                .Some(pol) => if pol.contains("prod") { 2u8 } else { 3u8 },
+            }
+        }
+        SnsModelState {
+            topic_exists,
+            sub_state,
+            dedup_live,
+            delivered: sut.delivered,
+        }
+    }
+}
+
+test "sns verify.spec stateful model explore conform and mutation gate" {
+    let sp = verify.spec<SnsTopicModel, SnsModelState, SnsAct>(SnsTopicModel { max_deliveries: 2u8 })
+    let explored = sp.try_explore(.{ name: "sns_fifo_filter_cascade" })
+    explored.verdict.assert_proved()
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states > 15u64,
+        _ => false,
+    }
+
+    let sut = sns_init_sut(.None)
+    sp.conform(explored.space, mut sut, .{ name: "sns_conform" })
+
+    let m_filter = sns_init_sut(.IgnoreFilterBlock)
+    let m_dedup = sns_init_sut(.BypassFifoDedup)
+    let m_cascade = sns_init_sut(.SkipCascadeDelete)
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "ignore_filter_block",
+            sp.try_conform(explored.space, mut m_filter, .{ name: "sns_mut_filter" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "bypass_fifo_dedup",
+            sp.try_conform(explored.space, mut m_dedup, .{ name: "sns_mut_dedup" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "skip_cascade_delete",
+            sp.try_conform(explored.space, mut m_cascade, .{ name: "sns_mut_cascade" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
