@@ -1,0 +1,1149 @@
+/// AWS Step Functions execution, activity, callback, and tagging handlers.
+namespace floci_stepfunctions
+
+// ---------------------------------------------------------------------------
+// Execution Operations
+// ---------------------------------------------------------------------------
+
+priv struct ResolvedExecTarget {
+    priv sm: StateMachine,
+    priv definition: str,
+    priv role_arn: str,
+    priv version_arn: Option<str>,
+    priv alias_arn: Option<str>,
+}
+
+priv fn resolve_sm_target(
+    mut s: StepFunctionsState,
+    arn: str,
+    req_id: str,
+) -> Result<ResolvedExecTarget, SfnDispatchResult> {
+    let (base_arn, qual_opt) = split_qualified_sm_arn(arn)
+    if !is_valid_sm_arn(base_arn) {
+        return .Err(sfn_bad_req("InvalidArn", "Invalid Arn: '$arn'", req_id))
+    }
+    let .Some(sm) = s.state_machines.lookup_str(base_arn) else {
+        return .Err(sfn_bad_req("StateMachineDoesNotExist", "State Machine Does Not Exist: '$arn'", req_id))
+    }
+    let .Some(qual) = qual_opt else {
+        return .Ok(ResolvedExecTarget {
+            definition: sm.definition.clone(),
+            role_arn: sm.role_arn.clone(),
+            sm,
+            version_arn: .None,
+            alias_arn: .None,
+        })
+    }
+    if floci_core.is_ascii_digits(qual) {
+        let .Some(ver) = s.versions.lookup_str(arn) else {
+            return .Err(sfn_bad_req("StateMachineDoesNotExist", "State Machine Version Does Not Exist: '$arn'", req_id))
+        }
+        return .Ok(ResolvedExecTarget {
+            definition: ver.definition.clone(),
+            role_arn: ver.role_arn.clone(),
+            sm,
+            version_arn: .Some(ver.version_arn.clone()),
+            alias_arn: .None,
+        })
+    }
+    let .Some(al) = s.aliases.lookup_str(arn) else {
+        return .Err(sfn_bad_req("StateMachineDoesNotExist", "State Machine Alias Does Not Exist: '$arn'", req_id))
+    }
+    // Weighted route pick
+    let pick = (s.rng.next_u64() % 100u64).to_i64()
+    let acc: i64 = 0i64
+    let chosen_ver_arn = al.routing_config[0].state_machine_version_arn.clone()
+    for r in al.routing_config {
+        acc += r.weight
+        if pick < acc {
+            chosen_ver_arn = r.state_machine_version_arn.clone()
+            break
+        }
+    }
+    let .Some(ver) = s.versions.lookup_str(chosen_ver_arn) else {
+        return .Err(sfn_bad_req("StateMachineDoesNotExist", "Aliased version does not exist: '$chosen_ver_arn'", req_id))
+    }
+    .Ok(ResolvedExecTarget {
+        definition: ver.definition.clone(),
+        role_arn: ver.role_arn.clone(),
+        sm,
+        version_arn: .Some(ver.version_arn.clone()),
+        alias_arn: .Some(al.alias_arn.clone()),
+    })
+}
+
+priv fn validate_execution_input(body: std.json.Value, req_id: str) -> Result<str, SfnDispatchResult> {
+    let .Some(in_val) = floci_core.json_get(body, "input") else {
+        return .Ok("{}")
+    }
+    if in_val.is_null() {
+        return .Ok("{}")
+    }
+    let .Some(in_str) = in_val.as_str() else {
+        return .Err(sfn_bad_req("InvalidExecutionInput", "Execution input must be a JSON string.", req_id))
+    }
+    let _ = std.json.Value.parse(in_str) catch {
+        _ => return .Err(sfn_bad_req("InvalidExecutionInput", "Invalid State Machine Execution Input: invalid JSON.", req_id))
+    }
+    .Ok(in_str)
+}
+
+priv fn write_execution_response(
+    mut w: std.json.Writer,
+    exec: Execution,
+    metadata_only: bool,
+    include_billing: bool,
+) {
+    w.begin_object()
+    w.field_str("executionArn", exec.execution_arn)
+    w.field_str("stateMachineArn", exec.state_machine_arn)
+    if exec.state_machine_version_arn is .Some(v) {
+        w.field_str("stateMachineVersionArn", v)
+    }
+    if exec.state_machine_alias_arn is .Some(a) {
+        w.field_str("stateMachineAliasArn", a)
+    }
+    if exec.map_run_arn is .Some(m) {
+        w.field_str("mapRunArn", m)
+    }
+    w.field_str("name", exec.name)
+    w.field_str("status", exec.status)
+    w.field_f64("startDate", epoch_ms_to_secs(exec.start_date_ms))
+    if exec.stop_date_ms is .Some(sd) {
+        w.field_f64("stopDate", epoch_ms_to_secs(sd))
+    }
+    if exec.trace_header is .Some(th) {
+        w.field_str("traceHeader", th)
+    }
+    if !metadata_only {
+        w.field_str("input", exec.input_json)
+        w.key("inputDetails")
+        w.begin_object()
+        w.field_bool("included", true)
+        w.end_object()
+        if exec.output_json is .Some(o) {
+            w.field_str("output", o)
+            w.key("outputDetails")
+            w.begin_object()
+            w.field_bool("included", true)
+            w.end_object()
+        }
+        if exec.error is .Some(e) {
+            w.field_str("error", e)
+        }
+        if exec.cause is .Some(c) {
+            w.field_str("cause", c)
+        }
+    }
+    if !include_billing {
+        w.field_i64("redriveCount", exec.redrive_count)
+        if exec.redrive_date_ms is .Some(rd) {
+            w.field_f64("redriveDate", epoch_ms_to_secs(rd))
+        }
+        w.field_str("redriveStatus", exec.redrive_status)
+        if exec.redrive_status_reason is .Some(rr) {
+            w.field_str("redriveStatusReason", rr)
+        }
+    } else {
+        let dur_ms = match exec.stop_date_ms {
+            .Some(sd) => if sd > exec.start_date_ms { sd - exec.start_date_ms } else { 1i64 },
+            .None => 1i64,
+        }
+        w.key("billingDetails")
+        w.begin_object()
+        w.field_i64("billedMemoryUsedInMB", 64i64)
+        w.field_i64("billedDurationInMilliseconds", dur_ms)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn parse_start_exec_request(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    sm_arn_raw: str,
+    require_express: bool,
+    req_id: str,
+) -> Result<(str, ResolvedExecTarget, str), SfnDispatchResult> {
+    let exec_input = match validate_execution_input(body, req_id) {
+        .Ok(v) => v,
+        .Err(er) => return .Err(er),
+    }
+    let target = match resolve_sm_target(mut s, sm_arn_raw, req_id) {
+        .Ok(t) => t,
+        .Err(er) => return .Err(er),
+    }
+    if require_express && target.sm.sm_type != "EXPRESS" {
+        return .Err(sfn_bad_req("StateMachineTypeNotSupported", "StartSyncExecution is only supported for EXPRESS state machines", req_id))
+    }
+    let exec_name = match floci_core.json_str(body, "name") {
+        .Some(n) => {
+            if !is_valid_sfn_name(n) {
+                return .Err(sfn_bad_req("InvalidName", "Invalid Name: '$n'", req_id))
+            }
+            n
+        },
+        .None => s.rng.next_uuid(),
+    }
+    .Ok((move exec_input, move target, move exec_name))
+}
+
+priv fn build_new_execution(
+    mut s: StepFunctionsState,
+    acct: str,
+    aws_region: str,
+    exec_arn: str,
+    move target: ResolvedExecTarget,
+    sm_type: str,
+    exec_name: str,
+    exec_input: str,
+    trace_header: Option<str>,
+    now_ms: i64,
+    redrive_reason: str,
+) -> Execution {
+    let seq = s.next_exec_seq
+    s.next_exec_seq += 1u64
+    Execution {
+        account_id: acct.clone(),
+        aws_region: aws_region.clone(),
+        execution_arn: exec_arn.clone(),
+        state_machine_arn: target.sm.arn.clone(),
+        state_machine_name: target.sm.name.clone(),
+        state_machine_type: sm_type.clone(),
+        state_machine_version_arn: target.version_arn,
+        state_machine_alias_arn: target.alias_arn,
+        map_run_arn: .None,
+        role_arn: target.role_arn,
+        name: exec_name.clone(),
+        status: "RUNNING",
+        start_date_ms: now_ms,
+        stop_date_ms: .None,
+        input_json: exec_input.clone(),
+        output_json: .None,
+        error: .None,
+        cause: .None,
+        trace_header: trace_header.clone(),
+        definition_json: target.definition.clone(),
+        active_def_json: target.definition,
+        current_state: .None,
+        current_input_json: exec_input.clone(),
+        last_failed_state: .None,
+        last_failed_input_json: "{}",
+        last_event_id: 0i64,
+        virtual_now_ms: now_ms,
+        redrive_count: 0i64,
+        redrive_date_ms: .None,
+        redrive_status: "NOT_REDRIVABLE",
+        redrive_status_reason: .Some(redrive_reason.clone()),
+        retry_counts: Map.new(),
+        pending_task: .None,
+        sub_frames: [],
+        history: [],
+        seq,
+    }
+}
+
+fn StepFunctionsState.handle_start_execution(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    partition: str,
+    aws_region: str,
+    acct: str,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(sm_arn_raw) = floci_core.json_str(body, "stateMachineArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "stateMachineArn is required.", req_id)
+    }
+    let (exec_input, target, exec_name) = match parse_start_exec_request(mut s, body, sm_arn_raw, false, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let is_express = target.sm.sm_type == "EXPRESS"
+    let exec_arn = build_execution_arn(partition, aws_region, acct, target.sm.name, exec_name, is_express)
+
+    // Standard execution idempotency check
+    if !is_express {
+        if s.executions.lookup_str(exec_arn) is .Some(prior) {
+            if prior.status == "RUNNING" && prior.input_json == exec_input {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("executionArn", prior.execution_arn)
+                w.field_f64("startDate", epoch_ms_to_secs(prior.start_date_ms))
+                w.end_object()
+                return sfn_ok(w.finish(), req_id)
+            }
+            return sfn_bad_req("ExecutionAlreadyExists", "Execution Already Exists: '$exec_arn'", req_id)
+        }
+    }
+
+    let sm_type = target.sm.sm_type.clone()
+    let exec = build_new_execution(
+        mut s,
+        acct,
+        aws_region,
+        exec_arn,
+        move target,
+        sm_type,
+        exec_name,
+        exec_input,
+        floci_core.json_str(body, "traceHeader"),
+        now_ms,
+        "Execution is currently running",
+    )
+
+    let (stepped, tasks) = start_and_step_execution(mut s, move exec)
+    let start_ms = stepped.start_date_ms
+    let _ = s.executions.put(exec_arn.clone(), move stepped)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("executionArn", exec_arn)
+    w.field_f64("startDate", epoch_ms_to_secs(start_ms))
+    w.end_object()
+    sfn_ok_tasks(w.finish(), move tasks, req_id)
+}
+
+fn StepFunctionsState.handle_start_sync_execution(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    partition: str,
+    aws_region: str,
+    acct: str,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(sm_arn_raw) = floci_core.json_str(body, "stateMachineArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "stateMachineArn is required.", req_id)
+    }
+    let metadata_only = match parse_included_data(body, req_id) {
+        .Ok(b) => b,
+        .Err(er) => return er,
+    }
+    let (exec_input, target, exec_name) = match parse_start_exec_request(mut s, body, sm_arn_raw, true, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let exec_arn = build_execution_arn(partition, aws_region, acct, target.sm.name, exec_name, true)
+    let exec = build_new_execution(
+        mut s,
+        acct,
+        aws_region,
+        exec_arn,
+        move target,
+        "EXPRESS",
+        exec_name,
+        exec_input,
+        floci_core.json_str(body, "traceHeader"),
+        now_ms,
+        "Express executions cannot be redriven",
+    )
+
+    let (stepped, tasks) = start_and_step_execution(mut s, move exec)
+    let w = std.json.Writer.new()
+    write_execution_response(mut w, stepped, metadata_only, true)
+    let _ = s.executions.put(exec_arn, move stepped)
+    sfn_ok_tasks(w.finish(), move tasks, req_id)
+}
+
+fn StepFunctionsState.handle_stop_execution(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let (exec_arn, exec) = match lookup_execution_or_err(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let err_opt = floci_core.json_str(body, "error")
+    let cause_opt = floci_core.json_str(body, "cause")
+
+    let stop_ms = now_ms
+    if exec.status == "RUNNING" {
+        if now_ms > exec.virtual_now_ms {
+            exec.virtual_now_ms = now_ms
+        }
+        stop_ms = exec.virtual_now_ms
+        // Clean up any pending task / activity task / token
+        if exec.pending_task is .Some(pt) {
+            if pt.task_token is .Some(tok) {
+                let _ = s.active_tokens.remove(tok)
+                let _ = s.closed_tokens.put(tok.clone(), stop_ms)
+                if pt.is_activity {
+                    if s.activity_queues.lookup_str(pt.resource_arn) is .Some(q) {
+                        let kept: Vec<ActivityTask> = []
+                        for item in q {
+                            if item.task_token != tok {
+                                kept.push(item.clone())
+                            }
+                        }
+                        let _ = s.activity_queues.put(pt.resource_arn, move kept)
+                    }
+                }
+            }
+            exec.last_failed_state = .Some(pt.state_name.clone())
+            exec.last_failed_input_json = pt.raw_state_input_json.clone()
+        } else if exec.current_state is .Some(cs) {
+            exec.last_failed_state = .Some(cs)
+            exec.last_failed_input_json = exec.current_input_json.clone()
+        }
+        exec.status = "ABORTED"
+        exec.stop_date_ms = .Some(stop_ms)
+        exec.error = err_opt.clone()
+        exec.cause = cause_opt.clone()
+        exec.pending_task = .None
+        exec.current_state = .None
+        exec.sub_frames.clear()
+        if exec.state_machine_type == "STANDARD" {
+            exec.redrive_status = "REDRIVABLE"
+            exec.redrive_status_reason = .None
+        }
+        let _ = append_history_event(
+            mut exec,
+            "ExecutionAborted",
+            build_error_cause_details(err_opt ?? "", cause_opt ?? ""),
+        )
+        let _ = s.executions.put(exec_arn, move exec)
+    } else if exec.stop_date_ms is .Some(existing_stop) {
+        stop_ms = existing_stop
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("stopDate", epoch_ms_to_secs(stop_ms))
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+fn StepFunctionsState.handle_describe_execution(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let (_, exec, metadata_only) = match lookup_execution_with_included_data(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let w = std.json.Writer.new()
+    write_execution_response(mut w, exec, metadata_only, false)
+    sfn_ok(w.finish(), req_id)
+}
+
+priv fn is_valid_execution_status(st: str) -> bool {
+    st == "SUCCEEDED" || st == "TIMED_OUT" || st == "PENDING_REDRIVE"
+        || st == "ABORTED" || st == "FAILED" || st == "RUNNING"
+}
+
+fn StepFunctionsState.handle_list_executions(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    aws_region: str,
+    acct: str,
+    req_id: str,
+) -> SfnDispatchResult {
+    let status_filter = floci_core.json_str(body, "statusFilter")
+    if status_filter is .Some(sf) {
+        if !is_valid_execution_status(sf) {
+            return sfn_bad_req(
+                "ValidationException",
+                "1 validation error detected: Value '$sf' at 'statusFilter' failed to satisfy constraint: Member must satisfy enum value set: [SUCCEEDED, TIMED_OUT, PENDING_REDRIVE, ABORTED, FAILED, RUNNING]",
+                req_id,
+            )
+        }
+        if sf == "PENDING_REDRIVE" {
+            return sfn_bad_req("ValidationException", "PENDING_REDRIVE execution listing is not supported.", req_id)
+        }
+    }
+
+    let redrive_filter = floci_core.json_str(body, "redriveFilter")
+    if redrive_filter is .Some(rf) {
+        if rf != "REDRIVEN" && rf != "NOT_REDRIVEN" {
+            return sfn_bad_req(
+                "ValidationException",
+                "1 validation error detected: Value '$rf' at 'redriveFilter' failed to satisfy constraint: Member must satisfy enum value set: [REDRIVEN, NOT_REDRIVEN]",
+                req_id,
+            )
+        }
+        if status_filter is .Some(sf) {
+            if sf == "RUNNING" || sf == "PENDING_REDRIVE" {
+                return sfn_bad_req("ValidationException", "Cannot specify redriveFilter with statusFilter '$sf'.", req_id)
+            }
+        }
+    }
+
+    let sm_arn_opt = floci_core.json_str(body, "stateMachineArn")
+    let map_run_opt = floci_core.json_str(body, "mapRunArn")
+
+    if sm_arn_opt is .Some(_) && map_run_opt is .Some(_) {
+        return sfn_bad_req("ValidationException", "Cannot specify both stateMachineArn and mapRunArn.", req_id)
+    }
+
+    let filter_base_sm: Option<str> = .None
+    let filter_qual_arn: Option<str> = .None
+    if sm_arn_opt is .Some(sm_arn) {
+        let (base, qual) = split_qualified_sm_arn(sm_arn)
+        if !is_valid_sm_arn(base) {
+            return sfn_bad_req("InvalidArn", "Invalid Arn: '$sm_arn'", req_id)
+        }
+        if !s.state_machines.contains_str(base) {
+            return sfn_bad_req("StateMachineDoesNotExist", "State Machine Does Not Exist: '$sm_arn'", req_id)
+        }
+        filter_base_sm = .Some(base)
+        if qual is .Some(_) {
+            filter_qual_arn = .Some(sm_arn)
+        }
+    }
+
+    if map_run_opt is .Some(marn) {
+        if !is_valid_map_run_arn(marn) {
+            return sfn_bad_req("InvalidArn", "Invalid Arn: '$marn'", req_id)
+        }
+    }
+
+    let (offset, limit) = match parse_page_params(body, 100u64, 1000u64, req_id) {
+        .Ok(p) => p,
+        .Err(er) => return er,
+    }
+
+    let matching: Vec<Execution> = []
+    for pair in s.executions.entries() {
+        let ex = pair.1
+        if ex.account_id != acct || ex.aws_region != aws_region {
+            continue
+        }
+        if filter_base_sm is .Some(bsm) {
+            if ex.state_machine_arn != bsm {
+                continue
+            }
+        }
+        if filter_qual_arn is .Some(qa) {
+            let matches_ver = ex.state_machine_version_arn == .Some(qa.clone())
+            let matches_alias = ex.state_machine_alias_arn == .Some(qa.clone())
+            if !matches_ver && !matches_alias {
+                continue
+            }
+        }
+        if map_run_opt is .Some(marn) {
+            if ex.map_run_arn != .Some(marn.clone()) {
+                continue
+            }
+        }
+        if status_filter is .Some(sf) {
+            if ex.status != sf {
+                continue
+            }
+        }
+        if redrive_filter is .Some(rf) {
+            if rf == "REDRIVEN" && ex.redrive_count == 0i64 {
+                continue
+            }
+            if rf == "NOT_REDRIVEN" && ex.redrive_count > 0i64 {
+                continue
+            }
+        }
+        matching.push(ex.clone())
+    }
+
+    // Newest first (start_date_ms desc, seq desc, execution_arn asc)
+    matching.sort_by({ a, b =>
+        let c1 = b.start_date_ms.cmp(a.start_date_ms)
+        if c1 != .Equal { return c1 }
+        let c2 = b.seq.cmp(a.seq)
+        if c2 != .Equal { return c2 }
+        a.execution_arn.cmp(b.execution_arn)
+    })
+
+    let start = if offset < matching.len() { offset } else { matching.len() }
+    let end = if start + limit < matching.len() { start + limit } else { matching.len() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("executions")
+    w.begin_array()
+    for i in start..end {
+        let ex = matching[i]
+        w.begin_object()
+        w.field_str("executionArn", ex.execution_arn)
+        w.field_str("stateMachineArn", ex.state_machine_arn)
+        if ex.state_machine_version_arn is .Some(v) {
+            w.field_str("stateMachineVersionArn", v)
+        }
+        if ex.state_machine_alias_arn is .Some(a) {
+            w.field_str("stateMachineAliasArn", a)
+        }
+        if ex.map_run_arn is .Some(m) {
+            w.field_str("mapRunArn", m)
+        }
+        w.field_str("name", ex.name)
+        w.field_str("status", ex.status)
+        w.field_f64("startDate", epoch_ms_to_secs(ex.start_date_ms))
+        if ex.stop_date_ms is .Some(sd) {
+            w.field_f64("stopDate", epoch_ms_to_secs(sd))
+        }
+        w.field_i64("redriveCount", ex.redrive_count)
+        if ex.redrive_date_ms is .Some(rd) {
+            w.field_f64("redriveDate", epoch_ms_to_secs(rd))
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if end < matching.len() {
+        w.field_str("nextToken", "sfn-page-$end")
+    }
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+priv fn strip_exec_data_from_details(details_json: str) -> str {
+    let .Some(obj) = floci_core.parse_json_str(details_json) else { return "{}" }
+    let out = std.json.object()
+    for pair in floci_core.json_entries(obj) {
+        let k = pair.0
+        if k != "input" && k != "inputDetails" && k != "output" && k != "outputDetails" {
+            out.push(k, pair.1)
+        }
+    }
+    out.finish().encode()
+}
+
+fn StepFunctionsState.handle_get_execution_history(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let (_, exec) = match lookup_execution_or_err(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    let include_data = floci_core.json_bool(body, "includeExecutionData") ?? true
+    let reverse_order = floci_core.json_bool(body, "reverseOrder") ?? false
+    let (offset, limit) = match parse_page_params(body, 100u64, 1000u64, req_id) {
+        .Ok(p) => p,
+        .Err(er) => return er,
+    }
+
+    let events: Vec<HistoryEvent> = []
+    if reverse_order {
+        let i = exec.history.len()
+        while i > 0u64 {
+            i -= 1u64
+            events.push(exec.history[i].clone())
+        }
+    } else {
+        for ev in exec.history {
+            events.push(ev.clone())
+        }
+    }
+
+    let (start, end, w) = sfn_list_page_writer("events", events.len(), offset, limit)
+    for i in start..end {
+        let ev = events[i]
+        w.begin_object()
+        w.field_i64("id", ev.id)
+        w.field_f64("timestamp", epoch_ms_to_secs(ev.timestamp_ms))
+        w.field_str("type", ev.event_type)
+        w.field_i64("previousEventId", ev.previous_event_id)
+        let det_field = history_event_details_field(ev.event_type)
+        let det_json = if include_data { ev.details_json.clone() } else { strip_exec_data_from_details(ev.details_json) }
+        write_raw_field(mut w, det_field, det_json)
+        w.end_object()
+    }
+    w.end_array()
+    if end < events.len() {
+        w.field_str("nextToken", "sfn-page-$end")
+    }
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+fn StepFunctionsState.handle_redrive_execution(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let (exec_arn, exec) = match lookup_execution_or_err(s, body, req_id) {
+        .Ok(r) => r,
+        .Err(er) => return er,
+    }
+    if exec.state_machine_type != "STANDARD" {
+        return sfn_bad_req("ExecutionNotRedrivable", "Express executions cannot be redriven.", req_id)
+    }
+    let can_redrive = exec.status == "FAILED" || exec.status == "ABORTED" || exec.status == "TIMED_OUT"
+    if !can_redrive {
+        return sfn_bad_req("ExecutionNotRedrivable", "Execution '$exec_arn' is in status '${exec.status}' and cannot be redriven.", req_id)
+    }
+
+    if now_ms > exec.virtual_now_ms {
+        exec.virtual_now_ms = now_ms
+    }
+    exec.redrive_count += 1i64
+    exec.redrive_date_ms = .Some(now_ms)
+    exec.status = "RUNNING"
+    exec.stop_date_ms = .None
+    exec.error = .None
+    exec.cause = .None
+    exec.output_json = .None
+    exec.redrive_status = "NOT_REDRIVABLE"
+    exec.redrive_status_reason = .Some("Execution is currently running")
+    exec.retry_counts.clear()
+    exec.pending_task = .None
+    exec.sub_frames.clear()
+    exec.active_def_json = exec.definition_json.clone()
+
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    dw.field_i64("redriveCount", exec.redrive_count)
+    dw.end_object()
+    let _ = append_history_event(mut exec, "ExecutionRedriven", dw.finish())
+
+    // Restart from the last failed state if present in top-level definition, else from StartAt
+    let restart_state: Option<str> = .None
+    let restart_input = exec.input_json.clone()
+    if exec.last_failed_state is .Some(lfs) {
+        if lookup_state_in_def(exec.definition_json, lfs) is .Ok(_) {
+            restart_state = .Some(lfs.clone())
+            restart_input = exec.last_failed_input_json.clone()
+        }
+    }
+    if restart_state is .None {
+        if start_at_of_def(exec.definition_json) is .Ok(sa) {
+            restart_state = .Some(sa)
+        }
+    }
+    exec.current_state = restart_state
+    exec.current_input_json = restart_input
+
+    let tasks = step_execution_loop(mut s, mut exec)
+    let _ = s.executions.put(exec_arn, move exec)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("redriveDate", epoch_ms_to_secs(now_ms))
+    w.end_object()
+    sfn_ok_tasks(w.finish(), move tasks, req_id)
+}
+
+fn StepFunctionsState.handle_describe_map_run(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(marn) = floci_core.json_str(body, "mapRunArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "mapRunArn is required.", req_id)
+    }
+    if !is_valid_map_run_arn(marn) {
+        return sfn_bad_req("InvalidArn", "Invalid mapRunArn: '$marn'", req_id)
+    }
+    let .Some(mr) = s.map_runs.lookup_str(marn) else {
+        return sfn_bad_req("ResourceNotFound", "MapRun does not exist: '$marn'", req_id)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mapRunArn", mr.map_run_arn)
+    w.field_str("executionArn", mr.execution_arn)
+    w.field_str("status", mr.status)
+    w.field_f64("startDate", epoch_ms_to_secs(mr.start_date_ms))
+    if mr.stop_date_ms is .Some(sd) {
+        w.field_f64("stopDate", epoch_ms_to_secs(sd))
+    }
+    w.field_i64("maxConcurrency", mr.max_concurrency)
+    w.key("itemCounts")
+    w.begin_object()
+    w.field_i64("total", mr.item_count)
+    w.field_i64("succeeded", mr.succeeded_count)
+    w.field_i64("failed", mr.failed_count)
+    w.end_object()
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+// ---------------------------------------------------------------------------
+// Activities & Callback Token Operations
+// ---------------------------------------------------------------------------
+
+fn StepFunctionsState.handle_create_activity(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    partition: str,
+    aws_region: str,
+    acct: str,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(name) = floci_core.json_str(body, "name") else {
+        return sfn_bad_req("MissingRequiredParameter", "name is required.", req_id)
+    }
+    if !is_valid_sfn_name(name) {
+        return sfn_bad_req("InvalidName", "Invalid Name: '$name'", req_id)
+    }
+    let tags = match parse_tags_array(body) {
+        .Ok(t) => t,
+        .Err(e) => return sfn_bad_req("ValidationException", e, req_id),
+    }
+    let enc_cfg = floci_core.json_get(body, "encryptionConfiguration").map({ move v => v.encode() })
+    let arn = build_activity_arn(partition, aws_region, acct, name)
+
+    // CreateActivity is idempotent on same name
+    if s.activities.lookup_str(arn) is .Some(existing) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("activityArn", existing.arn)
+        w.field_f64("creationDate", epoch_ms_to_secs(existing.creation_date_ms))
+        w.end_object()
+        return sfn_ok(w.finish(), req_id)
+    }
+
+    let act = Activity {
+        account_id: acct.clone(),
+        aws_region: aws_region.clone(),
+        partition: partition.clone(),
+        name: name.clone(),
+        arn: arn.clone(),
+        creation_date_ms: now_ms,
+        encryption_config_json: enc_cfg,
+        tags,
+    }
+    let _ = s.activities.put(arn.clone(), move act)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("activityArn", arn)
+    w.field_f64("creationDate", epoch_ms_to_secs(now_ms))
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+fn StepFunctionsState.handle_describe_activity(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(arn) = floci_core.json_str(body, "activityArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "activityArn is required.", req_id)
+    }
+    if !is_valid_activity_arn(arn) {
+        return sfn_bad_req("InvalidArn", "Invalid Arn: '$arn'", req_id)
+    }
+    let .Some(act) = s.activities.lookup_str(arn) else {
+        return sfn_bad_req("ActivityDoesNotExist", "Activity Does Not Exist: '$arn'", req_id)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("activityArn", act.arn)
+    w.field_str("name", act.name)
+    w.field_f64("creationDate", epoch_ms_to_secs(act.creation_date_ms))
+    if act.encryption_config_json is .Some(ec) {
+        write_raw_field(mut w, "encryptionConfiguration", ec)
+    }
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+fn StepFunctionsState.handle_list_activities(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    aws_region: str,
+    acct: str,
+    req_id: str,
+) -> SfnDispatchResult {
+    let (offset, limit) = match parse_page_params(body, 100u64, 1000u64, req_id) {
+        .Ok(p) => p,
+        .Err(er) => return er,
+    }
+    let items: Vec<Activity> = []
+    for pair in s.activities.entries() {
+        let a = pair.1
+        if a.account_id == acct && a.aws_region == aws_region {
+            items.push(a.clone())
+        }
+    }
+    items.sort_by({ a, b => a.name.cmp(b.name) })
+    let (start, end, w) = sfn_list_page_writer("activities", items.len(), offset, limit)
+    for i in start..end {
+        let a = items[i]
+        w.begin_object()
+        w.field_str("activityArn", a.arn)
+        w.field_str("name", a.name)
+        w.field_f64("creationDate", epoch_ms_to_secs(a.creation_date_ms))
+        w.end_object()
+    }
+    w.end_array()
+    if end < items.len() {
+        w.field_str("nextToken", "sfn-page-$end")
+    }
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+fn StepFunctionsState.handle_delete_activity(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(arn) = floci_core.json_str(body, "activityArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "activityArn is required.", req_id)
+    }
+    if !is_valid_activity_arn(arn) {
+        return sfn_bad_req("InvalidArn", "Invalid Arn: '$arn'", req_id)
+    }
+    let _ = s.activities.remove(arn)
+    let _ = s.activity_queues.remove(arn)
+    sfn_ok("{}", req_id)
+}
+
+fn StepFunctionsState.handle_get_activity_task(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(arn) = floci_core.json_str(body, "activityArn") else {
+        return sfn_bad_req("MissingRequiredParameter", "activityArn is required.", req_id)
+    }
+    if !is_valid_activity_arn(arn) {
+        return sfn_bad_req("InvalidArn", "Invalid Arn: '$arn'", req_id)
+    }
+    if !s.activities.contains_str(arn) {
+        return sfn_bad_req("ActivityDoesNotExist", "Activity Does Not Exist: '$arn'", req_id)
+    }
+    let worker_name = floci_core.json_str(body, "workerName") ?? ""
+
+    let .Some(q) = s.activity_queues.lookup_str(arn) else {
+        return sfn_ok("{}", req_id)
+    }
+    if q.is_empty() {
+        return sfn_ok("{}", req_id)
+    }
+    let task = q[0].clone()
+    let rest: Vec<ActivityTask> = []
+    for i in 1u64..q.len() {
+        rest.push(q[i].clone())
+    }
+    let _ = s.activity_queues.put(arn, move rest)
+
+    // Mark token picked up & record ActivityStarted in execution history
+    if s.active_tokens.lookup_str(task.task_token) is .Some(at) {
+        at.picked_up = true
+        at.last_heartbeat_ms = now_ms
+        let _ = s.active_tokens.put(task.task_token.clone(), move at)
+    }
+    if s.executions.lookup_str(task.execution_arn) is .Some(exec) {
+        if now_ms > exec.virtual_now_ms {
+            exec.virtual_now_ms = now_ms
+        }
+        let dw = std.json.Writer.new()
+        dw.begin_object()
+        if !worker_name.is_empty() {
+            dw.field_str("workerName", worker_name)
+        }
+        dw.end_object()
+        let started_id = append_history_event(mut exec, "ActivityStarted", dw.finish())
+        if exec.pending_task is .Some(pt) {
+            let pt_mut = pt.clone()
+            pt_mut.started_event_id = started_id
+            exec.pending_task = .Some(move pt_mut)
+        }
+        let _ = s.executions.put(task.execution_arn.clone(), move exec)
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("taskToken", task.task_token)
+    w.field_str("input", task.input_json)
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}
+
+priv fn lookup_callback_token(
+    s: StepFunctionsState,
+    token: str,
+    req_id: str,
+) -> Result<ActiveTaskToken, SfnDispatchResult> {
+    if token.is_empty() {
+        return .Err(sfn_bad_req("TaskDoesNotExist", "Task Does Not Exist: empty taskToken.", req_id))
+    }
+    if s.active_tokens.lookup_str(token) is .Some(at) {
+        // Check if execution is still RUNNING
+        if s.executions.lookup_str(at.execution_arn) is .Some(exec) {
+            if exec.status == "RUNNING" {
+                return .Ok(at)
+            }
+        }
+        return .Err(sfn_bad_req("TaskTimedOut", "Task Timed Out: the associated task is no longer active.", req_id))
+    }
+    if s.closed_tokens.contains_str(token) {
+        return .Err(sfn_bad_req("TaskTimedOut", "Task Timed Out: the associated task has already been closed.", req_id))
+    }
+    .Err(sfn_bad_req("TaskDoesNotExist", "Task Does Not Exist: '$token'", req_id))
+}
+
+fn StepFunctionsState.handle_send_task_success(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(tok) = floci_core.json_str(body, "taskToken") else {
+        return sfn_bad_req("MissingRequiredParameter", "taskToken is required.", req_id)
+    }
+    let .Some(output) = floci_core.json_str(body, "output") else {
+        return sfn_bad_req("MissingRequiredParameter", "output is required.", req_id)
+    }
+    let _ = std.json.Value.parse(output) catch {
+        std.json.Bad { .. } => return sfn_bad_req("InvalidOutput", "Invalid Output: output must be valid JSON.", req_id)
+    }
+    let at = match lookup_callback_token(s, tok, req_id) {
+        .Ok(t) => t,
+        .Err(er) => return er,
+    }
+    let tasks = resume_execution_task(mut s, at.execution_arn, at.state_name, true, output, "", now_ms)
+    sfn_ok_tasks("{}", move tasks, req_id)
+}
+
+fn StepFunctionsState.handle_send_task_failure(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(tok) = floci_core.json_str(body, "taskToken") else {
+        return sfn_bad_req("MissingRequiredParameter", "taskToken is required.", req_id)
+    }
+    let err_name = floci_core.json_str(body, "error") ?? ""
+    let cause = floci_core.json_str(body, "cause") ?? ""
+    let at = match lookup_callback_token(s, tok, req_id) {
+        .Ok(t) => t,
+        .Err(er) => return er,
+    }
+    let tasks = resume_execution_task(mut s, at.execution_arn, at.state_name, false, err_name, cause, now_ms)
+    sfn_ok_tasks("{}", move tasks, req_id)
+}
+
+fn StepFunctionsState.handle_send_task_heartbeat(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    now_ms: i64,
+    req_id: str,
+) -> SfnDispatchResult {
+    let .Some(tok) = floci_core.json_str(body, "taskToken") else {
+        return sfn_bad_req("MissingRequiredParameter", "taskToken is required.", req_id)
+    }
+    let at = match lookup_callback_token(s, tok, req_id) {
+        .Ok(t) => t,
+        .Err(er) => return er,
+    }
+    at.last_heartbeat_ms = now_ms
+    let exec_arn = at.execution_arn.clone()
+    let _ = s.active_tokens.put(tok, move at)
+    if s.executions.lookup_str(exec_arn) is .Some(exec) {
+        if exec.pending_task is .Some(pt) {
+            let pt_mut = pt.clone()
+            pt_mut.last_heartbeat_ms = now_ms
+            exec.pending_task = .Some(move pt_mut)
+            let _ = s.executions.put(exec_arn, move exec)
+        }
+    }
+    sfn_ok("{}", req_id)
+}
+
+// ---------------------------------------------------------------------------
+// Tagging Operations
+// ---------------------------------------------------------------------------
+
+priv fn parse_resource_arn(body: std.json.Value, req_id: str) -> Result<str, SfnDispatchResult> {
+    let .Some(arn) = floci_core.json_str(body, "resourceArn") else {
+        return .Err(sfn_bad_req("MissingRequiredParameter", "resourceArn is required.", req_id))
+    }
+    if floci_core.Arn.parse(arn) is .None {
+        return .Err(sfn_bad_req("InvalidArn", "Invalid Arn: '$arn'", req_id))
+    }
+    .Ok(move arn)
+}
+
+fn StepFunctionsState.handle_tag_resource(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let arn = match parse_resource_arn(body, req_id) {
+        .Ok(a) => a,
+        .Err(er) => return er,
+    }
+    let new_tags = match parse_tags_array(body) {
+        .Ok(t) => t,
+        .Err(e) => return sfn_bad_req("ValidationException", e, req_id),
+    }
+    if s.state_machines.lookup_str(arn) is .Some(sm) {
+        for pair in new_tags.entries() {
+            let _ = sm.tags.put(pair.0.clone(), pair.1.clone())
+        }
+        let _ = s.state_machines.put(arn, move sm)
+        return sfn_ok("{}", req_id)
+    }
+    if s.activities.lookup_str(arn) is .Some(act) {
+        for pair in new_tags.entries() {
+            let _ = act.tags.put(pair.0.clone(), pair.1.clone())
+        }
+        let _ = s.activities.put(arn, move act)
+        return sfn_ok("{}", req_id)
+    }
+    sfn_bad_req("ResourceNotFound", "Resource not found: '$arn'", req_id)
+}
+
+fn StepFunctionsState.handle_untag_resource(
+    mut s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let arn = match parse_resource_arn(body, req_id) {
+        .Ok(a) => a,
+        .Err(er) => return er,
+    }
+    let tag_keys = floci_core.json_str_list(body, "tagKeys")
+    if s.state_machines.lookup_str(arn) is .Some(sm) {
+        for k in tag_keys {
+            let _ = sm.tags.remove(k)
+        }
+        let _ = s.state_machines.put(arn, move sm)
+        return sfn_ok("{}", req_id)
+    }
+    if s.activities.lookup_str(arn) is .Some(act) {
+        for k in tag_keys {
+            let _ = act.tags.remove(k)
+        }
+        let _ = s.activities.put(arn, move act)
+        return sfn_ok("{}", req_id)
+    }
+    sfn_bad_req("ResourceNotFound", "Resource not found: '$arn'", req_id)
+}
+
+fn StepFunctionsState.handle_list_tags(
+    s: StepFunctionsState,
+    body: std.json.Value,
+    req_id: str,
+) -> SfnDispatchResult {
+    let arn = match parse_resource_arn(body, req_id) {
+        .Ok(a) => a,
+        .Err(er) => return er,
+    }
+    let tags_opt: Option<Map<str, str>> = if s.state_machines.lookup_str(arn) is .Some(sm) {
+        .Some(sm.tags)
+    } else if s.activities.lookup_str(arn) is .Some(act) {
+        .Some(act.tags)
+    } else {
+        .None
+    }
+    let .Some(tags) = tags_opt else {
+        return sfn_bad_req("ResourceNotFound", "Resource not found: '$arn'", req_id)
+    }
+    let pairs = tags.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tags")
+    floci_core.write_kv_tags_array(mut w, pairs, "key", "value")
+    w.end_object()
+    sfn_ok(w.finish(), req_id)
+}

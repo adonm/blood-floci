@@ -1,0 +1,1493 @@
+/// Pure-Blood AWS S3 Vectors (cosine/Euclidean similarity search), S3 Tables, and Resource Groups emulators (REST-JSON).
+namespace floci_platform
+
+priv fn lookup_vec_index_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    body: std.json.Value,
+    req_id: str,
+) -> Result<(str, VectorIndexRecord), PlatformDispatchResult> {
+    let .Some(ikey) = resolve_vec_index_key(s, acct, aws_region, body) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified index could not be found"), req_id))
+    }
+    let .Some(idx) = s.vec_indexes.lookup_str(ikey) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified index could not be found"), req_id))
+    }
+    .Ok((ikey, idx))
+}
+
+priv fn lookup_rg_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    gref: str,
+    req_id: str,
+) -> Result<(str, ResourceGroupRecord), PlatformDispatchResult> {
+    let .Some(gkey) = rg_find_key(s, acct, aws_region, gref) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Group '$gref' not found."), req_id))
+    }
+    let .Some(rec) = s.resource_groups.lookup_str(gkey) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Group '$gref' not found."), req_id))
+    }
+    .Ok((gkey, rec))
+}
+
+@derive(Eq, Show)
+pub struct ResourceGroupRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub name: str,
+    pub arn: str,
+    pub description: str,
+    pub resource_query_json: Option<str>,
+    pub configuration_json: Option<str>,
+    pub tags: Map<str, str>,
+    pub resource_arns: Vec<str>,
+}
+
+// =============================================================================
+// S3 Vectors Models
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct VectorBucketRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub name: str,
+    pub arn: str,
+    pub creation_time: i64,
+    pub encryption_json: str,
+}
+
+@derive(Eq, Show)
+pub struct VectorEntry {
+    pub key: str,
+    pub values: Vec<f64>,
+    pub metadata_json: str,
+}
+
+@derive(Eq, Show)
+pub struct VectorIndexRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub bucket_name: str,
+    pub index_name: str,
+    pub arn: str,
+    pub data_type: str,
+    pub dimension: u64,
+    pub distance_metric: str,
+    pub creation_time: i64,
+    pub vectors: Map<str, VectorEntry>,
+}
+
+// =============================================================================
+// S3 Tables Models
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct TableBucketRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub name: str,
+    pub arn: str,
+    pub created_at: str,
+    pub policy: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct TableNamespaceRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub bucket_arn: str,
+    pub ns_name: str,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct S3TableRecord {
+    pub account_id: str,
+    pub aws_region: str,
+    pub bucket_arn: str,
+    pub ns_name: str,
+    pub name: str,
+    pub table_arn: str,
+    pub format: str,
+    pub version_token: str,
+    pub metadata_location: Option<str>,
+    pub warehouse_location: str,
+    pub created_at: str,
+    pub modified_at: str,
+}
+
+// =============================================================================
+// S3 Vectors (REST-JSON POST /<Operation> with real cosine & Euclidean math!)
+// =============================================================================
+
+priv fn parse_float32_array(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_f64() is .Some(f) {
+                    out.push(f)
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn compute_cosine_distance(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 1.0
+    }
+    let dot: f64 = 0.0
+    let norm_a: f64 = 0.0
+    let norm_b: f64 = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        norm_a += a[i] * a[i]
+        norm_b += b[i] * b[i]
+    }
+    if norm_a == 0.0 || norm_b == 0.0 {
+        return 1.0
+    }
+    let sim = dot / (std.f64.sqrt(norm_a) * std.f64.sqrt(norm_b))
+    let clamped = if sim < -1.0 { -1.0 } else if sim > 1.0 { 1.0 } else { sim }
+    1.0 - clamped
+}
+
+priv fn compute_euclidean_distance(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() != b.len() {
+        return std.f64.MAX
+    }
+    let sum: f64 = 0.0
+    for i in 0..a.len() {
+        let diff = a[i] - b[i]
+        sum += diff * diff
+    }
+    std.f64.sqrt(sum)
+}
+
+priv fn vector_metadata_matches_filter(meta_json: str, filter_val: std.json.Value) -> bool {
+    let meta = floci_core.parse_json_str(meta_json) ?? std.json.object().finish()
+    match filter_val {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys[i]
+                let expected = values[i]
+                if k == "$$and" {
+                    match expected {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if !vector_metadata_matches_filter(meta_json, items[j].clone()) {
+                                    return false
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if k == "$$or" {
+                    let any = false
+                    match expected {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if vector_metadata_matches_filter(meta_json, items[j].clone()) {
+                                    any = true
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                    if !any { return false }
+                } else {
+                    let actual_opt = floci_core.json_get(meta, k)
+                    match expected {
+                        .Object { keys: ops, values: opvals } => {
+                            let m = if ops.len() < opvals.len() { ops.len() } else { opvals.len() }
+                            for j in 0..m {
+                                let op = ops[j]
+                                let ov = opvals[j]
+                                let .Some(actual) = actual_opt else { return false }
+                                if op == "$$eq" {
+                                    if actual.encode() != ov.encode() { return false }
+                                } else if op == "$$ne" {
+                                    if actual.encode() == ov.encode() { return false }
+                                } else if op == "$$gt" {
+                                    let af = actual.as_f64() ?? 0.0
+                                    let bf = ov.as_f64() ?? 0.0
+                                    if !(af > bf) { return false }
+                                } else if op == "$$gte" {
+                                    let af = actual.as_f64() ?? 0.0
+                                    let bf = ov.as_f64() ?? 0.0
+                                    if !(af >= bf) { return false }
+                                } else if op == "$$lt" {
+                                    let af = actual.as_f64() ?? 0.0
+                                    let bf = ov.as_f64() ?? 0.0
+                                    if !(af < bf) { return false }
+                                } else if op == "$$lte" {
+                                    let af = actual.as_f64() ?? 0.0
+                                    let bf = ov.as_f64() ?? 0.0
+                                    if !(af <= bf) { return false }
+                                }
+                            }
+                        },
+                        _ => {
+                            let .Some(actual) = actual_opt else { return false }
+                            if actual.encode() != expected.encode() { return false }
+                        },
+                    }
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn resolve_vec_bucket_name(s: IotS3ExtState, acct: str, aws_region: str, body: std.json.Value) -> Option<str> {
+    if floci_core.json_str(body, "vectorBucketName") is .Some(bn) {
+        if !bn.is_empty() { return .Some(bn) }
+    }
+    if floci_core.json_str(body, "vectorBucketArn") is .Some(arn) {
+        for pair in s.vec_buckets.entries() {
+            if pair.1.arn == arn && pair.1.account_id == acct && pair.1.aws_region == aws_region {
+                return .Some(pair.1.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_vec_index_key(s: IotS3ExtState, acct: str, aws_region: str, body: std.json.Value) -> Option<str> {
+    if floci_core.json_str(body, "indexArn") is .Some(iarn) {
+        if !iarn.is_empty() {
+            for pair in s.vec_indexes.entries() {
+                if pair.1.arn == iarn && pair.1.account_id == acct && pair.1.aws_region == aws_region {
+                    return .Some(pair.0.clone())
+                }
+            }
+            return .None
+        }
+    }
+    let .Some(bname) = resolve_vec_bucket_name(s, acct, aws_region, body) else { return .None }
+    let iname = floci_core.json_str_or(body, "indexName", "")
+    if iname.is_empty() { return .None }
+    let key = scope_key(acct, aws_region, "$bname::$iname")
+    if s.vec_indexes.contains_str(key) { .Some(key) } else { .None }
+}
+
+priv fn write_vec_float32(mut w: std.json.Writer, vals: Vec<f64>) {
+    w.begin_object()
+    w.key("float32")
+    w.begin_array()
+    for f in vals {
+        w.f64(f)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_vec_entry(mut w: std.json.Writer, ve: VectorEntry, ret_data: bool, ret_meta: bool) {
+    w.begin_object()
+    w.field_str("key", ve.key)
+    if ret_data {
+        w.key("data")
+        write_vec_float32(mut w, ve.values)
+    }
+    if ret_meta {
+        write_raw_json_field(mut w, "metadata", ve.metadata_json, "{}")
+    }
+    w.end_object()
+}
+
+pub fn handle_s3vectors(
+    mut s: IotS3ExtState,
+    mut _rng: floci_core.Rng64,
+    req: floci_core.AwsRequest,
+) -> PlatformDispatchResult {
+    let segs = decoded_path_segments(req.path)
+    let acct = req.caller.account_id
+    let aws_region = req.caller.aws_region
+    let req_id = req.caller.request_id
+    let now_secs = req.caller.now_epoch_secs()
+
+    if segs.len() != 1u64 || !(req.method is .Post) {
+        return unhandled_result()
+    }
+    let op = segs[0]
+    let body = floci_core.parse_json_or_empty(req.body)
+
+    if op == "CreateVectorBucket" {
+        let name = floci_core.json_str_or(body, "vectorBucketName", "")
+        if name.is_empty() {
+            return rest_json_err(floci_core.AwsError.bad_request("ValidationException", "vectorBucketName is required."), req_id)
+        }
+        let bkey = scope_key(acct, aws_region, name)
+        if s.vec_buckets.contains_str(bkey) {
+            return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Vector bucket '$name' already exists."), req_id)
+        }
+        let arn = floci_core.build_arn(req.caller.partition, "s3vectors", aws_region, acct, "bucket/$name")
+        let enc_json = match floci_core.json_get(body, "encryptionConfiguration") {
+            .Some(v) => v.encode(),
+            .None => "{\"sseType\":\"AES256\"}",
+        }
+        let rec = VectorBucketRecord {
+            account_id: acct.clone(),
+            aws_region: aws_region.clone(),
+            name,
+            arn: arn.clone(),
+            creation_time: now_secs,
+            encryption_json: enc_json,
+        }
+        let _ = s.vec_buckets.put(bkey, move rec)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("vectorBucketArn", arn)
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "GetVectorBucket" {
+        let .Some(bname) = resolve_vec_bucket_name(s, acct, aws_region, body) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let .Some(b) = s.vec_buckets.lookup_str(scope_key(acct, aws_region, bname)) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("vectorBucket")
+        w.begin_object()
+        w.field_str("vectorBucketName", b.name)
+        w.field_str("vectorBucketArn", b.arn)
+        w.field_i64("creationTime", b.creation_time)
+        write_raw_json_field(mut w, "encryptionConfiguration", b.encryption_json, "{}")
+        w.end_object()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "ListVectorBuckets" {
+        let prefix = floci_core.json_str_or(body, "prefix", "")
+        let entries = s.vec_buckets.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("vectorBuckets")
+        w.begin_array()
+        for pair in entries {
+            let b = pair.1
+            if b.account_id == acct && b.aws_region == aws_region && (prefix.is_empty() || b.name.starts_with(prefix)) {
+                w.begin_object()
+                w.field_str("vectorBucketName", b.name)
+                w.field_str("vectorBucketArn", b.arn)
+                w.field_i64("creationTime", b.creation_time)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "DeleteVectorBucket" {
+        let .Some(bname) = resolve_vec_bucket_name(s, acct, aws_region, body) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let bkey = scope_key(acct, aws_region, bname)
+        if !s.vec_buckets.contains_str(bkey) {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let _ = s.vec_buckets.remove(bkey)
+        return rest_json_ok(200u16, "{}", req_id)
+    }
+
+    if op == "CreateIndex" {
+        let .Some(bname) = resolve_vec_bucket_name(s, acct, aws_region, body) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        if !s.vec_buckets.contains_str(scope_key(acct, aws_region, bname)) {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let iname = floci_core.json_str_or(body, "indexName", "")
+        let dim = floci_core.json_u64(body, "dimension") ?? 0u64
+        let dtype = floci_core.json_str_or(body, "dataType", "float32")
+        let metric = floci_core.ascii_lower(floci_core.json_str_or(body, "distanceMetric", "cosine"))
+        if dim == 0u64 || dim > 4096u64 {
+            return rest_json_err(floci_core.AwsError.bad_request("ValidationException", "Dimension must be between 1 and 4096."), req_id)
+        }
+        if dtype != "float32" {
+            return rest_json_err(floci_core.AwsError.bad_request("ValidationException", "Only float32 dataType is supported."), req_id)
+        }
+        if metric != "cosine" && metric != "euclidean" {
+            return rest_json_err(floci_core.AwsError.bad_request("ValidationException", "Unsupported distanceMetric '$metric'."), req_id)
+        }
+        let ikey = scope_key(acct, aws_region, "$bname::$iname")
+        if s.vec_indexes.contains_str(ikey) {
+            return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Index '$iname' already exists."), req_id)
+        }
+        let arn = floci_core.build_arn(req.caller.partition, "s3vectors", aws_region, acct, "bucket/$bname/index/$iname")
+        let idx = VectorIndexRecord {
+            account_id: acct.clone(),
+            aws_region: aws_region.clone(),
+            bucket_name: bname,
+            index_name: iname,
+            arn: arn.clone(),
+            data_type: dtype,
+            dimension: dim,
+            distance_metric: metric,
+            creation_time: now_secs,
+            vectors: Map.new(),
+        }
+        let _ = s.vec_indexes.put(ikey, move idx)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("indexArn", arn)
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "GetIndex" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("index")
+        w.begin_object()
+        w.field_str("vectorBucketName", idx.bucket_name)
+        w.field_str("indexName", idx.index_name)
+        w.field_str("indexArn", idx.arn)
+        w.field_i64("creationTime", idx.creation_time)
+        w.field_str("dataType", idx.data_type)
+        w.field_u64("dimension", idx.dimension)
+        w.field_str("distanceMetric", idx.distance_metric)
+        w.end_object()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "ListIndexes" {
+        let .Some(bname) = resolve_vec_bucket_name(s, acct, aws_region, body) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified vector bucket could not be found"), req_id)
+        }
+        let prefix = floci_core.json_str_or(body, "prefix", "")
+        let entries = s.vec_indexes.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("indexes")
+        w.begin_array()
+        for pair in entries {
+            let idx = pair.1
+            if idx.account_id == acct && idx.aws_region == aws_region && idx.bucket_name == bname {
+                if prefix.is_empty() || idx.index_name.starts_with(prefix) {
+                    w.begin_object()
+                    w.field_str("vectorBucketName", idx.bucket_name)
+                    w.field_str("indexName", idx.index_name)
+                    w.field_str("indexArn", idx.arn)
+                    w.field_i64("creationTime", idx.creation_time)
+                    w.end_object()
+                }
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "DeleteIndex" {
+        let .Some(ikey) = resolve_vec_index_key(s, acct, aws_region, body) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "The specified index could not be found"), req_id)
+        }
+        let _ = s.vec_indexes.remove(ikey)
+        return rest_json_ok(200u16, "{}", req_id)
+    }
+
+    if op == "PutVectors" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        for v_item in floci_core.json_list(body, "vectors") {
+            let vkey = floci_core.json_str_or(v_item, "key", "")
+            if vkey.is_empty() {
+                return rest_json_err(floci_core.AwsError.bad_request("ValidationException", "Vector key is required."), req_id)
+            }
+            let vals: Vec<f64> = match floci_core.json_get(v_item, "data") {
+                .Some(d) => match floci_core.json_get(d, "float32") {
+                    .Some(fl) => parse_float32_array(fl),
+                    .None => [],
+                },
+                .None => [],
+            }
+            if vals.len() != idx.dimension {
+                return rest_json_err(
+                    floci_core.AwsError.bad_request(
+                        "ValidationException",
+                        "Vector '$vkey' has dimension ${vals.len()}, expected ${idx.dimension}.",
+                    ),
+                    req_id,
+                )
+            }
+            let meta_json = match floci_core.json_get(v_item, "metadata") {
+                .Some(m) => m.encode(),
+                .None => "{}",
+            }
+            let _ = idx.vectors.put(vkey.clone(), VectorEntry {
+                key: vkey,
+                values: vals,
+                metadata_json: meta_json,
+            })
+        }
+        let _ = s.vec_indexes.put(ikey, move idx)
+        return rest_json_ok(200u16, "{}", req_id)
+    }
+
+    if op == "GetVectors" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let keys = floci_core.json_str_list(body, "keys")
+        let ret_data = floci_core.json_bool(body, "returnData") ?? false
+        let ret_meta = floci_core.json_bool(body, "returnMetadata") ?? false
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("vectors")
+        w.begin_array()
+        for k in keys {
+            if idx.vectors.lookup_str(k) is .Some(ve) {
+                write_vec_entry(mut w, ve, ret_data, ret_meta)
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "ListVectors" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let ret_data = floci_core.json_bool(body, "returnData") ?? false
+        let ret_meta = floci_core.json_bool(body, "returnMetadata") ?? false
+        let max_r = floci_core.json_u64(body, "maxResults") ?? 500u64
+        let offset = match floci_core.json_str(body, "nextToken") { .Some(t) => parse_u64_opt(t) ?? 0u64, .None => 0u64 }
+        let entries = idx.vectors.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let end = if offset + max_r < entries.len() { offset + max_r } else { entries.len() }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("vectors")
+        w.begin_array()
+        if offset < entries.len() {
+            for i in offset..end {
+                let ve = entries[i].1
+                write_vec_entry(mut w, ve, ret_data, ret_meta)
+            }
+        }
+        w.end_array()
+        if end < entries.len() {
+            w.field_str("nextToken", "$end")
+        }
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if op == "DeleteVectors" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        for k in floci_core.json_str_list(body, "keys") {
+            let _ = idx.vectors.remove(k)
+        }
+        let _ = s.vec_indexes.put(ikey, move idx)
+        return rest_json_ok(200u16, "{}", req_id)
+    }
+
+    if op == "QueryVectors" {
+        let (ikey, idx) = match lookup_vec_index_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let top_k = floci_core.json_u64(body, "topK") ?? 10u64
+        let ret_dist = floci_core.json_bool(body, "returnDistance") ?? false
+        let ret_meta = floci_core.json_bool(body, "returnMetadata") ?? false
+        let filter_opt = floci_core.json_get(body, "filter")
+        let qvec: Vec<f64> = match floci_core.json_get(body, "queryVector") {
+            .Some(qv) => match floci_core.json_get(qv, "float32") {
+                .Some(fl) => parse_float32_array(fl),
+                .None => [],
+            },
+            .None => [],
+        }
+        if qvec.len() != idx.dimension {
+            return rest_json_err(
+                floci_core.AwsError.bad_request(
+                    "ValidationException",
+                    "Query vector dimension ${qvec.len()} does not match index dimension ${idx.dimension}.",
+                ),
+                req_id,
+            )
+        }
+        let scored: Vec<(f64, VectorEntry)> = []
+        for pair in idx.vectors.entries() {
+            let ve = pair.1
+            let pass = match filter_opt {
+                .Some(fv) => vector_metadata_matches_filter(ve.metadata_json, fv),
+                .None => true,
+            }
+            if pass {
+                let dist = if idx.distance_metric == "euclidean" {
+                    compute_euclidean_distance(qvec, ve.values)
+                } else {
+                    compute_cosine_distance(qvec, ve.values)
+                }
+                scored.push((dist, ve.clone()))
+            }
+        }
+        scored.sort_by({ a, b =>
+            if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                a.1.key.cmp(b.1.key)
+            }
+        })
+        let limit = if top_k < scored.len() { top_k } else { scored.len() }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("vectors")
+        w.begin_array()
+        for i in 0..limit {
+            let (dist, ve) = scored[i]
+            w.begin_object()
+            w.field_str("key", ve.key)
+            if ret_dist {
+                w.field_f64("distance", dist)
+            }
+            if ret_meta {
+                write_raw_json_field(mut w, "metadata", ve.metadata_json, "{}")
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.field_str("distanceMetric", idx.distance_metric)
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    unhandled_result()
+}
+
+// =============================================================================
+// S3 Tables (REST-JSON: /buckets, /namespaces, /tables, /get-table)
+// =============================================================================
+
+priv fn write_s3table_summary(mut w: std.json.Writer, t: S3TableRecord) {
+    w.begin_object()
+    write_json_str_list_field(mut w, "namespace", [t.ns_name.clone()])
+    w.field_str("name", t.name)
+    w.field_str("type", "customer")
+    w.field_str("tableARN", t.table_arn)
+    w.field_str("createdAt", t.created_at)
+    w.field_str("modifiedAt", t.modified_at)
+    w.end_object()
+}
+
+priv fn write_s3table_detail(mut w: std.json.Writer, t: S3TableRecord) {
+    w.begin_object()
+    w.field_str("name", t.name)
+    w.field_str("type", "customer")
+    w.field_str("tableARN", t.table_arn)
+    write_json_str_list_field(mut w, "namespace", [t.ns_name.clone()])
+    w.field_str("versionToken", t.version_token)
+    if t.metadata_location is .Some(ml) {
+        w.field_str("metadataLocation", ml)
+    }
+    w.field_str("warehouseLocation", t.warehouse_location)
+    w.field_str("createdAt", t.created_at)
+    w.field_str("createdBy", t.account_id)
+    w.field_str("modifiedAt", t.modified_at)
+    w.field_str("modifiedBy", t.account_id)
+    w.field_str("ownerAccountId", t.account_id)
+    w.field_str("format", t.format)
+    w.end_object()
+}
+
+priv fn write_s3table_bucket_obj(mut w: std.json.Writer, b: TableBucketRecord) {
+    w.begin_object()
+    w.field_str("arn", b.arn)
+    w.field_str("name", b.name)
+    w.field_str("ownerAccountId", b.account_id)
+    w.field_str("createdAt", b.created_at)
+    w.end_object()
+}
+
+priv fn lookup_tbl_bucket_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    barn: str,
+    req_id: str,
+) -> Result<(str, TableBucketRecord), PlatformDispatchResult> {
+    let bkey = scope_key(acct, aws_region, barn)
+    let .Some(b) = s.tbl_buckets.lookup_str(bkey) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket '$barn' not found."), req_id))
+    }
+    .Ok((bkey, b))
+}
+
+priv fn lookup_tbl_table_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    barn: str,
+    ns: str,
+    name: str,
+    req_id: str,
+) -> Result<(str, S3TableRecord), PlatformDispatchResult> {
+    let tkey = scope_key(acct, aws_region, "$barn::$ns::$name")
+    let .Some(tbl) = s.tbl_tables.lookup_str(tkey) else {
+        return .Err(rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table '$name' not found."), req_id))
+    }
+    .Ok((tkey, tbl))
+}
+
+priv fn finish_tbl_maintenance_resp(
+    s: IotS3ExtState,
+    move w: std.json.Writer,
+    mpfx: str,
+    req_id: str,
+) -> PlatformDispatchResult {
+    w.key("configuration")
+    w.begin_object()
+    for pair in s.tbl_maintenance.entries() {
+        if pair.0.starts_with(mpfx) {
+            let mtype = pair.0[mpfx.len()..pair.0.len()]
+            write_raw_json_field(mut w, mtype, pair.1, "{}")
+        }
+    }
+    w.end_object()
+    w.end_object()
+    rest_json_ok(200u16, w.finish(), req_id)
+}
+
+pub fn handle_s3tables(
+    mut s: IotS3ExtState,
+    mut rng: floci_core.Rng64,
+    req: floci_core.AwsRequest,
+) -> PlatformDispatchResult {
+    let (_, segs, qp) = rest_req_parts(req)
+    let (acct, aws_region, req_id) = caller_ids(req)
+    let now_iso = floci_core.format_iso8601(req.caller.now_epoch_ms)
+
+    if segs.is_empty() {
+        return unhandled_result()
+    }
+
+    // /buckets...
+    if segs[0] == "buckets" {
+        if segs.len() == 1u64 {
+            if req.method is .Put {
+                let body = floci_core.parse_json_or_empty(req.body)
+                let name = floci_core.json_str_or(body, "name", "")
+                if name.is_empty() {
+                    return rest_json_err(floci_core.AwsError.bad_request("BadRequestException", "name is required."), req_id)
+                }
+                let arn = floci_core.build_arn(req.caller.partition, "s3tables", aws_region, acct, "bucket/$name")
+                let bkey = scope_key(acct, aws_region, arn)
+                if s.tbl_buckets.contains_str(bkey) {
+                    return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Table bucket '$name' already exists."), req_id)
+                }
+                let rec = TableBucketRecord {
+                    account_id: acct.clone(),
+                    aws_region: aws_region.clone(),
+                    name,
+                    arn: arn.clone(),
+                    created_at: now_iso,
+                    policy: .None,
+                }
+                let _ = s.tbl_buckets.put(bkey, move rec)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("arn", arn)
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Get {
+                let prefix = qp.get("prefix") ?? ""
+                let entries = s.tbl_buckets.entries()
+                entries.sort_by({ a, b => a.0.cmp(b.0) })
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("tableBuckets")
+                w.begin_array()
+                for pair in entries {
+                    let b = pair.1
+                    if b.account_id == acct && b.aws_region == aws_region && (prefix.is_empty() || b.name.starts_with(prefix)) {
+                        write_s3table_bucket_obj(mut w, b)
+                    }
+                }
+                w.end_array()
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+        }
+        if segs.len() == 2u64 {
+            let (bkey, b) = match lookup_tbl_bucket_resp(s, acct, aws_region, segs[1], req_id) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            if req.method is .Get {
+                let w = std.json.Writer.new()
+                write_s3table_bucket_obj(mut w, b)
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Delete {
+                let _ = s.tbl_buckets.remove(bkey)
+                return rest_json_empty(204u16, req_id)
+            }
+        }
+        if segs.len() == 3u64 && segs[2] == "policy" {
+            let (bkey, b) = match lookup_tbl_bucket_resp(s, acct, aws_region, segs[1], req_id) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            if req.method is .Put {
+                let body = floci_core.parse_json_or_empty(req.body)
+                let pol = floci_core.json_str_or(body, "resourcePolicy", "")
+                b.policy = .Some(pol)
+                let _ = s.tbl_buckets.put(bkey, move b)
+                return rest_json_ok(200u16, "{}", req_id)
+            }
+            if req.method is .Get {
+                let .Some(pol) = b.policy else {
+                    return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket policy not found."), req_id)
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("resourcePolicy", pol)
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Delete {
+                b.policy = .None
+                let _ = s.tbl_buckets.put(bkey, move b)
+                return rest_json_empty(204u16, req_id)
+            }
+        }
+        // GET /buckets/{tableBucketARN}/maintenance
+        if segs.len() == 3u64 && segs[2] == "maintenance" && (req.method is .Get) {
+            let barn = segs[1]
+            let bkey = scope_key(acct, aws_region, barn)
+            if !s.tbl_buckets.contains_str(bkey) {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket '$barn' not found."), req_id)
+            }
+            let mpfx = scope_key(acct, aws_region, "bucket::$barn::")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("tableBucketARN", barn)
+            return finish_tbl_maintenance_resp(s, move w, mpfx, req_id)
+        }
+        // PUT /buckets/{tableBucketARN}/maintenance/{type}
+        if segs.len() == 4u64 && segs[2] == "maintenance" && (req.method is .Put) {
+            let barn = segs[1]
+            let mtype = segs[3]
+            let bkey = scope_key(acct, aws_region, barn)
+            if !s.tbl_buckets.contains_str(bkey) {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket '$barn' not found."), req_id)
+            }
+            let body = floci_core.parse_json_or_empty(req.body)
+            let val_json = match floci_core.json_get(body, "value") {
+                .Some(v) => floci_core.json_encode(v),
+                .None => "{}",
+            }
+            let mkey = scope_key(acct, aws_region, "bucket::$barn::$mtype")
+            let _ = s.tbl_maintenance.put(mkey, val_json)
+            return rest_json_empty(204u16, req_id)
+        }
+    }
+
+    // /namespaces/{tableBucketARN}[/{namespace}]
+    if segs[0] == "namespaces" && segs.len() >= 2u64 {
+        let barn = segs[1]
+        if !s.tbl_buckets.contains_str(scope_key(acct, aws_region, barn)) {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket '$barn' not found."), req_id)
+        }
+        if segs.len() == 2u64 {
+            if req.method is .Put {
+                let body = floci_core.parse_json_or_empty(req.body)
+                let ns_list = floci_core.json_str_list(body, "namespace")
+                let ns = if !ns_list.is_empty() { ns_list[0].clone() } else { floci_core.json_str_or(body, "namespace", "") }
+                if ns.is_empty() {
+                    return rest_json_err(floci_core.AwsError.bad_request("BadRequestException", "namespace is required."), req_id)
+                }
+                let nkey = scope_key(acct, aws_region, "$barn::$ns")
+                if s.tbl_namespaces.contains_str(nkey) {
+                    return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Namespace '$ns' already exists."), req_id)
+                }
+                let rec = TableNamespaceRecord {
+                    account_id: acct.clone(),
+                    aws_region: aws_region.clone(),
+                    bucket_arn: barn.clone(),
+                    ns_name: ns.clone(),
+                    created_at: now_iso,
+                }
+                let _ = s.tbl_namespaces.put(nkey, move rec)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("tableBucketARN", barn)
+                write_json_str_list_field(mut w, "namespace", [ns])
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Get {
+                let prefix = qp.get("prefix") ?? ""
+                let entries = s.tbl_namespaces.entries()
+                entries.sort_by({ a, b => a.0.cmp(b.0) })
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("namespaces")
+                w.begin_array()
+                for pair in entries {
+                    let n = pair.1
+                    if n.account_id == acct && n.aws_region == aws_region && n.bucket_arn == barn {
+                        if prefix.is_empty() || n.ns_name.starts_with(prefix) {
+                            w.begin_object()
+                            write_json_str_list_field(mut w, "namespace", [n.ns_name.clone()])
+                            w.field_str("createdAt", n.created_at)
+                            w.field_str("createdBy", n.account_id)
+                            w.field_str("ownerAccountId", n.account_id)
+                            w.end_object()
+                        }
+                    }
+                }
+                w.end_array()
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+        }
+        if segs.len() == 3u64 {
+            let ns = segs[2]
+            let nkey = scope_key(acct, aws_region, "$barn::$ns")
+            let .Some(rec) = s.tbl_namespaces.lookup_str(nkey) else {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Namespace '$ns' not found."), req_id)
+            }
+            if req.method is .Get {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                write_json_str_list_field(mut w, "namespace", [rec.ns_name])
+                w.field_str("createdAt", rec.created_at)
+                w.field_str("createdBy", rec.account_id)
+                w.field_str("ownerAccountId", rec.account_id)
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Delete {
+                let _ = s.tbl_namespaces.remove(nkey)
+                return rest_json_empty(204u16, req_id)
+            }
+        }
+    }
+
+    // GET /get-table
+    if segs.len() == 1u64 && segs[0] == "get-table" && (req.method is .Get) {
+        if qp.get("tableArn") is .Some(tarn) {
+            for pair in s.tbl_tables.entries() {
+                if pair.1.table_arn == tarn && pair.1.account_id == acct && pair.1.aws_region == aws_region {
+                    let w = std.json.Writer.new()
+                    write_s3table_detail(mut w, pair.1)
+                    return rest_json_ok(200u16, w.finish(), req_id)
+                }
+            }
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table '$tarn' not found."), req_id)
+        }
+        let barn = qp.get("tableBucketARN") ?? ""
+        let ns = qp.get("namespace") ?? ""
+        let name = qp.get("name") ?? ""
+        let tkey = scope_key(acct, aws_region, "$barn::$ns::$name")
+        let .Some(tbl) = s.tbl_tables.lookup_str(tkey) else {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table '$name' not found."), req_id)
+        }
+        let w = std.json.Writer.new()
+        write_s3table_detail(mut w, tbl)
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    // /tables/{tableBucketARN}...
+    if segs[0] == "tables" && segs.len() >= 2u64 {
+        let barn = segs[1]
+        if !s.tbl_buckets.contains_str(scope_key(acct, aws_region, barn)) {
+            return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table bucket '$barn' not found."), req_id)
+        }
+        // GET /tables/{tableBucketARN} (ListTables)
+        if segs.len() == 2u64 && (req.method is .Get) {
+            let ns_filter = qp.get("namespace") ?? ""
+            let prefix = qp.get("prefix") ?? ""
+            let entries = s.tbl_tables.entries()
+            entries.sort_by({ a, b => a.0.cmp(b.0) })
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("tables")
+            w.begin_array()
+            for pair in entries {
+                let t = pair.1.clone()
+                if t.account_id == acct && t.aws_region == aws_region && t.bucket_arn == barn {
+                    let ns_ok = ns_filter.is_empty() || t.ns_name == ns_filter
+                    let pfx_ok = prefix.is_empty() || t.name.starts_with(prefix)
+                    if ns_ok && pfx_ok {
+                        write_s3table_summary(mut w, t)
+                    }
+                }
+            }
+            w.end_array()
+            w.end_object()
+            return rest_json_ok(200u16, w.finish(), req_id)
+        }
+        // PUT /tables/{tableBucketARN}/{namespace} (CreateTable)
+        if segs.len() == 3u64 && (req.method is .Put) {
+            let ns = segs[2]
+            if !s.tbl_namespaces.contains_str(scope_key(acct, aws_region, "$barn::$ns")) {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Namespace '$ns' not found."), req_id)
+            }
+            let body = floci_core.parse_json_or_empty(req.body)
+            let name = floci_core.json_str_or(body, "name", "")
+            let format = floci_core.json_str_or(body, "format", "ICEBERG")
+            let tkey = scope_key(acct, aws_region, "$barn::$ns::$name")
+            if s.tbl_tables.contains_str(tkey) {
+                return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Table '$name' already exists."), req_id)
+            }
+            let tid = rng.next_uuid()
+            let tarn = "$barn/table/$tid"
+            let vtok = rng.next_hex(20u64)
+            let warehouse = "s3://s3tables-$tid"
+            let tbl = S3TableRecord {
+                account_id: acct.clone(),
+                aws_region: aws_region.clone(),
+                bucket_arn: barn.clone(),
+                ns_name: ns.clone(),
+                name,
+                table_arn: tarn.clone(),
+                format,
+                version_token: vtok.clone(),
+                metadata_location: .None,
+                warehouse_location: warehouse,
+                created_at: now_iso.clone(),
+                modified_at: now_iso,
+            }
+            let _ = s.tbl_tables.put(tkey, move tbl)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("tableARN", tarn)
+            w.field_str("versionToken", vtok)
+            w.end_object()
+            return rest_json_ok(200u16, w.finish(), req_id)
+        }
+        // DELETE /tables/{tableBucketARN}/{namespace}/{name}
+        if segs.len() == 4u64 && (req.method is .Delete) {
+            let ns = segs[2]
+            let name = segs[3]
+            let tkey = scope_key(acct, aws_region, "$barn::$ns::$name")
+            if !s.tbl_tables.contains_str(tkey) {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table '$name' not found."), req_id)
+            }
+            let _ = s.tbl_tables.remove(tkey)
+            return rest_json_empty(204u16, req_id)
+        }
+        // PUT /tables/{tableBucketARN}/{namespace}/{name}/rename
+        if segs.len() == 5u64 && segs[4] == "rename" && (req.method is .Put) {
+            let (tkey, tbl) = match lookup_tbl_table_resp(s, acct, aws_region, barn, segs[2], segs[3], req_id) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            let body = floci_core.parse_json_or_empty(req.body)
+            let new_ns = floci_core.json_str_or(body, "newNamespaceName", segs[2])
+            let new_name = floci_core.json_str_or(body, "newName", segs[3])
+            if floci_core.json_str(body, "versionToken") is .Some(vt) {
+                if !vt.is_empty() && vt != tbl.version_token {
+                    return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Version token mismatch."), req_id)
+                }
+            }
+            let new_key = scope_key(acct, aws_region, "$barn::$new_ns::$new_name")
+            if new_key != tkey && s.tbl_tables.contains_str(new_key) {
+                return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Target table '$new_name' already exists."), req_id)
+            }
+            let _ = s.tbl_tables.remove(tkey)
+            tbl.ns_name = new_ns
+            tbl.name = new_name
+            tbl.version_token = rng.next_hex(20u64)
+            tbl.modified_at = now_iso
+            let _ = s.tbl_tables.put(new_key, move tbl)
+            return rest_json_empty(204u16, req_id)
+        }
+        // GET/PUT /tables/{tableBucketARN}/{namespace}/{name}/metadata-location
+        if segs.len() == 5u64 && segs[4] == "metadata-location" {
+            let (tkey, tbl) = match lookup_tbl_table_resp(s, acct, aws_region, barn, segs[2], segs[3], req_id) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            if req.method is .Get {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("versionToken", tbl.version_token)
+                if tbl.metadata_location is .Some(ml) {
+                    w.field_str("metadataLocation", ml)
+                }
+                w.field_str("warehouseLocation", tbl.warehouse_location)
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+            if req.method is .Put {
+                let body = floci_core.parse_json_or_empty(req.body)
+                let req_vt = floci_core.json_str_or(body, "versionToken", "")
+                let new_loc = floci_core.json_str_or(body, "metadataLocation", "")
+                if !req_vt.is_empty() && req_vt != tbl.version_token {
+                    return rest_json_err(floci_core.AwsError.conflict("ConflictException", "Version token mismatch."), req_id)
+                }
+                let next_vt = rng.next_hex(20u64)
+                tbl.version_token = next_vt.clone()
+                tbl.metadata_location = .Some(new_loc.clone())
+                tbl.modified_at = now_iso
+                let tarn = tbl.table_arn.clone()
+                let tname = tbl.name.clone()
+                let tns = tbl.ns_name.clone()
+                let _ = s.tbl_tables.put(tkey, move tbl)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("name", tname)
+                w.field_str("tableARN", tarn)
+                write_json_str_list_field(mut w, "namespace", [tns])
+                w.field_str("versionToken", next_vt)
+                w.field_str("metadataLocation", new_loc)
+                w.end_object()
+                return rest_json_ok(200u16, w.finish(), req_id)
+            }
+        }
+        // GET /tables/{tableBucketARN}/{namespace}/{name}/maintenance
+        if segs.len() == 5u64 && segs[4] == "maintenance" && (req.method is .Get) {
+            let ns = segs[2]
+            let name = segs[3]
+            let (_, tbl) = match lookup_tbl_table_resp(s, acct, aws_region, barn, ns, name, req_id) {
+                .Ok(v) => v,
+                .Err(r) => return r,
+            }
+            let mpfx = scope_key(acct, aws_region, "table::$barn::$ns::$name::")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("tableARN", tbl.table_arn)
+            return finish_tbl_maintenance_resp(s, move w, mpfx, req_id)
+        }
+        // PUT /tables/{tableBucketARN}/{namespace}/{name}/maintenance/{type}
+        if segs.len() == 6u64 && segs[4] == "maintenance" && (req.method is .Put) {
+            let ns = segs[2]
+            let name = segs[3]
+            let mtype = segs[5]
+            let tkey = scope_key(acct, aws_region, "$barn::$ns::$name")
+            if !s.tbl_tables.contains_str(tkey) {
+                return rest_json_err(floci_core.AwsError.not_found("NotFoundException", "Table '$name' not found."), req_id)
+            }
+            let body = floci_core.parse_json_or_empty(req.body)
+            let val_json = match floci_core.json_get(body, "value") {
+                .Some(v) => floci_core.json_encode(v),
+                .None => "{}",
+            }
+            let mkey = scope_key(acct, aws_region, "table::$barn::$ns::$name::$mtype")
+            let _ = s.tbl_maintenance.put(mkey, val_json)
+            return rest_json_empty(204u16, req_id)
+        }
+    }
+
+    unhandled_result()
+}
+
+// =============================================================================
+// AWS Resource Groups (REST-JSON)
+// =============================================================================
+
+priv fn rg_find_key(s: IotS3ExtState, acct: str, aws_region: str, group_ref: str) -> Option<str> {
+    let direct = scope_key(acct, aws_region, group_ref)
+    if s.resource_groups.contains_str(direct) {
+        return .Some(direct)
+    }
+    let pfx = scope_prefix(acct, aws_region)
+    for pair in s.resource_groups.entries() {
+        if pair.0.starts_with(pfx) && (pair.1.arn == group_ref || pair.1.name == group_ref) {
+            return .Some(pair.0.clone())
+        }
+    }
+    // Cross-lookup by exact ARN across accounts if caller passed full ARN
+    for pair in s.resource_groups.entries() {
+        if pair.1.arn == group_ref {
+            return .Some(pair.0.clone())
+        }
+    }
+    .None
+}
+
+priv fn write_rg_group_obj(mut w: std.json.Writer, g: ResourceGroupRecord) {
+    w.begin_object()
+    w.field_str("GroupArn", g.arn)
+    w.field_str("Name", g.name)
+    if !g.description.is_empty() {
+        w.field_str("Description", g.description)
+    }
+    w.end_object()
+}
+
+/// Pure-Blood AWS Resource Groups REST-JSON handler (`/groups`, `/group-resources`, `/delete-group`, etc.).
+priv fn lookup_rg_body_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    body: std.json.Value,
+    allow_group_name: bool,
+    req_id: str,
+) -> Result<(str, ResourceGroupRecord), PlatformDispatchResult> {
+    let gref = match floci_core.json_str(body, "Group") {
+        .Some(v) => v,
+        .None => if allow_group_name { jstr(body, "GroupName") } else { "" },
+    }
+    lookup_rg_resp(s, acct, aws_region, gref, req_id)
+}
+
+priv fn rg_group_resp(rec: ResourceGroupRecord, req_id: str) -> PlatformDispatchResult {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Group")
+    write_rg_group_obj(mut w, rec)
+    w.end_object()
+    rest_json_ok(200u16, w.finish(), req_id)
+}
+
+priv fn lookup_rg_and_arns_resp(
+    s: IotS3ExtState,
+    acct: str,
+    aws_region: str,
+    body: std.json.Value,
+    req_id: str,
+) -> Result<(str, ResourceGroupRecord, Vec<str>), PlatformDispatchResult> {
+    let (gkey, rec) = match lookup_rg_body_resp(s, acct, aws_region, body, false, req_id) {
+        .Ok(v) => v,
+        .Err(r) => return .Err(r),
+    }
+    .Ok((gkey, rec, floci_core.json_str_list(body, "ResourceArns")))
+}
+
+priv fn rg_batch_resources_resp(succeeded: Vec<str>, req_id: str) -> PlatformDispatchResult {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_json_str_list_field(mut w, "Succeeded", succeeded)
+    w.key("Failed")
+    w.begin_array()
+    w.end_array()
+    w.key("Pending")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    rest_json_ok(200u16, w.finish(), req_id)
+}
+
+fn handle_resource_groups(
+    mut s: IotS3ExtState,
+    mut _rng: floci_core.Rng64,
+    req: floci_core.AwsRequest,
+) -> PlatformDispatchResult {
+    let segs = decoded_path_segments(req.path)
+    let acct = req.caller.account_id
+    let aws_region = req.caller.aws_region
+    let req_id = req.caller.request_id
+    let body = floci_core.parse_json_or_empty(req.body)
+
+    if segs.len() == 1u64 && segs[0] == "groups" && (req.method is .Post) {
+        let name = floci_core.json_str_or(body, "Name", "")
+        if name.is_empty() {
+            return rest_json_err(floci_core.AwsError.bad_request("BadRequestException", "Name is required."), req_id)
+        }
+        let gkey = scope_key(acct, aws_region, name)
+        if s.resource_groups.contains_str(gkey) {
+            return rest_json_err(floci_core.AwsError.bad_request("BadRequestException", "Cannot create group: group '$name' already exists."), req_id)
+        }
+        let desc = floci_core.json_str_or(body, "Description", "")
+        let rq_json: Option<str> = match floci_core.json_get(body, "ResourceQuery") {
+            .Some(v) => .Some(v.encode()),
+            .None => .None,
+        }
+        let cfg_json: Option<str> = match floci_core.json_get(body, "Configuration") {
+            .Some(v) => .Some(v.encode()),
+            .None => .None,
+        }
+        let tags = floci_core.json_str_map(body, "Tags")
+        let arn = floci_core.build_arn(req.caller.partition, "resource-groups", aws_region, acct, "group/$name")
+        let rec = ResourceGroupRecord {
+            account_id: acct.clone(),
+            aws_region: aws_region.clone(),
+            name: name.clone(),
+            arn: arn.clone(),
+            description: desc.clone(),
+            resource_query_json: rq_json.clone(),
+            configuration_json: cfg_json.clone(),
+            tags: floci_core.clone_str_map(tags),
+            resource_arns: [],
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Group")
+        write_rg_group_obj(mut w, rec)
+        if rq_json is .Some(rq) {
+            write_raw_json_field(mut w, "ResourceQuery", rq, "{}")
+        }
+        if !tags.is_empty() {
+            w.key("Tags")
+            floci_core.write_str_map(mut w, tags)
+        }
+        if cfg_json is .Some(cfg) {
+            w.key("GroupConfiguration")
+            w.begin_object()
+            write_raw_json_field(mut w, "Configuration", cfg, "[]")
+            w.field_str("Status", "UPDATE_COMPLETE")
+            w.end_object()
+        }
+        w.end_object()
+        let _ = s.resource_groups.put(gkey, move rec)
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "get-group" && (req.method is .Post) {
+        let (_, rec) = match lookup_rg_body_resp(s, acct, aws_region, body, true, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        return rg_group_resp(rec, req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "get-group-configuration" && (req.method is .Post) {
+        let (_, rec) = match lookup_rg_body_resp(s, acct, aws_region, body, false, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("GroupConfiguration")
+        w.begin_object()
+        if rec.configuration_json is .Some(cfg) {
+            write_raw_json_field(mut w, "Configuration", cfg, "[]")
+        }
+        w.field_str("Status", "UPDATE_COMPLETE")
+        w.end_object()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "delete-group" && (req.method is .Post) {
+        let (gkey, rec) = match lookup_rg_body_resp(s, acct, aws_region, body, true, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let _ = s.resource_groups.remove(gkey)
+        return rg_group_resp(rec, req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "group-resources" && (req.method is .Post) {
+        let (gkey, rec, arns) = match lookup_rg_and_arns_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let succeeded: Vec<str> = []
+        for a in arns {
+            if !vec_contains_str(rec.resource_arns, a) {
+                rec.resource_arns.push(a.clone())
+            }
+            succeeded.push(a.clone())
+        }
+        let _ = s.resource_groups.put(gkey, move rec)
+        return rg_batch_resources_resp(succeeded, req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "ungroup-resources" && (req.method is .Post) {
+        let (gkey, rec, arns) = match lookup_rg_and_arns_resp(s, acct, aws_region, body, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let kept: Vec<str> = []
+        for cur in rec.resource_arns {
+            if !vec_contains_str(arns, cur) { kept.push(cur.clone()) }
+        }
+        rec.resource_arns = kept
+        let _ = s.resource_groups.put(gkey, move rec)
+        return rg_batch_resources_resp(arns, req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "list-group-resources" && (req.method is .Post) {
+        let (_, rec) = match lookup_rg_body_resp(s, acct, aws_region, body, true, req_id) {
+            .Ok(v) => v,
+            .Err(r) => return r,
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Resources")
+        w.begin_array()
+        for a in rec.resource_arns {
+            w.begin_object()
+            w.key("Identifier")
+            w.begin_object()
+            w.field_str("ResourceArn", a)
+            w.field_str("ResourceType", if a.contains(":capacity-reservation/") { "AWS::EC2::CapacityReservation" } else { "AWS::Resource" })
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.key("ResourceIdentifiers")
+        w.begin_array()
+        for a in rec.resource_arns {
+            w.begin_object()
+            w.field_str("ResourceArn", a)
+            w.field_str("ResourceType", if a.contains(":capacity-reservation/") { "AWS::EC2::CapacityReservation" } else { "AWS::Resource" })
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    if segs.len() == 1u64 && segs[0] == "groups-list" && (req.method is .Post) {
+        let pfx = scope_prefix(acct, aws_region)
+        let list: Vec<ResourceGroupRecord> = []
+        for pair in s.resource_groups.entries() {
+            if pair.0.starts_with(pfx) {
+                list.push(pair.1.clone())
+            }
+        }
+        list.sort_by({ a, b => a.name.cmp(b.name) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("GroupIdentifiers")
+        w.begin_array()
+        for g in list {
+            w.begin_object()
+            w.field_str("GroupName", g.name)
+            w.field_str("GroupArn", g.arn)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("Groups")
+        w.begin_array()
+        for g in list {
+            write_rg_group_obj(mut w, g)
+        }
+        w.end_array()
+        w.end_object()
+        return rest_json_ok(200u16, w.finish(), req_id)
+    }
+
+    unhandled_result()
+}

@@ -1,0 +1,1014 @@
+/// Lambda permissions/policy, concurrency, Function URLs, ESMs, and layer handlers.
+namespace floci_lambda
+
+fn LambdaState.handle_add_permission(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let body = match parse_req_json(req) { .Ok(v) => v, .Err(er) => return er }
+    let (ref_in, target) = match resolve_req_target(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+
+    let sid = floci_core.json_str_or(body, "StatementId", "")
+    let action = floci_core.json_str_or(body, "Action", "")
+    let principal = floci_core.json_str_or(body, "Principal", "")
+    if sid.is_empty() || action.is_empty() || principal.is_empty() {
+        return err_resp("InvalidParameterValueException", "StatementId, Action, and Principal are required", 400u16, req_id)
+    }
+
+    let pkey = qual_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+    let pol = s.policies.lookup_str(pkey) ?? FunctionPolicy { statements: [], revision_id: s.rng.next_uuid() }
+    for existing in pol.statements {
+        if existing.sid == sid {
+            return err_resp("ResourceConflictException", "The statement id ($sid) provided already exists.", 409u16, req_id)
+        }
+    }
+
+    let stmt = PolicyStatement {
+        sid,
+        effect: "Allow",
+        principal,
+        action,
+        resource: target.display_arn,
+        source_arn: floci_core.json_str(body, "SourceArn"),
+        source_account: floci_core.json_str(body, "SourceAccount"),
+    }
+    pol.statements.push(stmt.clone())
+    pol.revision_id = s.rng.next_uuid()
+    let _ = s.policies.put(pkey, move pol)
+
+    let sw = std.json.Writer.new()
+    write_policy_statement(mut sw, stmt)
+    let stmt_json = sw.finish()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Statement", stmt_json)
+    w.end_object()
+    ok_json_resp(201u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_get_policy(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let (ref_in, _) = match resolve_req_target(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    let pkey = qual_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+    let .Some(pol) = s.policies.lookup_str(pkey) else {
+        return err_resp("ResourceNotFoundException", "The resource you requested does not exist.", 404u16, req_id)
+    }
+    if pol.statements.is_empty() {
+        return err_resp("ResourceNotFoundException", "The resource you requested does not exist.", 404u16, req_id)
+    }
+
+    let policy_json = encode_policy_document(pol)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Policy", policy_json)
+    w.field_str("RevisionId", pol.revision_id)
+    w.end_object()
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_remove_permission(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+    sid: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let (ref_in, _) = match resolve_req_target(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    let pkey = qual_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+    let .Some(pol) = s.policies.lookup_str(pkey) else {
+        return err_resp("ResourceNotFoundException", "Statement not found: $sid", 404u16, req_id)
+    }
+
+    let kept: Vec<PolicyStatement> = []
+    let removed = false
+    for st in pol.statements {
+        if st.sid == sid {
+            removed = true
+        } else {
+            kept.push(st.clone())
+        }
+    }
+    if !removed {
+        return err_resp("ResourceNotFoundException", "Statement not found: $sid", 404u16, req_id)
+    }
+    if kept.is_empty() {
+        let _ = s.policies.remove(pkey)
+    } else {
+        let _ = s.policies.put(pkey, FunctionPolicy { statements: kept, revision_id: s.rng.next_uuid() })
+    }
+    no_content_resp(req_id)
+}
+
+// ──────────────────────────── Concurrency ────────────────────────────
+
+fn LambdaState.route_concurrency(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let (key, fn_cfg) = match lookup_latest_for_req(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+
+    if req.method == .Put {
+        let .Some(body) = floci_core.parse_json(req.body) else {
+            return err_resp("InvalidParameterValueException", "Invalid JSON body", 400u16, req_id)
+        }
+        let .Some(rc) = floci_core.json_i64(body, "ReservedConcurrentExecutions") else {
+            return err_resp("InvalidParameterValueException", "ReservedConcurrentExecutions is required", 400u16, req_id)
+        }
+        if rc < 0i64 {
+            return err_resp("InvalidParameterValueException", "ReservedConcurrentExecutions must be >= 0", 400u16, req_id)
+        }
+        let updated = fn_cfg.clone()
+        updated.reserved_concurrency = .Some(rc)
+        let _ = s.functions.put(key, move updated)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ReservedConcurrentExecutions", rc)
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Delete {
+        let updated = fn_cfg.clone()
+        updated.reserved_concurrency = .None
+        let _ = s.functions.put(key, move updated)
+        return no_content_resp(req_id)
+    }
+
+    if req.method == .Get {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if fn_cfg.reserved_concurrency is .Some(rc) {
+            w.field_i64("ReservedConcurrentExecutions", rc)
+        }
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    err_resp("MethodNotAllowed", "Unsupported method on /concurrency", 405u16, req_id)
+}
+
+// ──────────────────────────── Function URLs ────────────────────────────
+
+fn LambdaState.route_function_urls(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+    leaf: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let q = req.query_params()
+    let (ref_in, target) = match resolve_req_target(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+
+    if leaf == "urls" && req.method == .Get {
+        let prefix = "${fn_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name)}:"
+        let list: Vec<LambdaUrlConfig> = []
+        let entries = s.url_configs.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        for p in entries {
+            if p.0.starts_with(prefix) {
+                list.push(p.1.clone())
+            }
+        }
+        let (start, end, next_marker) = paginate_range(list.len(), q.get_u64("MaxItems"), q.get("Marker"))
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("FunctionUrlConfigs")
+        w.begin_array()
+        for i in start..end {
+            write_url_config(mut w, list[i])
+        }
+        w.end_array()
+        if next_marker is .Some(nm) {
+            w.field_str("NextMarker", nm)
+        }
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    let ukey = qual_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+    let now_iso = floci_core.format_iso8601(req.caller.now_epoch_ms)
+
+    if req.method == .Post {
+        if s.url_configs.contains_str(ukey) {
+            return err_resp("ResourceConflictException", "FunctionUrlConfig already exists for $raw_name", 409u16, req_id)
+        }
+        let body = floci_core.parse_json_or_empty(req.body)
+        let auth_type = floci_core.json_str_or(body, "AuthType", "NONE")
+        let invoke_mode = floci_core.json_str_or(body, "InvokeMode", "BUFFERED")
+        let url_id = generate_url_id(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+        let fn_url = "http://$url_id.lambda-url.${ref_in.aws_region}.localhost.localstack.cloud:4566/"
+        let cfg = LambdaUrlConfig {
+            function_url: fn_url,
+            function_arn: target.display_arn,
+            auth_type,
+            invoke_mode,
+            creation_time: now_iso.clone(),
+            last_modified_time: now_iso,
+            cors: parse_cors_opt(body),
+        }
+        let _ = s.url_configs.put(ukey, cfg.clone())
+        let w = std.json.Writer.new()
+        write_url_config(mut w, cfg)
+        return ok_json_resp(201u16, w.finish(), req_id)
+    }
+
+    if req.method == .Get {
+        let .Some(cfg) = s.url_configs.lookup_str(ukey) else {
+            return err_resp("ResourceNotFoundException", "Function URL config not found", 404u16, req_id)
+        }
+        let w = std.json.Writer.new()
+        write_url_config(mut w, cfg)
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Put {
+        let .Some(existing) = s.url_configs.lookup_str(ukey) else {
+            return err_resp("ResourceNotFoundException", "Function URL config not found", 404u16, req_id)
+        }
+        let body = floci_core.parse_json_or_empty(req.body)
+        let updated = existing.clone()
+        if floci_core.json_str(body, "AuthType") is .Some(v) { updated.auth_type = v }
+        if floci_core.json_str(body, "InvokeMode") is .Some(v) { updated.invoke_mode = v }
+        if floci_core.json_get(body, "Cors") is .Some(_) {
+            updated.cors = parse_cors_opt(body)
+        }
+        updated.last_modified_time = now_iso
+        let _ = s.url_configs.put(ukey, updated.clone())
+        let w = std.json.Writer.new()
+        write_url_config(mut w, updated)
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Delete {
+        if s.url_configs.remove(ukey) is .None {
+            return err_resp("ResourceNotFoundException", "Function URL config not found", 404u16, req_id)
+        }
+        return no_content_resp(req_id)
+    }
+
+    err_resp("MethodNotAllowed", "Unsupported method on /url", 405u16, req_id)
+}
+
+// ──────────────────────────── Event Invoke Config ────────────────────────────
+
+fn LambdaState.route_event_invoke_config(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    segs: Vec<str>,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let raw_name = segs[2u64]
+    let (ref_in, target) = match resolve_req_target(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+
+    if segs.len() == 5u64 && segs[4u64] == "list" && req.method == .Get {
+        let prefix = "${fn_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name)}:"
+        let entries = s.event_invoke_configs.entries()
+        entries.sort_by({ a, b => a.0.cmp(b.0) })
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("FunctionEventInvokeConfigs")
+        w.begin_array()
+        for p in entries {
+            if p.0.starts_with(prefix) {
+                write_event_invoke_config(mut w, p.1)
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    let ekey = qual_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name, ref_in.qualifier)
+
+    if req.method == .Put || req.method == .Post {
+        let body = floci_core.parse_json_or_empty(req.body)
+        let (on_s, on_f) = parse_dest_config(body)
+        let cfg = if req.method == .Post {
+            let .Some(existing) = s.event_invoke_configs.lookup_str(ekey) else {
+                return err_resp("ResourceNotFoundException", "Event invoke config not found", 404u16, req_id)
+            }
+            let u = existing.clone()
+            if floci_core.json_i64(body, "MaximumRetryAttempts") is .Some(v) { u.max_retry_attempts = v }
+            if floci_core.json_i64(body, "MaximumEventAgeInSeconds") is .Some(v) { u.max_event_age_secs = v }
+            if floci_core.json_get(body, "DestinationConfig") is .Some(_) {
+                u.on_success_dest = on_s
+                u.on_failure_dest = on_f
+            }
+            u.last_modified_ms = req.caller.now_epoch_ms
+            u
+        } else {
+            EventInvokeConfig {
+                function_arn: target.display_arn,
+                last_modified_ms: req.caller.now_epoch_ms,
+                max_retry_attempts: floci_core.json_i64(body, "MaximumRetryAttempts") ?? 2i64,
+                max_event_age_secs: floci_core.json_i64(body, "MaximumEventAgeInSeconds") ?? 21600i64,
+                on_success_dest: on_s,
+                on_failure_dest: on_f,
+            }
+        }
+        let _ = s.event_invoke_configs.put(ekey, cfg.clone())
+        let w = std.json.Writer.new()
+        write_event_invoke_config(mut w, cfg)
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Get {
+        let .Some(cfg) = s.event_invoke_configs.lookup_str(ekey) else {
+            return err_resp("ResourceNotFoundException", "Event invoke config not found", 404u16, req_id)
+        }
+        let w = std.json.Writer.new()
+        write_event_invoke_config(mut w, cfg)
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Delete {
+        if s.event_invoke_configs.remove(ekey) is .None {
+            return err_resp("ResourceNotFoundException", "Event invoke config not found", 404u16, req_id)
+        }
+        return no_content_resp(req_id)
+    }
+
+    err_resp("MethodNotAllowed", "Unsupported method on /event-invoke-config", 405u16, req_id)
+}
+
+// ──────────────────────────── Tags ────────────────────────────
+
+fn LambdaState.route_tags(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    segs: Vec<str>,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let joined = ""
+    for i in 2u64..segs.len() {
+        if i > 2u64 { joined.push("/") }
+        joined.push(segs[i])
+    }
+    let arn = decode_path_segment(joined)
+    let ref_in = resolve_function_ref(arn, .None, req.caller.account_id, req.caller.aws_region)
+    let key = fn_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name)
+    let .Some(fn_cfg) = s.functions.lookup_str(key) else {
+        return err_resp("ResourceNotFoundException", "Function not found: $arn", 404u16, req_id)
+    }
+
+    if req.method == .Get {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("Tags")
+        floci_core.write_str_map(mut w, fn_cfg.tags)
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+
+    if req.method == .Post {
+        let .Some(body) = floci_core.parse_json(req.body) else {
+            return err_resp("InvalidParameterValueException", "Invalid JSON body", 400u16, req_id)
+        }
+        let new_tags = floci_core.json_str_map(body, "Tags")
+        let updated = fn_cfg.clone()
+        for p in new_tags.entries() {
+            let _ = updated.tags.put(p.0.clone(), p.1.clone())
+        }
+        let _ = s.functions.put(key, move updated)
+        return no_content_resp(req_id)
+    }
+
+    if req.method == .Delete {
+        let q = req.query_params()
+        let raw_keys = q.get_all("tagKeys")
+        let updated = fn_cfg.clone()
+        for rk in raw_keys {
+            for tk in rk.split(",") {
+                let k = tk.trim()
+                if !k.is_empty() {
+                    let _ = updated.tags.remove(k)
+                }
+            }
+        }
+        let _ = s.functions.put(key, move updated)
+        return no_content_resp(req_id)
+    }
+
+    err_resp("MethodNotAllowed", "Unsupported method on /tags", 405u16, req_id)
+}
+
+// ──────────────────────────── Account Settings ────────────────────────────
+
+fn LambdaState.handle_get_account_settings(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let acct = req.caller.account_id
+    let aws_region = req.caller.aws_region
+    let total_code: i64 = 0i64
+    let fn_count: i64 = 0i64
+    let reserved_sum: i64 = 0i64
+
+    for f in s.functions.values() {
+        if f.account_id == acct && f.aws_region == aws_region {
+            fn_count += 1i64
+            total_code += f.code_size
+            if f.reserved_concurrency is .Some(rc) {
+                reserved_sum += rc
+            }
+            let key = fn_store_key(acct, aws_region, f.function_name)
+            if s.versions.lookup_str(key) is .Some(vers) {
+                for v in vers {
+                    total_code += v.code_size
+                }
+            }
+        }
+    }
+
+    let limit_conc = 1000i64
+    let unreserved = if limit_conc - reserved_sum > 100i64 { limit_conc - reserved_sum } else { 100i64 }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("AccountLimit")
+    w.begin_object()
+    w.field_i64("TotalCodeSize", 80_530_636_800i64)
+    w.field_i64("CodeSizeUnzipped", 262_144_000i64)
+    w.field_i64("CodeSizeZipped", 52_428_800i64)
+    w.field_i64("ConcurrentExecutions", limit_conc)
+    w.field_i64("UnreservedConcurrentExecutions", unreserved)
+    w.end_object()
+    w.key("AccountUsage")
+    w.begin_object()
+    w.field_i64("TotalCodeSize", total_code)
+    w.field_i64("FunctionCount", fn_count)
+    w.end_object()
+    w.end_object()
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+
+// ──────────────────────────── Event Source Mappings ────────────────────────────
+
+fn LambdaState.route_esms(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    segs: Vec<str>,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let n = segs.len()
+
+    if n == 2u64 {
+        if req.method == .Post {
+            return s.handle_create_esm(req)
+        }
+        if req.method == .Get {
+            return s.handle_list_esms(req)
+        }
+        return err_resp("MethodNotAllowed", "Unsupported method on /event-source-mappings", 405u16, req_id)
+    }
+
+    if n == 3u64 {
+        let uuid = decode_path_segment(segs[2u64])
+        return match req.method {
+            .Get => s.handle_get_esm(req, uuid),
+            .Put => s.handle_update_esm(req, uuid),
+            .Delete => s.handle_delete_esm(req, uuid),
+            _ => err_resp("MethodNotAllowed", "Unsupported method on /event-source-mappings/{uuid}", 405u16, req_id),
+        }
+    }
+
+    err_resp("ResourceNotFoundException", "Unknown ESM path: ${req.path}", 404u16, req_id)
+}
+
+fn LambdaState.handle_create_esm(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let .Some(body) = floci_core.parse_json(req.body) else {
+        return err_resp("InvalidParameterValueException", "Invalid JSON body", 400u16, req_id)
+    }
+    let fn_ref_str = floci_core.json_str_or(body, "FunctionName", "")
+    let source_arn = floci_core.json_str_or(body, "EventSourceArn", "")
+    if fn_ref_str.is_empty() || source_arn.is_empty() {
+        return err_resp("InvalidParameterValueException", "FunctionName and EventSourceArn are required", 400u16, req_id)
+    }
+
+    let ref_in = resolve_function_ref(fn_ref_str, .None, req.caller.account_id, req.caller.aws_region)
+    let .Some(target) = s.resolve_target(ref_in) else {
+        return err_resp("ResourceNotFoundException", "Function not found: $fn_ref_str", 404u16, req_id)
+    }
+
+    let enabled = floci_core.json_bool(body, "Enabled") ?? true
+    let (_, on_failure_dest) = parse_dest_config(body)
+    let uuid = s.rng.next_uuid()
+
+    let esm = EventSourceMapping {
+        uuid: uuid.clone(),
+        function_arn: target.display_arn,
+        function_name: target.fn_cfg.function_name,
+        account_id: target.fn_cfg.account_id,
+        aws_region: target.fn_cfg.aws_region,
+        event_source_arn: source_arn,
+        enabled,
+        batch_size: floci_core.json_i64(body, "BatchSize") ?? 10i64,
+        max_batching_window_secs: floci_core.json_i64(body, "MaximumBatchingWindowInSeconds") ?? 0i64,
+        state: if enabled { "Enabled" } else { "Disabled" },
+        last_modified_ms: req.caller.now_epoch_ms,
+        starting_position: floci_core.json_str(body, "StartingPosition"),
+        function_response_types: floci_core.json_str_list(body, "FunctionResponseTypes"),
+        max_retry_attempts: floci_core.json_i64(body, "MaximumRetryAttempts"),
+        max_record_age_secs: floci_core.json_i64(body, "MaximumRecordAgeInSeconds"),
+        bisect_batch_on_error: floci_core.json_bool(body, "BisectBatchOnFunctionError"),
+        on_failure_dest,
+        filter_patterns: parse_filter_patterns(body),
+    }
+    let _ = s.esms.put(uuid, esm.clone())
+    let w = std.json.Writer.new()
+    write_esm_json(mut w, esm)
+    ok_json_resp(202u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_get_esm(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+    uuid: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let .Some(esm) = s.esms.lookup_str(uuid) else {
+        return err_resp("ResourceNotFoundException", "Event source mapping not found: $uuid", 404u16, req_id)
+    }
+    let w = std.json.Writer.new()
+    write_esm_json(mut w, esm)
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_update_esm(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    uuid: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let .Some(body) = floci_core.parse_json(req.body) else {
+        return err_resp("InvalidParameterValueException", "Invalid JSON body", 400u16, req_id)
+    }
+    let .Some(existing) = s.esms.lookup_str(uuid) else {
+        return err_resp("ResourceNotFoundException", "Event source mapping not found: $uuid", 404u16, req_id)
+    }
+
+    let updated = existing.clone()
+    if floci_core.json_str(body, "FunctionName") is .Some(fn_ref_str) {
+        let ref_in = resolve_function_ref(fn_ref_str, .None, req.caller.account_id, req.caller.aws_region)
+        let .Some(target) = s.resolve_target(ref_in) else {
+            return err_resp("ResourceNotFoundException", "Function not found: $fn_ref_str", 404u16, req_id)
+        }
+        updated.function_arn = target.display_arn
+        updated.function_name = target.fn_cfg.function_name
+    }
+    if floci_core.json_bool(body, "Enabled") is .Some(en) {
+        updated.enabled = en
+        updated.state = if en { "Enabled" } else { "Disabled" }
+    }
+    if floci_core.json_i64(body, "BatchSize") is .Some(v) { updated.batch_size = v }
+    if floci_core.json_i64(body, "MaximumBatchingWindowInSeconds") is .Some(v) { updated.max_batching_window_secs = v }
+    if floci_core.json_get(body, "FunctionResponseTypes") is .Some(_) {
+        updated.function_response_types = floci_core.json_str_list(body, "FunctionResponseTypes")
+    }
+    if floci_core.json_i64(body, "MaximumRetryAttempts") is .Some(v) { updated.max_retry_attempts = .Some(v) }
+    if floci_core.json_i64(body, "MaximumRecordAgeInSeconds") is .Some(v) { updated.max_record_age_secs = .Some(v) }
+    if floci_core.json_bool(body, "BisectBatchOnFunctionError") is .Some(v) { updated.bisect_batch_on_error = .Some(v) }
+    if floci_core.json_get(body, "DestinationConfig") is .Some(_) {
+        let (_, on_f) = parse_dest_config(body)
+        updated.on_failure_dest = on_f
+    }
+    if floci_core.json_get(body, "FilterCriteria") is .Some(_) {
+        updated.filter_patterns = parse_filter_patterns(body)
+    }
+    updated.last_modified_ms = req.caller.now_epoch_ms
+    let _ = s.esms.put(uuid.clone(), updated.clone())
+
+    let w = std.json.Writer.new()
+    write_esm_json(mut w, updated)
+    ok_json_resp(202u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_delete_esm(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    uuid: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let .Some(existing) = s.esms.remove(uuid) else {
+        return err_resp("ResourceNotFoundException", "Event source mapping not found: $uuid", 404u16, req_id)
+    }
+    let deleting = existing.clone()
+    deleting.state = "Deleting"
+    deleting.enabled = false
+    let w = std.json.Writer.new()
+    write_esm_json(mut w, deleting)
+    ok_json_resp(202u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_list_esms(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let q = req.query_params()
+    let filter_fn = q.get("FunctionName")
+    let filter_src = q.get("EventSourceArn")
+
+    let list: Vec<EventSourceMapping> = []
+    let vals = s.esms.values()
+    vals.sort_by({ a, b => a.uuid.cmp(b.uuid) })
+    for esm in vals {
+        if esm.account_id != req.caller.account_id || esm.aws_region != req.caller.aws_region {
+            continue
+        }
+        if filter_fn is .Some(ff) {
+            if !ff.is_empty() && esm.function_name != ff && esm.function_arn != ff {
+                continue
+            }
+        }
+        if filter_src is .Some(fs) {
+            if !fs.is_empty() && esm.event_source_arn != fs {
+                continue
+            }
+        }
+        list.push(esm.clone())
+    }
+
+    let (start, end, next_marker) = paginate_range(list.len(), q.get_u64("MaxItems"), q.get("Marker"))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("EventSourceMappings")
+    w.begin_array()
+    for i in start..end {
+        write_esm_json(mut w, list[i])
+    }
+    w.end_array()
+    if next_marker is .Some(nm) {
+        w.field_str("NextMarker", nm)
+    }
+    w.end_object()
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+
+// ──────────────────────────── Layers (/2018-10-31/layers) ────────────────────────────
+
+fn LambdaState.route_layers(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    segs: Vec<str>,
+    s3_zip: Option<Vec<u8>>,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let n = segs.len()
+
+    if n == 2u64 && req.method == .Get {
+        return s.handle_list_layers(req)
+    }
+    if n == 4u64 && segs[3u64] == "versions" {
+        let layer_name = decode_path_segment(segs[2u64])
+        return match req.method {
+            .Post => s.handle_publish_layer_version(req, layer_name, s3_zip),
+            .Get => s.handle_list_layer_versions(req, layer_name),
+            _ => err_resp("MethodNotAllowed", "Unsupported method on /layers/{name}/versions", 405u16, req_id),
+        }
+    }
+    if n == 5u64 && segs[3u64] == "versions" {
+        let layer_name = decode_path_segment(segs[2u64])
+        let ver_u64 = std.num.parse_u64(segs[4u64]) catch {
+            std.Malformed { .. } => return err_resp("InvalidParameterValueException", "Invalid layer version: ${segs[4u64]}", 400u16, req_id),
+            std.Overflow { .. } => return err_resp("InvalidParameterValueException", "Invalid layer version: ${segs[4u64]}", 400u16, req_id),
+        }
+        return match req.method {
+            .Get => s.handle_get_layer_version(req, layer_name, ver_u64),
+            .Delete => s.handle_delete_layer_version(req, layer_name, ver_u64),
+            _ => err_resp("MethodNotAllowed", "Unsupported method on /layers/{name}/versions/{v}", 405u16, req_id),
+        }
+    }
+
+    err_resp("ResourceNotFoundException", "Unknown layer path: ${req.path}", 404u16, req_id)
+}
+
+fn LambdaState.handle_publish_layer_version(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    layer_name: str,
+    s3_zip: Option<Vec<u8>>,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let .Some(body) = floci_core.parse_json(req.body) else {
+        return err_resp("InvalidParameterValueException", "Invalid JSON body", 400u16, req_id)
+    }
+    let code_bytes: Vec<u8> = []
+    if floci_core.json_get(body, "Content") is .Some(content_obj) {
+        match resolve_zip_source(content_obj, s3_zip, req_id) {
+            .Err(er) => return er,
+            .Ok((bytes, fetch_opt)) => {
+                if fetch_opt is .Some((bkt, s3k)) {
+                    return s3_fetch_result(bkt, s3k, req_id)
+                }
+                code_bytes = move bytes
+            },
+        }
+    }
+
+    let acct = req.caller.account_id
+    let aws_region = req.caller.aws_region
+    let lkey = layer_store_key(acct, aws_region, layer_name)
+    let ver_num = s.next_layer_version.lookup_str(lkey) ?? 1u64
+    let _ = s.next_layer_version.put(lkey.clone(), ver_num + 1u64)
+
+    let part = floci_core.partition_for_region(aws_region)
+    let layer_arn = floci_core.build_arn(part, "lambda", aws_region, acct, "layer:$layer_name")
+    let lv_arn = "$layer_arn:$ver_num"
+
+    let lv = LayerVersion {
+        layer_name: layer_name.clone(),
+        layer_arn,
+        layer_version_arn: lv_arn,
+        version: ver_num,
+        description: floci_core.json_str_or(body, "Description", ""),
+        license_info: floci_core.json_str_or(body, "LicenseInfo", ""),
+        compatible_runtimes: floci_core.json_str_list(body, "CompatibleRuntimes"),
+        compatible_architectures: floci_core.json_str_list(body, "CompatibleArchitectures"),
+        created_date: format_lambda_timestamp(req.caller.now_epoch_ms),
+        code_size: code_bytes.len().to_i64(),
+        code_sha256: sha256_base64(code_bytes),
+        code_bytes,
+    }
+
+    let list = s.layers.lookup_str(lkey) ?? []
+    list.push(lv.clone())
+    let _ = s.layers.put(lkey, move list)
+
+    let w = std.json.Writer.new()
+    write_layer_version_json(mut w, lv, req.caller.base_url)
+    ok_json_resp(201u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_get_layer_version(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+    layer_name: str,
+    version: u64,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let lkey = layer_store_key(req.caller.account_id, req.caller.aws_region, layer_name)
+    if s.layers.lookup_str(lkey) is .Some(vers) {
+        for lv in vers {
+            if lv.version == version {
+                let w = std.json.Writer.new()
+                write_layer_version_json(mut w, lv, req.caller.base_url)
+                return ok_json_resp(200u16, w.finish(), req_id)
+            }
+        }
+    }
+    err_resp("ResourceNotFoundException", "Layer version not found: $layer_name:$version", 404u16, req_id)
+}
+
+priv fn is_known_lambda_runtime(rt: str) -> bool {
+    rt == "nodejs" || rt == "nodejs4.3" || rt == "nodejs6.10" || rt == "nodejs8.10"
+        || rt == "nodejs10.x" || rt == "nodejs12.x" || rt == "nodejs14.x" || rt == "nodejs16.x"
+        || rt == "nodejs18.x" || rt == "nodejs20.x" || rt == "nodejs22.x" || rt == "nodejs24.x"
+        || rt == "python2.7" || rt == "python3.6" || rt == "python3.7" || rt == "python3.8"
+        || rt == "python3.9" || rt == "python3.10" || rt == "python3.11" || rt == "python3.12"
+        || rt == "python3.13" || rt == "python3.14"
+        || rt == "java8" || rt == "java8.al2" || rt == "java11" || rt == "java17" || rt == "java21" || rt == "java25"
+        || rt == "dotnetcore1.0" || rt == "dotnetcore2.0" || rt == "dotnetcore2.1" || rt == "dotnetcore3.1"
+        || rt == "dotnet6" || rt == "dotnet8" || rt == "dotnet9"
+        || rt == "go1.x" || rt == "ruby2.5" || rt == "ruby2.7" || rt == "ruby3.2" || rt == "ruby3.3" || rt == "ruby3.4"
+        || rt == "provided" || rt == "provided.al2" || rt == "provided.al2023"
+}
+
+priv fn layer_version_matches_filters(
+    lv: LayerVersion,
+    filter_rt: Option<str>,
+    filter_arch: Option<str>,
+) -> bool {
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !lv.compatible_runtimes.contains(rt) {
+            return false
+        }
+    }
+    if filter_arch is .Some(arch) {
+        if !arch.is_empty() && !lv.compatible_architectures.contains(arch) {
+            return false
+        }
+    }
+    true
+}
+
+fn LambdaState.handle_delete_layer_version(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    layer_name: str,
+    version: u64,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let lkey = layer_store_key(req.caller.account_id, req.caller.aws_region, layer_name)
+    let .Some(vers) = s.layers.lookup_str(lkey) else {
+        // AWS DeleteLayerVersion returns 204 even when the layer or version does not exist.
+        return no_content_resp(req_id)
+    }
+    let kept: Vec<LayerVersion> = []
+    for lv in vers {
+        if lv.version != version {
+            kept.push(lv.clone())
+        }
+    }
+    if kept.is_empty() {
+        let _ = s.layers.remove(lkey)
+    } else {
+        let _ = s.layers.put(lkey, move kept)
+    }
+    no_content_resp(req_id)
+}
+
+fn LambdaState.handle_list_layer_versions(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+    layer_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let q = req.query_params()
+    let filter_rt = q.get("CompatibleRuntime")
+    let filter_arch = q.get("CompatibleArchitecture")
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !is_known_lambda_runtime(rt) {
+            return err_resp("ValidationException", "Value '$rt' at 'compatibleRuntime' failed to satisfy constraint", 400u16, req_id)
+        }
+    }
+    let lkey = layer_store_key(req.caller.account_id, req.caller.aws_region, layer_name)
+
+    let list: Vec<LayerVersion> = []
+    if s.layers.lookup_str(lkey) is .Some(vers) {
+        for lv in vers {
+            if layer_version_matches_filters(lv, filter_rt, filter_arch) {
+                list.push(lv.clone())
+            }
+        }
+    }
+
+    let (start, end, next_marker) = paginate_range(list.len(), q.get_u64("MaxItems"), q.get("Marker"))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("LayerVersions")
+    w.begin_array()
+    for i in start..end {
+        write_layer_version_summary(mut w, list[i])
+    }
+    w.end_array()
+    if next_marker is .Some(nm) {
+        w.field_str("NextMarker", nm)
+    }
+    w.end_object()
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+
+fn LambdaState.handle_list_layers(
+    s: LambdaState,
+    req: floci_core.AwsRequest,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let q = req.query_params()
+    let filter_rt = q.get("CompatibleRuntime")
+    let filter_arch = q.get("CompatibleArchitecture")
+    if filter_rt is .Some(rt) {
+        if !rt.is_empty() && !is_known_lambda_runtime(rt) {
+            return err_resp("ValidationException", "Value '$rt' at 'compatibleRuntime' failed to satisfy constraint", 400u16, req_id)
+        }
+    }
+    let prefix = "${req.caller.account_id}:${req.caller.aws_region}:"
+
+    let entries = s.layers.entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let latest_list: Vec<LayerVersion> = []
+    for p in entries {
+        if !p.0.starts_with(prefix) || p.1.is_empty() {
+            continue
+        }
+        // Pick latest matching version (highest version number).
+        let i = p.1.len()
+        while i > 0u64 {
+            i -= 1u64
+            let lv = p.1[i]
+            if !layer_version_matches_filters(lv, filter_rt, filter_arch) {
+                continue
+            }
+            latest_list.push(lv.clone())
+            break
+        }
+    }
+
+    let (start, end, next_marker) = paginate_range(latest_list.len(), q.get_u64("MaxItems"), q.get("Marker"))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("Layers")
+    w.begin_array()
+    for i in start..end {
+        let lv = latest_list[i]
+        w.begin_object()
+        w.field_str("LayerName", lv.layer_name)
+        w.field_str("LayerArn", lv.layer_arn)
+        w.key("LatestMatchingVersion")
+        write_layer_version_summary(mut w, lv)
+        w.end_object()
+    }
+    w.end_array()
+    if next_marker is .Some(nm) {
+        w.field_str("NextMarker", nm)
+    }
+    w.end_object()
+    ok_json_resp(200u16, w.finish(), req_id)
+}
+fn LambdaState.route_provisioned_concurrency(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult {
+    let req_id = req.caller.request_id.clone()
+    let (key, fn_cfg) = match lookup_latest_for_req(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    let fn_name = fn_cfg.function_name.clone()
+    let qp = req.query_params()
+    let qual_opt: Option<str> = qp.get("Qualifier")
+    if req.method is .Get && qual_opt is .None {
+        // ListProvisionedConcurrencyConfigs
+        let prefix = "$key:"
+        let matching: Vec<(str, i64)> = []
+        for pair in s.provisioned_concurrency.entries() {
+            if pair.0.starts_with(prefix) {
+                matching.push((pair.0.clone(), pair.1))
+            }
+        }
+        matching.sort_by({ a, b => a.0.cmp(b.0) })
+        let (start, end, next_marker) = paginate_range(matching.len(), qp.get_u64("MaxItems"), qp.get("Marker"))
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("ProvisionedConcurrencyConfigs")
+        w.begin_array()
+        for i in start..end {
+            let pair = matching[i]
+            let qual = pair.0[prefix.len()..pair.0.len()].clone()
+            let qual_arn = "${fn_cfg.function_arn}:$qual"
+            w.begin_object()
+            w.field_str("FunctionArn", qual_arn)
+            w.field_i64("RequestedProvisionedConcurrentExecutions", pair.1)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", pair.1)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", pair.1)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(fn_cfg.last_modified_ms))
+            w.end_object()
+        }
+        w.end_array()
+        if next_marker is .Some(nm) {
+            w.field_str("NextMarker", nm)
+        }
+        w.end_object()
+        return ok_json_resp(200u16, w.finish(), req_id)
+    }
+    let qual = qual_opt ?? "1"
+    let pc_key = "$key:$qual"
+    match req.method {
+        .Put => {
+            let body = floci_core.parse_json_or_empty(req.body)
+            let count = floci_core.json_i64(body, "ProvisionedConcurrentExecutions") ?? 1i64
+            let _ = s.provisioned_concurrency.put(pc_key, count)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("RequestedProvisionedConcurrentExecutions", count)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", count)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", count)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(req.caller.now_epoch_ms))
+            w.end_object()
+            ok_json_resp(202u16, w.finish(), req_id)
+        },
+        .Get => {
+            let .Some(count) = s.provisioned_concurrency.lookup_str(pc_key) else {
+                return err_resp("ProvisionedConcurrencyConfigNotFoundException", "No Provisioned Concurrency Config found for $fn_name:$qual", 404u16, req_id)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("RequestedProvisionedConcurrentExecutions", count)
+            w.field_i64("AvailableProvisionedConcurrentExecutions", count)
+            w.field_i64("AllocatedProvisionedConcurrentExecutions", count)
+            w.field_str("Status", "READY")
+            w.field_str("LastModified", format_lambda_timestamp(fn_cfg.last_modified_ms))
+            w.end_object()
+            ok_json_resp(200u16, w.finish(), req_id)
+        },
+        .Delete => {
+            let _ = s.provisioned_concurrency.remove(pc_key)
+            ok_json_resp(204u16, "", req_id)
+        },
+        _ => err_resp("MethodNotAllowed", "Unsupported method on /provisioned-concurrency", 405u16, req_id),
+    }
+}

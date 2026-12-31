@@ -2,10 +2,13 @@
 """
 Build-time botocore catalog generator for blood-floci's pkg/universal (floci_universal).
 
-Reads /tmp/opencode/floci-gen/services_meta.json (all 150 Floci services) plus sesv2
-and dynamodbstreams, extracts operation routing, verbs, resource nouns, input key
-bindings, compact output shape descriptors, and NotFound errors from botocore,
-compresses with gzip level 9 + base64, and writes pkg/universal/catalog_data.blood.
+Reads pkg/core/catalog.blood (the canonical single source of truth for all 153 AWS
+services), extracts operation routing, verbs, resource nouns, input key bindings,
+compact output shape descriptors, and NotFound errors from botocore, compresses with
+gzip level 9 + base64, and writes pkg/universal/catalog_data.blood.
+
+Run with --check to verify 1:1 parity between pkg/core/catalog.blood and
+pkg/universal/catalog_data.blood without requiring botocore.
 """
 
 import base64
@@ -15,10 +18,14 @@ import os
 import re
 from collections import Counter
 
-import botocore.session
+import sys
+try:
+    import botocore.session
+except ImportError:
+    botocore = None
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-META_PATH = os.environ.get("FLOCI_SERVICES_META", "/tmp/floci-gen/services_meta.json")
+CORE_CATALOG_PATH = os.path.join(REPO_ROOT, "pkg", "core", "catalog.blood")
 OUT_BLOOD_PATH = os.path.join(REPO_ROOT, "pkg", "universal", "catalog_data.blood")
 OUT_JSON_DEBUG = os.environ.get("FLOCI_CATALOG_DEBUG_JSON", "/tmp/floci-gen/universal_catalog.json")
 
@@ -991,21 +998,45 @@ def compile_service(sess, svc_key: str, bc_name: str):
     return svc_obj
 
 
-def main():
-    with open(META_PATH) as f:
-        meta = json.load(f)
+def load_core_catalog_keys():
+    with open(CORE_CATALOG_PATH) as f:
+        txt = f.read()
+    keys = re.findall(r'ServiceMeta\s*\{\s*key:\s*"([^"]+)"', txt)
+    if not keys:
+        raise RuntimeError(f"No ServiceMeta entries found in {CORE_CATALOG_PATH}")
+    return keys
 
+
+def check_parity():
+    core_keys = load_core_catalog_keys()
+    with open(OUT_BLOOD_PATH) as f:
+        univ_txt = f.read()
+    b64 = "".join(re.findall(r'out\.push_str\("([^"]+)"\)', univ_txt))
+    catalog = json.loads(gzip.decompress(base64.b64decode(b64)))
+    core_set = set(core_keys)
+    univ_set = set(catalog.keys())
+    if core_set != univ_set:
+        raise SystemExit(
+            f"Catalog drift detected! core_only={sorted(core_set - univ_set)} univ_only={sorted(univ_set - core_set)}"
+        )
+    print(f"OK: pkg/core/catalog.blood and pkg/universal/catalog_data.blood match 1:1 ({len(core_keys)} services)")
+
+
+def main():
+    if "--check" in sys.argv:
+        check_parity()
+        return
+
+    if botocore is None:
+        raise SystemExit("botocore is required to regenerate catalog_data.blood (or pass --check to verify parity)")
+
+    core_keys = load_core_catalog_keys()
     sess = botocore.session.get_session()
     catalog = {}
 
-    for s in meta["services"]:
-        key = s["key"]
-        bc = BC_OVERRIDES.get(key, s["bc"])
+    for key in core_keys:
+        bc = BC_OVERRIDES.get(key, key)
         catalog[key] = compile_service(sess, key, bc)
-
-    for extra_key in ("sesv2", "dynamodbstreams"):
-        if extra_key not in catalog:
-            catalog[extra_key] = compile_service(sess, extra_key, BC_OVERRIDES[extra_key])
 
     raw_json = json.dumps(catalog, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     gz_bytes = gzip.compress(raw_json, compresslevel=9, mtime=0)
@@ -1020,7 +1051,7 @@ def main():
         for op in s["ops"].values():
             verb_counts[op["v"]] += 1
 
-    print(f"Services compiled: {len(catalog)} (150 Floci + sesv2 + dynamodbstreams)")
+    print(f"Services compiled: {len(catalog)} (from pkg/core/catalog.blood SSoT)")
     print(f"Total operations:  {total_ops}")
     print(f"Verb distribution: {dict(verb_counts.most_common())}")
     print(f"Raw JSON size:     {len(raw_json):,} bytes ({len(raw_json)/1024:.1f} KB)")

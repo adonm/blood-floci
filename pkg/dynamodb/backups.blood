@@ -164,12 +164,32 @@ priv fn handle_create_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, b
     let ts14 = format_epoch_14digits(now_ms)
     let suffix = s.rng.next_hex(8u64)
     let backup_arn = "${table.table_arn}/backup/$ts14-$suffix"
-    let b = BackupData {
+    let b = build_backup_data_from_table(table, backup_arn, backup_name, "USER", now_ms, .None)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("BackupDetails")
+    write_backup_details(mut w, b, "CREATING")
+    w.end_object()
+
+    let _ = s.backups.put(backup_arn, move b)
+    amz10_ok(req, w.finish())
+}
+
+priv fn build_backup_data_from_table(
+    table: TableData,
+    backup_arn: str,
+    backup_name: str,
+    backup_type: str,
+    creation_epoch_ms: i64,
+    expiry_epoch_ms: Option<i64>,
+) -> BackupData {
+    BackupData {
         backup_arn: backup_arn.clone(),
-        backup_name,
-        backup_type: "USER",
-        creation_epoch_ms: now_ms,
-        expiry_epoch_ms: .None,
+        backup_name: backup_name.clone(),
+        backup_type: backup_type.clone(),
+        creation_epoch_ms,
+        expiry_epoch_ms,
         backup_size_bytes: table_total_bytes(table),
         table_name: table.name.clone(),
         table_id: table.table_id.clone(),
@@ -193,27 +213,66 @@ priv fn handle_create_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, b
         sse_kms_key_arn: table.sse_kms_key_arn.clone(),
         items: table.items.clone(),
     }
+}
 
+priv fn lookup_backup_by_arn_req(
+    s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+) -> Result<(str, BackupData), floci_core.AwsResponse> {
+    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
+    if !is_valid_backup_arn(backup_arn) {
+        return .Err(amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid")))
+    }
+    let .Some(b) = s.backups.get_cloned_str(backup_arn) else {
+        return .Err(amz10_err(req, floci_core.AwsError.bad_request(
+            "BackupNotFoundException",
+            "Backup not found: $backup_arn",
+        )))
+    }
+    .Ok((backup_arn, b))
+}
+
+priv fn build_restored_table_identity(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    target_name: str,
+) -> (str, TableIdentity) {
+    let partition = floci_core.partition_for_region(req.caller.aws_region)
+    let target_arn = floci_core.build_arn(partition, "dynamodb", req.caller.aws_region, req.caller.account_id, "table/$target_name")
+    let target_id = s.rng.next_uuid()
+    (
+        target_arn.clone(),
+        TableIdentity {
+            name: target_name.clone(),
+            table_id: target_id,
+            table_arn: target_arn,
+            aws_region: req.caller.aws_region.clone(),
+            account_id: req.caller.account_id.clone(),
+        },
+    )
+}
+
+priv fn save_restored_table_and_respond(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    mk: str,
+    move target: TableData,
+    resp_view: TableData,
+) -> floci_core.AwsResponse {
+    let _ = s.tables.put(mk.clone(), move target)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.key("BackupDetails")
-    write_backup_details(mut w, b, "CREATING")
+    w.key("TableDescription")
+    write_table_description_with_status(mut w, resp_view, "CREATING")
     w.end_object()
-
-    let _ = s.backups.put(backup_arn, move b)
     amz10_ok(req, w.finish())
 }
 
 priv fn handle_describe_backup(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
-    if !is_valid_backup_arn(backup_arn) {
-        return amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid"))
-    }
-    let .Some(b) = s.backups.get_cloned_str(backup_arn) else {
-        return amz10_err(req, floci_core.AwsError.bad_request(
-            "BackupNotFoundException",
-            "Backup not found: $backup_arn",
-        ))
+    let (backup_arn, b) = match lookup_backup_by_arn_req(s, req, body) {
+        .Ok(p) => p,
+        .Err(r) => return r,
     }
     if b.expiry_epoch_ms is .Some(exp) && exp <= req.caller.now_epoch_ms {
         return amz10_err(req, floci_core.AwsError.bad_request(
@@ -394,15 +453,9 @@ priv fn handle_list_backups(s: DynamoDbState, req: floci_core.AwsRequest, body: 
 }
 
 priv fn handle_delete_backup(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let backup_arn = floci_core.json_str_or(body, "BackupArn", "")
-    if !is_valid_backup_arn(backup_arn) {
-        return amz10_err(req, floci_core.AwsError.validation("Invalid Request: BackupArn is not valid"))
-    }
-    let .Some(b) = s.backups.get_cloned_str(backup_arn) else {
-        return amz10_err(req, floci_core.AwsError.bad_request(
-            "BackupNotFoundException",
-            "Backup not found: $backup_arn",
-        ))
+    let (backup_arn, b) = match lookup_backup_by_arn_req(s, req, body) {
+        .Ok(p) => p,
+        .Err(r) => return r,
     }
     if b.backup_type == "SYSTEM" {
         let exp_str = match b.expiry_epoch_ms {
@@ -539,9 +592,7 @@ priv fn handle_restore_table_from_backup(mut s: DynamoDbState, req: floci_core.A
     }
 
     let now_ms = req.caller.now_epoch_ms
-    let partition = floci_core.partition_for_region(req.caller.aws_region)
-    let target_arn = floci_core.build_arn(partition, "dynamodb", req.caller.aws_region, req.caller.account_id, "table/$target_name")
-    let target_id = s.rng.next_uuid()
+    let (target_arn, ident) = build_restored_table_identity(mut s, req, target_name)
 
     let restored_gsis: Vec<GsiDef> = []
     for g in b.gsis {
@@ -557,13 +608,7 @@ priv fn handle_restore_table_from_backup(mut s: DynamoDbState, req: floci_core.A
     }
 
     let target = new_table_data(
-        TableIdentity {
-            name: target_name,
-            table_id: target_id,
-            table_arn: target_arn,
-            aws_region: req.caller.aws_region.clone(),
-            account_id: req.caller.account_id.clone(),
-        },
+        ident,
         now_ms,
         b.billing_mode,
         b.key_schema,
@@ -597,14 +642,7 @@ priv fn handle_restore_table_from_backup(mut s: DynamoDbState, req: floci_core.A
         restore_in_progress: true,
     })
 
-    let _ = s.tables.put(mk, move target)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("TableDescription")
-    write_table_description_with_status(mut w, resp_view, "CREATING")
-    w.end_object()
-    amz10_ok(req, w.finish())
+    save_restored_table_and_respond(mut s, req, mk, move target, resp_view)
 }
 
 /// Reconstructs a table's items at `target_ms` by replaying `pitr_history`.
@@ -701,9 +739,7 @@ priv fn handle_restore_table_to_point_in_time(mut s: DynamoDbState, req: floci_c
         reconstruct_pitr_items(source, restore_ms)
     }
 
-    let partition = floci_core.partition_for_region(req.caller.aws_region)
-    let target_arn = floci_core.build_arn(partition, "dynamodb", req.caller.aws_region, req.caller.account_id, "table/$target_name")
-    let target_id = s.rng.next_uuid()
+    let (target_arn, ident) = build_restored_table_identity(mut s, req, target_name)
 
     let restored_gsis: Vec<GsiDef> = []
     for g in source.gsis {
@@ -719,13 +755,7 @@ priv fn handle_restore_table_to_point_in_time(mut s: DynamoDbState, req: floci_c
     }
 
     let target = new_table_data(
-        TableIdentity {
-            name: target_name,
-            table_id: target_id,
-            table_arn: target_arn,
-            aws_region: req.caller.aws_region.clone(),
-            account_id: req.caller.account_id.clone(),
-        },
+        ident,
         now_ms,
         source.billing_mode,
         source.key_schema,
@@ -759,12 +789,5 @@ priv fn handle_restore_table_to_point_in_time(mut s: DynamoDbState, req: floci_c
         restore_in_progress: true,
     })
 
-    let _ = s.tables.put(mk, move target)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("TableDescription")
-    write_table_description_with_status(mut w, resp_view, "CREATING")
-    w.end_object()
-    amz10_ok(req, w.finish())
+    save_restored_table_and_respond(mut s, req, mk, move target, resp_view)
 }

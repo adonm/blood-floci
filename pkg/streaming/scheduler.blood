@@ -307,14 +307,9 @@ priv fn StreamingState.scheduler_list_groups(
     let req_id = caller.request_id
     let q = req.query_params()
     let name_pfx = q.get("NamePrefix")
-    let raw_max = q.get_u64("MaxResults") ?? 100u64
-    let max_res = if raw_max == 0u64 || raw_max > 100u64 { 100u64 } else { raw_max }
-    let after_opt: Option<str> = match q.get("NextToken") {
-        .Some(tok) => match decode_next_token_str(tok) {
-            .Ok(v) => v,
-            .Err(_) => return rest_json_err("ValidationException", "Invalid NextToken.", 400u16, req_id),
-        },
-        .None => .None,
+    let (max_res, after_opt) = match parse_rest_page_params(q, "MaxResults", req_id) {
+        .Ok(p) => p,
+        .Err(er) => return er,
     }
 
     let pfx = scope_prefix(caller.account_id, caller.aws_region)
@@ -347,12 +342,12 @@ priv fn StreamingState.scheduler_list_groups(
     for i in 0..page_len {
         write_schedule_group_json(mut w, rem[i])
     }
-    w.end_array()
-    if has_more && page_len > 0u64 {
-        w.field_str("NextToken", b64_encode(std.bytes.of_str(rem[page_len - 1u64].name)))
+    let next_cursor: Option<str> = if has_more && page_len > 0u64 {
+        .Some(rem[page_len - 1u64].name.clone())
+    } else {
+        .None
     }
-    w.end_object()
-    rest_json_ok(200u16, w.finish(), req_id)
+    finish_paginated_rest_list(move w, next_cursor, req_id)
 }
 
 priv fn validate_schedule_fields(body: std.json.Value) -> Result<(str, str, str, str, str, str), (str, str, u16)> {
@@ -407,9 +402,45 @@ priv fn StreamingState.scheduler_create_schedule(
     if s.schedules.contains_str(skey) {
         return rest_json_err("ConflictException", "Schedule $name already exists in group $group_name.", 409u16, req_id)
     }
+    let arn = floci_core.build_arn(
+        caller.partition,
+        "scheduler",
+        caller.aws_region,
+        caller.account_id,
+        "schedule/$group_name/$name",
+    )
+    let sched = match build_schedule_from_body(
+        caller.account_id,
+        caller.aws_region,
+        group_name,
+        name,
+        arn,
+        body,
+        caller.now_epoch_ms,
+        caller.now_epoch_ms,
+        req_id,
+    ) {
+        .Ok(sc) => move sc,
+        .Err(er) => return er,
+    }
+    let _ = s.schedules.put(skey, move sched)
+    schedule_arn_response(arn, req_id)
+}
+
+priv fn build_schedule_from_body(
+    account_id: str,
+    aws_region: str,
+    group_name: str,
+    name: str,
+    arn: str,
+    body: std.json.Value,
+    creation_date_ms: i64,
+    last_modification_date_ms: i64,
+    req_id: str,
+) -> Result<Schedule, StreamingDispatchResult> {
     let (expr, tz, state, action, ftw_json, target_json) = match validate_schedule_fields(body) {
         .Ok(r) => r,
-        .Err((c, m, st)) => return rest_json_err(c, m, st, req_id),
+        .Err((c, m, st)) => return .Err(rest_json_err(c, m, st, req_id)),
     }
     let start_ms: Option<i64> = match floci_core.json_get(body, "StartDate") {
         .Some(v) => parse_timestamp_ms(v),
@@ -419,17 +450,10 @@ priv fn StreamingState.scheduler_create_schedule(
         .Some(v) => parse_timestamp_ms(v),
         .None => .None,
     }
-    let arn = floci_core.build_arn(
-        caller.partition,
-        "scheduler",
-        caller.aws_region,
-        caller.account_id,
-        "schedule/$group_name/$name",
-    )
-    let sched = Schedule {
-        account_id: caller.account_id.clone(),
-        aws_region: caller.aws_region.clone(),
-        group_name,
+    .Ok(Schedule {
+        account_id: account_id.clone(),
+        aws_region: aws_region.clone(),
+        group_name: group_name.clone(),
         name: name.clone(),
         arn: arn.clone(),
         state,
@@ -442,11 +466,12 @@ priv fn StreamingState.scheduler_create_schedule(
         start_date_ms: start_ms,
         end_date_ms: end_ms,
         kms_key_arn: floci_core.json_str(body, "KmsKeyArn"),
-        creation_date_ms: caller.now_epoch_ms,
-        last_modification_date_ms: caller.now_epoch_ms,
-    }
-    let _ = s.schedules.put(skey, move sched)
+        creation_date_ms,
+        last_modification_date_ms,
+    })
+}
 
+priv fn schedule_arn_response(arn: str, req_id: str) -> StreamingDispatchResult {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("ScheduleArn", arn)
@@ -454,16 +479,19 @@ priv fn StreamingState.scheduler_create_schedule(
     rest_json_ok(200u16, w.finish(), req_id)
 }
 
+priv fn schedule_key_from_query(req: floci_core.AwsRequest, name: str) -> (str, str) {
+    let caller = req.caller
+    let q = req.query_params()
+    let group_name = if q.get("groupName") is .Some(g) { g } else { q.get("GroupName") ?? DEFAULT_SCHEDULE_GROUP }
+    (caller.request_id.clone(), schedule_store_key(caller, group_name, name))
+}
+
 priv fn StreamingState.scheduler_get_schedule(
     s: StreamingState,
     name: str,
     req: floci_core.AwsRequest,
 ) -> StreamingDispatchResult {
-    let caller = req.caller
-    let req_id = caller.request_id
-    let q = req.query_params()
-    let group_name = if q.get("groupName") is .Some(g) { g } else { q.get("GroupName") ?? DEFAULT_SCHEDULE_GROUP }
-    let skey = schedule_store_key(caller, group_name, name)
+    let (req_id, skey) = schedule_key_from_query(req, name)
     let .Some(sched) = s.schedules.lookup_str(skey) else {
         return rest_json_err("ResourceNotFoundException", "Schedule $name does not exist.", 404u16, req_id)
     }
@@ -485,45 +513,23 @@ priv fn StreamingState.scheduler_update_schedule(
     let .Some(existing) = s.schedules.lookup_str(skey) else {
         return rest_json_err("ResourceNotFoundException", "Schedule $name does not exist.", 404u16, req_id)
     }
-    let (expr, tz, state, action, ftw_json, target_json) = match validate_schedule_fields(body) {
-        .Ok(r) => r,
-        .Err((c, m, st)) => return rest_json_err(c, m, st, req_id),
-    }
-    let start_ms: Option<i64> = match floci_core.json_get(body, "StartDate") {
-        .Some(v) => parse_timestamp_ms(v),
-        .None => .None,
-    }
-    let end_ms: Option<i64> = match floci_core.json_get(body, "EndDate") {
-        .Some(v) => parse_timestamp_ms(v),
-        .None => .None,
-    }
     let arn = existing.arn.clone()
-    let updated = Schedule {
-        account_id: existing.account_id.clone(),
-        aws_region: existing.aws_region.clone(),
-        group_name: existing.group_name.clone(),
-        name: existing.name.clone(),
-        arn: arn.clone(),
-        state,
-        schedule_expression: expr,
-        schedule_expression_timezone: tz,
-        flexible_time_window_json: ftw_json,
-        target_json,
-        description: floci_core.json_str(body, "Description"),
-        action_after_completion: action,
-        start_date_ms: start_ms,
-        end_date_ms: end_ms,
-        kms_key_arn: floci_core.json_str(body, "KmsKeyArn"),
-        creation_date_ms: existing.creation_date_ms,
-        last_modification_date_ms: caller.now_epoch_ms,
+    let updated = match build_schedule_from_body(
+        existing.account_id,
+        existing.aws_region,
+        existing.group_name,
+        existing.name,
+        arn,
+        body,
+        existing.creation_date_ms,
+        caller.now_epoch_ms,
+        req_id,
+    ) {
+        .Ok(sc) => move sc,
+        .Err(er) => return er,
     }
     let _ = s.schedules.put(skey, move updated)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("ScheduleArn", arn)
-    w.end_object()
-    rest_json_ok(200u16, w.finish(), req_id)
+    schedule_arn_response(arn, req_id)
 }
 
 priv fn StreamingState.scheduler_delete_schedule(
@@ -531,11 +537,7 @@ priv fn StreamingState.scheduler_delete_schedule(
     name: str,
     req: floci_core.AwsRequest,
 ) -> StreamingDispatchResult {
-    let caller = req.caller
-    let req_id = caller.request_id
-    let q = req.query_params()
-    let group_name = if q.get("groupName") is .Some(g) { g } else { q.get("GroupName") ?? DEFAULT_SCHEDULE_GROUP }
-    let skey = schedule_store_key(caller, group_name, name)
+    let (req_id, skey) = schedule_key_from_query(req, name)
     if !s.schedules.contains_str(skey) {
         return rest_json_err("ResourceNotFoundException", "Schedule $name does not exist.", 404u16, req_id)
     }
@@ -559,14 +561,9 @@ priv fn StreamingState.scheduler_list_schedules(
     }
     let name_pfx = q.get("NamePrefix")
     let state_flt = q.get("State")
-    let raw_max = q.get_u64("MaxResults") ?? 100u64
-    let max_res = if raw_max == 0u64 || raw_max > 100u64 { 100u64 } else { raw_max }
-    let after_opt: Option<str> = match q.get("NextToken") {
-        .Some(tok) => match decode_next_token_str(tok) {
-            .Ok(v) => v,
-            .Err(_) => return rest_json_err("ValidationException", "Invalid NextToken.", 400u16, req_id),
-        },
-        .None => .None,
+    let (max_res, after_opt) = match parse_rest_page_params(q, "MaxResults", req_id) {
+        .Ok(p) => p,
+        .Err(er) => return er,
     }
 
     let pfx = scope_prefix(caller.account_id, caller.aws_region)

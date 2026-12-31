@@ -42,10 +42,10 @@ icon: list
 
 ### Track B4 — Deduplication & Monolith Decomposition
 
-- **Unify ~3.5k LOC of duplicated asymmetric/X.509 crypto:** Extract shared ASN.1 DER / RSA / ECDSA / X.509 primitives from `pkg/kms`, `pkg/edge`, and `pkg/cognito` into a pure shared package (or adopt upstream `pkg/jwt`, `pkg/secp256k1`, and `std.crypto` additions).
-- **Adopt upstream Blood `.Blood` packages:** Evaluate `pkg/pg`, `pkg/jwt`, `pkg/secp256k1`, `pkg/log`, `pkg/metrics` (Prometheus `/_floci/metrics`), and `pkg/pool`; consolidate the hand-rolled HTTP/1.1 clients in `pkg/docker` and `pkg/bench`.
-- **Split monolithic files (>2k LOC) & tighten Bandage:** Decompose large modules in `lambda`, `rds`, `platform`, `ec2`, `apigateway`, and `gateway`; move the inline test block out of `pkg/gateway/pg_server.blood`; lower Bandage duplication threshold `4.0` → `2.0` and promote `new-access` to `error`.
-- **Single source of truth for service catalog metadata:** Reconcile catalog counts from one generator.
+- **Unify ~3.5k LOC of duplicated asymmetric/X.509 crypto (Done):** Extracted shared pure-Blood BigUint / RSA / DER / ECDSA / X.509 primitives into `pkg/crypto_prim` (`caps: []`) consumed by `pkg/kms`, `pkg/edge`, and `pkg/cognito` under Bandage `only_from` isolation.
+- **Adopt upstream Blood `.Blood` packages & consolidate HTTP/1.1 wire codecs (Done):** Adopted upstream `metrics` (Prometheus `/_floci/metrics`) and `log` (`EnvFilter` + stderr structured logging) in `pkg/gateway`; consolidated HTTP/1.1 wire framing/chunked parsing into `pkg/core/http1_wire.blood` for `pkg/docker` and `pkg/bench`.
+- **Split monolithic files (>2k LOC) & tighten Bandage (Done):** Decomposed every `>2k LOC` file across `lambda`, `rds`, `dynamodb`, `platform`, `ec2`, `apigateway`, `stepfunctions`, and `gateway` (max `1,985 LOC`), cut workspace duplication `3.9%` → **`0.8%`**, moved the inline test out of `pg_server.blood`, and tightened `bandage.toml` (`threshold = 2.0`, `new-access = "error"`, explicit allowlists for all 27 non-gateway packages).
+- **Single source of truth for service catalog metadata (Done):** Made `pkg/core/catalog.blood` (`153` services) the SSoT, synchronized `pkg/universal/catalog_data.blood` (`153` services, `10,241` ops), and added `tools/gen_universal_catalog.py --check` plus an enforced 1:1 parity test.
 
 ### Track B5 — Verification & Sanitizer Expansion
 

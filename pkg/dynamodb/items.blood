@@ -586,13 +586,8 @@ priv fn handle_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body: std.
     let raw_tname = floci_core.json_str_or(body, "TableName", table.name)
 
     let .Some(found) = table.items.get_cloned_str(pk_key) else {
-        if proj_expr is .Some(pe) {
-            if !pe.trim().is_empty() {
-                let _ = match parse_projection_trie(pe, names) {
-                    .Ok(_) => (),
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
-                }
-            }
+        if validate_optional_projection(proj_expr, names) is .Err(e) {
+            return amz10_err(req, e)
         }
         let w = std.json.Writer.new()
         w.begin_object()
@@ -741,13 +736,8 @@ priv fn handle_batch_get_item(s: DynamoDbState, req: floci_core.AwsRequest, body
         let attrs_to_get = floci_core.json_str_list(spec, "AttributesToGet")
         let names = parse_expr_attr_names(spec)
         let consistent = floci_core.json_bool(spec, "ConsistentRead") ?? false
-        if proj_expr is .Some(pe) {
-            if !pe.trim().is_empty() {
-                let _ = match parse_projection_trie(pe, names) {
-                    .Ok(_) => (),
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
-                }
-            }
+        if validate_optional_projection(proj_expr, names) is .Err(e) {
+            return amz10_err(req, e)
         }
         let keys_json = floci_core.json_list(spec, "Keys")
         let table_cu = 0.0
@@ -798,14 +788,106 @@ priv enum BatchMutation {
     Delete { mk: str, pk_key: str },
 }
 
-priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+priv fn validate_optional_projection(
+    proj_expr: Option<str>,
+    names: std.SecureMap<str, str>,
+) -> Result<(), floci_core.AwsError> {
+    if proj_expr is .Some(pe) {
+        if !pe.trim().is_empty() {
+            let _ = match parse_projection_trie(pe, names) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_write_return_params(body: std.json.Value) -> Result<(), floci_core.AwsError> {
     let _ = match validate_return_consumed_capacity(body) {
         .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
+        .Err(e) => return .Err(e),
     }
-    let _ = match validate_return_item_collection_metrics(body) {
+    validate_return_item_collection_metrics(body)
+}
+
+priv fn normalize_and_validate_item(
+    table: TableData,
+    item: std.SecureMap<str, AttrValue>,
+) -> Result<std.SecureMap<str, AttrValue>, str> {
+    let norm_item = normalize_item_numbers(item)
+    let _ = match validate_item_limits(norm_item) {
         .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
+        .Err(e) => return .Err(e),
+    }
+    let _ = match validate_secondary_index_keys(table, norm_item) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    .Ok(norm_item)
+}
+
+priv fn commit_tx_staged_op(mut s: DynamoDbState, op: TxStagedOp, now_ms: i64) {
+    match op {
+        .Noop => (),
+        .Put { mk, pk_key, old_opt, new_item } => {
+            commit_put_mutation(mut s, mk, pk_key, old_opt, new_item, now_ms)
+        },
+        .Delete { mk, pk_key } => {
+            commit_delete_mutation(mut s, mk, pk_key, now_ms)
+        },
+    }
+}
+
+priv fn finish_tx_write_response(
+    mut s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    move w: std.json.Writer,
+    token_cache_key: Option<str>,
+    token_fp: str,
+) -> floci_core.AwsResponse {
+    w.end_object()
+    let resp_json = w.finish()
+    if token_cache_key is .Some(ck) {
+        let _ = s.tx_tokens.put(ck.clone(), TxIdempotencyEntry {
+            fingerprint: token_fp.clone(),
+            inserted_at_ms: req.caller.now_epoch_ms,
+            response_json: resp_json.clone(),
+        })
+    }
+    amz10_ok(req, resp_json)
+}
+
+priv fn validate_query_or_scan_params(body: std.json.Value) -> Result<(), floci_core.AwsError> {
+    let _ = match validate_return_consumed_capacity(body) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    validate_select_param(body)
+}
+
+priv fn resolve_query_or_scan_target(
+    s: DynamoDbState,
+    req: floci_core.AwsRequest,
+    body: std.json.Value,
+) -> Result<(TableData, AccessPath), floci_core.AwsResponse> {
+    let (_, table) = match lookup_table_req(s, req, body) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(amz10_err(req, e)),
+    }
+    let path = match resolve_access_path(table, floci_core.json_str(body, "IndexName")) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(amz10_err(req, floci_core.AwsError.validation(e))),
+    }
+    if path.hash_keys.is_empty() {
+        return .Err(amz10_err(req, floci_core.AwsError.validation("Index/table has no HASH key")))
+    }
+    .Ok((table, path))
+}
+
+priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
+    if validate_write_return_params(body) is .Err(e) {
+        return amz10_err(req, e)
     }
     let .Some(req_items) = floci_core.json_get(body, "RequestItems") else {
         return amz10_err(req, floci_core.AwsError.validation("RequestItems is required"))
@@ -841,13 +923,8 @@ priv fn handle_batch_write_item(mut s: DynamoDbState, req: floci_core.AwsRequest
                     .Ok(p) => p,
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
                 }
-                let norm_item = normalize_item_numbers(item)
-                let _ = match validate_item_limits(norm_item) {
-                    .Ok(_) => (),
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                }
-                let _ = match validate_secondary_index_keys(table, norm_item) {
-                    .Ok(_) => (),
+                let norm_item = match normalize_and_validate_item(table, item) {
+                    .Ok(n) => n,
                     .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
                 }
                 let _ = match validate_vector_attributes_on_write(table, norm_item) {
@@ -1079,13 +1156,8 @@ priv fn stage_tx_action(
 }
 
 priv fn handle_transact_write_items(mut s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    let _ = match validate_return_item_collection_metrics(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
+    if validate_write_return_params(body) is .Err(e) {
+        return amz10_err(req, e)
     }
     let tx_items = floci_core.json_list(body, "TransactItems")
     if tx_items.is_empty() {
@@ -1157,15 +1229,7 @@ priv fn handle_transact_write_items(mut s: DynamoDbState, req: floci_core.AwsReq
     }
 
     for st in staged {
-        match st {
-            .Noop => (),
-            .Put { mk, pk_key, old_opt, new_item } => {
-                commit_put_mutation(mut s, mk, pk_key, old_opt, new_item, req.caller.now_epoch_ms)
-            },
-            .Delete { mk, pk_key } => {
-                commit_delete_mutation(mut s, mk, pk_key, req.caller.now_epoch_ms)
-            },
-        }
+        commit_tx_staged_op(mut s, st, req.caller.now_epoch_ms)
     }
 
     let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
@@ -1211,17 +1275,7 @@ priv fn handle_transact_write_items(mut s: DynamoDbState, req: floci_core.AwsReq
         }
         w.end_array()
     }
-    w.end_object()
-    let resp_json = w.finish()
-    if token_cache_key is .Some(ck) {
-        let _ = s.tx_tokens.put(ck, TxIdempotencyEntry {
-            fingerprint: token_fp,
-            inserted_at_ms: req.caller.now_epoch_ms,
-            response_json: resp_json.clone(),
-        })
-    }
-
-    amz10_ok(req, resp_json)
+    finish_tx_write_response(mut s, req, move w, token_cache_key, token_fp)
 }
 
 priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
@@ -1253,13 +1307,8 @@ priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, 
         }
         let proj_expr = floci_core.json_str(get_op, "ProjectionExpression")
         let names = parse_expr_attr_names(get_op)
-        if proj_expr is .Some(pe) {
-            if !pe.trim().is_empty() {
-                let _ = match parse_projection_trie(pe, names) {
-                    .Ok(_) => (),
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
-                }
-            }
+        if validate_optional_projection(proj_expr, names) is .Err(e) {
+            return amz10_err(req, e)
         }
         if !str_set_contains(table_names, raw_tn) {
             table_names.push(raw_tn.clone())
@@ -1303,501 +1352,4 @@ priv fn handle_transact_get_items(s: DynamoDbState, req: floci_core.AwsRequest, 
     }
     w.end_object()
     amz10_ok(req, w.finish())
-}
-
-// ── Query & Scan Shared Indexing / Ordering / Pagination Engine ────────────────
-
-priv fn cmp_opt_scalar_attr(a: std.SecureMap<str, AttrValue>, b: std.SecureMap<str, AttrValue>, attr_name: str) -> Ordering {
-    let va = a.get_view_str(attr_name)
-    let vb = b.get_view_str(attr_name)
-    match va {
-        .Some(av) => match vb {
-            .Some(bv) => attr_cmp_scalar(av, bv),
-            .None => .Greater,
-        },
-        .None => match vb {
-            .Some(_) => .Less,
-            .None => .Equal,
-        },
-    }
-}
-
-@overflow(wrap)
-priv fn fnv1a_hash_str(s: str) -> u64 {
-    let h: u64 = 14_695_981_039_346_656_037u64
-    for i in 0..s.len() {
-        h = (h ^ s.byte(i).to_u64()) * 1_099_511_628_211u64
-    }
-    h
-}
-
-priv fn eval_read_filter(
-    body: std.json.Value,
-    legacy_field: str,
-    filter_ast: Option<CondExpr>,
-    item: std.SecureMap<str, AttrValue>,
-    values: std.SecureMap<str, AttrValue>,
-) -> Result<bool, str> {
-    if filter_ast is .Some(ast) {
-        return eval_cond(ast, item, values)
-    }
-    if json_get_non_null(body, legacy_field) is .Some(lf) {
-        if lf is .Object { .. } {
-            let cop = floci_core.json_str_or(body, "ConditionalOperator", "AND")
-            return eval_legacy_condition_map(lf, item, cop, false)
-        }
-    }
-    .Ok(true)
-}
-
-/// Shared sort, `ExclusiveStartKey`, `Limit`, `FilterExpression`, `ProjectionExpression`,
-/// `Select`, `ConsumedCapacity`, and `LastEvaluatedKey` execution engine for both `Query` and `Scan`.
-priv fn finalize_paged_read(
-    table: TableData,
-    path: AccessPath,
-    mut candidates: Vec<std.SecureMap<str, AttrValue>>,
-    req: floci_core.AwsRequest,
-    body: std.json.Value,
-    legacy_filter_field: str,
-    names: std.SecureMap<str, str>,
-    values: std.SecureMap<str, AttrValue>,
-    forward: bool,
-    is_query: bool,
-) -> floci_core.AwsResponse {
-    let table_path = access_path_of_table(table)
-    let table_pk = find_key_schema_attr(table.key_schema, "HASH") ?? ""
-    let table_sk = find_key_schema_attr(table.key_schema, "RANGE")
-
-    let filter_ast: Option<CondExpr> = .None
-    if floci_core.json_str(body, "FilterExpression") is .Some(fe) {
-        if !fe.trim().is_empty() {
-            let parsed = match parse_cond_expr(fe, names) {
-                .Ok(c) => c,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid FilterExpression: $e")),
-            }
-            filter_ast = .Some(parsed)
-        }
-    }
-    let _ = match validate_conditional_operator(body, legacy_filter_field) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-    let legacy_filter_opt = json_get_non_null(body, legacy_filter_field)
-    if legacy_filter_opt is .Some(lf) {
-        let member_path = if legacy_filter_field == "QueryFilter" { "queryFilter" } else { "scanFilter" }
-        let _ = match validate_read_condition_map(lf, member_path) {
-            .Ok(_) => (),
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-    }
-    if is_query {
-        let _ = match validate_query_filter_keys(filter_ast, legacy_filter_opt, path) {
-            .Ok(_) => (),
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-    }
-
-    let legacy_2011 = is_legacy_ddb_2011(req)
-    let proj_expr = floci_core.json_str(body, "ProjectionExpression")
-    let proj_root: Option<ProjNode> = .None
-    if proj_expr is .Some(pe) {
-        if !pe.trim().is_empty() {
-            let root = match parse_projection_trie(pe, names) {
-                .Ok(r) => r,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
-            }
-            proj_root = .Some(root)
-        }
-    }
-    let attrs_to_get = floci_core.json_str_list(body, "AttributesToGet")
-    let default_select = if path.index_name is .Some(_) { "ALL_PROJECTED_ATTRIBUTES" } else { "ALL_ATTRIBUTES" }
-    let select_mode = if legacy_2011 && (floci_core.json_bool(body, "Count") ?? false) {
-        "COUNT"
-    } else {
-        floci_core.json_str_or(body, "Select", default_select)
-    }
-
-    let _ = match validate_read_access_path_params(table, path, body, proj_root, attrs_to_get, select_mode) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-
-    let limit_opt: Option<u64> = match floci_core.json_i64(body, "Limit") {
-        .Some(lim) => {
-            if lim < 1i64 {
-                return amz10_err(req, floci_core.AwsError.validation("Limit must be >= 1"))
-            }
-            .Some(lim.to_u64())
-        },
-        .None => .None,
-    }
-    let start_key_opt: Option<std.SecureMap<str, AttrValue>> = match floci_core.json_get(body, "ExclusiveStartKey") {
-        .Some(esk) => {
-            if esk.is_null() {
-                .None
-            } else {
-                match parse_legacy_or_modern_key_map(table, esk) {
-                    .Ok(k) => {
-                        let _ = match validate_exclusive_start_key_for_path(table, path, k) {
-                            .Ok(_) => (),
-                            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                        }
-                        .Some(k)
-                    },
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                }
-            }
-        },
-        .None => .None,
-    }
-
-    candidates.sort_by({ a, b =>
-        cmp_access_path_items(a, b, path, table_path, forward)
-    })
-
-    let start_idx: u64 = 0u64
-    if start_key_opt is .Some(esk) {
-        while start_idx < candidates.len() {
-            let ord = cmp_access_path_items(candidates[start_idx], esk, path, table_path, forward)
-            if ord is .Greater {
-                break
-            }
-            start_idx += 1u64
-        }
-    }
-
-    // LSI supports fetching non-projected attributes from the base table when requested.
-    let lsi_table_fetch = path.is_lsi && (
-        (floci_core.json_str(body, "Select") is .Some(sv) && sv == "ALL_ATTRIBUTES")
-        || proj_root is .Some(_)
-        || !attrs_to_get.is_empty()
-    )
-
-    let out_items: Vec<std.SecureMap<str, AttrValue>> = []
-    let scanned_count: u64 = 0u64
-    let scanned_bytes: u64 = 0u64
-    let table_fetch_bytes: u64 = 0u64
-    let idx = start_idx
-    let last_eval_item: Option<std.SecureMap<str, AttrValue>> = .None
-
-    while idx < candidates.len() {
-        if limit_opt is .Some(lim) && scanned_count >= lim {
-            break
-        }
-        let cand = candidates[idx]
-        idx += 1u64
-        scanned_count += 1u64
-        last_eval_item = .Some(cand.clone())
-
-        let visible = if lsi_table_fetch {
-            cand.clone()
-        } else {
-            match path.projection_opt {
-                .Some(iproj) => apply_index_projection(table, path.key_schema, iproj, cand),
-                .None => cand.clone(),
-            }
-        }
-        if path.index_name is .Some(_) {
-            let idx_view = match path.projection_opt {
-                .Some(iproj) => apply_index_projection(table, path.key_schema, iproj, cand),
-                .None => cand.clone(),
-            }
-            scanned_bytes += item_byte_size(idx_view)
-            if lsi_table_fetch {
-                table_fetch_bytes += billed_item_size(table, cand)
-            }
-        } else {
-            scanned_bytes += billed_item_size(table, cand)
-        }
-
-        let filter_ok = match eval_read_filter(body, legacy_filter_field, filter_ast, visible, values) {
-            .Ok(b) => b,
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-        if !filter_ok {
-            continue
-        }
-        let projected = match project_item(visible, proj_expr, attrs_to_get, names) {
-            .Ok(p) => p,
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid ProjectionExpression: $e")),
-        }
-        out_items.push(projected)
-    }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    if select_mode != "COUNT" {
-        w.key("Items")
-        w.begin_array()
-        for it in out_items {
-            write_item(mut w, it)
-        }
-        w.end_array()
-    }
-    w.field_u64("Count", out_items.len())
-    if legacy_2011 {
-        w.field_f64("ConsumedCapacityUnits", 1.0)
-    } else {
-        w.field_u64("ScannedCount", scanned_count)
-    }
-    if idx < candidates.len() {
-        if last_eval_item is .Some(lei) {
-            let idx_schema_opt: Option<Vec<KeySchemaElem>> = if path.index_name is .Some(_) {
-                .Some(path.key_schema.clone())
-            } else {
-                .None
-            }
-            let lek = extract_eval_key(table, idx_schema_opt, lei)
-            w.key("LastEvaluatedKey")
-            if legacy_2011 {
-                w.begin_object()
-                if lek.get_view_str(table_pk) is .Some(hv) {
-                    w.key("HashKeyElement")
-                    write_attr(mut w, hv)
-                }
-                if table_sk is .Some(sk_name) {
-                    if lek.get_view_str(sk_name) is .Some(sv) {
-                        w.key("RangeKeyElement")
-                        write_attr(mut w, sv)
-                    }
-                }
-                w.end_object()
-            } else {
-                write_item(mut w, lek)
-            }
-        }
-    }
-    let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
-    if !legacy_2011 && rcc != "NONE" {
-        let consistent = floci_core.json_bool(body, "ConsistentRead") ?? false
-        let raw_tname = floci_core.json_str_or(body, "TableName", table.name)
-        let idx_cu = rcu_for_bytes(scanned_bytes, consistent)
-        let tbl_cu = if table_fetch_bytes > 0u64 { rcu_for_bytes(table_fetch_bytes, consistent) } else { 0.0 }
-        w.key("ConsumedCapacity")
-        write_read_consumed_capacity(mut w, raw_tname, path.index_name, path.is_gsi, idx_cu, tbl_cu, rcc, .None)
-    }
-    w.end_object()
-    amz10_ok(req, w.finish())
-}
-
-// ── Query & Scan Handlers ──────────────────────────────────────────────────────
-
-priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    let _ = match validate_select_param(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    // AWS treats KeyConditions as a non-expression parameter only alongside KeyConditionExpression.
-    let non_expr: Vec<str> = if json_get_non_null(body, "KeyConditionExpression") is .Some(_) {
-        ["AttributesToGet", "QueryFilter", "ConditionalOperator", "KeyConditions"]
-    } else {
-        ["AttributesToGet", "QueryFilter", "ConditionalOperator"]
-    }
-    let _ = match validate_mixed_params(
-        body,
-        non_expr,
-        ["ProjectionExpression", "FilterExpression", "KeyConditionExpression"],
-    ) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-    let (_, table) = match lookup_table_req(s, req, body) {
-        .Ok(p) => p,
-        .Err(e) => return amz10_err(req, e),
-    }
-    let path = match resolve_access_path(table, floci_core.json_str(body, "IndexName")) {
-        .Ok(r) => r,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-    if path.hash_keys.is_empty() {
-        return amz10_err(req, floci_core.AwsError.validation("Index/table has no HASH key"))
-    }
-    let active_pk = path.hash_keys[0u64].clone()
-    let active_sk: Option<str> = if path.range_keys.is_empty() { .None } else { .Some(path.range_keys[0u64].clone()) }
-    let names = parse_expr_attr_names(body)
-    let values = match parse_expr_attr_values(body) {
-        .Ok(v) => v,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-
-    let legacy_hash_opt: Option<AttrValue> = match json_get_non_null(body, "HashKeyValue") {
-        .Some(hkv) => match attr_from_json(hkv) {
-            .Ok(v) => .Some(v),
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        },
-        .None => .None,
-    }
-    let legacy_rkc_opt = json_get_non_null(body, "RangeKeyCondition")
-    let key_cond_ast: Option<CondExpr> = .None
-    let legacy_key_conds = json_get_non_null(body, "KeyConditions")
-    if floci_core.json_str(body, "KeyConditionExpression") is .Some(kce) {
-        if !kce.trim().is_empty() {
-            let parsed = match parse_cond_expr(kce, names) {
-                .Ok(c) => c,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation("Invalid KeyConditionExpression: $e")),
-            }
-            let _ = match validate_key_condition_for_path(parsed, table, path, values) {
-                .Ok(_) => (),
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-            key_cond_ast = .Some(parsed)
-        }
-    }
-    if key_cond_ast is .None && !(legacy_key_conds is .Some(.Object { .. })) && legacy_hash_opt is .None {
-        return amz10_err(req, floci_core.AwsError.validation("Either KeyConditionExpression or KeyConditions must be specified"))
-    }
-    if legacy_key_conds is .Some(lkc) {
-        let _ = match validate_read_condition_map(lkc, "keyConditions") {
-            .Ok(_) => (),
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-        let _ = match validate_legacy_key_conditions_for_path(lkc, table, path) {
-            .Ok(_) => (),
-            .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-        }
-    }
-
-    let candidates: Vec<std.SecureMap<str, AttrValue>> = []
-    let all_vals = table.items.values()
-    for it in all_vals {
-        if path.index_name is .Some(_) {
-            if !access_path_contains_item(table, path, it) {
-                continue
-            }
-        }
-        let key_ok = if key_cond_ast is .Some(kc) {
-            match eval_cond(kc, it, values) {
-                .Ok(b) => b,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-        } else if legacy_key_conds is .Some(lkc) {
-            match eval_legacy_condition_map(lkc, it, "AND", false) {
-                .Ok(b) => b,
-                .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-            }
-        } else if legacy_hash_opt is .Some(hv) {
-            let hash_ok = match it.get_view_str(active_pk) {
-                .Some(actual_h) => attr_eq(actual_h, hv),
-                .None => false,
-            }
-            if !hash_ok {
-                false
-            } else if legacy_rkc_opt is .Some(rkc) {
-                let .Some(sk_name) = active_sk else {
-                    return amz10_err(req, floci_core.AwsError.validation("RangeKeyCondition specified on table without RANGE key"))
-                }
-                let cop = floci_core.json_str_or(rkc, "ComparisonOperator", "EQ")
-                let rvals = match parse_attr_list_field(rkc, sk_name) {
-                    .Ok(v) => v,
-                    .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-                }
-                eval_legacy_comparison(cop, rvals, it.get_cloned_str(sk_name))
-            } else {
-                true
-            }
-        } else {
-            false
-        }
-        if key_ok {
-            candidates.push(it.clone())
-        }
-    }
-
-    let forward = floci_core.json_bool(body, "ScanIndexForward") ?? true
-    finalize_paged_read(table, path, mut candidates, req, body, "QueryFilter", names, values, forward, true)
-}
-
-priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse {
-    let _ = match validate_return_consumed_capacity(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    let _ = match validate_select_param(body) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, e),
-    }
-    let _ = match validate_mixed_params(
-        body,
-        ["AttributesToGet", "ScanFilter", "ConditionalOperator"],
-        ["ProjectionExpression", "FilterExpression"],
-    ) {
-        .Ok(_) => (),
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-
-    let total_segments_opt = floci_core.json_i64(body, "TotalSegments")
-    let segment_opt = floci_core.json_i64(body, "Segment")
-    let total_segments: u64 = 1u64
-    let segment: u64 = 0u64
-    if segment_opt is .Some(seg) {
-        if seg < 0i64 {
-            return amz10_err(req, floci_core.AwsError.validation(
-                "1 validation error detected: Value at 'Segment' failed to satisfy constraint: Member must have value greater than or equal to 0",
-            ))
-        }
-    }
-    if total_segments_opt is .Some(ts) {
-        if ts < 1i64 || ts > 1_000_000i64 {
-            return amz10_err(req, floci_core.AwsError.validation(
-                "1 validation error detected: Value at 'TotalSegments' failed to satisfy constraint: Member must have value between 1 and 1000000",
-            ))
-        }
-    }
-    if segment_opt is .Some(_) && total_segments_opt is .None {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "The TotalSegments parameter is required but was not present in the request when Segment parameter is present",
-        ))
-    }
-    if total_segments_opt is .Some(_) && segment_opt is .None {
-        return amz10_err(req, floci_core.AwsError.validation(
-            "The Segment parameter is required but was not present in the request when parameter TotalSegments is present",
-        ))
-    }
-    if total_segments_opt is .Some(ts) && segment_opt is .Some(seg) {
-        if seg >= ts {
-            return amz10_err(req, floci_core.AwsError.validation(
-                "The Segment parameter is zero-based and must be less than parameter TotalSegments",
-            ))
-        }
-        total_segments = ts.to_u64()
-        segment = seg.to_u64()
-    }
-
-    let (_, table) = match lookup_table_req(s, req, body) {
-        .Ok(p) => p,
-        .Err(e) => return amz10_err(req, e),
-    }
-    let path = match resolve_access_path(table, floci_core.json_str(body, "IndexName")) {
-        .Ok(r) => r,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-    if path.hash_keys.is_empty() {
-        return amz10_err(req, floci_core.AwsError.validation("Index/table has no HASH key"))
-    }
-    let names = parse_expr_attr_names(body)
-    let values = match parse_expr_attr_values(body) {
-        .Ok(v) => v,
-        .Err(e) => return amz10_err(req, floci_core.AwsError.validation(e)),
-    }
-
-    let candidates: Vec<std.SecureMap<str, AttrValue>> = []
-    let entries = floci_core.secure_map_entries(table.items)
-    for pair in entries {
-        if total_segments > 1u64 && (fnv1a_hash_str(pair.0) % total_segments) != segment {
-            continue
-        }
-        let it = pair.1
-        if path.index_name is .Some(_) {
-            if !access_path_contains_item(table, path, it) {
-                continue
-            }
-        }
-        candidates.push(it.clone())
-    }
-
-    finalize_paged_read(table, path, mut candidates, req, body, "ScanFilter", names, values, true, false)
 }

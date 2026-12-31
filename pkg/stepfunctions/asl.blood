@@ -434,15 +434,7 @@ priv fn build_activity_scheduled_details(resource_arn: str, input_json: str) -> 
 }
 
 priv fn build_activity_succeeded_details(output_json: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("output", output_json)
-    w.key("outputDetails")
-    w.begin_object()
-    w.field_bool("truncated", false)
-    w.end_object()
-    w.end_object()
-    w.finish()
+    build_exec_succeeded_details(output_json)
 }
 
 priv fn build_map_iter_details(name: str, index: u64) -> str {
@@ -743,6 +735,82 @@ priv fn fail_execution_uncaught(
 
 /// Handles a state failure by checking Retry, then Catch, then propagating up enclosing Parallel/Map frames.
 /// Returns `true` if execution should keep stepping, `false` if terminally FAILED.
+priv enum StepEvalResult {
+    Val(std.json.Value),
+    FailedContinue,
+    FailedBreak,
+}
+
+priv fn map_runtime_step_result(
+    mut s: StepFunctionsState,
+    mut exec: Execution,
+    state_name: str,
+    raw_in_json: str,
+    move res: Result<std.json.Value, str>,
+) -> StepEvalResult {
+    match res {
+        .Ok(v) => .Val(move v),
+        .Err(e) => {
+            if handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false) {
+                .FailedContinue
+            } else {
+                .FailedBreak
+            }
+        },
+    }
+}
+
+priv fn eval_output_path_step(
+    mut s: StepFunctionsState,
+    mut exec: Execution,
+    state_obj: std.json.Value,
+    state_name: str,
+    raw_in_json: str,
+    filtered_in: std.json.Value,
+    ctx: AslContext,
+) -> StepEvalResult {
+    let res = apply_filter_path(state_obj, "OutputPath", filtered_in, ctx)
+    map_runtime_step_result(mut s, mut exec, state_name, raw_in_json, move res)
+}
+
+priv fn eval_parameters_step(
+    mut s: StepFunctionsState,
+    mut exec: Execution,
+    state_obj: std.json.Value,
+    state_name: str,
+    raw_in_json: str,
+    filtered_in: std.json.Value,
+    ctx: AslContext,
+) -> StepEvalResult {
+    if floci_core.json_get(state_obj, "Parameters") is .Some(params) {
+        let res = eval_payload_template(params, filtered_in, ctx, mut s.rng)
+        map_runtime_step_result(mut s, mut exec, state_name, raw_in_json, move res)
+    } else {
+        .Val(filtered_in.clone())
+    }
+}
+
+priv fn complete_empty_collection_state(
+    mut s: StepFunctionsState,
+    mut exec: Execution,
+    state_obj: std.json.Value,
+    state_name: str,
+    raw_in_json: str,
+    raw_in_val: std.json.Value,
+    ctx: AslContext,
+    succeeded_event: str,
+    exited_event: str,
+) -> bool {
+    let _ = append_history_event(mut exec, succeeded_event, "{}")
+    let final_out = match finalize_state_output(state_obj, raw_in_val, floci_core.json_list_from_vec([]), ctx, mut s.rng) {
+        .Ok(v) => v,
+        .Err(e) => return handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.ResultPathMatchFailure", e, false),
+    }
+    let out_json = final_out.encode()
+    let _ = append_history_event(mut exec, exited_event, build_state_exited_details(state_name, out_json))
+    complete_state_transition(mut s, mut exec, state_obj, out_json)
+}
+
 priv fn handle_state_error(
     mut s: StepFunctionsState,
     mut exec: Execution,
@@ -937,13 +1005,10 @@ pub fn step_execution_loop(
         }
 
         if stype == "Succeed" {
-            let final_out = match apply_filter_path(state_obj, "OutputPath", filtered_in, ctx) {
-                .Ok(v) => v,
-                .Err(e) => {
-                    let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false)
-                    if !keep { break }
-                    continue
-                }
+            let final_out = match eval_output_path_step(mut s, mut exec, state_obj, state_name, raw_in_json, filtered_in, ctx) {
+                .Val(v) => move v,
+                .FailedContinue => continue,
+                .FailedBreak => break,
             }
             let out_json = final_out.encode()
             let _ = append_history_event(mut exec, "SucceedStateExited", build_state_exited_details(state_name, out_json))
@@ -956,17 +1021,10 @@ pub fn step_execution_loop(
         }
 
         if stype == "Pass" {
-            let effective = if floci_core.json_get(state_obj, "Parameters") is .Some(params) {
-                match eval_payload_template(params, filtered_in, ctx, mut s.rng) {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false)
-                        if !keep { break }
-                        continue
-                    }
-                }
-            } else {
-                filtered_in
+            let effective = match eval_parameters_step(mut s, mut exec, state_obj, state_name, raw_in_json, filtered_in, ctx) {
+                .Val(v) => move v,
+                .FailedContinue => continue,
+                .FailedBreak => break,
             }
             let result_val = floci_core.json_get(state_obj, "Result") ?? effective
             let rp_val = floci_core.json_get(state_obj, "ResultPath")
@@ -1049,13 +1107,10 @@ pub fn step_execution_loop(
                 }
             }
 
-            let final_out = match apply_filter_path(state_obj, "OutputPath", filtered_in, ctx) {
-                .Ok(v) => v,
-                .Err(e) => {
-                    let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false)
-                    if !keep { break }
-                    continue
-                }
+            let final_out = match eval_output_path_step(mut s, mut exec, state_obj, state_name, raw_in_json, filtered_in, ctx) {
+                .Val(v) => move v,
+                .FailedContinue => continue,
+                .FailedBreak => break,
             }
             let out_json = final_out.encode()
             let _ = append_history_event(mut exec, "WaitStateExited", build_state_exited_details(state_name, out_json))
@@ -1074,13 +1129,10 @@ pub fn step_execution_loop(
                     continue
                 }
             }
-            let final_out = match apply_filter_path(state_obj, "OutputPath", filtered_in, ctx) {
-                .Ok(v) => v,
-                .Err(e) => {
-                    let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false)
-                    if !keep { break }
-                    continue
-                }
+            let final_out = match eval_output_path_step(mut s, mut exec, state_obj, state_name, raw_in_json, filtered_in, ctx) {
+                .Val(v) => move v,
+                .FailedContinue => continue,
+                .FailedBreak => break,
             }
             let out_json = final_out.encode()
             let _ = append_history_event(mut exec, "ChoiceStateExited", build_state_exited_details(state_name, out_json))
@@ -1091,34 +1143,26 @@ pub fn step_execution_loop(
         }
 
         if stype == "Parallel" {
-            let effective = if floci_core.json_get(state_obj, "Parameters") is .Some(params) {
-                match eval_payload_template(params, filtered_in, ctx, mut s.rng) {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.Runtime", e, false)
-                        if !keep { break }
-                        continue
-                    }
-                }
-            } else {
-                filtered_in
+            let effective = match eval_parameters_step(mut s, mut exec, state_obj, state_name, raw_in_json, filtered_in, ctx) {
+                .Val(v) => move v,
+                .FailedContinue => continue,
+                .FailedBreak => break,
             }
             let branches = floci_core.json_list(state_obj, "Branches")
             let _ = append_history_event(mut exec, "ParallelStateStarted", build_length_details(branches.len()))
 
             if branches.is_empty() {
-                let _ = append_history_event(mut exec, "ParallelStateSucceeded", "{}")
-                let final_out = match finalize_state_output(state_obj, raw_in_val, floci_core.json_list_from_vec([]), ctx, mut s.rng) {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.ResultPathMatchFailure", e, false)
-                        if !keep { break }
-                        continue
-                    }
-                }
-                let out_json = final_out.encode()
-                let _ = append_history_event(mut exec, "ParallelStateExited", build_state_exited_details(state_name, out_json))
-                let keep = complete_state_transition(mut s, mut exec, state_obj, out_json)
+                let keep = complete_empty_collection_state(
+                    mut s,
+                    mut exec,
+                    state_obj,
+                    state_name,
+                    raw_in_json,
+                    raw_in_val,
+                    ctx,
+                    "ParallelStateSucceeded",
+                    "ParallelStateExited",
+                )
                 if !keep { break }
                 continue
             }
@@ -1197,18 +1241,17 @@ pub fn step_execution_loop(
             let _ = append_history_event(mut exec, "MapStateStarted", build_length_details(items_vec.len()))
 
             if items_vec.is_empty() {
-                let _ = append_history_event(mut exec, "MapStateSucceeded", "{}")
-                let final_out = match finalize_state_output(state_obj, raw_in_val, floci_core.json_list_from_vec([]), ctx, mut s.rng) {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        let keep = handle_state_error(mut s, mut exec, state_name, raw_in_json, "States.ResultPathMatchFailure", e, false)
-                        if !keep { break }
-                        continue
-                    }
-                }
-                let out_json = final_out.encode()
-                let _ = append_history_event(mut exec, "MapStateExited", build_state_exited_details(state_name, out_json))
-                let keep = complete_state_transition(mut s, mut exec, state_obj, out_json)
+                let keep = complete_empty_collection_state(
+                    mut s,
+                    mut exec,
+                    state_obj,
+                    state_name,
+                    raw_in_json,
+                    raw_in_val,
+                    ctx,
+                    "MapStateSucceeded",
+                    "MapStateExited",
+                )
                 if !keep { break }
                 continue
             }

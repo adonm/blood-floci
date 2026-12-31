@@ -532,6 +532,79 @@ priv fn handle_put_parameter(
     ssm_ok(w.finish(), caller.request_id)
 }
 
+priv fn parse_ssm_page_params(
+    body: std.json.Value,
+    max_limit: i64,
+    default_limit: u64,
+) -> Result<(u64, u64), floci_core.AwsError> {
+    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let max_results = match floci_core.json_i64(body, "MaxResults") {
+        .Some(m) => {
+            if m < 1i64 || m > max_limit {
+                return .Err(floci_core.AwsError.validation("MaxResults must be between 1 and $max_limit."))
+            }
+            m.to_u64()
+        },
+        .None => default_limit,
+    }
+    .Ok((offset, max_results))
+}
+
+priv fn ssm_page_bounds(total: u64, offset: u64, max_results: u64) -> (u64, u64) {
+    let start = if offset > total { total } else { offset }
+    let end = if start + max_results > total { total } else { start + max_results }
+    (start, end)
+}
+
+priv fn lookup_param_by_ref(
+    s: SsmState,
+    caller: floci_core.CallerContext,
+    raw_name: str,
+) -> Result<(ParsedParamRef, ParameterRecord), floci_core.AwsError> {
+    let parsed = match parse_param_ref(raw_name) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
+        return .Err(floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."))
+    }
+    .Ok((move parsed, move rec))
+}
+
+priv fn lookup_param_storage(
+    s: SsmState,
+    caller: floci_core.CallerContext,
+    name: str,
+    err_code: str,
+    err_msg: str,
+) -> Result<(str, ParameterRecord), floci_core.AwsError> {
+    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, name)
+    match s.params.lookup_str(storage_id) {
+        .Some(rec) => .Ok((move storage_id, move rec)),
+        .None => .Err(floci_core.AwsError.bad_request(err_code, err_msg)),
+    }
+}
+
+priv fn find_version_index(rec: ParameterRecord, target_ver: u64) -> Result<u64, floci_core.AwsError> {
+    for i in 0u64..rec.versions.len() {
+        if rec.versions[i].version == target_ver {
+            return .Ok(i)
+        }
+    }
+    .Err(floci_core.AwsError.bad_request("ParameterVersionNotFound", "Parameter version $target_ver not found."))
+}
+
+priv fn apply_ssm_tags_from_body(mut tags: Map<str, str>, body: std.json.Value) {
+    for entry in floci_core.json_list(body, "Tags") {
+        if floci_core.json_str(entry, "Key") is .Some(tk) && !tk.is_empty() {
+            let _ = tags.put(move tk, floci_core.json_str_or(entry, "Value", ""))
+        }
+    }
+}
+
 priv fn handle_get_parameter(
     s: SsmState,
     body: std.json.Value,
@@ -539,15 +612,9 @@ priv fn handle_get_parameter(
 ) -> floci_core.AwsResponse {
     let raw_name = floci_core.json_str_or(body, "Name", "")
     let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
-    let parsed = match parse_param_ref(raw_name) {
-        .Ok(p) => p,
+    let (parsed, rec) = match lookup_param_by_ref(s, caller, raw_name) {
+        .Ok(r) => r,
         .Err(e) => return ssm_err(e, caller.request_id),
-    }
-    let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
-            caller.request_id,
-        )
     }
     let ver = match select_version(rec, parsed.selector, raw_name) {
         .Ok(v) => v,
@@ -621,18 +688,9 @@ priv fn handle_get_parameters_by_path(
     }
     let recursive = floci_core.json_bool(body, "Recursive") ?? false
     let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
-    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
-        .Ok(o) => o,
+    let (offset, max_results) = match parse_ssm_page_params(body, 100i64, 10u64) {
+        .Ok(p) => p,
         .Err(e) => return ssm_err(e, caller.request_id),
-    }
-    let max_results = match floci_core.json_i64(body, "MaxResults") {
-        .Some(m) => {
-            if m < 1i64 || m > 100i64 {
-                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 100."), caller.request_id)
-            }
-            m.to_u64()
-        },
-        .None => 10u64,
     }
 
     let filters = parse_ssm_filters(body)
@@ -700,9 +758,7 @@ priv fn handle_get_parameters_by_path(
         if c != .Equal { c } else { a.ver.version.cmp(b.ver.version) }
     })
 
-    let start = if offset > matched.len() { matched.len() } else { offset }
-    let end = if start + max_results > matched.len() { matched.len() } else { start + max_results }
-
+    let (start, end) = ssm_page_bounds(matched.len(), offset, max_results)
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("Parameters")
@@ -766,18 +822,9 @@ priv fn handle_describe_parameters(
     body: std.json.Value,
     caller: floci_core.CallerContext,
 ) -> floci_core.AwsResponse {
-    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
-        .Ok(o) => o,
+    let (offset, max_results) = match parse_ssm_page_params(body, 50i64, 50u64) {
+        .Ok(p) => p,
         .Err(e) => return ssm_err(e, caller.request_id),
-    }
-    let max_results = match floci_core.json_i64(body, "MaxResults") {
-        .Some(m) => {
-            if m < 1i64 || m > 50i64 {
-                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 50."), caller.request_id)
-            }
-            m.to_u64()
-        },
-        .None => 50u64,
     }
     let filters = parse_ssm_filters(body)
     for f in filters {
@@ -805,9 +852,7 @@ priv fn handle_describe_parameters(
     }
     matched.sort_by({ a, b => a.name.cmp(b.name) })
 
-    let start = if offset > matched.len() { matched.len() } else { offset }
-    let end = if start + max_results > matched.len() { matched.len() } else { start + max_results }
-
+    let (start, end) = ssm_page_bounds(matched.len(), offset, max_results)
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("Parameters")
@@ -853,32 +898,16 @@ priv fn handle_get_parameter_history(
 ) -> floci_core.AwsResponse {
     let raw_name = floci_core.json_str_or(body, "Name", "")
     let with_dec = floci_core.json_bool(body, "WithDecryption") ?? false
-    let offset = match parse_ssm_next_token(floci_core.json_str(body, "NextToken")) {
-        .Ok(o) => o,
-        .Err(e) => return ssm_err(e, caller.request_id),
-    }
-    let max_results = match floci_core.json_i64(body, "MaxResults") {
-        .Some(m) => {
-            if m < 1i64 || m > 50i64 {
-                return ssm_err(floci_core.AwsError.validation("MaxResults must be between 1 and 50."), caller.request_id)
-            }
-            m.to_u64()
-        },
-        .None => 50u64,
-    }
-    let parsed = match parse_param_ref(raw_name) {
+    let (offset, max_results) = match parse_ssm_page_params(body, 50i64, 50u64) {
         .Ok(p) => p,
         .Err(e) => return ssm_err(e, caller.request_id),
     }
-    let .Some(rec) = lookup_param_record(s, caller.account_id, caller.aws_region, parsed.base_name) else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
-            caller.request_id,
-        )
+    let (_, rec) = match lookup_param_by_ref(s, caller, raw_name) {
+        .Ok(r) => r,
+        .Err(e) => return ssm_err(e, caller.request_id),
     }
 
-    let start = if offset > rec.versions.len() { rec.versions.len() } else { offset }
-    let end = if start + max_results > rec.versions.len() { rec.versions.len() } else { start + max_results }
+    let (start, end) = ssm_page_bounds(rec.versions.len(), offset, max_results)
 
     let w = std.json.Writer.new()
     w.begin_object()
@@ -929,30 +958,17 @@ priv fn handle_label_parameter_version(
             caller.request_id,
         )
     }
-    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, raw_name)
-    let .Some(rec) = s.params.lookup_str(storage_id) else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
-            caller.request_id,
-        )
+    let (storage_id, rec) = match lookup_param_storage(s, caller, raw_name, "ParameterNotFound", "Parameter $raw_name not found.") {
+        .Ok(r) => r,
+        .Err(e) => return ssm_err(e, caller.request_id),
     }
     let target_ver = match floci_core.json_u64(body, "ParameterVersion") {
         .Some(v) => v,
         .None => rec.versions[rec.versions.len() - 1u64].version,
     }
-
-    let target_idx: Option<u64> = .None
-    for i in 0u64..rec.versions.len() {
-        if rec.versions[i].version == target_ver {
-            target_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(tidx) = target_idx else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterVersionNotFound", "Parameter version $target_ver not found."),
-            caller.request_id,
-        )
+    let tidx = match find_version_index(rec, target_ver) {
+        .Ok(i) => i,
+        .Err(e) => return ssm_err(e, caller.request_id),
     }
 
     let invalid: Vec<str> = []
@@ -1026,26 +1042,13 @@ priv fn handle_unlabel_parameter_version(
     if labels.is_empty() {
         return ssm_err(floci_core.AwsError.validation("Labels is required."), caller.request_id)
     }
-    let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, raw_name)
-    let .Some(rec) = s.params.lookup_str(storage_id) else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterNotFound", "Parameter $raw_name not found."),
-            caller.request_id,
-        )
+    let (storage_id, rec) = match lookup_param_storage(s, caller, raw_name, "ParameterNotFound", "Parameter $raw_name not found.") {
+        .Ok(r) => r,
+        .Err(e) => return ssm_err(e, caller.request_id),
     }
-
-    let target_idx: Option<u64> = .None
-    for i in 0u64..rec.versions.len() {
-        if rec.versions[i].version == target_ver {
-            target_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(tidx) = target_idx else {
-        return ssm_err(
-            floci_core.AwsError.bad_request("ParameterVersionNotFound", "Parameter version $target_ver not found."),
-            caller.request_id,
-        )
+    let tidx = match find_version_index(rec, target_ver) {
+        .Ok(i) => i,
+        .Err(e) => return ssm_err(e, caller.request_id),
     }
 
     let removed: Vec<str> = []
@@ -1086,33 +1089,18 @@ priv fn handle_add_tags(
     let res_type = floci_core.json_str_or(body, "ResourceType", "")
     let res_id = floci_core.json_str_or(body, "ResourceId", "")
     if res_type == "Parameter" {
-        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
-        let .Some(rec) = s.params.lookup_str(storage_id) else {
-            return ssm_err(
-                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
-                caller.request_id,
-            )
+        let (storage_id, rec) = match lookup_param_storage(s, caller, res_id, "InvalidResourceId", "Resource $res_id not found.") {
+            .Ok(r) => r,
+            .Err(e) => return ssm_err(e, caller.request_id),
         }
-        for t in floci_core.json_list(body, "Tags") {
-            let tk = floci_core.json_str_or(t, "Key", "")
-            let tv = floci_core.json_str_or(t, "Value", "")
-            if !tk.is_empty() {
-                let _ = rec.tags.put(move tk, move tv)
-            }
-        }
+        apply_ssm_tags_from_body(mut rec.tags, body)
         let _ = s.params.put(move storage_id, move rec)
         return ssm_ok("{}", caller.request_id)
     }
 
     let extra_key = "${caller.account_id}::${caller.aws_region}::$res_type::$res_id"
     let tag_map = s.extra_tags.lookup_str(extra_key) ?? Map.new()
-    for t in floci_core.json_list(body, "Tags") {
-        let tk = floci_core.json_str_or(t, "Key", "")
-        let tv = floci_core.json_str_or(t, "Value", "")
-        if !tk.is_empty() {
-            let _ = tag_map.put(move tk, move tv)
-        }
-    }
+    apply_ssm_tags_from_body(mut tag_map, body)
     let _ = s.extra_tags.put(move extra_key, move tag_map)
     ssm_ok("{}", caller.request_id)
 }
@@ -1126,12 +1114,9 @@ priv fn handle_remove_tags(
     let res_id = floci_core.json_str_or(body, "ResourceId", "")
     let tag_keys = floci_core.json_str_list(body, "TagKeys")
     if res_type == "Parameter" {
-        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
-        let .Some(rec) = s.params.lookup_str(storage_id) else {
-            return ssm_err(
-                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
-                caller.request_id,
-            )
+        let (storage_id, rec) = match lookup_param_storage(s, caller, res_id, "InvalidResourceId", "Resource $res_id not found.") {
+            .Ok(r) => r,
+            .Err(e) => return ssm_err(e, caller.request_id),
         }
         for tk in tag_keys {
             let _ = rec.tags.remove(tk)
@@ -1158,12 +1143,9 @@ priv fn handle_list_tags(
     let res_type = floci_core.json_str_or(body, "ResourceType", "")
     let res_id = floci_core.json_str_or(body, "ResourceId", "")
     let tags: Map<str, str> = if res_type == "Parameter" {
-        let storage_id = ssm_param_storage_id(caller.account_id, caller.aws_region, res_id)
-        let .Some(rec) = s.params.lookup_str(storage_id) else {
-            return ssm_err(
-                floci_core.AwsError.bad_request("InvalidResourceId", "Resource $res_id not found."),
-                caller.request_id,
-            )
+        let (_, rec) = match lookup_param_storage(s, caller, res_id, "InvalidResourceId", "Resource $res_id not found.") {
+            .Ok(r) => r,
+            .Err(e) => return ssm_err(e, caller.request_id),
         }
         rec.tags
     } else {
@@ -1176,14 +1158,7 @@ priv fn handle_list_tags(
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("TagList")
-    w.begin_array()
-    for pair in pairs {
-        w.begin_object()
-        w.field_str("Key", pair.0)
-        w.field_str("Value", pair.1)
-        w.end_object()
-    }
-    w.end_array()
+    floci_core.write_kv_tags_array(mut w, pairs)
     w.end_object()
     ssm_ok(w.finish(), caller.request_id)
 }

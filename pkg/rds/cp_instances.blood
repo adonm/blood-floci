@@ -1,0 +1,1354 @@
+/// RDS DB Instance control-plane handlers and instance-specific helpers.
+namespace floci_rds
+
+priv fn lookup_instance_or_err(
+    s: RdsState,
+    qctx: RdsQueryContext,
+) -> Result<(str, DbInstanceRecord), RdsDispatchResult> {
+    let raw_id = qctx.params.get("DBInstanceIdentifier") ?? ""
+    let .Some(key) = find_instance_key(s, qctx.account_id, qctx.aws_region, raw_id) else {
+        return .Err(rds_err(qctx, 404u16, "DBInstanceNotFound", "DBInstance $raw_id not found."))
+    }
+    let .Some(inst) = s.instances.get_cloned(key) else {
+        return .Err(rds_err(qctx, 404u16, "DBInstanceNotFound", "DBInstance $raw_id not found."))
+    }
+    .Ok((key, inst))
+}
+
+priv struct RestoredInstanceSource {
+    service_kind: str,
+    engine: str,
+    engine_version: str,
+    default_class: str,
+    master_username: str,
+    master_password: str,
+    default_db_name: str,
+    allocated_storage: i64,
+    storage_type: str,
+    storage_encrypted: bool,
+    kms_key_id: str,
+    default_az: str,
+    default_og: str,
+    sql_snapshot_key: str,
+}
+
+priv fn finalize_restored_instance(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+    id: str,
+    key: str,
+    src: RestoredInstanceSource,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let iam_enabled = qctx.params.get_bool("EnableIAMDatabaseAuthentication") ?? false
+    let port = s.allocate_port(key, (qctx.params.get_u64("Port") ?? 0u64).to_u16())
+    let res_id = s.next_resource_id("db-")
+    let arn = "arn:${qctx.partition}:rds:${qctx.aws_region}:${qctx.account_id}:db:$id"
+    let db_key = "db:$key"
+    let tags = parse_tags_param(qctx.params, "Tags")
+
+    let inst = DbInstanceRecord {
+        account_id: qctx.account_id.clone(),
+        aws_region: qctx.aws_region.clone(),
+        service_kind: src.service_kind.clone(),
+        id: id.clone(),
+        arn,
+        dbi_resource_id: res_id,
+        db_cluster_identifier: "",
+        engine: src.engine.clone(),
+        engine_version: src.engine_version.clone(),
+        db_instance_class: qctx.params.get("DBInstanceClass") ?? src.default_class.clone(),
+        status: "creating",
+        status_pending: true,
+        status_settled: "available",
+        endpoint_address: effective_proxy_host(ctx),
+        port,
+        hosted_zone_id: rds_hosted_zone_id(qctx.aws_region),
+        master_username: src.master_username.clone(),
+        master_password: src.master_password.clone(),
+        manage_master_user_password: false,
+        master_user_secret: .None,
+        db_name: qctx.params.get("DBName") ?? src.default_db_name.clone(),
+        allocated_storage: src.allocated_storage,
+        has_max_allocated_storage: false,
+        max_allocated_storage: 0i64,
+        storage_type: src.storage_type.clone(),
+        has_iops: false,
+        iops: 0i64,
+        has_storage_throughput: false,
+        storage_throughput: 0i64,
+        storage_encrypted: src.storage_encrypted,
+        kms_key_id: src.kms_key_id.clone(),
+        publicly_accessible: qctx.params.get_bool("PubliclyAccessible") ?? true,
+        multi_az: qctx.params.get_bool("MultiAZ") ?? false,
+        availability_zone: qctx.params.get("AvailabilityZone") ?? src.default_az.clone(),
+        secondary_availability_zone: "",
+        auto_minor_version_upgrade: qctx.params.get_bool("AutoMinorVersionUpgrade") ?? true,
+        iam_database_authentication_enabled: iam_enabled,
+        deletion_protection: qctx.params.get_bool("DeletionProtection") ?? false,
+        copy_tags_to_snapshot: qctx.params.get_bool("CopyTagsToSnapshot") ?? false,
+        backup_retention_period: 1i64,
+        preferred_backup_window: "03:00-03:30",
+        preferred_maintenance_window: "sun:04:00-sun:04:30",
+        db_subnet_group_name: qctx.params.get("DBSubnetGroupName") ?? "default",
+        db_parameter_group_name: qctx.params.get("DBParameterGroupName") ?? default_parameter_group_name(src.engine, src.engine_version),
+        parameter_apply_status: "in-sync",
+        option_group_name: qctx.params.get("OptionGroupName") ?? src.default_og.clone(),
+        ca_certificate_identifier: DEFAULT_CA_CERTIFICATE_ID,
+        license_model: default_license_model(src.engine),
+        vpc_security_group_ids: ["sg-00000000"],
+        associated_roles: [],
+        read_replica_source_id: "",
+        read_replica_ids: [],
+        cloudwatch_logs_exports: [],
+        created_at: qctx.now_iso.clone(),
+        latest_restorable_time: qctx.now_iso.clone(),
+        db_key: db_key.clone(),
+        tags,
+    }
+    let logical_rep = effective_logical_repl_for_instance(s, qctx, inst)
+    let _ = rt.restore_snapshot(src.sql_snapshot_key, DbOpenConfig {
+        db_key,
+        engine: inst.engine.clone(),
+        db_name: inst.db_name.clone(),
+        master_user: inst.master_username.clone(),
+        master_password: inst.master_password.clone(),
+        logical_replication: logical_rep,
+    })
+    s.instances.insert(key.clone(), inst.clone())
+    sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep))
+
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+pub fn effective_force_ssl_for_instance(s: RdsState, qctx: RdsQueryContext, inst: DbInstanceRecord) -> bool {
+    if is_param_enabled(lookup_param_value(s, qctx, inst.db_parameter_group_name, false, "rds.force_ssl")) {
+        return true
+    }
+    if !inst.db_cluster_identifier.is_empty() {
+        let ckey = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
+        if s.clusters.get_view(ckey) is .Some(c) {
+            return is_param_enabled(lookup_param_value(s, qctx, c.db_cluster_parameter_group, true, "rds.force_ssl"))
+        }
+    }
+    false
+}
+
+pub fn effective_logical_repl_for_instance(s: RdsState, qctx: RdsQueryContext, inst: DbInstanceRecord) -> bool {
+    if is_param_enabled(lookup_param_value(s, qctx, inst.db_parameter_group_name, false, "rds.logical_replication")) {
+        return true
+    }
+    if !inst.db_cluster_identifier.is_empty() {
+        let ckey = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
+        if s.clusters.get_view(ckey) is .Some(c) {
+            return is_param_enabled(lookup_param_value(s, qctx, c.db_cluster_parameter_group, true, "rds.logical_replication"))
+        }
+    }
+    false
+}
+
+pub fn sync_instance_listener(s: RdsState, mut rt: RdsSqlRuntime, inst: DbInstanceRecord, qctx: RdsQueryContext, logical_repl_override: Option<bool>) needs { std.sys.Net, std.sys.Clock } {
+    if is_neptune_engine(inst.engine) && !inst.db_cluster_identifier.is_empty() {
+        return
+    }
+    let extra_hosts: Vec<str> = [
+        inst.endpoint_address.clone(),
+        "${inst.id}.${inst.dbi_resource_id}.${inst.aws_region}.rds.amazonaws.com",
+    ]
+    let is_reader = !inst.read_replica_source_id.is_empty()
+    let force_ssl = effective_force_ssl_for_instance(s, qctx, inst)
+    let cur_logical = match logical_repl_override {
+        .Some(v) => v,
+        .None => {
+            match rt.get_listener(inst.port) {
+                .Some(existing) => existing.logical_replication,
+                .None => effective_logical_repl_for_instance(s, qctx, inst),
+            }
+        },
+    }
+    rt.update_db_auth(inst.db_key, inst.master_password, cur_logical)
+    rt.set_listener(PgListenerConfig {
+        port: inst.port,
+        db_key: inst.db_key.clone(),
+        endpoint_host: inst.endpoint_address.clone(),
+        extra_hosts,
+        engine: inst.engine.clone(),
+        master_user: inst.master_username.clone(),
+        master_password: inst.master_password.clone(),
+        iam_enabled: inst.iam_database_authentication_enabled,
+        force_ssl,
+        logical_replication: cur_logical,
+        is_reader,
+        aws_region: inst.aws_region.clone(),
+        account_id: inst.account_id.clone(),
+    })
+}
+
+priv fn find_instance_key(s: RdsState, account_id: str, aws_region: str, id_or_arn: str) -> Option<str> {
+    let direct = scoped_key(account_id, aws_region, id_or_arn)
+    if s.instances.contains(direct) {
+        return .Some(direct)
+    }
+    if id_or_arn.starts_with("arn:") {
+        for k in s.instances.keys() {
+            if s.instances.get_view(k) is .Some(inst) {
+                if inst.arn == id_or_arn {
+                    return .Some(k.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_subnet_group_for_instance(s: RdsState, inst: DbInstanceRecord) -> Option<DbSubnetGroupRecord> {
+    if inst.db_subnet_group_name.is_empty() {
+        return .None
+    }
+    let key = scoped_key(inst.account_id, inst.aws_region, inst.db_subnet_group_name)
+    s.subnet_groups.get_cloned(key)
+}
+
+priv fn ca_cert_for_instance(s: RdsState, inst: DbInstanceRecord) -> Option<CaCertificateInfo> {
+    let override_key = "${inst.account_id}|${inst.aws_region}"
+    let cust_override = s.certificate_overrides.get_cloned(override_key) ?? ""
+    let cert_id = if inst.ca_certificate_identifier.is_empty() {
+        if cust_override.is_empty() { DEFAULT_CA_CERTIFICATE_ID } else { cust_override.clone() }
+    } else {
+        inst.ca_certificate_identifier.clone()
+    }
+    find_ca_certificate(inst.aws_region, cert_id, cust_override)
+}
+
+// ── DB Instance Handlers ─────────────────────────────────────────────────────
+
+priv fn handle_create_db_instance(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw_id = qctx.params.get("DBInstanceIdentifier") ?? ""
+    if raw_id.is_empty() {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "DBInstanceIdentifier is required.")
+    }
+    let id = floci_core.ascii_lower(raw_id)
+    let key = scoped_key(qctx.account_id, qctx.aws_region, id)
+    if s.instances.contains(key) {
+        return rds_err(qctx, 400u16, "DBInstanceAlreadyExists", "DB instance $id already exists.")
+    }
+
+    let cluster_id = qctx.params.get("DBClusterIdentifier") ?? ""
+    let is_member = !cluster_id.is_empty()
+
+    let parent_cluster_opt: Option<DbClusterRecord> = .None
+    let parent_ckey = ""
+    if is_member {
+        if qctx.params.has("MasterUserPassword") {
+            return rds_err(qctx, 400u16, "InvalidParameterCombination", "The requested DB Instance will be a member of a DB Cluster. Set master user password for the DB Cluster.")
+        }
+        if qctx.params.has("MasterUsername") {
+            return rds_err(qctx, 400u16, "InvalidParameterCombination", "The requested DB Instance will be a member of a DB Cluster. Set master user name for the DB Cluster.")
+        }
+        let .Some(ck) = find_cluster_key(s, qctx.account_id, qctx.aws_region, cluster_id) else {
+            return rds_err(qctx, 404u16, "DBClusterNotFoundFault", "DBCluster $cluster_id not found.")
+        }
+        parent_ckey = ck.clone()
+        parent_cluster_opt = s.clusters.get_cloned(ck)
+    }
+
+    let raw_engine = qctx.params.get("Engine") ?? match parent_cluster_opt {
+        .Some(pc) => pc.engine.clone(),
+        .None => if qctx.service_kind == "docdb" { "docdb" } else if qctx.service_kind == "neptune" { "neptune" } else { "postgres" },
+    }
+    let engine = normalize_engine(raw_engine)
+    let engine_version = match qctx.params.get("EngineVersion") {
+        .Some(ev) => resolve_engine_version(engine, ev),
+        .None => match parent_cluster_opt {
+            .Some(pc) => pc.engine_version.clone(),
+            .None => default_engine_version(engine),
+        },
+    }
+    let inst_class = qctx.params.get("DBInstanceClass") ?? "db.t3.micro"
+
+    // Credentials & managed secret: cluster members inherit from parent cluster and NEVER create a separate managed secret!
+    let master_username = ""
+    let master_password = ""
+    let manage_pwd = false
+    let iam_enabled = false
+    let db_name = ""
+    let storage_encrypted = false
+    let kms_key_id = ""
+    if parent_cluster_opt is .Some(pc) {
+        master_username = pc.master_username.clone()
+        master_password = pc.master_password.clone()
+        manage_pwd = false
+        iam_enabled = pc.iam_database_authentication_enabled
+        db_name = pc.database_name.clone()
+        storage_encrypted = pc.storage_encrypted
+        kms_key_id = pc.kms_key_id.clone()
+    } else {
+        master_username = qctx.params.get("MasterUsername") ?? "admin"
+        if validate_master_username(engine, master_username) is .Err(msg) {
+            return rds_err(qctx, 400u16, "InvalidParameterValue", msg)
+        }
+        manage_pwd = qctx.params.get_bool("ManageMasterUserPassword") ?? false
+        master_password = match resolve_master_password(mut s, qctx, manage_pwd) {
+            .Ok(p) => p,
+            .Err(r) => return r,
+        }
+        iam_enabled = qctx.params.get_bool("EnableIAMDatabaseAuthentication") ?? false
+        db_name = qctx.params.get("DBName") ?? ""
+        let enc_opt = qctx.params.get_bool("StorageEncrypted")
+        let raw_kms = qctx.params.get("KmsKeyId") ?? ""
+        storage_encrypted = match enc_opt {
+            .Some(v) => v,
+            .None => !raw_kms.is_empty(),
+        }
+        kms_key_id = match validate_and_resolve_kms_key(ctx, raw_kms, storage_encrypted, enc_opt == .Some(false)) {
+            .Ok(k) => k,
+            .Err(e) => return rds_err(qctx, e.0, e.1, e.2),
+        }
+    }
+
+    // StorageType & Iops & MaxAllocatedStorage validation
+    let iops_opt = qctx.params.get_i64("Iops")
+    let (has_iops, iops_val) = match iops_opt {
+        .Some(v) => (v > 0i64, v),
+        .None => (false, 0i64),
+    }
+    let tp_opt = qctx.params.get_i64("StorageThroughput")
+    let (has_tp, tp_val) = match tp_opt {
+        .Some(v) => (v > 0i64, v),
+        .None => (false, 0i64),
+    }
+    let raw_storage_type = qctx.params.get("StorageType") ?? ""
+    let storage_type = if is_member || is_aurora_engine(engine) {
+        if raw_storage_type.is_empty() { "aurora" } else { raw_storage_type }
+    } else if raw_storage_type.is_empty() {
+        if has_iops { "io1" } else { "gp2" }
+    } else {
+        if !is_valid_instance_storage_type(raw_storage_type) {
+            return rds_err(qctx, 400u16, "StorageTypeNotSupported", "Floci supports the gp2, gp3, io1 and io2 storage types for DB instances.")
+        }
+        raw_storage_type
+    }
+
+    let allocated_storage = qctx.params.get_i64("AllocatedStorage") ?? (if is_member || is_aurora_engine(engine) { 1i64 } else { 20i64 })
+    let max_alloc_opt = qctx.params.get_i64("MaxAllocatedStorage")
+    if validate_autoscaling_minimum(engine, cluster_id, allocated_storage, max_alloc_opt) is .Err(e) {
+        return rds_err(qctx, e.0, e.1, e.2)
+    }
+    let (has_max_alloc, max_alloc_val) = match max_alloc_opt {
+        .Some(v) => if v <= 0i64 { (false, 0i64) } else { (true, v) },
+        .None => (false, 0i64),
+    }
+
+    // AvailabilityZone validation
+    let az = qctx.params.get("AvailabilityZone") ?? ""
+    if !az.is_empty() && !is_valid_az_for_region(qctx.aws_region, az) {
+        return rds_err(qctx, 400u16, "InvalidParameterCombination", "Availability Zone $az is not valid for region ${qctx.aws_region}.")
+    }
+    if az.is_empty() {
+        az = "${qctx.aws_region}a"
+    }
+
+    let multi_az = qctx.params.get_bool("MultiAZ") ?? false
+    let secondary_az = if multi_az {
+        if az.ends_with("a") { "${qctx.aws_region}b" } else { "${qctx.aws_region}a" }
+    } else {
+        ""
+    }
+
+    // Option group validation
+    let og_name = qctx.params.get("OptionGroupName") ?? default_option_group_name(engine, engine_version)
+    if parse_managed_option_group(og_name) is .None {
+        let og_key = scoped_key(qctx.account_id, qctx.aws_region, og_name)
+        if !s.option_groups.contains(og_key) {
+            return rds_err(qctx, 404u16, "OptionGroupNotFoundFault", "OptionGroup $og_name not found.")
+        }
+    }
+
+    // CA Certificate validation
+    let ov_key = "${qctx.account_id}|${qctx.aws_region}"
+    let cust_override = s.certificate_overrides.get_cloned(ov_key) ?? ""
+    let ca_id = qctx.params.get("CACertificateIdentifier") ?? (if cust_override.is_empty() { DEFAULT_CA_CERTIFICATE_ID } else { cust_override.clone() })
+    if find_ca_certificate(qctx.aws_region, ca_id, cust_override) is .None {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "Invalid CACertificateIdentifier: $ca_id")
+    }
+
+    let sg_ids = match resolve_vpc_security_groups(ctx, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+
+    let db_subnet_group = qctx.params.get("DBSubnetGroupName") ?? match parent_cluster_opt {
+        .Some(pc) => pc.db_subnet_group.clone(),
+        .None => "default",
+    }
+    let pub_access = qctx.params.get_bool("PubliclyAccessible") ?? default_publicly_accessible(engine, qctx.params.get("DBSubnetGroupName") ?? "")
+    let pg_name = qctx.params.get("DBParameterGroupName") ?? default_parameter_group_name(engine, engine_version)
+    let res_id = s.next_resource_id("db-")
+    let inst_arn_svc = if qctx.service_kind == "neptune" || is_neptune_engine(engine) { "neptune" } else { "rds" }
+    let arn = "arn:${qctx.partition}:$inst_arn_svc:${qctx.aws_region}:${qctx.account_id}:db:$id"
+    let requested_port = (qctx.params.get_u64("Port") ?? 0u64).to_u16()
+    let shares_cluster_port = is_neptune_engine(engine) && is_member
+    let port = if shares_cluster_port {
+        match parent_cluster_opt {
+            .Some(pc) => pc.port,
+            .None => s.allocate_port(key, requested_port),
+        }
+    } else {
+        s.allocate_port(key, requested_port)
+    }
+
+    let secret_rec: Option<MasterUserSecretRecord> = .None
+    if manage_pwd && !is_member {
+        let sec_kms = match resolve_managed_secret_kms(mut s, ctx, qctx, port, key) {
+            .Ok(k) => k,
+            .Err(r) => return r,
+        }
+        let sec_name = "rds!$res_id"
+        let sec_arn = "arn:${qctx.partition}:secretsmanager:${qctx.aws_region}:${qctx.account_id}:secret:$sec_name-floci1"
+        secret_rec = .Some(MasterUserSecretRecord {
+            secret_arn: sec_arn,
+            secret_status: "active",
+            kms_key_id: sec_kms.clone(),
+        })
+        effects.push(.CreateManagedSecret {
+            account_id: qctx.account_id.clone(),
+            aws_region: qctx.aws_region.clone(),
+            name: sec_name,
+            description: "RDS managed master user secret for instance $id",
+            kms_key_id: sec_kms,
+            username: master_username.clone(),
+            password: master_password.clone(),
+            resource_arn: arn.clone(),
+        })
+    }
+
+    let db_key = match parent_cluster_opt {
+        .Some(pc) => pc.db_key.clone(),
+        .None => "db:$key",
+    }
+    let tags = parse_tags_param(qctx.params, "Tags")
+    let cw_logs = parse_string_list_param(qctx.params, "EnableCloudwatchLogsExports", "member")
+    let promo_opt = qctx.params.get_i64("PromotionTier")
+    let promo_val = promo_opt ?? 1i64
+    let has_promo = (promo_opt is .Some(_)) || is_member
+
+    let inst = DbInstanceRecord {
+        account_id: qctx.account_id.clone(),
+        aws_region: qctx.aws_region.clone(),
+        service_kind: qctx.service_kind.clone(),
+        id: id.clone(),
+        arn: arn.clone(),
+        dbi_resource_id: res_id,
+        db_cluster_identifier: if is_member { floci_core.ascii_lower(cluster_id) } else { "" },
+        engine: engine.clone(),
+        engine_version,
+        db_instance_class: inst_class,
+        status: if is_neptune_engine(engine) || qctx.service_kind == "neptune" { "available" } else { "creating" },
+        status_pending: !(is_neptune_engine(engine) || qctx.service_kind == "neptune"),
+        status_settled: "available",
+        endpoint_address: effective_proxy_host(ctx),
+        port,
+        hosted_zone_id: rds_hosted_zone_id(qctx.aws_region),
+        master_username: master_username.clone(),
+        master_password: master_password.clone(),
+        manage_master_user_password: manage_pwd && !is_member,
+        master_user_secret: secret_rec,
+        db_name: db_name.clone(),
+        allocated_storage,
+        has_max_allocated_storage: has_max_alloc,
+        max_allocated_storage: max_alloc_val,
+        storage_type,
+        has_iops,
+        iops: iops_val,
+        has_storage_throughput: has_tp,
+        storage_throughput: tp_val,
+        storage_encrypted,
+        kms_key_id,
+        publicly_accessible: pub_access,
+        multi_az,
+        availability_zone: az,
+        secondary_availability_zone: secondary_az,
+        auto_minor_version_upgrade: qctx.params.get_bool("AutoMinorVersionUpgrade") ?? true,
+        iam_database_authentication_enabled: iam_enabled,
+        deletion_protection: qctx.params.get_bool("DeletionProtection") ?? false,
+        copy_tags_to_snapshot: qctx.params.get_bool("CopyTagsToSnapshot") ?? false,
+        backup_retention_period: qctx.params.get_i64("BackupRetentionPeriod") ?? 1i64,
+        preferred_backup_window: qctx.params.get("PreferredBackupWindow") ?? "03:00-03:30",
+        preferred_maintenance_window: qctx.params.get("PreferredMaintenanceWindow") ?? "sun:04:00-sun:04:30",
+        db_subnet_group_name: db_subnet_group,
+        db_parameter_group_name: pg_name,
+        parameter_apply_status: "in-sync",
+        option_group_name: og_name,
+        ca_certificate_identifier: ca_id,
+        license_model: qctx.params.get("LicenseModel") ?? default_license_model(engine),
+        vpc_security_group_ids: sg_ids,
+        associated_roles: [],
+        read_replica_source_id: "",
+        read_replica_ids: [],
+        cloudwatch_logs_exports: cw_logs,
+        created_at: qctx.now_iso.clone(),
+        latest_restorable_time: qctx.now_iso.clone(),
+        db_key: db_key.clone(),
+        has_promotion_tier: has_promo,
+        promotion_tier: promo_val,
+        tags,
+    }
+
+    let logical_rep = effective_logical_repl_for_instance(s, qctx, inst)
+    if !is_member {
+        if rt.ensure_db(DbOpenConfig {
+            db_key,
+            engine,
+            db_name,
+            master_user: master_username,
+            master_password,
+            logical_replication: logical_rep,
+        }) is .Err(e) {
+            if !shares_cluster_port {
+                s.release_port(port, key)
+            }
+            return rds_err(qctx, 500u16, "InternalFailure", "Failed to start RDS database backend: ${e.message}")
+        }
+    } else if parent_cluster_opt is .Some(pc) {
+        let is_w = pc.members.is_empty()
+        let promo = qctx.params.get_i64("PromotionTier") ?? 1i64
+        pc.members.push(DbClusterMemberRecord {
+            db_instance_identifier: id.clone(),
+            is_cluster_writer: is_w,
+            promotion_tier: promo,
+            db_cluster_parameter_group_status: "in-sync",
+        })
+        let member_names: Vec<str> = []
+        let writer_name = ""
+        for m in pc.members {
+            member_names.push(m.db_instance_identifier.clone())
+            if m.is_cluster_writer {
+                writer_name = m.db_instance_identifier.clone()
+            }
+        }
+        rt.update_cluster_topology(pc.db_key, writer_name, member_names)
+        s.clusters.insert(parent_ckey, pc)
+    }
+
+    s.instances.insert(key, inst.clone())
+    sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep))
+    s.record_event(mut effects, RdsEventInput {
+        account_id: qctx.account_id.clone(),
+        aws_region: qctx.aws_region.clone(),
+        source_type: "db-instance",
+        source_id: id,
+        source_arn: arn,
+        category: "creation",
+        message: "DB instance created",
+        timestamp: qctx.now_iso.clone(),
+    })
+
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_describe_db_instances(mut s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult {
+    let filter_id = qctx.params.get("DBInstanceIdentifier") ?? ""
+    if !filter_id.is_empty() {
+        let .Some(key) = find_instance_key(s, qctx.account_id, qctx.aws_region, filter_id) else {
+            return rds_err(qctx, 404u16, "DBInstanceNotFound", "DBInstance $filter_id not found.")
+        }
+        let .Some(inst) = s.instances.get_cloned(key) else {
+            return rds_err(qctx, 404u16, "DBInstanceNotFound", "DBInstance $filter_id not found.")
+        }
+        if inst.status_pending {
+            inst.status = inst.status_settled.clone()
+            inst.status_pending = false
+            inst.latest_restorable_time = qctx.now_iso.clone()
+            s.instances.insert(key, inst.clone())
+        }
+        let w = floci_core.XmlWriter.new()
+        w.open("DBInstances")
+        write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+        w.close("DBInstances")
+        return rds_ok(qctx, w.finish())
+    }
+
+    let w = floci_core.XmlWriter.new()
+    w.open("DBInstances")
+    let keys = s.instances.keys()
+    keys.sort()
+    for k in keys {
+        if s.instances.get_cloned(k) is .Some(inst) {
+            if inst.account_id != qctx.account_id || inst.aws_region != qctx.aws_region {
+                continue
+            }
+            if inst.status_pending {
+                inst.status = inst.status_settled.clone()
+                inst.status_pending = false
+                inst.latest_restorable_time = qctx.now_iso.clone()
+                s.instances.insert(k.clone(), inst.clone())
+            }
+            write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+        }
+    }
+    w.close("DBInstances")
+    rds_ok(qctx, w.finish())
+}
+
+priv fn handle_modify_db_instance(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Net, std.sys.Clock } {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if inst.status == "stopped" || (inst.status_pending && inst.status_settled == "stopped") {
+        return rds_err(qctx, 400u16, "InvalidDBInstanceState", "DBInstance ${inst.id} is in stopped state and cannot be modified.")
+    }
+    let is_member = !inst.db_cluster_identifier.is_empty()
+
+    // ── Phase 1: Atomic validation BEFORE any mutation! ──────────────────────
+    let new_engine_version = inst.engine_version.clone()
+    if qctx.params.get("EngineVersion") is .Some(req_ev) {
+        if !req_ev.is_empty() {
+            let resolved_ev = resolve_engine_version(inst.engine, req_ev)
+            let cur_maj = major_version_of(inst.engine, inst.engine_version)
+            let new_maj = major_version_of(inst.engine, resolved_ev)
+            if cur_maj != new_maj {
+                return rds_err(
+                    qctx,
+                    400u16,
+                    "InvalidParameterCombination",
+                    "Major version upgrade from ${inst.engine_version} to $resolved_ev is not supported in place.",
+                )
+            }
+            new_engine_version = resolved_ev
+        }
+    }
+
+    let new_allocated = inst.allocated_storage
+    if qctx.params.get_i64("AllocatedStorage") is .Some(req_alloc) {
+        match resolved_resized_storage(inst.engine, inst.storage_type, inst.allocated_storage, req_alloc) {
+            .Ok(resolved) => new_allocated = resolved,
+            .Err(e) => return rds_err(qctx, e.0, e.1, e.2),
+        }
+    }
+
+    let new_storage_type = inst.storage_type.clone()
+    if qctx.params.get("StorageType") is .Some(req_st) {
+        if !req_st.is_empty() && !is_member && !is_aurora_engine(inst.engine) {
+            if !is_valid_instance_storage_type(req_st) {
+                return rds_err(qctx, 400u16, "StorageTypeNotSupported", "Floci supports the gp2, gp3, io1 and io2 storage types for DB instances.")
+            }
+            new_storage_type = req_st
+        }
+    }
+
+    // Validate MaxAllocatedStorage against the instance's CURRENT allocatedStorage (per AWS/Floci RdsAutoscalingMinimumTest!).
+    let max_alloc_opt = qctx.params.get_i64("MaxAllocatedStorage")
+    if validate_autoscaling_minimum(inst.engine, inst.db_cluster_identifier, inst.allocated_storage, max_alloc_opt) is .Err(e) {
+        return rds_err(qctx, e.0, e.1, e.2)
+    }
+
+    let new_ca_id = inst.ca_certificate_identifier.clone()
+    if qctx.params.get("CACertificateIdentifier") is .Some(req_ca) {
+        if !req_ca.is_empty() {
+            let ov_key = "${inst.account_id}|${inst.aws_region}"
+            let cust_ov = s.certificate_overrides.get_cloned(ov_key) ?? ""
+            if find_ca_certificate(inst.aws_region, req_ca, cust_ov) is .None {
+                return rds_err(qctx, 400u16, "InvalidParameterValue", "Invalid CACertificateIdentifier: $req_ca")
+            }
+            new_ca_id = req_ca
+        }
+    }
+
+    let new_og = inst.option_group_name.clone()
+    if qctx.params.get("OptionGroupName") is .Some(req_og) {
+        if !req_og.is_empty() {
+            if parse_managed_option_group(req_og) is .None {
+                let og_key = scoped_key(qctx.account_id, qctx.aws_region, req_og)
+                if !s.option_groups.contains(og_key) {
+                    return rds_err(qctx, 404u16, "OptionGroupNotFoundFault", "OptionGroup $req_og not found.")
+                }
+            }
+            new_og = req_og
+        }
+    }
+
+    let sg_ids = parse_string_list_param(qctx.params, "VpcSecurityGroupIds", "VpcSecurityGroupId")
+    if !sg_ids.is_empty() {
+        if validate_security_groups(ctx, sg_ids) is .Err(e) {
+            return rds_err(qctx, e.0, e.1, e.2)
+        }
+    }
+
+    // ── Phase 2: Commit validated mutations ──────────────────────────────────
+    if inst.status_pending {
+        inst.status = inst.status_settled.clone()
+        inst.status_pending = false
+    }
+    inst.engine_version = new_engine_version
+    inst.allocated_storage = new_allocated
+    inst.storage_type = new_storage_type
+    inst.ca_certificate_identifier = new_ca_id
+    inst.option_group_name = new_og
+    if !sg_ids.is_empty() {
+        inst.vpc_security_group_ids = sg_ids
+    }
+    if max_alloc_opt is .Some(max_val) {
+        if max_val <= 0i64 {
+            inst.has_max_allocated_storage = false
+            inst.max_allocated_storage = 0i64
+        } else {
+            inst.has_max_allocated_storage = true
+            inst.max_allocated_storage = max_val
+        }
+    }
+    if qctx.params.get("DBInstanceClass") is .Some(cls) {
+        if !cls.is_empty() {
+            inst.db_instance_class = cls
+        }
+    }
+    if qctx.params.get_i64("Iops") is .Some(iv) {
+        if iv > 0i64 {
+            inst.has_iops = true
+            inst.iops = iv
+        } else {
+            inst.has_iops = false
+            inst.iops = 0i64
+        }
+    }
+    if qctx.params.get_i64("StorageThroughput") is .Some(tv) {
+        if tv > 0i64 {
+            inst.has_storage_throughput = true
+            inst.storage_throughput = tv
+        } else {
+            inst.has_storage_throughput = false
+            inst.storage_throughput = 0i64
+        }
+    }
+    if qctx.params.get("MasterUserPassword") is .Some(pwd) {
+        if !pwd.is_empty() && !is_member {
+            inst.master_password = pwd.clone()
+            if inst.master_user_secret is .Some(sec) {
+                effects.push(.RotateManagedSecret {
+                    account_id: inst.account_id.clone(),
+                    aws_region: inst.aws_region.clone(),
+                    secret_arn: sec.secret_arn.clone(),
+                    new_password: pwd,
+                })
+            }
+        }
+    }
+    if qctx.params.get_bool("EnableIAMDatabaseAuthentication") is .Some(iam) {
+        if !is_member {
+            inst.iam_database_authentication_enabled = iam
+        }
+    }
+    if qctx.params.get_bool("PubliclyAccessible") is .Some(pa) {
+        inst.publicly_accessible = pa
+    }
+    if qctx.params.get_bool("MultiAZ") is .Some(maz) {
+        inst.multi_az = maz
+    }
+    if qctx.params.get_bool("AutoMinorVersionUpgrade") is .Some(amv) {
+        inst.auto_minor_version_upgrade = amv
+    }
+    if qctx.params.get_i64("PromotionTier") is .Some(pt) {
+        inst.has_promotion_tier = true
+        inst.promotion_tier = pt
+        if !inst.db_cluster_identifier.is_empty() {
+            let pck = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
+            if s.clusters.get_cloned(pck) is .Some(pc) {
+                let new_members: Vec<DbClusterMemberRecord> = []
+                for m in pc.members {
+                    if m.db_instance_identifier == inst.id {
+                        let mm = m.clone()
+                        mm.promotion_tier = pt
+                        new_members.push(mm)
+                    } else {
+                        new_members.push(m.clone())
+                    }
+                }
+                pc.members = new_members
+                s.clusters.insert(pck, pc)
+            }
+        }
+    }
+    if qctx.params.get_bool("DeletionProtection") is .Some(dp) {
+        inst.deletion_protection = dp
+    }
+    if qctx.params.get_bool("CopyTagsToSnapshot") is .Some(ct) {
+        inst.copy_tags_to_snapshot = ct
+    }
+    if qctx.params.get_i64("BackupRetentionPeriod") is .Some(br) {
+        inst.backup_retention_period = br
+    }
+    if qctx.params.get("PreferredBackupWindow") is .Some(bw) {
+        inst.preferred_backup_window = bw
+    }
+    if qctx.params.get("PreferredMaintenanceWindow") is .Some(mw) {
+        inst.preferred_maintenance_window = mw
+    }
+    if qctx.params.get("DBParameterGroupName") is .Some(pgn) {
+        if !pgn.is_empty() && pgn != inst.db_parameter_group_name {
+            inst.db_parameter_group_name = pgn
+            inst.parameter_apply_status = "pending-reboot"
+        }
+    }
+
+    inst.latest_restorable_time = qctx.now_iso.clone()
+    s.instances.insert(key, inst.clone())
+    sync_instance_listener(s, mut rt, inst, qctx, .None)
+
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_delete_db_instance(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    if inst.deletion_protection {
+        return rds_err(qctx, 400u16, "InvalidParameterCombination", "Cannot delete protected DB Instance, please disable deletion protection and try again.")
+    }
+
+    let skip_final = qctx.params.get_bool("SkipFinalSnapshot") ?? false
+    let final_snap_id = qctx.params.get("FinalDBSnapshotIdentifier") ?? ""
+    if !skip_final && !final_snap_id.is_empty() {
+        let skey = scoped_key(inst.account_id, inst.aws_region, final_snap_id)
+        let sql_snap_key = "snap:$skey"
+        let _ = rt.capture_snapshot(inst.db_key, sql_snap_key)
+        let stags: Map<str, str> = if inst.copy_tags_to_snapshot { inst.tags.clone() } else { Map.new() }
+        s.snapshots.insert(skey, build_db_snapshot_from_instance(qctx, inst, final_snap_id, sql_snap_key, stags))
+    }
+
+    // Retain DBInstanceAutomatedBackup when BackupRetentionPeriod > 0 and DeleteAutomatedBackups != true!
+    let del_auto = qctx.params.get_bool("DeleteAutomatedBackups") ?? false
+    if inst.backup_retention_period > 0i64 && !del_auto && inst.db_cluster_identifier.is_empty() {
+        let ab_key = scoped_key(inst.account_id, inst.aws_region, inst.dbi_resource_id)
+        let ab_sql_key = "ab:$ab_key"
+        let _ = rt.capture_snapshot(inst.db_key, ab_sql_key)
+        s.automated_backups.insert(ab_key, build_auto_backup_record(qctx, inst, inst.account_id, inst.aws_region, "retained", inst.kms_key_id, inst.backup_retention_period, [], ab_sql_key))
+    }
+
+    // Remove from parent cluster members if applicable.
+    if !inst.db_cluster_identifier.is_empty() {
+        let ckey = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
+        if s.clusters.get_cloned(ckey) is .Some(pc) {
+            let kept: Vec<DbClusterMemberRecord> = []
+            for m in pc.members {
+                if !floci_core.eq_ascii_ci(m.db_instance_identifier, inst.id) {
+                    kept.push(m.clone())
+                }
+            }
+            pc.members = kept
+            s.clusters.insert(ckey, pc)
+        }
+    }
+
+    if inst.master_user_secret is .Some(sec) {
+        effects.push(.DeleteManagedSecret {
+            account_id: inst.account_id.clone(),
+            aws_region: inst.aws_region.clone(),
+            secret_arn: sec.secret_arn.clone(),
+        })
+    }
+
+    let _ = s.instances.remove(key)
+    let shares_cluster_port = is_neptune_engine(inst.engine) && !inst.db_cluster_identifier.is_empty()
+    if !shares_cluster_port {
+        s.release_port(inst.port, key)
+        rt.remove_listener(inst.port)
+    }
+    if inst.db_cluster_identifier.is_empty() {
+        rt.drop_db(inst.db_key)
+    }
+
+    inst.status = "deleting"
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_lifecycle_db_instance(
+    mut s: RdsState,
+    qctx: RdsQueryContext,
+    transient_status: str,
+    settled_status: str,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let eff_status = if inst.status_pending { inst.status_settled.clone() } else { inst.status.clone() }
+    if settled_status == "stopped" && eff_status == "stopped" {
+        return rds_err(qctx, 400u16, "InvalidDBInstanceState", "DBInstance ${inst.id} is already stopped.")
+    }
+    if settled_status == "available" && transient_status == "starting" && eff_status != "stopped" {
+        return rds_err(qctx, 400u16, "InvalidDBInstanceState", "DBInstance ${inst.id} is not stopped.")
+    }
+    inst.status = transient_status.clone()
+    inst.status_pending = true
+    inst.status_settled = settled_status.clone()
+    s.instances.insert(key, inst.clone())
+    s.record_event(mut effects, RdsEventInput {
+        account_id: inst.account_id.clone(),
+        aws_region: inst.aws_region.clone(),
+        source_type: "db-instance",
+        source_id: inst.id.clone(),
+        source_arn: inst.arn.clone(),
+        category: "availability",
+        message: "DB instance transitioned to $transient_status",
+        timestamp: qctx.now_iso.clone(),
+    })
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_reboot_db_instance(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Net, std.sys.Clock } {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    inst.status = "rebooting"
+    inst.status_pending = true
+    inst.status_settled = "available"
+    inst.parameter_apply_status = "in-sync"
+    s.instances.insert(key, inst.clone())
+
+    // Apply static parameters (including rds.logical_replication!) on reboot to both instance AND parent cluster writer!
+    let logical = effective_logical_repl_for_instance(s, qctx, inst)
+    sync_instance_listener(s, mut rt, inst, qctx, .Some(logical))
+    if !inst.db_cluster_identifier.is_empty() {
+        let ckey = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
+        if s.clusters.get_cloned(ckey) is .Some(c) {
+            for i in 0u64..c.members.len() {
+                if floci_core.eq_ascii_ci(c.members[i].db_instance_identifier, inst.id) {
+                    c.members[i].db_cluster_parameter_group_status = "in-sync"
+                }
+            }
+            s.clusters.insert(ckey, c.clone())
+            sync_cluster_listener(s, mut rt, c, qctx, .Some(logical))
+        }
+    }
+    s.record_event(mut effects, RdsEventInput {
+        account_id: inst.account_id.clone(),
+        aws_region: inst.aws_region.clone(),
+        source_type: "db-instance",
+        source_id: inst.id.clone(),
+        source_arn: inst.arn.clone(),
+        category: "availability",
+        message: "DB instance rebooted",
+        timestamp: qctx.now_iso.clone(),
+    })
+
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_create_read_replica(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw_id = qctx.params.get("DBInstanceIdentifier") ?? ""
+    let src_id = qctx.params.get("SourceDBInstanceIdentifier") ?? ""
+    if raw_id.is_empty() || src_id.is_empty() {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "DBInstanceIdentifier and SourceDBInstanceIdentifier are required.")
+    }
+    let id = floci_core.ascii_lower(raw_id)
+    let key = scoped_key(qctx.account_id, qctx.aws_region, id)
+    if s.instances.contains(key) {
+        return rds_err(qctx, 400u16, "DBInstanceAlreadyExists", "DB instance $id already exists.")
+    }
+    let .Some(src_key) = find_instance_key(s, qctx.account_id, qctx.aws_region, src_id) else {
+        return rds_err(qctx, 404u16, "DBInstanceNotFound", "Source DBInstance $src_id not found.")
+    }
+    let .Some(src) = s.instances.get_cloned(src_key) else {
+        return rds_err(qctx, 404u16, "DBInstanceNotFound", "Source DBInstance $src_id not found.")
+    }
+
+    let raw_st = qctx.params.get("StorageType") ?? ""
+    let storage_type = if raw_st.is_empty() {
+        src.storage_type.clone()
+    } else {
+        if !is_valid_instance_storage_type(raw_st) {
+            return rds_err(qctx, 400u16, "StorageTypeNotSupported", "Floci supports the gp2, gp3, io1 and io2 storage types for DB instances.")
+        }
+        raw_st
+    }
+
+    let tmp_snap = "replica-$key"
+    let _ = rt.capture_snapshot(src.db_key, tmp_snap)
+    let port = s.allocate_port(key, (qctx.params.get_u64("Port") ?? 0u64).to_u16())
+    let res_id = s.next_resource_id("db-")
+    let arn = "arn:${qctx.partition}:rds:${qctx.aws_region}:${qctx.account_id}:db:$id"
+    let db_key = "db:$key"
+    let iam_enabled = qctx.params.get_bool("EnableIAMDatabaseAuthentication") ?? false
+    let tags = parse_tags_param(qctx.params, "Tags")
+
+    let rep = DbInstanceRecord {
+        account_id: qctx.account_id.clone(),
+        aws_region: qctx.aws_region.clone(),
+        service_kind: src.service_kind.clone(),
+        id: id.clone(),
+        arn,
+        dbi_resource_id: res_id,
+        db_cluster_identifier: "",
+        engine: src.engine.clone(),
+        engine_version: src.engine_version.clone(),
+        db_instance_class: qctx.params.get("DBInstanceClass") ?? src.db_instance_class.clone(),
+        status: "creating",
+        status_pending: true,
+        status_settled: "available",
+        endpoint_address: effective_proxy_host(ctx),
+        port,
+        hosted_zone_id: rds_hosted_zone_id(qctx.aws_region),
+        master_username: src.master_username.clone(),
+        master_password: src.master_password.clone(),
+        manage_master_user_password: false,
+        master_user_secret: .None,
+        db_name: src.db_name.clone(),
+        allocated_storage: src.allocated_storage,
+        has_max_allocated_storage: false,
+        max_allocated_storage: 0i64,
+        storage_type,
+        has_iops: false,
+        iops: 0i64,
+        has_storage_throughput: false,
+        storage_throughput: 0i64,
+        storage_encrypted: src.storage_encrypted,
+        kms_key_id: src.kms_key_id.clone(),
+        publicly_accessible: qctx.params.get_bool("PubliclyAccessible") ?? src.publicly_accessible,
+        multi_az: qctx.params.get_bool("MultiAZ") ?? false,
+        availability_zone: qctx.params.get("AvailabilityZone") ?? src.availability_zone.clone(),
+        secondary_availability_zone: "",
+        auto_minor_version_upgrade: qctx.params.get_bool("AutoMinorVersionUpgrade") ?? true,
+        iam_database_authentication_enabled: iam_enabled,
+        deletion_protection: qctx.params.get_bool("DeletionProtection") ?? false,
+        copy_tags_to_snapshot: qctx.params.get_bool("CopyTagsToSnapshot") ?? false,
+        backup_retention_period: 0i64,
+        preferred_backup_window: src.preferred_backup_window.clone(),
+        preferred_maintenance_window: src.preferred_maintenance_window.clone(),
+        db_subnet_group_name: qctx.params.get("DBSubnetGroupName") ?? src.db_subnet_group_name.clone(),
+        db_parameter_group_name: qctx.params.get("DBParameterGroupName") ?? src.db_parameter_group_name.clone(),
+        parameter_apply_status: "in-sync",
+        option_group_name: qctx.params.get("OptionGroupName") ?? src.option_group_name.clone(),
+        ca_certificate_identifier: src.ca_certificate_identifier.clone(),
+        license_model: src.license_model.clone(),
+        vpc_security_group_ids: src.vpc_security_group_ids.clone(),
+        associated_roles: [],
+        read_replica_source_id: src.id.clone(),
+        read_replica_ids: [],
+        cloudwatch_logs_exports: [],
+        created_at: qctx.now_iso.clone(),
+        latest_restorable_time: qctx.now_iso.clone(),
+        db_key: db_key.clone(),
+        tags,
+    }
+    src.read_replica_ids.push(id)
+    s.instances.insert(src_key, src)
+    let _ = rt.restore_snapshot(tmp_snap, DbOpenConfig {
+        db_key,
+        engine: rep.engine.clone(),
+        db_name: rep.db_name.clone(),
+        master_user: rep.master_username.clone(),
+        master_password: rep.master_password.clone(),
+        logical_replication: false,
+    })
+    s.instances.insert(key, rep.clone())
+    sync_instance_listener(s, mut rt, rep, qctx, .Some(false))
+
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, rep, resolve_subnet_group_for_instance(s, rep), ca_cert_for_instance(s, rep))
+    rds_ok(qctx, w.finish(), std.mem.replace(mut effects, []))
+}
+
+priv fn handle_promote_read_replica(mut s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let old_src = inst.read_replica_source_id.clone()
+    inst.read_replica_source_id = ""
+    if qctx.params.get_i64("BackupRetentionPeriod") is .Some(br) {
+        inst.backup_retention_period = br
+    }
+    s.instances.insert(key, inst.clone())
+    if !old_src.is_empty() {
+        let skey = scoped_key(inst.account_id, inst.aws_region, old_src)
+        if s.instances.get_cloned(skey) is .Some(src) {
+            let kept: Vec<str> = []
+            for r in src.read_replica_ids {
+                if !floci_core.eq_ascii_ci(r, inst.id) {
+                    kept.push(r.clone())
+                }
+            }
+            src.read_replica_ids = kept
+            s.instances.insert(skey, src)
+        }
+    }
+    let w = floci_core.XmlWriter.new()
+    write_db_instance_xml(mut w, inst, resolve_subnet_group_for_instance(s, inst), ca_cert_for_instance(s, inst))
+    rds_ok(qctx, w.finish())
+}
+
+priv fn handle_promote_read_replica_cluster(mut s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult {
+    let raw_id = qctx.params.get("DBClusterIdentifier") ?? ""
+    let .Some(key) = find_cluster_key(s, qctx.account_id, qctx.aws_region, raw_id) else {
+        return rds_err(qctx, 404u16, "DBClusterNotFoundFault", "DBCluster $raw_id not found.")
+    }
+    let .Some(c) = s.clusters.get_view(key) else {
+        return rds_err(qctx, 404u16, "DBClusterNotFoundFault", "DBCluster $raw_id not found.")
+    }
+    let w = floci_core.XmlWriter.new()
+    write_db_cluster_xml(mut w, c)
+    rds_ok(qctx, w.finish())
+}
+
+priv fn handle_restore_db_instance_from_snapshot(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw_id = qctx.params.get("DBInstanceIdentifier") ?? ""
+    let snap_id = extract_snapshot_id_from_ref(qctx.params.get("DBSnapshotIdentifier") ?? "")
+    if raw_id.is_empty() || snap_id.is_empty() {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "DBInstanceIdentifier and DBSnapshotIdentifier are required.")
+    }
+    let id = floci_core.ascii_lower(raw_id)
+    let key = scoped_key(qctx.account_id, qctx.aws_region, id)
+    if s.instances.contains(key) {
+        return rds_err(qctx, 400u16, "DBInstanceAlreadyExists", "DB instance $id already exists.")
+    }
+    let skey = scoped_key(qctx.account_id, qctx.aws_region, snap_id)
+    let .Some(snap) = s.snapshots.get_cloned(skey) else {
+        return rds_err(qctx, 404u16, "DBSnapshotNotFound", "DBSnapshot $snap_id not found.")
+    }
+
+    let raw_st = qctx.params.get("StorageType") ?? ""
+    let storage_type = if raw_st.is_empty() {
+        snap.storage_type.clone()
+    } else {
+        if !is_valid_instance_storage_type(raw_st) {
+            return rds_err(qctx, 400u16, "StorageTypeNotSupported", "Floci supports the gp2, gp3, io1 and io2 storage types for DB instances.")
+        }
+        raw_st
+    }
+
+    // IAM auth defaults to FALSE on snapshot restore unless explicitly passed!
+    finalize_restored_instance(mut s, mut rt, qctx, ctx, mut effects, id, key, RestoredInstanceSource {
+        service_kind: snap.service_kind.clone(),
+        engine: snap.engine.clone(),
+        engine_version: snap.engine_version.clone(),
+        default_class: "db.t3.micro",
+        master_username: snap.master_username.clone(),
+        master_password: snap.master_password.clone(),
+        default_db_name: snap.db_name.clone(),
+        allocated_storage: snap.allocated_storage,
+        storage_type,
+        storage_encrypted: snap.encrypted,
+        kms_key_id: snap.kms_key_id.clone(),
+        default_az: snap.availability_zone.clone(),
+        default_og: snap.option_group_name.clone(),
+        sql_snapshot_key: snap.sql_snapshot_key.clone(),
+    })
+}
+
+priv fn handle_restore_db_instance_pitr(
+    mut s: RdsState,
+    mut rt: RdsSqlRuntime,
+    qctx: RdsQueryContext,
+    ctx: RdsContext,
+    mut effects: Vec<RdsSideEffect>,
+) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw_id = qctx.params.get("TargetDBInstanceIdentifier") ?? ""
+    let src_id = qctx.params.get("SourceDBInstanceIdentifier") ?? ""
+    let src_res_id = qctx.params.get("SourceDbiResourceId") ?? ""
+    if raw_id.is_empty() || (src_id.is_empty() && src_res_id.is_empty()) {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "TargetDBInstanceIdentifier and SourceDBInstanceIdentifier or SourceDbiResourceId are required.")
+    }
+    let id = floci_core.ascii_lower(raw_id)
+    let key = scoped_key(qctx.account_id, qctx.aws_region, id)
+    if s.instances.contains(key) {
+        return rds_err(qctx, 400u16, "DBInstanceAlreadyExists", "DB instance $id already exists.")
+    }
+
+    // Resolve from either live instance OR retained automated backup!
+    let src_engine = ""
+    let src_version = ""
+    let src_class = "db.t3.micro"
+    let src_alloc = 20i64
+    let src_st = "gp2"
+    let src_user = "admin"
+    let src_pwd = "password"
+    let src_db = ""
+    let src_az = "${qctx.aws_region}a"
+    let src_og = ""
+    let src_enc = false
+    let src_kms = ""
+    let snap_to_restore = ""
+
+    let src_earliest = ""
+    let found_source = false
+    if !src_id.is_empty() {
+        if find_instance_key(s, qctx.account_id, qctx.aws_region, src_id) is .Some(skey) {
+            if s.instances.get_cloned(skey) is .Some(src) {
+                found_source = true
+                src_earliest = src.created_at.clone()
+                src_engine = src.engine.clone()
+                src_version = src.engine_version.clone()
+                src_class = src.db_instance_class.clone()
+                src_alloc = src.allocated_storage
+                src_st = src.storage_type.clone()
+                src_user = src.master_username.clone()
+                src_pwd = src.master_password.clone()
+                src_db = src.db_name.clone()
+                src_az = src.availability_zone.clone()
+                src_og = src.option_group_name.clone()
+                src_enc = src.storage_encrypted
+                src_kms = src.kms_key_id.clone()
+                snap_to_restore = "pitr-inst-$key"
+                let _ = rt.capture_snapshot(src.db_key, snap_to_restore)
+            }
+        }
+    }
+    if !found_source {
+        for ab in s.automated_backups.values() {
+            if ab.account_id == qctx.account_id && ab.aws_region == qctx.aws_region
+                && ((!src_res_id.is_empty() && ab.dbi_resource_id == src_res_id)
+                    || (!src_id.is_empty() && floci_core.eq_ascii_ci(ab.db_instance_identifier, src_id))) {
+                found_source = true
+                src_engine = ab.engine.clone()
+                src_version = ab.engine_version.clone()
+                src_alloc = ab.allocated_storage
+                src_st = ab.storage_type.clone()
+                src_user = ab.master_username.clone()
+                src_pwd = ab.master_password.clone()
+                src_db = ab.db_name.clone()
+                src_az = ab.availability_zone.clone()
+                src_og = ab.option_group_name.clone()
+                src_enc = ab.encrypted
+                src_kms = ab.kms_key_id.clone()
+                snap_to_restore = ab.sql_snapshot_key.clone()
+                break
+            }
+        }
+    }
+    if !found_source {
+        return rds_err(qctx, 404u16, "DBInstanceNotFound", "Source DBInstance or AutomatedBackup not found.")
+    }
+    if qctx.params.get("RestoreTime") is .Some(rt_str) {
+        if !rt_str.is_empty() && !src_earliest.is_empty() && rt_str < src_earliest {
+            return rds_err(qctx, 400u16, "InvalidRestoreFault", "Cannot restore to $rt_str: before earliest restorable time $src_earliest.")
+        }
+    }
+
+    let raw_st = qctx.params.get("StorageType") ?? ""
+    let storage_type = if raw_st.is_empty() {
+        src_st
+    } else {
+        if !is_valid_instance_storage_type(raw_st) {
+            return rds_err(qctx, 400u16, "StorageTypeNotSupported", "Floci supports the gp2, gp3, io1 and io2 storage types for DB instances.")
+        }
+        raw_st
+    }
+
+    finalize_restored_instance(mut s, mut rt, qctx, ctx, mut effects, id, key, RestoredInstanceSource {
+        service_kind: qctx.service_kind.clone(),
+        engine: src_engine,
+        engine_version: src_version,
+        default_class: src_class,
+        master_username: src_user,
+        master_password: src_pwd,
+        default_db_name: src_db,
+        allocated_storage: src_alloc,
+        storage_type,
+        storage_encrypted: src_enc,
+        kms_key_id: src_kms,
+        default_az: src_az,
+        default_og: src_og,
+        sql_snapshot_key: snap_to_restore,
+    })
+}
+
+priv fn handle_add_role_to_db_instance(mut s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let iid = inst.id.clone()
+    let role_arn = qctx.params.get("RoleArn") ?? ""
+    let feature = qctx.params.get("FeatureName") ?? ""
+    if !is_supported_role_feature(inst.engine, feature) {
+        return rds_err(qctx, 400u16, "InvalidParameterValue", "Feature $feature is not supported for engine ${inst.engine}.")
+    }
+    for r in inst.associated_roles {
+        if (r.role_arn == role_arn && r.feature_name == feature) || (!feature.is_empty() && r.feature_name == feature) {
+            return rds_err(qctx, 400u16, "DBInstanceRoleAlreadyExists", "Role $role_arn is already associated with DB instance $iid.")
+        }
+    }
+    inst.associated_roles.push(DbRoleAssociationRecord {
+        role_arn,
+        feature_name: feature,
+        status: "ACTIVE",
+    })
+    s.instances.insert(key, inst)
+    rds_empty_ok(qctx)
+}
+
+priv fn handle_remove_role_from_db_instance(mut s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult {
+    let (key, inst) = match lookup_instance_or_err(s, qctx) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let iid = inst.id.clone()
+    let role_arn = qctx.params.get("RoleArn") ?? ""
+    let feature = qctx.params.get("FeatureName") ?? ""
+    let kept: Vec<DbRoleAssociationRecord> = []
+    let found = false
+    for r in inst.associated_roles {
+        if r.role_arn == role_arn && (feature.is_empty() || r.feature_name == feature) {
+            found = true
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    if !found {
+        return rds_err(qctx, 404u16, "DBInstanceRoleNotFound", "Role $role_arn is not associated with DB instance $iid.")
+    }
+    inst.associated_roles = kept
+    s.instances.insert(key, inst)
+    rds_empty_ok(qctx)
+}

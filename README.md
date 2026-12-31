@@ -206,14 +206,15 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
   <img src="assets/architecture.svg" alt="blood-floci Capability-Isolated Architecture" width="960" />
 </p>
 
-27 packages enforced by [bandage.toml](bandage.toml) separate 21 pure service packages (`caps: []`, runnable on Blood's fast VM test lane) from 6 capability-isolated I/O packages (`pkg/gateway`, `pkg/storage`, `pkg/rds`, `pkg/lambda`, `pkg/docker`, `pkg/bench`). See the in-repo [Bloody documentation site](docs/), [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, and [ROADMAP.md](ROADMAP.md) for upcoming waves.
+28 packages enforced by [bandage.toml](bandage.toml) separate 22 pure service/foundation packages (`caps: []`, runnable on Blood's fast VM test lane) from 6 capability-isolated I/O packages (`pkg/gateway`, `pkg/storage`, `pkg/rds`, `pkg/lambda`, `pkg/docker`, `pkg/bench`). See the in-repo [Bloody documentation site](docs/), [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, and [ROADMAP.md](ROADMAP.md) for upcoming waves.
 
 <details>
-<summary>All 27 packages &amp; capabilities</summary>
+<summary>All 28 packages &amp; capabilities</summary>
 
 | Package | Caps | Responsibility |
 | --- | --- | --- |
-| `pkg/core` | `[]` | 6-protocol classifier (JSON 1.0/1.1, Query XML, REST-XML, REST-JSON, Smithy `rpc-v2-cbor`), JSON↔CBOR bridge, SigV4/SigV2, XML/JSON/Query codecs, SHA-256/MD5/CRC32 |
+| `pkg/core` | `[]` | 6-protocol classifier (JSON 1.0/1.1, Query XML, REST-XML, REST-JSON, Smithy `rpc-v2-cbor`), JSON↔CBOR bridge, SigV4/SigV2, HTTP/1.1 wire codecs, XML/JSON/Query codecs, SHA-256/MD5/CRC32, canonical 153-service catalog |
+| `pkg/crypto_prim` | `[]` | Shared pure-Blood BigUint, RSA, ASN.1 DER, PKCS#1/SPKI/PKCS#8, ECDSA (P-256/P-384/secp256k1), and X.509 primitives (restricted via Bandage to `pkg/kms`, `pkg/edge`, `pkg/cognito`) |
 | `pkg/iam` | `[]` | STS (`GetCallerIdentity`, `AssumeRole*`, `GetSessionToken`), IAM CRUD, pre-seeded AWS managed policies, Policy Evaluation & Simulation |
 | `pkg/s3` | `[]` | Path & virtual-hosted routing, `aws-chunked`, byte ranges, ETags, versioning/delete markers, multipart uploads + checksums, CORS, Bucket Notifications |
 | `pkg/s3tables` | `[]` | S3 Tables control plane (table buckets, namespaces, tables, policies, maintenance, encryption) + full Apache Iceberg REST Catalog (`/iceberg/v1/*`, snapshots, schemas, partition specs, sort orders, commit conflict detection) |
@@ -233,7 +234,7 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
 | `pkg/ec2` | `[]` | VPCs, subnets, route tables, SGs, IGWs/NATs, instances, AMIs, EBS, ENIs, launch templates, Auto Scaling, ELBv2, ECR, ECS, EKS |
 | `pkg/edge` | `[]` | ACM (X.509 issue/import/export), Route 53 & Resolver, CloudFront & KeyValueStore, SES v1 (Query XML) + SES v2 (REST-JSON) |
 | `pkg/platform` | `[]` | IoT Core + Data Plane (things, certs, policies, shadows, retained msgs, topic rules), S3 Vectors, Glue, Resource Groups, SageMaker, MQTT codec |
-| `pkg/universal` | `[]` | Botocore-compiled universal engine covering all **152 AWS services** and **10,186 operations** across all 6 wire protocols |
+| `pkg/universal` | `[]` | Botocore-compiled universal engine covering all **153 canonical AWS services** and **10,241 operations** across all 6 wire protocols |
 | `pkg/docker` | `[Net, Clock]` | Pure-Blood Docker & rootless Podman Engine HTTP/1.1 client over `AF_UNIX` & TCP (`inspect`, `exec`, `pull`, `restart`, `logs`, readiness probes, reachability, orphan reconciliation; restricted to `pkg/lambda`, `pkg/rds`, and `pkg/gateway`) |
 | `pkg/storage` | `[Fs, Clock]` | In-memory & crash-safe persistent storage backed by pure-Blood `kv.KvDb` LSM WAL |
 | `pkg/rds` | `[Clock, Fs, Net, Random, Stdio]` | RDS, Aurora, DocumentDB & Neptune control planes, RDS Data API, PG v3 wire/SCRAM-SHA-256 client, embedded `bsqlite` SQL engine, and live Docker/Podman Postgres/MySQL/MariaDB/Mongo/Gremlin backends |

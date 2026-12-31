@@ -147,17 +147,39 @@ priv fn write_acm_cert_summary(mut w: std.json.Writer, c: AcmCertificate) {
     w.end_object()
 }
 
+priv fn lookup_acm_cert(
+    s: EdgeState,
+    body: std.json.Value,
+    req_id: str,
+) -> Result<(str, AcmCertificate), EdgeDispatchResult> {
+    let arn = floci_core.json_str_or(body, "CertificateArn", "")
+    let .Some(cert) = s.acm_certs.lookup(arn) else {
+        return .Err(acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id))
+    }
+    .Ok((move arn, move cert))
+}
+
+priv fn acm_save_and_return_arn(
+    mut s: EdgeState,
+    arn: str,
+    move cert: AcmCertificate,
+    req_id: str,
+) -> EdgeDispatchResult {
+    let _ = s.acm_certs.put(arn.clone(), move cert)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("CertificateArn", arn)
+    w.end_object()
+    acm_ok(w.finish(), req_id)
+}
+
 /// Dispatches an AWS Certificate Manager (`CertificateManager.*`, JSON 1.1) operation.
 pub fn EdgeState.handle_acm(
     mut s: EdgeState,
     operation: str,
     req: floci_core.AwsRequest,
 ) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let body = floci_core.parse_json_or_empty(req.body)
-    let aws_region = req.caller.aws_region.clone()
-    let account_id = req.caller.account_id.clone()
-    let partition = req.caller.partition.clone()
+    let (req_id, body, aws_region, account_id, partition) = edge_json_req_ctx(req)
     let now_secs = req.caller.now_epoch_secs()
 
     if operation == "RequestCertificate" {
@@ -217,7 +239,7 @@ pub fn EdgeState.handle_acm(
 
         let cert_id = s.rng.next_uuid()
         let arn = floci_core.build_arn(partition, "acm", aws_region, account_id, "certificate/$cert_id")
-        let bundle = generate_acm_cert_bundle(mut s.rng, domain, sans, key_alg, now_secs)
+        let bundle = floci_crypto_prim.generate_acm_cert_bundle(mut s.rng, domain, sans, key_alg, now_secs)
         let validations = acm_build_domain_validations(mut s.rng, sans, val_method)
         let tags = edge_parse_kv_tags(body)
 
@@ -273,17 +295,17 @@ pub fn EdgeState.handle_acm(
             .None => "",
         }
 
-        let .Some(parsed_cert) = parse_x509_cert_pem(cert_pem) else {
+        let .Some(parsed_cert) = floci_crypto_prim.parse_x509_cert_pem(cert_pem) else {
             return acm_err("ValidationException", "The certificate is not a valid PEM-encoded X.509 certificate.", req_id)
         }
-        let .Some(parsed_key) = parse_private_key_pem(key_pem) else {
+        let .Some(parsed_key) = floci_crypto_prim.parse_private_key_pem(key_pem) else {
             return acm_err("ValidationException", "The private key is not a valid PEM-encoded private key.", req_id)
         }
-        if !cert_and_key_match(parsed_cert, parsed_key) {
+        if !floci_crypto_prim.cert_and_key_match(parsed_cert, parsed_key) {
             return acm_err("ValidationException", "The private key does not match the certificate public key.", req_id)
         }
         if !chain_pem.is_empty() {
-            let .Some(_) = parse_x509_cert_pem(chain_pem) else {
+            let .Some(_) = floci_crypto_prim.parse_x509_cert_pem(chain_pem) else {
                 return acm_err("ValidationException", "The certificate chain is not a valid PEM-encoded X.509 certificate.", req_id)
             }
         }
@@ -308,7 +330,7 @@ pub fn EdgeState.handle_acm(
             edge_parse_kv_tags(body)
         }
 
-        let norm_pkcs8_pem = pem_encode("PRIVATE KEY", parsed_key.pkcs8_der)
+        let norm_pkcs8_pem = floci_crypto_prim.pem_encode("PRIVATE KEY", parsed_key.pkcs8_der)
         let cert = AcmCertificate {
             arn: arn.clone(),
             account_id,
@@ -334,19 +356,13 @@ pub fn EdgeState.handle_acm(
             domain_validations: [],
             tags,
         }
-        let _ = s.acm_certs.put(arn.clone(), move cert)
-
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("CertificateArn", arn)
-        w.end_object()
-        return acm_ok(w.finish(), req_id)
+        return acm_save_and_return_arn(mut s, arn, move cert, req_id)
     }
 
     if operation == "DescribeCertificate" {
-        let arn = floci_core.json_str_or(body, "CertificateArn", "")
-        let .Some(cert) = s.acm_certs.lookup(arn) else {
-            return acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id)
+        let (_, cert) = match lookup_acm_cert(s, body, req_id) {
+            .Ok(r) => r,
+            .Err(er) => return er,
         }
         let w = std.json.Writer.new()
         w.begin_object()
@@ -357,9 +373,9 @@ pub fn EdgeState.handle_acm(
     }
 
     if operation == "GetCertificate" {
-        let arn = floci_core.json_str_or(body, "CertificateArn", "")
-        let .Some(cert) = s.acm_certs.lookup(arn) else {
-            return acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id)
+        let (_, cert) = match lookup_acm_cert(s, body, req_id) {
+            .Ok(r) => r,
+            .Err(er) => return er,
         }
         let w = std.json.Writer.new()
         w.begin_object()
@@ -391,10 +407,10 @@ pub fn EdgeState.handle_acm(
         if pass_bytes.len() < 4u64 || pass_bytes.len() > 128u64 {
             return acm_err("ValidationException", "Passphrase length must be between 4 and 128 bytes.", req_id)
         }
-        let .Some(parsed_key) = parse_private_key_pem(cert.private_key_pem) else {
+        let .Some(parsed_key) = floci_crypto_prim.parse_private_key_pem(cert.private_key_pem) else {
             return acm_err("InvalidParameterException", "Stored private key is unavailable for export.", req_id)
         }
-        let .Some(enc_pem) = encrypt_pkcs8_pem(mut s.rng, parsed_key.pkcs8_der, pass_bytes) else {
+        let .Some(enc_pem) = floci_crypto_prim.encrypt_pkcs8_pem(mut s.rng, parsed_key.pkcs8_der, pass_bytes) else {
             return acm_err("InvalidParameterException", "Failed to encrypt private key.", req_id)
         }
         let w = std.json.Writer.new()
@@ -481,7 +497,7 @@ pub fn EdgeState.handle_acm(
         let .Some(cert) = s.acm_certs.lookup(arn) else {
             return acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id)
         }
-        let bundle = generate_acm_cert_bundle(mut s.rng, cert.domain_name, cert.sans, cert.key_algorithm, now_secs)
+        let bundle = floci_crypto_prim.generate_acm_cert_bundle(mut s.rng, cert.domain_name, cert.sans, cert.key_algorithm, now_secs)
         cert.issued_at = now_secs
         cert.not_before = bundle.not_before
         cert.not_after = bundle.not_after
@@ -493,17 +509,12 @@ pub fn EdgeState.handle_acm(
     }
 
     if operation == "RevokeCertificate" {
-        let arn = floci_core.json_str_or(body, "CertificateArn", "")
-        let .Some(cert) = s.acm_certs.lookup(arn) else {
-            return acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id)
+        let (arn, cert) = match lookup_acm_cert(s, body, req_id) {
+            .Ok(r) => r,
+            .Err(er) => return er,
         }
         cert.status = "REVOKED"
-        let _ = s.acm_certs.put(arn.clone(), move cert)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("CertificateArn", arn)
-        w.end_object()
-        return acm_ok(w.finish(), req_id)
+        return acm_save_and_return_arn(mut s, arn, move cert, req_id)
     }
 
     if operation == "ResendValidationEmail" {
@@ -553,25 +564,11 @@ pub fn EdgeState.handle_acm(
     }
 
     if operation == "ListTagsForCertificate" {
-        let arn = floci_core.json_str_or(body, "CertificateArn", "")
-        let .Some(cert) = s.acm_certs.lookup(arn) else {
-            return acm_err("ResourceNotFoundException", "Certificate $arn not found.", req_id)
+        let (_, cert) = match lookup_acm_cert(s, body, req_id) {
+            .Ok(r) => r,
+            .Err(er) => return er,
         }
-        let entries = cert.tags.entries()
-        entries.sort_by({ a, b => a.0.cmp(b.0) })
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("Tags")
-        w.begin_array()
-        for pair in entries {
-            w.begin_object()
-            w.field_str("Key", pair.0)
-            w.field_str("Value", pair.1)
-            w.end_object()
-        }
-        w.end_array()
-        w.end_object()
-        return acm_ok(w.finish(), req_id)
+        return acm_ok(edge_sorted_kv_json(cert.tags, "Tags"), req_id)
     }
 
     if operation == "PutAccountConfiguration" {

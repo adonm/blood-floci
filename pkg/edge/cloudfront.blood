@@ -27,18 +27,74 @@ priv fn cf_no_content(request_id: str) -> EdgeDispatchResult {
 }
 
 priv fn cf_xml_err(status: u16, code: str, message: str, request_id: str) -> EdgeDispatchResult {
+    edge_xml_err(status, code, message, CF_XMLNS, request_id)
+}
+
+priv fn cf_parse_xml_named(req: floci_core.AwsRequest) -> Result<(str, floci_core.XmlNode, str), EdgeDispatchResult> {
+    let req_id = req.caller.request_id.clone()
+    let .Some(root) = floci_core.parse_xml(req.body) else {
+        return .Err(cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id))
+    }
+    let name = (root.child_text("Name") ?? "").trim()
+    if name.is_empty() {
+        return .Err(cf_xml_err(400u16, "InvalidArgument", "Name is required.", req_id))
+    }
+    .Ok((move req_id, move root, move name))
+}
+
+priv fn cf_require_with_etag<T>(
+    move found: Option<(T, str)>,
+    not_found_code: str,
+    not_found_msg: str,
+    req: floci_core.AwsRequest,
+) -> Result<(str, T), EdgeDispatchResult> {
+    let req_id = req.caller.request_id.clone()
+    let .Some((val, etag)) = found else {
+        return .Err(cf_xml_err(404u16, not_found_code, not_found_msg, req_id))
+    }
+    if cf_check_if_match_xml(req, etag, req_id) is .Some(err_r) {
+        return .Err(err_r)
+    }
+    .Ok((move req_id, move val))
+}
+
+priv fn cf_save_and_respond_fn(
+    mut s: EdgeState,
+    name: str,
+    move f: CfFunction,
+    now_ms: i64,
+    req_id: str,
+) -> EdgeDispatchResult {
+    f.etag = cf_new_etag(mut s)
+    f.last_modified_time = floci_core.format_iso8601_millis(now_ms)
+    let new_etag = f.etag.clone()
+    let _ = s.cf_functions.put(name.clone(), f.clone())
     let w = floci_core.XmlWriter.with_decl()
-    w.open_ns("ErrorResponse", CF_XMLNS)
-    w.open("Error")
-    w.elem("Type", if status >= 500u16 { "Receiver" } else { "Sender" })
-    w.elem("Code", code)
-    w.elem("Message", message)
-    w.close("Error")
-    w.elem("RequestId", request_id)
-    w.close("ErrorResponse")
+    write_cf_function_summary(mut w, f, true)
+    cf_ok_xml_etag(w.finish(), new_etag, req_id)
+}
+
+priv fn cf_save_kvs_data_and_respond(
+    mut s: EdgeState,
+    move kvs: CfKeyValueStore,
+    now_ms: i64,
+    req_id: str,
+) -> EdgeDispatchResult {
+    kvs.data_etag = cf_new_etag(mut s)
+    kvs.last_modified_ms = now_ms
+    let new_etag = kvs.data_etag.clone()
+    let count = kvs.items.len()
+    let total = cf_kvs_total_bytes(kvs.items)
+    let _ = s.cf_kvs.put(kvs.name.clone(), move kvs)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("ItemCount", count)
+    w.field_u64("TotalSizeInBytes", total)
+    w.end_object()
     edge_handled(
-        floci_core.AwsResponse.bytes(status, "application/xml", w.finish_bytes())
-            .with_request_id(request_id),
+        floci_core.AwsResponse.ok_json(w.finish())
+            .with_header("ETag", new_etag)
+            .with_request_id(req_id),
     )
 }
 
@@ -383,13 +439,21 @@ priv fn cf_get_distribution_config(s: EdgeState, dist_id: str, req_id: str) -> E
     cf_ok_xml_etag(w.finish(), dist.etag, req_id)
 }
 
-priv fn cf_update_distribution_config(mut s: EdgeState, dist_id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(dist) = s.cf_distributions.lookup(dist_id) else {
-        return cf_xml_err(404u16, "NoSuchDistribution", "The specified distribution does not exist.", req_id)
+priv fn cf_require_dist_etag(s: EdgeState, dist_id: str, req: floci_core.AwsRequest) -> Result<(str, CfDistribution), EdgeDispatchResult> {
+    let found: Option<(CfDistribution, str)> = match s.cf_distributions.lookup(dist_id) {
+        .Some(v) => {
+            let e = v.etag.clone()
+            .Some((move v, e))
+        },
+        .None => .None,
     }
-    if cf_check_if_match_xml(req, dist.etag, req_id) is .Some(err_r) {
-        return err_r
+    cf_require_with_etag(move found, "NoSuchDistribution", "The specified distribution does not exist.", req)
+}
+
+priv fn cf_update_distribution_config(mut s: EdgeState, dist_id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
+    let (req_id, dist) = match cf_require_dist_etag(s, dist_id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let .Some(root) = floci_core.parse_xml(req.body) else {
         return cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id)
@@ -418,12 +482,9 @@ priv fn cf_update_distribution_config(mut s: EdgeState, dist_id: str, req: floci
 }
 
 priv fn cf_delete_distribution(mut s: EdgeState, dist_id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(dist) = s.cf_distributions.lookup(dist_id) else {
-        return cf_xml_err(404u16, "NoSuchDistribution", "The specified distribution does not exist.", req_id)
-    }
-    if cf_check_if_match_xml(req, dist.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, dist) = match cf_require_dist_etag(s, dist_id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if dist.enabled {
         return cf_xml_err(
@@ -624,13 +685,9 @@ priv fn write_cf_oac(mut w: floci_core.XmlWriter, o: CfOriginAccessControl) {
 }
 
 priv fn cf_create_oac(mut s: EdgeState, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(root) = floci_core.parse_xml(req.body) else {
-        return cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id)
-    }
-    let name = (root.child_text("Name") ?? "").trim()
-    if name.is_empty() {
-        return cf_xml_err(400u16, "InvalidArgument", "Name is required.", req_id)
+    let (req_id, root, name) = match cf_parse_xml_named(req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     for pair in s.cf_oacs.entries() {
         if pair.1.name == name {
@@ -669,13 +726,21 @@ priv fn cf_get_oac(s: EdgeState, id: str, config_only: bool, req_id: str) -> Edg
     cf_ok_xml_etag(w.finish(), oac.etag, req_id)
 }
 
-priv fn cf_update_oac(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(oac) = s.cf_oacs.lookup(id) else {
-        return cf_xml_err(404u16, "NoSuchOriginAccessControl", "The specified origin access control does not exist.", req_id)
+priv fn cf_require_oac_etag(s: EdgeState, id: str, req: floci_core.AwsRequest) -> Result<(str, CfOriginAccessControl), EdgeDispatchResult> {
+    let found: Option<(CfOriginAccessControl, str)> = match s.cf_oacs.lookup(id) {
+        .Some(v) => {
+            let e = v.etag.clone()
+            .Some((move v, e))
+        },
+        .None => .None,
     }
-    if cf_check_if_match_xml(req, oac.etag, req_id) is .Some(err_r) {
-        return err_r
+    cf_require_with_etag(move found, "NoSuchOriginAccessControl", "The specified origin access control does not exist.", req)
+}
+
+priv fn cf_update_oac(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
+    let (req_id, oac) = match cf_require_oac_etag(s, id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if floci_core.parse_xml(req.body) is .Some(root) {
         if root.child_text("Name") is .Some(v) { oac.name = v }
@@ -693,12 +758,9 @@ priv fn cf_update_oac(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> 
 }
 
 priv fn cf_delete_oac(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(oac) = s.cf_oacs.lookup(id) else {
-        return cf_xml_err(404u16, "NoSuchOriginAccessControl", "The specified origin access control does not exist.", req_id)
-    }
-    if cf_check_if_match_xml(req, oac.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, _) = match cf_require_oac_etag(s, id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let _ = s.cf_oacs.remove(id)
     cf_no_content(req_id)
@@ -744,13 +806,9 @@ priv fn write_cf_cache_policy(mut w: floci_core.XmlWriter, cp: CfCachePolicy) {
 }
 
 priv fn cf_create_cache_policy(mut s: EdgeState, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(root) = floci_core.parse_xml(req.body) else {
-        return cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id)
-    }
-    let name = (root.child_text("Name") ?? "").trim()
-    if name.is_empty() {
-        return cf_xml_err(400u16, "InvalidArgument", "Name is required.", req_id)
+    let (req_id, root, name) = match cf_parse_xml_named(req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let id = s.rng.next_uuid()
     let etag = cf_new_etag(mut s)
@@ -786,13 +844,21 @@ priv fn cf_get_cache_policy(s: EdgeState, id: str, config_only: bool, req_id: st
     cf_ok_xml_etag(w.finish(), cp.etag, req_id)
 }
 
-priv fn cf_update_cache_policy(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(cp) = s.cf_cache_policies.lookup(id) else {
-        return cf_xml_err(404u16, "NoSuchCachePolicy", "The specified cache policy does not exist.", req_id)
+priv fn cf_require_cache_policy_etag(s: EdgeState, id: str, req: floci_core.AwsRequest) -> Result<(str, CfCachePolicy), EdgeDispatchResult> {
+    let found: Option<(CfCachePolicy, str)> = match s.cf_cache_policies.lookup(id) {
+        .Some(v) => {
+            let e = v.etag.clone()
+            .Some((move v, e))
+        },
+        .None => .None,
     }
-    if cf_check_if_match_xml(req, cp.etag, req_id) is .Some(err_r) {
-        return err_r
+    cf_require_with_etag(move found, "NoSuchCachePolicy", "The specified cache policy does not exist.", req)
+}
+
+priv fn cf_update_cache_policy(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
+    let (req_id, cp) = match cf_require_cache_policy_etag(s, id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if floci_core.parse_xml(req.body) is .Some(root) {
         if root.child_text("Name") is .Some(v) { cp.name = v }
@@ -812,12 +878,9 @@ priv fn cf_update_cache_policy(mut s: EdgeState, id: str, req: floci_core.AwsReq
 }
 
 priv fn cf_delete_cache_policy(mut s: EdgeState, id: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(cp) = s.cf_cache_policies.lookup(id) else {
-        return cf_xml_err(404u16, "NoSuchCachePolicy", "The specified cache policy does not exist.", req_id)
-    }
-    if cf_check_if_match_xml(req, cp.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, _) = match cf_require_cache_policy_etag(s, id, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let _ = s.cf_cache_policies.remove(id)
     cf_no_content(req_id)
@@ -878,13 +941,9 @@ priv fn write_cf_function_summary(mut w: floci_core.XmlWriter, f: CfFunction, ro
 }
 
 priv fn cf_create_function(mut s: EdgeState, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(root) = floci_core.parse_xml(req.body) else {
-        return cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id)
-    }
-    let name = (root.child_text("Name") ?? "").trim()
-    if name.is_empty() {
-        return cf_xml_err(400u16, "InvalidArgument", "Name is required.", req_id)
+    let (req_id, root, name) = match cf_parse_xml_named(req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if s.cf_functions.contains(name) {
         return cf_xml_err(409u16, "FunctionAlreadyExists", "", req_id)
@@ -938,13 +997,21 @@ priv fn cf_describe_function(s: EdgeState, name: str, req_id: str) -> EdgeDispat
     cf_ok_xml_etag(w.finish(), f.etag, req_id)
 }
 
-priv fn cf_update_function(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(f) = s.cf_functions.lookup(name) else {
-        return cf_xml_err(404u16, "NoSuchFunctionExists", "The specified function does not exist.", req_id)
+priv fn cf_require_fn_etag(s: EdgeState, name: str, req: floci_core.AwsRequest) -> Result<(str, CfFunction), EdgeDispatchResult> {
+    let found: Option<(CfFunction, str)> = match s.cf_functions.lookup(name) {
+        .Some(v) => {
+            let e = v.etag.clone()
+            .Some((move v, e))
+        },
+        .None => .None,
     }
-    if cf_check_if_match_xml(req, f.etag, req_id) is .Some(err_r) {
-        return err_r
+    cf_require_with_etag(move found, "NoSuchFunctionExists", "The specified function does not exist.", req)
+}
+
+priv fn cf_update_function(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
+    let (req_id, f) = match cf_require_fn_etag(s, name, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if floci_core.parse_xml(req.body) is .Some(root) {
         if root.child("FunctionConfig") is .Some(fc) {
@@ -953,41 +1020,23 @@ priv fn cf_update_function(mut s: EdgeState, name: str, req: floci_core.AwsReque
         }
         if root.child_text("FunctionCode") is .Some(c) { f.code_b64 = c }
     }
-    f.etag = cf_new_etag(mut s)
-    f.last_modified_time = floci_core.format_iso8601_millis(req.caller.now_epoch_ms)
-    let new_etag = f.etag.clone()
-    let _ = s.cf_functions.put(name.clone(), f.clone())
-    let w = floci_core.XmlWriter.with_decl()
-    write_cf_function_summary(mut w, f, true)
-    cf_ok_xml_etag(w.finish(), new_etag, req_id)
+    cf_save_and_respond_fn(mut s, name, move f, req.caller.now_epoch_ms, req_id)
 }
 
 priv fn cf_publish_function(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(f) = s.cf_functions.lookup(name) else {
-        return cf_xml_err(404u16, "NoSuchFunctionExists", "The specified function does not exist.", req_id)
-    }
-    if cf_check_if_match_xml(req, f.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, f) = match cf_require_fn_etag(s, name, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     f.status = "DEPLOYED"
     f.stage = "LIVE"
-    f.etag = cf_new_etag(mut s)
-    f.last_modified_time = floci_core.format_iso8601_millis(req.caller.now_epoch_ms)
-    let new_etag = f.etag.clone()
-    let _ = s.cf_functions.put(name.clone(), f.clone())
-    let w = floci_core.XmlWriter.with_decl()
-    write_cf_function_summary(mut w, f, true)
-    cf_ok_xml_etag(w.finish(), new_etag, req_id)
+    cf_save_and_respond_fn(mut s, name, move f, req.caller.now_epoch_ms, req_id)
 }
 
 priv fn cf_delete_function(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(f) = s.cf_functions.lookup(name) else {
-        return cf_xml_err(404u16, "NoSuchFunctionExists", "The specified function does not exist.", req_id)
-    }
-    if cf_check_if_match_xml(req, f.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, _) = match cf_require_fn_etag(s, name, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let _ = s.cf_functions.remove(name)
     cf_no_content(req_id)
@@ -1088,13 +1137,9 @@ priv fn write_cf_kvs(mut w: floci_core.XmlWriter, k: CfKeyValueStore, root_ns: b
 }
 
 priv fn cf_create_kvs(mut s: EdgeState, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(root) = floci_core.parse_xml(req.body) else {
-        return cf_xml_err(400u16, "MalformedXML", "Invalid XML request body.", req_id)
-    }
-    let name = (root.child_text("Name") ?? "").trim()
-    if name.is_empty() {
-        return cf_xml_err(400u16, "InvalidArgument", "Name is required.", req_id)
+    let (req_id, root, name) = match cf_parse_xml_named(req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if s.cf_kvs.contains(name) {
         return cf_xml_err(409u16, "EntityAlreadyExists", "A key value store with name $name already exists.", req_id)
@@ -1130,13 +1175,21 @@ priv fn cf_describe_kvs_ctrl(s: EdgeState, name: str, req_id: str) -> EdgeDispat
     cf_ok_xml_etag(w.finish(), kvs.etag, req_id)
 }
 
-priv fn cf_update_kvs_ctrl(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(kvs) = s.cf_kvs.lookup(name) else {
-        return cf_xml_err(404u16, "EntityNotFound", "Key value store $name not found.", req_id)
+priv fn cf_require_kvs_etag(s: EdgeState, name: str, req: floci_core.AwsRequest) -> Result<(str, CfKeyValueStore), EdgeDispatchResult> {
+    let found: Option<(CfKeyValueStore, str)> = match s.cf_kvs.lookup(name) {
+        .Some(v) => {
+            let e = v.etag.clone()
+            .Some((move v, e))
+        },
+        .None => .None,
     }
-    if cf_check_if_match_xml(req, kvs.etag, req_id) is .Some(err_r) {
-        return err_r
+    cf_require_with_etag(move found, "EntityNotFound", "Key value store $name not found.", req)
+}
+
+priv fn cf_update_kvs_ctrl(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
+    let (req_id, kvs) = match cf_require_kvs_etag(s, name, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     if floci_core.parse_xml(req.body) is .Some(root) {
         if root.child_text("Comment") is .Some(c) { kvs.comment = c }
@@ -1151,12 +1204,9 @@ priv fn cf_update_kvs_ctrl(mut s: EdgeState, name: str, req: floci_core.AwsReque
 }
 
 priv fn cf_delete_kvs_ctrl(mut s: EdgeState, name: str, req: floci_core.AwsRequest) -> EdgeDispatchResult {
-    let req_id = req.caller.request_id
-    let .Some(kvs) = s.cf_kvs.lookup(name) else {
-        return cf_xml_err(404u16, "EntityNotFound", "Key value store $name not found.", req_id)
-    }
-    if cf_check_if_match_xml(req, kvs.etag, req_id) is .Some(err_r) {
-        return err_r
+    let (req_id, kvs) = match cf_require_kvs_etag(s, name, req) {
+        .Ok(r) => r,
+        .Err(er) => return er,
     }
     let _ = s.cf_kvs.remove(name)
     let _ = s.cf_tags.remove(kvs.arn)
@@ -1248,21 +1298,7 @@ priv fn cf_handle_kvs_data(
         // /key-value-stores/{kvsArn}/keys
         if segs.len() == 3u64 {
             if req.method is .Get {
-                let entries = kvs.items.entries()
-                entries.sort_by({ a, b => a.0.cmp(b.0) })
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.key("Items")
-                w.begin_array()
-                for pair in entries {
-                    w.begin_object()
-                    w.field_str("Key", pair.0)
-                    w.field_str("Value", pair.1)
-                    w.end_object()
-                }
-                w.end_array()
-                w.end_object()
-                return edge_handled(floci_core.AwsResponse.ok_json(w.finish()).with_request_id(req_id))
+                return edge_handled(floci_core.AwsResponse.ok_json(edge_sorted_kv_json(kvs.items, "Items")).with_request_id(req_id))
             }
             if req.method is .Post {
                 let if_match = (req.header("if-match") ?? "").trim()
@@ -1281,22 +1317,7 @@ priv fn cf_handle_kvs_data(
                         let _ = kvs.items.remove(k)
                     }
                 }
-                kvs.data_etag = cf_new_etag(mut s)
-                kvs.last_modified_ms = req.caller.now_epoch_ms
-                let new_etag = kvs.data_etag.clone()
-                let count = kvs.items.len()
-                let total = cf_kvs_total_bytes(kvs.items)
-                let _ = s.cf_kvs.put(kvs.name.clone(), move kvs)
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_u64("ItemCount", count)
-                w.field_u64("TotalSizeInBytes", total)
-                w.end_object()
-                return edge_handled(
-                    floci_core.AwsResponse.ok_json(w.finish())
-                        .with_header("ETag", new_etag)
-                        .with_request_id(req_id),
-                )
+                return cf_save_kvs_data_and_respond(mut s, move kvs, req.caller.now_epoch_ms, req_id)
             }
         }
         // /key-value-stores/{kvsArn}/keys/{key}
@@ -1323,22 +1344,7 @@ priv fn cf_handle_kvs_data(
                 let body = floci_core.parse_json_or_empty(req.body)
                 let val = floci_core.json_str_or(body, "Value", "")
                 let _ = kvs.items.put(key, val)
-                kvs.data_etag = cf_new_etag(mut s)
-                kvs.last_modified_ms = req.caller.now_epoch_ms
-                let new_etag = kvs.data_etag.clone()
-                let count = kvs.items.len()
-                let total = cf_kvs_total_bytes(kvs.items)
-                let _ = s.cf_kvs.put(kvs.name.clone(), move kvs)
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_u64("ItemCount", count)
-                w.field_u64("TotalSizeInBytes", total)
-                w.end_object()
-                return edge_handled(
-                    floci_core.AwsResponse.ok_json(w.finish())
-                        .with_header("ETag", new_etag)
-                        .with_request_id(req_id),
-                )
+                return cf_save_kvs_data_and_respond(mut s, move kvs, req.caller.now_epoch_ms, req_id)
             }
             if req.method is .Delete {
                 let if_match = (req.header("if-match") ?? "").trim()
@@ -1346,22 +1352,7 @@ priv fn cf_handle_kvs_data(
                     return cf_json_err(409u16, "ConflictException", "ETag mismatch on DeleteKey.", req_id)
                 }
                 let _ = kvs.items.remove(key)
-                kvs.data_etag = cf_new_etag(mut s)
-                kvs.last_modified_ms = req.caller.now_epoch_ms
-                let new_etag = kvs.data_etag.clone()
-                let count = kvs.items.len()
-                let total = cf_kvs_total_bytes(kvs.items)
-                let _ = s.cf_kvs.put(kvs.name.clone(), move kvs)
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_u64("ItemCount", count)
-                w.field_u64("TotalSizeInBytes", total)
-                w.end_object()
-                return edge_handled(
-                    floci_core.AwsResponse.ok_json(w.finish())
-                        .with_header("ETag", new_etag)
-                        .with_request_id(req_id),
-                )
+                return cf_save_kvs_data_and_respond(mut s, move kvs, req.caller.now_epoch_ms, req_id)
             }
         }
     }
