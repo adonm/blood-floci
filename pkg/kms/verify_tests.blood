@@ -442,3 +442,314 @@ test "kms property json snapshot dto roundtrip" {
         decoded == snap
     }
 }
+
+// =============================================================================
+// Stateful Model + Conformance + Mutation Gate (Key/Alias/Deletion/Encrypt)
+// =============================================================================
+
+// key_state: 0 = Absent, 1 = Enabled, 2 = Disabled, 3 = PendingDeletion
+@derive(Copy, Eq, Hash)
+priv struct KmsLifeState {
+    pub key_state: u8,
+    pub enabled: bool,
+    pub alias_bound: bool,
+    pub has_ct: bool,
+}
+
+@derive(Copy, Eq)
+priv enum KmsLifeAct {
+    CreateKey,
+    DisableKey,
+    EnableKey,
+    ScheduleDeletion,
+    CancelDeletion,
+    CreateAlias,
+    DeleteAlias,
+    EncryptRoundtrip,
+    DecryptStored,
+}
+
+@derive(Copy)
+priv struct KmsLifeModel {
+    pub pending_keeps_enabled_bug: bool,
+}
+
+impl verify.Model<KmsLifeState, KmsLifeAct> for KmsLifeModel {
+    fn init(_m: Self, mut out: Vec<KmsLifeState>) {
+        out.push(KmsLifeState {
+            key_state: 0u8,
+            enabled: false,
+            alias_bound: false,
+            has_ct: false,
+        })
+    }
+
+    fn actions(_m: Self, s: KmsLifeState, mut out: Vec<KmsLifeAct>) {
+        if s.key_state == 0u8 {
+            out.push(.CreateKey)
+            return
+        }
+        if s.key_state == 1u8 {
+            out.push(.DisableKey)
+            out.push(.ScheduleDeletion)
+            out.push(.EncryptRoundtrip)
+        } else if s.key_state == 2u8 {
+            out.push(.EnableKey)
+            out.push(.ScheduleDeletion)
+        } else if s.key_state == 3u8 {
+            out.push(.CancelDeletion)
+        }
+        if !s.alias_bound {
+            out.push(.CreateAlias)
+        } else {
+            out.push(.DeleteAlias)
+        }
+        if s.has_ct {
+            out.push(.DecryptStored)
+        }
+    }
+
+    fn step(m: Self, s: KmsLifeState, a: KmsLifeAct) -> Option<KmsLifeState> {
+        match a {
+            .CreateKey => {
+                if s.key_state != 0u8 { return .None }
+                .Some(KmsLifeState { key_state: 1u8, enabled: true, alias_bound: false, has_ct: false })
+            },
+            .DisableKey => {
+                if s.key_state != 1u8 { return .None }
+                .Some(KmsLifeState { key_state: 2u8, enabled: false, alias_bound: s.alias_bound, has_ct: s.has_ct })
+            },
+            .EnableKey => {
+                if s.key_state != 2u8 { return .None }
+                .Some(KmsLifeState { key_state: 1u8, enabled: true, alias_bound: s.alias_bound, has_ct: s.has_ct })
+            },
+            .ScheduleDeletion => {
+                if s.key_state != 1u8 && s.key_state != 2u8 { return .None }
+                let next_en = if m.pending_keeps_enabled_bug { s.enabled } else { false }
+                .Some(KmsLifeState { key_state: 3u8, enabled: next_en, alias_bound: s.alias_bound, has_ct: s.has_ct })
+            },
+            .CancelDeletion => {
+                if s.key_state != 3u8 { return .None }
+                .Some(KmsLifeState { key_state: 2u8, enabled: false, alias_bound: s.alias_bound, has_ct: s.has_ct })
+            },
+            .CreateAlias => {
+                if s.key_state == 0u8 || s.alias_bound { return .None }
+                .Some(KmsLifeState { key_state: s.key_state, enabled: s.enabled, alias_bound: true, has_ct: s.has_ct })
+            },
+            .DeleteAlias => {
+                if !s.alias_bound { return .None }
+                .Some(KmsLifeState { key_state: s.key_state, enabled: s.enabled, alias_bound: false, has_ct: s.has_ct })
+            },
+            .EncryptRoundtrip => {
+                if s.key_state != 1u8 { return .None }
+                .Some(KmsLifeState { key_state: 1u8, enabled: true, alias_bound: s.alias_bound, has_ct: true })
+            },
+            .DecryptStored => {
+                if !s.has_ct { return .None }
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: KmsLifeState, mut broken: Vec<verify.FailureId>) {
+        if s.key_state == 0u8 && (s.enabled || s.alias_bound || s.has_ct) {
+            broken.push(verify.FailureId.invariant("absent_clean", .Custom("absent_key_dirty")))
+        }
+        if s.enabled != (s.key_state == 1u8) {
+            broken.push(verify.FailureId.invariant("enabled_matches_state", .Custom("enabled_flag_state_mismatch")))
+        }
+    }
+}
+
+impl verify.Named<KmsLifeAct> for KmsLifeModel {
+    fn action_name(_m: Self, a: KmsLifeAct) -> str {
+        match a {
+            .CreateKey => "CreateKey",
+            .DisableKey => "DisableKey",
+            .EnableKey => "EnableKey",
+            .ScheduleDeletion => "ScheduleKeyDeletion",
+            .CancelDeletion => "CancelKeyDeletion",
+            .CreateAlias => "CreateAlias",
+            .DeleteAlias => "DeleteAlias",
+            .EncryptRoundtrip => "Encrypt+Decrypt",
+            .DecryptStored => "Decrypt(stored)",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum KmsSutFault {
+    None,
+    HideAlias,
+    ReportEnabledWhenPending,
+}
+
+priv struct KmsLifeSut {
+    pub state: KmsState,
+    pub key_id: str,
+    pub stored_ct_b64: str,
+    pub fault: KmsSutFault,
+}
+
+impl verify.Sut<KmsLifeState, KmsLifeAct> for KmsLifeSut {
+    fn reset(mut sut: Self) {
+        sut.state = KmsState.new(1337u64)
+        sut.key_id = ""
+        sut.stored_ct_b64 = ""
+    }
+
+    fn apply(mut sut: Self, a: KmsLifeAct) fails { verify.Refused } {
+        let alias = "alias/verify-primary"
+        let pt_b64 = kms_v_b64_bytes(std.bytes.of_str("kms-model-payload"))
+        match a {
+            .CreateKey => {
+                let (st, doc) = kms_v_call(mut sut.state, "CreateKey", "{}")
+                if st != 200u16 { fail verify.Refused {} }
+                let meta = floci_core.json_get(doc, "KeyMetadata") ?? std.json.object().finish()
+                sut.key_id = floci_core.json_str_or(meta, "KeyId", "")
+                if sut.key_id.is_empty() { fail verify.Refused {} }
+            },
+            .DisableKey => {
+                let (st, _) = kms_v_call(mut sut.state, "DisableKey", "{\"KeyId\":\"${sut.key_id}\"}")
+                if st != 200u16 { fail verify.Refused {} }
+                // Encrypting under a disabled key must fail with 400
+                let (enc_st, _) = kms_v_call(mut sut.state, "Encrypt", "{\"KeyId\":\"${sut.key_id}\",\"Plaintext\":\"$pt_b64\"}")
+                if enc_st != 400u16 { fail verify.Refused {} }
+            },
+            .EnableKey => {
+                let (st, _) = kms_v_call(mut sut.state, "EnableKey", "{\"KeyId\":\"${sut.key_id}\"}")
+                if st != 200u16 { fail verify.Refused {} }
+            },
+            .ScheduleDeletion => {
+                let (st, _) = kms_v_call(
+                    mut sut.state,
+                    "ScheduleKeyDeletion",
+                    "{\"KeyId\":\"${sut.key_id}\",\"PendingWindowInDays\":7}",
+                )
+                if st != 200u16 { fail verify.Refused {} }
+                // EnableKey and Encrypt on PendingDeletion key must fail with 400
+                let (en_st, _) = kms_v_call(mut sut.state, "EnableKey", "{\"KeyId\":\"${sut.key_id}\"}")
+                let (enc_st, _) = kms_v_call(mut sut.state, "Encrypt", "{\"KeyId\":\"${sut.key_id}\",\"Plaintext\":\"$pt_b64\"}")
+                if en_st != 400u16 || enc_st != 400u16 { fail verify.Refused {} }
+            },
+            .CancelDeletion => {
+                let (st, _) = kms_v_call(mut sut.state, "CancelKeyDeletion", "{\"KeyId\":\"${sut.key_id}\"}")
+                if st != 200u16 { fail verify.Refused {} }
+            },
+            .CreateAlias => {
+                let (st, _) = kms_v_call(
+                    mut sut.state,
+                    "CreateAlias",
+                    "{\"AliasName\":\"$alias\",\"TargetKeyId\":\"${sut.key_id}\"}",
+                )
+                if st != 200u16 { fail verify.Refused {} }
+            },
+            .DeleteAlias => {
+                let (st, _) = kms_v_call(mut sut.state, "DeleteAlias", "{\"AliasName\":\"$alias\"}")
+                if st != 200u16 { fail verify.Refused {} }
+            },
+            .EncryptRoundtrip => {
+                let akey = kms_alias_storage_id("000000000000", "us-east-1", alias)
+                let target_ref = if sut.state.aliases.contains_str(akey) { alias } else { sut.key_id.clone() }
+                let (enc_st, enc_doc) = kms_v_call(
+                    mut sut.state,
+                    "Encrypt",
+                    "{\"KeyId\":\"$target_ref\",\"Plaintext\":\"$pt_b64\",\"EncryptionContext\":{\"svc\":\"verify\"}}",
+                )
+                if enc_st != 200u16 { fail verify.Refused {} }
+                let ct_b64 = floci_core.json_str_or(enc_doc, "CiphertextBlob", "")
+                if ct_b64.is_empty() { fail verify.Refused {} }
+                let (dec_st, dec_doc) = kms_v_call(
+                    mut sut.state,
+                    "Decrypt",
+                    "{\"CiphertextBlob\":\"$ct_b64\",\"EncryptionContext\":{\"svc\":\"verify\"}}",
+                )
+                if dec_st != 200u16 || floci_core.json_str_or(dec_doc, "Plaintext", "") != pt_b64 {
+                    fail verify.Refused {}
+                }
+                sut.stored_ct_b64 = ct_b64
+            },
+            .DecryptStored => {
+                let (dec_st, dec_doc) = kms_v_call(
+                    mut sut.state,
+                    "Decrypt",
+                    "{\"CiphertextBlob\":\"${sut.stored_ct_b64}\",\"EncryptionContext\":{\"svc\":\"verify\"}}",
+                )
+                let kstore = kms_key_storage_id("000000000000", sut.key_id)
+                let is_enabled = match sut.state.keys.lookup_str(kstore) {
+                    .Some(k) => k.enabled && k.key_state == "Enabled",
+                    .None => false,
+                }
+                if is_enabled {
+                    if dec_st != 200u16 || floci_core.json_str_or(dec_doc, "Plaintext", "") != pt_b64 {
+                        fail verify.Refused {}
+                    }
+                } else if dec_st != 400u16 {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> KmsLifeState {
+        if sut.key_id.is_empty() {
+            return KmsLifeState { key_state: 0u8, enabled: false, alias_bound: false, has_ct: false }
+        }
+        let kstore = kms_key_storage_id("000000000000", sut.key_id)
+        let .Some(k) = sut.state.keys.lookup_str(kstore) else {
+            return KmsLifeState { key_state: 0u8, enabled: false, alias_bound: false, has_ct: false }
+        }
+        let ks: u8 = if k.key_state == "Enabled" {
+            1u8
+        } else if k.key_state == "Disabled" {
+            2u8
+        } else {
+            3u8
+        }
+        let enabled = if sut.fault is .ReportEnabledWhenPending && ks == 3u8 { true } else { k.enabled }
+        let akey = kms_alias_storage_id("000000000000", "us-east-1", "alias/verify-primary")
+        let raw_alias = match sut.state.aliases.lookup_str(akey) {
+            .Some(a) => a.target_key_id == sut.key_id,
+            .None => false,
+        }
+        let alias_bound = if sut.fault is .HideAlias { false } else { raw_alias }
+        let has_ct = !sut.stored_ct_b64.is_empty()
+        KmsLifeState { key_state: ks, enabled, alias_bound, has_ct }
+    }
+}
+
+test "kms verify model explore conform and mutation gate" {
+    let sp = verify.spec<KmsLifeModel, KmsLifeState, KmsLifeAct>(
+        KmsLifeModel { pending_keeps_enabled_bug: false },
+    )
+    let explored = sp.try_explore(.{ name: "kms_lifecycle" })
+    explored.verdict.assert_proved()
+
+    let sut = KmsLifeSut { state: KmsState.new(1337u64), key_id: "", stored_ct_b64: "", fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "kms_lifecycle_conform" })
+
+    let m_alias = KmsLifeSut { state: KmsState.new(1337u64), key_id: "", stored_ct_b64: "", fault: .HideAlias }
+    let m_en = KmsLifeSut { state: KmsState.new(1337u64), key_id: "", stored_ct_b64: "", fault: .ReportEnabledWhenPending }
+    let sp_bad = verify.spec<KmsLifeModel, KmsLifeState, KmsLifeAct>(
+        KmsLifeModel { pending_keeps_enabled_bug: true },
+    )
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "hide_alias_binding",
+            sp.try_conform(explored.space, mut m_alias, .{ name: "kms_mut_alias" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "report_enabled_when_pending",
+            sp.try_conform(explored.space, mut m_en, .{ name: "kms_mut_enabled" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "model_pending_keeps_enabled",
+            sp_bad.try_explore(.{ name: "kms_mut_model" }).verdict,
+            .{ kind: .Some(.Custom("enabled_flag_state_mismatch")) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
