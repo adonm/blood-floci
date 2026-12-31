@@ -388,7 +388,7 @@ priv fn LambdaState.route_functions_2015(
     err_resp("ResourceNotFoundException", "Unknown Lambda function path: ${req.path}", 404u16, req_id)
 }
 
-priv fn LambdaState.handle_create_function(
+fn LambdaState.handle_create_function(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     s3_zip: Option<Vec<u8>>,
@@ -585,19 +585,22 @@ priv fn LambdaState.handle_get_function_config(
     }
 }
 
-priv fn LambdaState.handle_update_function_code(
+fn LambdaState.apply_update_function_code_pure(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,
     s3_zip: Option<Vec<u8>>,
-) -> LambdaDispatchResult needs { std.sys.Net, std.sys.Fs } {
+) -> (LambdaDispatchResult, Option<(str, str, str)>) {
     let req_id = req.caller.request_id.clone()
-    let (body, key, updated) = match parse_json_and_latest(s, req, raw_name) { .Ok(v) => v, .Err(er) => return er }
+    let (body, key, updated) = match parse_json_and_latest(s, req, raw_name) {
+        .Ok(v) => v,
+        .Err(er) => return (er, .None),
+    }
     match resolve_zip_source(body, s3_zip, req_id) {
-        .Err(er) => return er,
+        .Err(er) => return (er, .None),
         .Ok((bytes, fetch_opt)) => {
             if fetch_opt is .Some((bkt, s3k)) {
-                return s3_fetch_result(bkt, s3k, req_id)
+                return (s3_fetch_result(bkt, s3k, req_id), .None)
             }
             if floci_core.json_str(body, "ZipFile") is .Some(_)
                 || floci_core.json_str(body, "S3Bucket") is .Some(_)
@@ -618,11 +621,13 @@ priv fn LambdaState.handle_update_function_code(
     }
 
     let dry_run = floci_core.json_bool(body, "DryRun") ?? false
-    if !dry_run {
+    let invalidate: Option<(str, str, str)> = if !dry_run {
         updated.revision_id = s.rng.next_uuid()
         updated.last_modified_ms = req.caller.now_epoch_ms
         let _ = s.functions.put(key.clone(), updated.clone())
-        s.invalidate_warm_function(updated.account_id, updated.aws_region, updated.function_name)
+        .Some((updated.account_id.clone(), updated.aws_region.clone(), updated.function_name.clone()))
+    } else {
+        .None
     }
 
     let publish = floci_core.json_bool(body, "Publish") ?? false
@@ -634,7 +639,20 @@ priv fn LambdaState.handle_update_function_code(
 
     let w = std.json.Writer.new()
     write_function_config(mut w, resp_fn, resp_fn.function_arn)
-    ok_json_resp(200u16, w.finish(), req_id)
+    (ok_json_resp(200u16, w.finish(), req_id), invalidate)
+}
+
+priv fn LambdaState.handle_update_function_code(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+    s3_zip: Option<Vec<u8>>,
+) -> LambdaDispatchResult needs { std.sys.Net, std.sys.Fs } {
+    let (res, inv) = s.apply_update_function_code_pure(req, raw_name, s3_zip)
+    if inv is .Some((acct, aws_region, fn_name)) {
+        s.invalidate_warm_function(acct, aws_region, fn_name)
+    }
+    res
 }
 
 priv fn LambdaState.handle_update_function_config(
@@ -715,38 +733,38 @@ priv fn remove_keys_with_prefix<V>(mut m: Map<str, V>, prefix: str) {
     }
 }
 
-priv fn LambdaState.handle_delete_function(
+fn LambdaState.apply_delete_function_pure(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,
-) -> LambdaDispatchResult needs { std.sys.Net, std.sys.Fs } {
+) -> (LambdaDispatchResult, Option<(str, str, str)>) {
     let req_id = req.caller.request_id.clone()
     let q = req.query_params()
     let ref_in = resolve_function_ref(raw_name, q.get("Qualifier"), req.caller.account_id, req.caller.aws_region)
     let key = fn_store_key(ref_in.account_id, ref_in.aws_region, ref_in.function_name)
     if !s.functions.contains_str(key) {
-        return err_resp("ResourceNotFoundException", "Function not found: $raw_name", 404u16, req_id)
+        return (err_resp("ResourceNotFoundException", "Function not found: $raw_name", 404u16, req_id), .None)
     }
 
     if ref_in.qualifier is .Some(qual) {
         if qual == LATEST_VERSION {
-            return err_resp(
+            return (err_resp(
                 "InvalidParameterValueException",
                 "$$LATEST cannot be deleted without deleting the function",
                 400u16,
                 req_id,
-            )
+            ), .None)
         }
         if s.aliases.lookup_str(key) is .Some(alias_map) {
             for pair in alias_map.entries() {
                 let al = pair.1
                 if al.function_version == qual || al.routing_weights.contains_str(qual) {
-                    return err_resp(
+                    return (err_resp(
                         "ResourceConflictException",
                         "Version $qual cannot be deleted because one or more aliases reference it",
                         400u16,
                         req_id,
-                    )
+                    ), .None)
                 }
             }
         }
@@ -762,15 +780,16 @@ priv fn LambdaState.handle_delete_function(
         }
         if !found {
             // AWS DeleteFunction with a non-existent numeric version qualifier is a 204 no-op.
-            return no_content_resp(req_id)
+            return (no_content_resp(req_id), .None)
         }
         let _ = s.versions.put(key.clone(), move kept)
         let _ = s.provisioned_concurrency.remove("$key:$qual")
-        return no_content_resp(req_id)
+        return (no_content_resp(req_id), .None)
     }
 
-    if s.functions.remove(key) is .Some(removed_fn) {
-        s.invalidate_warm_function(removed_fn.account_id, removed_fn.aws_region, removed_fn.function_name)
+    let inv: Option<(str, str, str)> = match s.functions.remove(key) {
+        .Some(removed_fn) => .Some((removed_fn.account_id, removed_fn.aws_region, removed_fn.function_name)),
+        .None => .None,
     }
     let _ = s.versions.remove(key)
     let _ = s.aliases.remove(key)
@@ -779,7 +798,19 @@ priv fn LambdaState.handle_delete_function(
     remove_keys_with_prefix(mut s.url_configs, prefix)
     remove_keys_with_prefix(mut s.event_invoke_configs, prefix)
     remove_keys_with_prefix(mut s.provisioned_concurrency, prefix)
-    no_content_resp(req_id)
+    (no_content_resp(req_id), inv)
+}
+
+priv fn LambdaState.handle_delete_function(
+    mut s: LambdaState,
+    req: floci_core.AwsRequest,
+    raw_name: str,
+) -> LambdaDispatchResult needs { std.sys.Net, std.sys.Fs } {
+    let (res, inv) = s.apply_delete_function_pure(req, raw_name)
+    if inv is .Some((acct, aws_region, fn_name)) {
+        s.invalidate_warm_function(acct, aws_region, fn_name)
+    }
+    res
 }
 
 priv fn LambdaState.handle_list_functions(
@@ -878,7 +909,7 @@ priv fn LambdaState.handle_invoke(
 
 // ──────────────────────────── Versions & Aliases ────────────────────────────
 
-priv fn LambdaState.handle_publish_version(
+fn LambdaState.handle_publish_version(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,
@@ -921,7 +952,7 @@ priv fn LambdaState.handle_list_versions(
     write_fn_list_page(list, "Versions", req)
 }
 
-priv fn LambdaState.handle_create_alias(
+fn LambdaState.handle_create_alias(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,
@@ -971,7 +1002,7 @@ priv fn LambdaState.handle_get_alias(
     ok_json_resp(200u16, w.finish(), req_id)
 }
 
-priv fn LambdaState.handle_update_alias(
+fn LambdaState.handle_update_alias(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,
@@ -996,7 +1027,7 @@ priv fn LambdaState.handle_update_alias(
     ok_json_resp(200u16, w.finish(), req_id)
 }
 
-priv fn LambdaState.handle_delete_alias(
+fn LambdaState.handle_delete_alias(
     mut s: LambdaState,
     req: floci_core.AwsRequest,
     raw_name: str,

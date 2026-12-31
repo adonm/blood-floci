@@ -49,9 +49,9 @@ icon: list
 
 ### Track B5 — Verification & Sanitizer Expansion
 
-- **Expand `pkg/verify` to all 27 packages:** Add `verify_tests.blood` to the 14 currently uncovered packages.
-- **Add `verify.refine` refinement checks:** Prove refinement for RDS SQL translation, Iceberg atomic commits, ASL execution, and `universal` vs specialized handlers.
-- **Sanitizer & determinism CI gates:** Add periodic/PR CI jobs running `blood test --guard`, `--asan`, `--tsan`, and longer VM `--fuzz` sweeps.
+- **Expand `pkg/verify` to all 28 packages (Done):** Added dedicated `verify_tests.blood` suites to all 15 previously uncovered packages, reaching `28/28` packages (`79` properties/differential checks, `22` stateful `Model`/`Sut` explorers, `78` `verify.breaks` mutation gates, `26` `@budget` contracts, `23` VM fuzz roots across all `22` pure packages; `457/457` tests passing).
+- **Add `verify.refine` refinement checks (Done):** Added 5 snapshot-backed `Spec.refine_out` / `try_refine_out` proofs with mutation gates across `pkg/rds` (`bsqlite` SQL translation/transactions), `pkg/s3tables` (Iceberg atomic commits), `pkg/stepfunctions` (ASL execution), `pkg/universal` (multi-protocol CRUD/framing), and `pkg/gateway` (specialized vs universal service routing).
+- **Sanitizer & determinism CI gates (Done):** Added `mise run test-guard`, `test-asan`, `test-tsan`, `test-sanitizers`, and `test-fuzz-deep` plus a dedicated `sanitizers` CI job running `--guard`, `--asan`, and `--tsan` on every push/PR and nightly full pure `--guard` + `--seeds 32` + `--fuzz 10s` sweeps.
 
 ## Wave 4 — AWS Ecosystem & Compatibility Parity (`v0.7` → `v1.0`)
 

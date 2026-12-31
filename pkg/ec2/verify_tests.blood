@@ -1,0 +1,380 @@
+/// Formal model checking, conformance, mutation gates, property tests, and fuzzing
+/// for `floci_ec2` (`caps: []`).
+namespace floci_ec2
+
+// =============================================================================
+// 1. Stateful Model + Conformance + Mutation Gate (VPC -> Subnet -> SG -> Instance)
+// =============================================================================
+
+// Instance state encoding: 0 = Absent, 1 = Running, 2 = Stopped, 3 = Terminated
+@derive(Copy, Eq, Hash)
+priv struct Ec2LifeState {
+    pub vpc: bool,
+    pub subnet: bool,
+    pub sg: bool,
+    pub inst: u8,
+}
+
+@derive(Copy, Eq)
+priv enum Ec2LifeAct {
+    CreateVpc,
+    CreateSubnet,
+    CreateSg,
+    RunInst,
+    StopInst,
+    StartInst,
+    TerminateInst,
+    DescribeInst,
+}
+
+@derive(Copy)
+priv struct Ec2LifeModel {
+    pub skip_stop_bug: bool,
+}
+
+impl verify.Model<Ec2LifeState, Ec2LifeAct> for Ec2LifeModel {
+    fn init(_m: Self, mut out: Vec<Ec2LifeState>) {
+        out.push(Ec2LifeState { vpc: false, subnet: false, sg: false, inst: 0u8 })
+    }
+
+    fn actions(_m: Self, s: Ec2LifeState, mut out: Vec<Ec2LifeAct>) {
+        if !s.vpc {
+            out.push(.CreateVpc)
+            return
+        }
+        if !s.subnet {
+            out.push(.CreateSubnet)
+        }
+        if !s.sg {
+            out.push(.CreateSg)
+        }
+        if s.subnet && s.sg && s.inst == 0u8 {
+            out.push(.RunInst)
+        }
+        if s.inst == 1u8 {
+            out.push(.StopInst)
+            out.push(.TerminateInst)
+            out.push(.DescribeInst)
+        } else if s.inst == 2u8 {
+            out.push(.StartInst)
+            out.push(.TerminateInst)
+            out.push(.DescribeInst)
+        } else if s.inst == 3u8 {
+            out.push(.DescribeInst)
+        }
+    }
+
+    fn step(m: Self, s: Ec2LifeState, a: Ec2LifeAct) -> Option<Ec2LifeState> {
+        match a {
+            .CreateVpc => {
+                if s.vpc { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: false, sg: false, inst: 0u8 })
+            },
+            .CreateSubnet => {
+                if !s.vpc || s.subnet { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: true, sg: s.sg, inst: s.inst })
+            },
+            .CreateSg => {
+                if !s.vpc || s.sg { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: s.subnet, sg: true, inst: s.inst })
+            },
+            .RunInst => {
+                if !s.subnet || !s.sg || s.inst != 0u8 { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: true, sg: true, inst: 1u8 })
+            },
+            .StopInst => {
+                if s.inst != 1u8 { return .None }
+                let next_inst: u8 = if m.skip_stop_bug { 1u8 } else { 2u8 }
+                .Some(Ec2LifeState { vpc: true, subnet: true, sg: true, inst: next_inst })
+            },
+            .StartInst => {
+                if s.inst != 2u8 { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: true, sg: true, inst: 1u8 })
+            },
+            .TerminateInst => {
+                if s.inst != 1u8 && s.inst != 2u8 { return .None }
+                .Some(Ec2LifeState { vpc: true, subnet: true, sg: true, inst: 3u8 })
+            },
+            .DescribeInst => {
+                if s.inst == 0u8 { return .None }
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: Ec2LifeState, mut broken: Vec<verify.FailureId>) {
+        if !s.vpc && (s.subnet || s.sg || s.inst != 0u8) {
+            broken.push(verify.FailureId.invariant("vpc_parent", .Custom("orphan_child_without_vpc")))
+        }
+        if s.inst != 0u8 && (!s.subnet || !s.sg) {
+            broken.push(verify.FailureId.invariant("inst_deps", .Custom("instance_without_subnet_or_sg")))
+        }
+        if s.inst > 3u8 {
+            broken.push(verify.FailureId.invariant("inst_state", .Custom("invalid_instance_state")))
+        }
+    }
+}
+
+impl verify.Named<Ec2LifeAct> for Ec2LifeModel {
+    fn action_name(_m: Self, a: Ec2LifeAct) -> str {
+        match a {
+            .CreateVpc => "CreateVpc",
+            .CreateSubnet => "CreateSubnet",
+            .CreateSg => "CreateSecurityGroup",
+            .RunInst => "RunInstances",
+            .StopInst => "StopInstances",
+            .StartInst => "StartInstances",
+            .TerminateInst => "TerminateInstances",
+            .DescribeInst => "DescribeInstances",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Ec2SutFault {
+    None,
+    HideStoppedState,
+    ReportTerminatedAsRunning,
+}
+
+priv struct Ec2LifeSut {
+    pub state: Ec2State,
+    pub vpc_id: str,
+    pub subnet_id: str,
+    pub sg_id: str,
+    pub inst_id: str,
+    pub fault: Ec2SutFault,
+}
+
+priv fn ec2_v_query(mut s: Ec2State, op: str, params: str) -> Ec2DispatchResult {
+    let body = if params.is_empty() { "Action=$op" } else { "Action=$op&$params" }
+    let req = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-www-form-urlencoded")
+        .with_body_str(body)
+    s.handle_ec2(op, req)
+}
+
+priv fn ec2_v_xml_tag(xml: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let start_opt: Option<u64> = try xml.find(open)
+    let .Some(st) = start_opt else { return "" }
+    let after = st + open.len()
+    let end_opt: Option<u64> = try xml.find_from(close, after)
+    let .Some(en) = end_opt else { return "" }
+    xml[after..en].clone()
+}
+
+impl verify.Sut<Ec2LifeState, Ec2LifeAct> for Ec2LifeSut {
+    fn reset(mut sut: Self) {
+        sut.state = Ec2State.new(501u64)
+        sut.vpc_id = ""
+        sut.subnet_id = ""
+        sut.sg_id = ""
+        sut.inst_id = ""
+    }
+
+    fn apply(mut sut: Self, a: Ec2LifeAct) fails { verify.Refused } {
+        match a {
+            .CreateVpc => {
+                let r = ec2_v_query(mut sut.state, "CreateVpc", "CidrBlock=10.42.0.0/16")
+                if r.response.status != 200u16 { fail verify.Refused {} }
+                sut.vpc_id = ec2_v_xml_tag(r.response.body_str(), "vpcId")
+                if !sut.vpc_id.starts_with("vpc-") { fail verify.Refused {} }
+            },
+            .CreateSubnet => {
+                let r = ec2_v_query(
+                    mut sut.state,
+                    "CreateSubnet",
+                    "VpcId=${sut.vpc_id}&CidrBlock=10.42.1.0/24&AvailabilityZone=us-east-1a",
+                )
+                if r.response.status != 200u16 { fail verify.Refused {} }
+                sut.subnet_id = ec2_v_xml_tag(r.response.body_str(), "subnetId")
+                // Deleting VPC while subnet exists must fail with 400 DependencyViolation
+                let dep = ec2_v_query(mut sut.state, "DeleteVpc", "VpcId=${sut.vpc_id}")
+                if dep.response.status != 400u16 { fail verify.Refused {} }
+            },
+            .CreateSg => {
+                let r = ec2_v_query(
+                    mut sut.state,
+                    "CreateSecurityGroup",
+                    "GroupName=app-sg&GroupDescription=verify&VpcId=${sut.vpc_id}",
+                )
+                if r.response.status != 200u16 { fail verify.Refused {} }
+                sut.sg_id = ec2_v_xml_tag(r.response.body_str(), "groupId")
+                if !sut.sg_id.starts_with("sg-") { fail verify.Refused {} }
+            },
+            .RunInst => {
+                let q = "ImageId=ami-0c55b159cbfafe1f0&InstanceType=t3.nano&SubnetId=${sut.subnet_id}&SecurityGroupId.1=${sut.sg_id}&MinCount=1&MaxCount=1"
+                let r = ec2_v_query(mut sut.state, "RunInstances", q)
+                if r.response.status != 200u16 { fail verify.Refused {} }
+                sut.inst_id = ec2_v_xml_tag(r.response.body_str(), "instanceId")
+                if !sut.inst_id.starts_with("i-") { fail verify.Refused {} }
+            },
+            .StopInst => {
+                let r = ec2_v_query(mut sut.state, "StopInstances", "InstanceId.1=${sut.inst_id}")
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .StartInst => {
+                let r = ec2_v_query(mut sut.state, "StartInstances", "InstanceId.1=${sut.inst_id}")
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .TerminateInst => {
+                let r = ec2_v_query(mut sut.state, "TerminateInstances", "InstanceId.1=${sut.inst_id}")
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .DescribeInst => {
+                let r = ec2_v_query(mut sut.state, "DescribeInstances", "InstanceId.1=${sut.inst_id}")
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> Ec2LifeState {
+        let acct = "000000000000"
+        let reg = "us-east-1"
+        let vpc = !sut.vpc_id.is_empty() && sut.state.vpcs.contains_str(scope_key(acct, reg, sut.vpc_id))
+        let subnet = !sut.subnet_id.is_empty() && sut.state.subnets.contains_str(scope_key(acct, reg, sut.subnet_id))
+        let sg = !sut.sg_id.is_empty() && sut.state.security_groups.contains_str(scope_key(acct, reg, sut.sg_id))
+        let inst: u8 = 0u8
+        if !sut.inst_id.is_empty() {
+            if sut.state.instances.lookup_str(scope_key(acct, reg, sut.inst_id)) is .Some(rec) {
+                if rec.state_name == "running" {
+                    inst = 1u8
+                } else if rec.state_name == "stopped" {
+                    inst = if sut.fault is .HideStoppedState { 1u8 } else { 2u8 }
+                } else if rec.state_name == "terminated" {
+                    inst = if sut.fault is .ReportTerminatedAsRunning { 1u8 } else { 3u8 }
+                }
+            }
+        }
+        Ec2LifeState { vpc, subnet, sg, inst }
+    }
+}
+
+priv fn ec2_v_sut(fault: Ec2SutFault) -> Ec2LifeSut {
+    Ec2LifeSut { state: Ec2State.new(501u64), vpc_id: "", subnet_id: "", sg_id: "", inst_id: "", fault }
+}
+
+test "ec2 verify model explore conform and mutation gate" {
+    let sp = verify.spec<Ec2LifeModel, Ec2LifeState, Ec2LifeAct>(Ec2LifeModel { skip_stop_bug: false })
+    let explored = sp.try_explore(.{ name: "ec2_lifecycle" })
+    explored.verdict.assert_proved()
+
+    let sut = ec2_v_sut(.None)
+    sp.conform(explored.space, mut sut, .{ name: "ec2_lifecycle_conform" })
+
+    let m_stop = ec2_v_sut(.HideStoppedState)
+    let m_term = ec2_v_sut(.ReportTerminatedAsRunning)
+    let sp_bad = verify.spec<Ec2LifeModel, Ec2LifeState, Ec2LifeAct>(Ec2LifeModel { skip_stop_bug: true })
+    let g_bad = sp_bad.explore(.{ name: "ec2_bad_model" })
+    let real_vs_bad = ec2_v_sut(.None)
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "hide_stopped_state",
+            sp.try_conform(explored.space, mut m_stop, .{ name: "ec2_mut_stop" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "report_terminated_as_running",
+            sp.try_conform(explored.space, mut m_term, .{ name: "ec2_mut_term" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "model_skips_stop_transition",
+            sp_bad.try_conform(g_bad, mut real_vs_bad, .{ name: "ec2_mut_model" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// =============================================================================
+// 2. Property-Based Tests (Tags, EBS Attach/Detach, Classic ELB Invariants)
+// =============================================================================
+
+test "ec2 property tags ebs volume attach lifecycle and elb registration" {
+    verify.property(name: "ec2_tags_ebs_elb", seed: 502u64, trials: 24u64) { mut t =>
+        let s = Ec2State.new(t.uint_span(1u64, 10_000u64))
+        let run = ec2_v_query(
+            mut s,
+            "RunInstances",
+            "ImageId=ami-0c55b159cbfafe1f0&InstanceType=t3.nano&MinCount=1&MaxCount=1",
+        )
+        if run.response.status != 200u16 { return false }
+        let inst_id = ec2_v_xml_tag(run.response.body_str(), "instanceId")
+
+        // Create/describe/delete tag roundtrip
+        let tag_val = "v${t.uint_span(1u64, 999u64)}"
+        if ec2_v_query(mut s, "CreateTags", "ResourceId.1=$inst_id&Tag.1.Key=env&Tag.1.Value=$tag_val").response.status != 200u16 {
+            return false
+        }
+        let dtags = ec2_v_query(mut s, "DescribeTags", "Filter.1.Name=resource-id&Filter.1.Value.1=$inst_id")
+        if !dtags.response.body_str().contains("<value>$tag_val</value>") { return false }
+
+        // EBS volume create -> attach -> delete blocked while attached -> detach -> delete
+        let sz = t.uint_span(1u64, 32u64)
+        let cv = ec2_v_query(mut s, "CreateVolume", "AvailabilityZone=us-east-1a&Size=$sz&VolumeType=gp3")
+        if cv.response.status != 200u16 { return false }
+        let vol_id = ec2_v_xml_tag(cv.response.body_str(), "volumeId")
+        if ec2_v_query(mut s, "AttachVolume", "VolumeId=$vol_id&InstanceId=$inst_id&Device=/dev/sdf").response.status != 200u16 {
+            return false
+        }
+        if ec2_v_query(mut s, "DeleteVolume", "VolumeId=$vol_id").response.status != 400u16 {
+            return false
+        }
+        if ec2_v_query(mut s, "DetachVolume", "VolumeId=$vol_id").response.status != 200u16 {
+            return false
+        }
+        if ec2_v_query(mut s, "DeleteVolume", "VolumeId=$vol_id").response.status != 200u16 {
+            return false
+        }
+
+        // Classic ELB create + register + describe + delete
+        let lb_name = "lb-${t.uint_span(10u64, 9999u64)}"
+        let mk_lb = floci_core.AwsRequest.new(.Post, "/")
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body_str("Action=CreateLoadBalancer&LoadBalancerName=$lb_name&Listeners.member.1.Protocol=HTTP&Listeners.member.1.LoadBalancerPort=80&Listeners.member.1.InstancePort=80&AvailabilityZones.member.1=us-east-1a")
+        if s.handle_elb("CreateLoadBalancer", mk_lb).response.status != 200u16 { return false }
+        let reg_req = floci_core.AwsRequest.new(.Post, "/")
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body_str("Action=RegisterInstancesWithLoadBalancer&LoadBalancerName=$lb_name&Instances.member.1.InstanceId=$inst_id")
+        let reg = s.handle_elb("RegisterInstancesWithLoadBalancer", reg_req)
+        reg.response.status == 200u16 && reg.response.body_str().contains(inst_id)
+    }
+}
+
+// =============================================================================
+// 3. Fuzzable VM Tape Root (EC2 Query & Load Balancer Requests)
+// =============================================================================
+
+test "fuzz ec2 query requests and filters" (seed: u64, mut t: std.Tape) {
+    let s = Ec2State.new(seed + 11u64)
+    let ops: Vec<str> = [
+        "DescribeVpcs",
+        "CreateVpc",
+        "DescribeSubnets",
+        "DescribeSecurityGroups",
+        "RunInstances",
+        "DescribeInstances",
+        "CreateTags",
+        "CreateVolume",
+        "DescribeVolumes",
+    ]
+    let steps = t.uint_span(4u64, 14u64)
+    for _ in 0u64..steps {
+        let op = ops[t.pick(ops.len())]
+        let raw_q = if t.bool() {
+            "CidrBlock=10.${t.uint_span(1u64, 200u64)}.0.0/16&AvailabilityZone=us-east-1a&Size=4"
+        } else {
+            t.ascii(48u64)
+        }
+        let r = ec2_v_query(mut s, op, raw_q)
+        assert r.response.status >= 200u16 && r.response.status < 600u16
+    }
+    let bad_elb = floci_core.AwsRequest.new(.Post, "/")
+        .with_header("content-type", "application/x-www-form-urlencoded")
+        .with_body_str(t.ascii(48u64))
+    let _ = s.handle_elb("DescribeLoadBalancers", bad_elb)
+}

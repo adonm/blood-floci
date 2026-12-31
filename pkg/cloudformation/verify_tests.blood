@@ -1,0 +1,348 @@
+/// Stateful model checking, conformance, mutation gates, property tests, and fuzzing for `floci_cloudformation`.
+namespace floci_cloudformation
+
+// phase: 0=Absent, 1=REVIEW_IN_PROGRESS, 2=CREATE_COMPLETE, 3=UPDATE_COMPLETE, 4=DELETE_COMPLETE
+@derive(Copy, Eq, Hash)
+priv struct CfnLifeState {
+    pub phase: u8,
+    pub res_count: u8,
+    pub has_cs: bool,
+    pub protected: bool,
+}
+
+@derive(Copy, Eq)
+priv enum CfnAct {
+    CreateStack,
+    CreateChangeSet,
+    ExecuteChangeSet,
+    UpdateStack,
+    SetProtection { enabled: bool },
+    DeleteStack,
+}
+
+@derive(Copy)
+priv struct CfnLifeModel {}
+
+impl verify.Model<CfnLifeState, CfnAct> for CfnLifeModel {
+    fn init(_m: Self, mut out: Vec<CfnLifeState>) {
+        out.push(CfnLifeState { phase: 0u8, res_count: 0u8, has_cs: false, protected: false })
+    }
+
+    fn actions(_m: Self, s: CfnLifeState, mut out: Vec<CfnAct>) {
+        if s.phase == 0u8 {
+            out.push(.CreateStack)
+            out.push(.CreateChangeSet)
+            return
+        }
+        if s.phase == 4u8 {
+            return
+        }
+        if s.phase == 1u8 {
+            if s.has_cs { out.push(.ExecuteChangeSet) }
+            out.push(.DeleteStack)
+            return
+        }
+        if !s.has_cs { out.push(.CreateChangeSet) }
+        if s.has_cs { out.push(.ExecuteChangeSet) }
+        if s.res_count == 1u8 { out.push(.UpdateStack) }
+        out.push(.SetProtection { enabled: !s.protected })
+        out.push(.DeleteStack)
+    }
+
+    fn step(_m: Self, s: CfnLifeState, a: CfnAct) -> Option<CfnLifeState> {
+        match a {
+            .CreateStack => {
+                if s.phase != 0u8 { return .None }
+                .Some(CfnLifeState { phase: 2u8, res_count: 1u8, has_cs: false, protected: false })
+            },
+            .CreateChangeSet => {
+                if s.phase == 4u8 || s.phase == 1u8 || s.has_cs { return .None }
+                let next_phase = if s.phase == 0u8 { 1u8 } else { s.phase }
+                .Some(CfnLifeState { phase: next_phase, res_count: s.res_count, has_cs: true, protected: s.protected })
+            },
+            .ExecuteChangeSet => {
+                if !s.has_cs || s.phase == 0u8 || s.phase == 4u8 { return .None }
+                if s.phase == 1u8 {
+                    .Some(CfnLifeState { phase: 2u8, res_count: 1u8, has_cs: false, protected: s.protected })
+                } else {
+                    .Some(CfnLifeState { phase: 3u8, res_count: 2u8, has_cs: false, protected: s.protected })
+                }
+            },
+            .UpdateStack => {
+                if (s.phase != 2u8 && s.phase != 3u8) || s.res_count != 1u8 { return .None }
+                .Some(CfnLifeState { phase: 3u8, res_count: 2u8, has_cs: s.has_cs, protected: s.protected })
+            },
+            .SetProtection { enabled } => {
+                if s.phase != 2u8 && s.phase != 3u8 { return .None }
+                .Some(CfnLifeState { phase: s.phase, res_count: s.res_count, has_cs: s.has_cs, protected: enabled })
+            },
+            .DeleteStack => {
+                if s.phase == 0u8 || s.phase == 4u8 { return .None }
+                if s.protected {
+                    .Some(s)
+                } else {
+                    .Some(CfnLifeState { phase: 4u8, res_count: 0u8, has_cs: false, protected: false })
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: CfnLifeState, mut broken: Vec<verify.FailureId>) {
+        if (s.phase == 0u8 || s.phase == 4u8) && (s.res_count > 0u8 || s.has_cs || s.protected) {
+            broken.push(verify.FailureId.invariant("stack_terminal", .Custom("state_left_after_delete")))
+        }
+        if s.phase == 1u8 && s.res_count > 0u8 {
+            broken.push(verify.FailureId.invariant("review_phase", .Custom("resources_before_execute")))
+        }
+    }
+}
+
+impl verify.Named<CfnAct> for CfnLifeModel {
+    fn action_name(_m: Self, a: CfnAct) -> str {
+        match a {
+            .CreateStack => "CreateStack",
+            .CreateChangeSet => "CreateChangeSet",
+            .ExecuteChangeSet => "ExecuteChangeSet",
+            .UpdateStack => "UpdateStack",
+            .SetProtection { .. } => "UpdateTerminationProtection",
+            .DeleteStack => "DeleteStack",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CfnFault {
+    None,
+    IgnoreProtection,
+    DropSecondResource,
+}
+
+priv struct CfnLifeSut {
+    pub state: CloudFormationState,
+    pub fault: CfnFault,
+}
+
+priv fn cfn_v_req(action: str, pairs: Vec<(str, str)>) -> floci_core.AwsRequest {
+    let body = "Action=$action&Version=2010-05-15"
+    for p in pairs {
+        body.push("&${floci_core.percent_encode_uri(p.0, true)}=${floci_core.percent_encode_uri(p.1, true)}")
+    }
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body_str(body)
+}
+
+priv fn cfn_v_tpl(two_res: bool) -> str {
+    if two_res {
+        "Resources:\n  B1:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: v-b1\n  Q2:\n    Type: AWS::SQS::Queue\n    DependsOn: B1\n    Properties:\n      QueueName: v-q2"
+    } else {
+        "Resources:\n  B1:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: v-b1"
+    }
+}
+
+priv fn cfn_v_find_stack(s: CloudFormationState) -> Option<StackRecord> {
+    for pair in s.stacks.entries() {
+        if pair.1.stack_name == "v-stack" {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+impl verify.Sut<CfnLifeState, CfnAct> for CfnLifeSut {
+    fn reset(mut sut: Self) {
+        sut.state = CloudFormationState.new(801u64)
+    }
+
+    fn apply(mut sut: Self, a: CfnAct) fails { verify.Refused } {
+        match a {
+            .CreateStack => {
+                let r = sut.state.handle("CreateStack", cfn_v_req("CreateStack", [("StackName", "v-stack"), ("TemplateBody", cfn_v_tpl(false))]))
+                if r.response.status != 200u16 || r.actions.len() != 1u64 { fail verify.Refused {} }
+            },
+            .CreateChangeSet => {
+                let is_create = cfn_v_find_stack(sut.state) is .None
+                let cs_type = if is_create { "CREATE" } else { "UPDATE" }
+                let cs_name = if is_create { "cs-create" } else { "cs-update" }
+                let r = sut.state.handle("CreateChangeSet", cfn_v_req("CreateChangeSet", [
+                    ("StackName", "v-stack"), ("ChangeSetName", cs_name), ("ChangeSetType", cs_type), ("TemplateBody", cfn_v_tpl(!is_create)),
+                ]))
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .ExecuteChangeSet => {
+                let cs_name = match cfn_v_find_stack(sut.state) {
+                    .Some(st) => {
+                        for pair in st.change_sets.entries() {
+                            if !pair.1.executed { break pair.1.change_set_name.clone() }
+                        } else {
+                            "cs-create"
+                        }
+                    },
+                    .None => "cs-create",
+                }
+                let r = sut.state.handle("ExecuteChangeSet", cfn_v_req("ExecuteChangeSet", [
+                    ("StackName", "v-stack"), ("ChangeSetName", cs_name),
+                ]))
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .UpdateStack => {
+                let tpl = if sut.fault is .DropSecondResource {
+                    "Resources:\n  B1:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: v-b1-mut"
+                } else {
+                    cfn_v_tpl(true)
+                }
+                let r = sut.state.handle("UpdateStack", cfn_v_req("UpdateStack", [("StackName", "v-stack"), ("TemplateBody", tpl)]))
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .SetProtection { enabled } => {
+                let flag = if enabled { "true" } else { "false" }
+                let r = sut.state.handle("UpdateTerminationProtection", cfn_v_req("UpdateTerminationProtection", [
+                    ("StackName", "v-stack"), ("EnableTerminationProtection", flag),
+                ]))
+                if r.response.status != 200u16 { fail verify.Refused {} }
+            },
+            .DeleteStack => {
+                if sut.fault is .IgnoreProtection {
+                    let _ = sut.state.handle("UpdateTerminationProtection", cfn_v_req("UpdateTerminationProtection", [
+                        ("StackName", "v-stack"), ("EnableTerminationProtection", "false"),
+                    ]))
+                }
+                let r = sut.state.handle("DeleteStack", cfn_v_req("DeleteStack", [("StackName", "v-stack")]))
+                if r.response.status != 200u16 && r.response.status != 400u16 { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CfnLifeState {
+        let .Some(st) = cfn_v_find_stack(sut.state) else {
+            return CfnLifeState { phase: 0u8, res_count: 0u8, has_cs: false, protected: false }
+        }
+        let phase: u8 = if st.status == "REVIEW_IN_PROGRESS" { 1u8 }
+            else if st.status == "CREATE_COMPLETE" { 2u8 }
+            else if st.status == "UPDATE_COMPLETE" { 3u8 }
+            else if st.status == "DELETE_COMPLETE" { 4u8 }
+            else { 255u8 }
+        let res_count: u8 = if phase == 4u8 { 0u8 } else { st.resource_order.len().to_u8() }
+        let has_cs = if phase == 4u8 {
+            false
+        } else {
+            for pair in st.change_sets.entries() {
+                if !pair.1.executed { break true }
+            } else {
+                false
+            }
+        }
+        let protected = if phase == 4u8 { false } else { st.termination_protection }
+        CfnLifeState { phase, res_count, has_cs, protected }
+    }
+}
+
+test "cloudformation verify model explore conform and mutation gate" {
+    let sp = verify.spec<CfnLifeModel, CfnLifeState, CfnAct>(CfnLifeModel {})
+    let explored = sp.try_explore(.{ name: "cfn_stack_lifecycle" })
+    explored.verdict.assert_proved()
+
+    let sut = CfnLifeSut { state: CloudFormationState.new(801u64), fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "cfn_stack_conform" })
+
+    let m_prot = CfnLifeSut { state: CloudFormationState.new(801u64), fault: .IgnoreProtection }
+    let m_upd = CfnLifeSut { state: CloudFormationState.new(801u64), fault: .DropSecondResource }
+    verify.assert_all_break([
+        verify.breaks("ignore_termination_protection", sp.try_conform(explored.space, mut m_prot, .{ name: "cfn_mut_prot" }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("drop_second_resource_on_update", sp.try_conform(explored.space, mut m_upd, .{ name: "cfn_mut_upd" }), .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+priv fn cfn_v_ctx(env: str) -> EvalContext {
+    let params: Map<str, str> = Map.new()
+    let _ = params.put("Env", env.clone())
+    EvalContext {
+        account_id: "000000000000",
+        aws_region: "us-east-1",
+        partition: "aws",
+        url_suffix: "amazonaws.com",
+        stack_name: "prop-stack",
+        stack_id: "arn:aws:cloudformation:us-east-1:000000000000:stack/prop-stack/1",
+        notification_arns: [],
+        parameters: params,
+        parameter_types: Map.new(),
+        mappings: std.json.object().finish(),
+        conditions: Map.new(),
+        physical_ids: Map.new(),
+        resource_attrs: Map.new(),
+        exports: Map.new(),
+        used_exports: [],
+    }
+}
+
+test "cloudformation property dag topological sort and intrinsic evaluator" {
+    verify.property(name: "cfn_dag_and_intrinsics", seed: 8101u64, trials: 48u64, shrink_replays: 64u64) { mut t =>
+        // 1. Random DAG topological sort respects every dependency and rejects cycles
+        let n = t.uint_span(2u64, 6u64)
+        let ids: Vec<str> = []
+        for i in 0u64..n { ids.push("R$i") }
+        let deps: Map<str, Vec<str>> = Map.new()
+        for i in 0u64..n {
+            let d: Vec<str> = []
+            for j in 0u64..i {
+                if t.bool() { d.push("R$j") }
+            }
+            let _ = deps.put("R$i", move d)
+        }
+        let ordered = topological_sort_resources(ids, deps) catch { floci_core.AwsError { .. } => return false }
+        if ordered.len() != n { return false }
+        let pos: Map<str, u64> = Map.new()
+        for idx in 0u64..n { let _ = pos.put(ordered[idx].clone(), idx) }
+        for i in 0u64..n {
+            let ui = pos.lookup_str("R$i") ?? 99u64
+            for dep in deps.get_cloned("R$i") ?? [] {
+                if (pos.lookup_str(dep) ?? 99u64) >= ui { return false }
+            }
+        }
+        // Adding cycle R0 -> R(n-1) -> ... -> R0 must fail
+        let cyc_deps = deps.clone()
+        let _ = cyc_deps.put("R0", ["R${n - 1u64}"])
+        let _ = cyc_deps.put("R${n - 1u64}", ["R0"])
+        let cyc_rejected = match (topological_sort_resources(ids, cyc_deps) catch { floci_core.AwsError { .. } => [] }) {
+            v => v.is_empty(),
+        }
+        if !cyc_rejected { return false }
+
+        // 2. Conditions & intrinsics match reference boolean/string semantics
+        let is_prod = t.bool()
+        let env = if is_prod { "prod" } else { "dev" }
+        let tpl_raw = "{\"Conditions\":{\"IsProd\":{\"Fn::Equals\":[{\"Ref\":\"Env\"},\"prod\"]},\"IsDev\":{\"Fn::Not\":[{\"Condition\":\"IsProd\"}]}},\"Expr\":{\"Fn::Join\":[\"-\",[{\"Fn::If\":[\"IsProd\",\"live\",\"test\"]},{\"Ref\":\"Env\"}]]}}"
+        let tpl = parse_template(tpl_raw) catch { floci_core.AwsError { .. } => return false }
+        let ctx = cfn_v_ctx(env)
+        evaluate_conditions(tpl, mut ctx) catch { floci_core.AwsError { .. } => return false }
+        if (ctx.conditions.lookup_str("IsProd") ?? false) != is_prod { return false }
+        if (ctx.conditions.lookup_str("IsDev") ?? true) != !is_prod { return false }
+        let .Some(expr) = floci_core.json_get(tpl, "Expr") else { return false }
+        let ev = eval_value(expr, mut ctx, 0u64) catch { floci_core.AwsError { .. } => return false }
+        let want = if is_prod { "live-prod" } else { "test-dev" }
+        eval_val_to_str(ev) == want
+    }
+}
+
+test "fuzz cloudformation template parser evaluator and handlers" (seed: u64, mut t: std.Tape) {
+    let s = CloudFormationState.new(seed ^ 0x8181u64)
+    let raw = t.utf8(128u64)
+    let p1 = parse_template(raw) catch { floci_core.AwsError { .. } => std.json.Value.Null }
+    let p2 = parse_template(raw) catch { floci_core.AwsError { .. } => std.json.Value.Null }
+    assert p1.is_null() == p2.is_null()
+    if !p1.is_null() {
+        let ctx = cfn_v_ctx("dev")
+        let cond_ok = match (evaluate_conditions(p1, mut ctx) catch { floci_core.AwsError { .. } => return }) {
+            _ => true,
+        }
+        assert cond_ok
+        let _ = eval_value(p1, mut ctx, 0u64) catch { floci_core.AwsError { .. } => .NoValue }
+    }
+    let tag_val = t.ascii(16u64)
+    let yaml_doc = "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: !Sub \"$tag_val-$${AWS::Region}\""
+    let _ = parse_template(yaml_doc) catch { floci_core.AwsError { .. } => std.json.Value.Null }
+    let vr = s.handle("ValidateTemplate", cfn_v_req("ValidateTemplate", [("TemplateBody", raw.clone())]))
+    assert vr.response.status == 200u16 || vr.response.status == 400u16
+    let cr = s.handle("CreateStack", cfn_v_req("CreateStack", [("StackName", "fuzz-stk"), ("TemplateBody", raw)]))
+    assert cr.response.status == 200u16 || cr.response.status == 400u16
+}

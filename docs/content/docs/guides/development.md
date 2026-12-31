@@ -32,7 +32,7 @@ blood pkg fetch
 mise run check       # blood check --all-errors
 mise run lint        # blood lint (0 warnings/errors)
 mise run audit       # bandage audit (0 new findings)
-mise run test-fast   # 283 pure VM tests + 69 fast native tests (--skip-tag slow)
+mise run test-fast   # 334 pure VM tests + 106 fast native tests (--skip-tag slow)
 ```
 :::
 
@@ -40,15 +40,20 @@ mise run test-fast   # 283 pure VM tests + 69 fast native tests (--skip-tag slow
 
 | Task | Command / Purpose |
 | --- | --- |
-| `mise run check` | `blood check --all-errors` across all 27 workspace packages |
+| `mise run check` | `blood check --all-errors` across all 28 workspace packages |
 | `mise run lint` | `blood lint` with `allow: []` and `lexicon: true` (0 errors, 0 warnings) |
 | `mise run audit` | `bandage audit` boundary & static quality checks (0 new findings) |
-| `mise run test-vm` | All `21` pure `caps: []` packages on the Blood VM lane (`283` tests) |
-| `mise run test-native-fast` | Fast native I/O & fake-layer tests (`69` tests, `--skip-tag slow`) |
-| `mise run test-native` | All `6` native packages including `@tag("slow")` live TCP/Podman suites (`85` tests) |
-| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `375` tests) |
-| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `392` tests) |
-| `mise run test-fuzz` | `12` VM fuzz roots (`--seeds 16` + `--fuzz 2s`) |
+| `mise run test-vm` | All `22` pure `caps: []` packages on the Blood VM lane (`334` tests) |
+| `mise run test-native-fast` | Fast native I/O & fake-layer tests (`106` tests, `--skip-tag slow`) |
+| `mise run test-native` | All `6` native packages including `@tag("slow")` live TCP/Podman suites (`123` tests) |
+| `mise run test-fast` | Inner-loop fast suite (`test-vm` + `test-native-fast`, `440` tests) |
+| `mise run test` | Complete workspace suite (`test-vm` + `test-native`, `457` tests) |
+| `mise run test-fuzz` | `23` VM fuzz roots across all `22` pure packages (`--seeds 16` + `--fuzz 2s`) |
+| `mise run test-fuzz-deep` | Extended VM fuzzing (`--seeds 32` + `--fuzz 10s`) across all `22` pure packages |
+| `mise run test-guard` | Runtime guard checks (`--guard`) across fast native suites + core pure packages |
+| `mise run test-asan` | AddressSanitizer (`--asan`) across fast native suites |
+| `mise run test-tsan` | ThreadSanitizer (`--tsan`) across fast native suites |
+| `mise run test-sanitizers` | Combined `--guard`, `--asan`, and `--tsan` verification gate |
 | `mise run bench-micro` | `38` Blood `-O3` microbenchmarks across `13` packages (including `@derive(std.SoA)` scans) |
 | `mise run profile` | Run `blood profile --prove`, `--static`, and `--alloc --heap-live --save` baseline capture |
 | `mise run profile-compare` | Compare current binary size & allocations against saved profile baseline (exits 2 on regression) |

@@ -1,0 +1,352 @@
+/// Formal model checking, conformance, mutation gates, property tests, and fuzzing
+/// for `floci_crypto_prim` (`caps: []`).
+namespace floci_crypto_prim
+
+// =============================================================================
+// 1. Stateful Model + Conformance + Mutation Gate (Modular Field + DER Roundtrip)
+// =============================================================================
+
+priv const CP_V_MOD: u64 = 1_000_000_007u64
+
+@derive(Copy, Eq, Hash)
+priv struct CpModState {
+    pub acc: u64,
+    pub steps: u8,
+}
+
+@derive(Copy, Eq)
+priv enum CpModAct {
+    Add { delta: u64 },
+    Mul { factor: u64 },
+    Square,
+    Invert,
+}
+
+@derive(Copy)
+priv struct CpModModel {
+    pub max_steps: u8,
+    pub omit_invert_bug: bool,
+}
+
+priv fn cp_v_u64_mod_pow(base: u64, exp: u64, m: u64) -> u64 {
+    let res: u64 = 1u64
+    let cur = base % m
+    let e = exp
+    while e > 0u64 {
+        if (e & 1u64) == 1u64 {
+            res = (res * cur) % m
+        }
+        cur = (cur * cur) % m
+        e = e >> 1u64
+    }
+    res
+}
+
+impl verify.Model<CpModState, CpModAct> for CpModModel {
+    fn init(_m: Self, mut out: Vec<CpModState>) {
+        out.push(CpModState { acc: 1u64, steps: 0u8 })
+    }
+
+    fn actions(m: Self, s: CpModState, mut out: Vec<CpModAct>) {
+        if s.steps >= m.max_steps {
+            return
+        }
+        out.push(.Add { delta: 7u64 })
+        out.push(.Mul { factor: 13u64 })
+        out.push(.Square)
+        if s.acc != 0u64 {
+            out.push(.Invert)
+        }
+    }
+
+    fn step(m: Self, s: CpModState, a: CpModAct) -> Option<CpModState> {
+        if s.steps >= m.max_steps {
+            return .None
+        }
+        let next_acc = match a {
+            .Add { delta } => (s.acc + delta) % CP_V_MOD,
+            .Mul { factor } => (s.acc * factor) % CP_V_MOD,
+            .Square => (s.acc * s.acc) % CP_V_MOD,
+            .Invert => {
+                if s.acc == 0u64 {
+                    return .None
+                }
+                if m.omit_invert_bug {
+                    s.acc
+                } else {
+                    cp_v_u64_mod_pow(s.acc, CP_V_MOD - 2u64, CP_V_MOD)
+                }
+            },
+        }
+        .Some(CpModState { acc: next_acc, steps: s.steps + 1u8 })
+    }
+
+    fn check(_m: Self, s: CpModState, mut broken: Vec<verify.FailureId>) {
+        if s.acc >= CP_V_MOD {
+            broken.push(verify.FailureId.invariant("mod_range", .Custom("acc_out_of_range")))
+        }
+    }
+}
+
+impl verify.Named<CpModAct> for CpModModel {
+    fn action_name(_m: Self, a: CpModAct) -> str {
+        match a {
+            .Add { .. } => "ModAdd",
+            .Mul { .. } => "ModMul",
+            .Square => "ModSquare",
+            .Invert => "ModInvert",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CpSutFault {
+    None,
+    CorruptInvert,
+    DropAdd,
+}
+
+priv struct CpModSut {
+    pub acc: std.bigint.BigInt,
+    pub steps: u8,
+    pub fault: CpSutFault,
+}
+
+impl verify.Sut<CpModState, CpModAct> for CpModSut {
+    fn reset(mut sut: Self) {
+        sut.acc = std.bigint.BigInt.one()
+        sut.steps = 0u8
+    }
+
+    fn apply(mut sut: Self, a: CpModAct) fails { verify.Refused } {
+        let m = std.bigint.BigInt.from_u64(CP_V_MOD)
+        match a {
+            .Add { delta } => {
+                if !(sut.fault is .DropAdd) {
+                    sut.acc = bigint_mod_add(sut.acc, std.bigint.BigInt.from_u64(delta), m)
+                }
+            },
+            .Mul { factor } => {
+                sut.acc = bigint_mod_mul(sut.acc, std.bigint.BigInt.from_u64(factor), m)
+            },
+            .Square => {
+                sut.acc = bigint_mod_pow(sut.acc, std.bigint.BigInt.from_u64(2u64), m)
+            },
+            .Invert => {
+                let .Some(inv) = bigint_mod_inv(sut.acc, m) else { fail verify.Refused {} }
+                let prod = bigint_mod_mul(sut.acc, inv, m)
+                if prod != std.bigint.BigInt.one() { fail verify.Refused {} }
+                if sut.fault is .CorruptInvert {
+                    sut.acc = bigint_mod_add(inv, std.bigint.BigInt.one(), m)
+                } else {
+                    sut.acc = inv
+                }
+            },
+        }
+        // Verify DER integer encode/decode roundtrip on every state transition
+        let der = der_integer(sut.acc)
+        let .Some((decoded, next_pos)) = der_read_nonneg_int(der, 0u64) else {
+            fail verify.Refused {}
+        }
+        if decoded != sut.acc || next_pos != der.len() {
+            fail verify.Refused {}
+        }
+        sut.steps += 1u8
+    }
+
+    fn observe(sut: Self) -> CpModState {
+        CpModState { acc: sut.acc.to_u64_wrapping(), steps: sut.steps }
+    }
+}
+
+test "crypto_prim verify model explore conform and mutation gate" {
+    let sp = verify.spec<CpModModel, CpModState, CpModAct>(
+        CpModModel { max_steps: 3u8, omit_invert_bug: false },
+    )
+    let explored = sp.try_explore(.{ name: "cp_mod_field" })
+    explored.verdict.assert_proved()
+
+    let sut = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "cp_mod_conform" })
+
+    let m_inv = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .CorruptInvert }
+    let m_add = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .DropAdd }
+    let sp_bad = verify.spec<CpModModel, CpModState, CpModAct>(
+        CpModModel { max_steps: 3u8, omit_invert_bug: true },
+    )
+    let g_bad = sp_bad.explore(.{ name: "cp_bad_model" })
+    let real_vs_bad = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .None }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "corrupt_mod_inv",
+            sp.try_conform(explored.space, mut m_inv, .{ name: "cp_mut_inv" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "drop_mod_add",
+            sp.try_conform(explored.space, mut m_add, .{ name: "cp_mut_add" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "model_omits_invert",
+            sp_bad.try_conform(g_bad, mut real_vs_bad, .{ name: "cp_mut_model" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// =============================================================================
+// 2. Property-Based Tests (BigInt Algebra, DER/PEM Roundtrip, ECDSA)
+// =============================================================================
+
+priv fn cp_v_draw_big(mut t: std.Tape, max_bytes: u64) -> std.bigint.BigInt {
+    let raw = t.bytes(max_bytes)
+    bigint_from_be_bytes(raw)
+}
+
+test "crypto_prim property bigint algebraic and modular laws" {
+    verify.property(name: "cp_bigint_laws", seed: 301u64, trials: 48u64) { mut t =>
+        let a = cp_v_draw_big(mut t, 12u64)
+        let b = cp_v_draw_big(mut t, 12u64)
+        let c = cp_v_draw_big(mut t, 8u64)
+
+        // Commutativity, associativity, distributivity
+        if a.add(b) != b.add(a) { return false }
+        if a.mul(b) != b.mul(a) { return false }
+        if a.add(b).add(c) != a.add(b.add(c)) { return false }
+        if a.mul(b).mul(c) != a.mul(b.mul(c)) { return false }
+        if a.mul(b.add(c)) != a.mul(b).add(a.mul(c)) { return false }
+
+        // Euclidean div_rem identity: a == q * d + r && 0 <= r < d
+        let d = b.add(std.bigint.BigInt.one())
+        let (q, r) = a.div_rem(d) catch { std.DivByZero => return false }
+        if q.mul(d).add(r) != a { return false }
+        if r.is_neg() || !(r.cmp(d) is .Less) { return false }
+
+        // Big-endian byte roundtrip
+        let be = bigint_to_be_bytes(a, 0u64)
+        if bigint_from_be_bytes(be) != a { return false }
+
+        // Modular exponentiation & inverse over prime p = 1_000_000_007
+        let p = std.bigint.BigInt.from_u64(CP_V_MOD)
+        let e1 = std.bigint.BigInt.from_u64(t.uint_span(0u64, 40u64))
+        let e2 = std.bigint.BigInt.from_u64(t.uint_span(0u64, 40u64))
+        let lhs_pow = bigint_mod_pow(a, e1.add(e2), p)
+        let rhs_pow = bigint_mod_mul(bigint_mod_pow(a, e1, p), bigint_mod_pow(a, e2, p), p)
+        if lhs_pow != rhs_pow { return false }
+
+        let nz = std.bigint.BigInt.from_u64(t.uint_span(1u64, CP_V_MOD - 1u64))
+        let .Some(inv) = bigint_mod_inv(nz, p) else { return false }
+        let sub_chk = bigint_mod_sub(bigint_mod_add(nz, inv, p), inv, p)
+        bigint_mod_mul(nz, inv, p) == std.bigint.BigInt.one() && sub_chk == nz
+    }
+}
+
+test "crypto_prim property der tlv signature and pem roundtrip" {
+    verify.property(name: "cp_der_pem_roundtrip", seed: 302u64, trials: 48u64) { mut t =>
+        let tags: Vec<u8> = [0x04u8, 0x30u8, 0x31u8, 0xA0u8]
+        let tag = tags[t.pick(tags.len())]
+        let body = t.bytes(160u64)
+        let wrapped = der_wrap(tag, body)
+        let .Some(tlv) = der_read_tlv(wrapped, 0u64) else { return false }
+        let val = copy_slice_to_vec(wrapped, tlv.val_start, tlv.val_end)
+        if tlv.tag != tag || val != body || tlv.next_pos != wrapped.len() {
+            return false
+        }
+
+        // Strict DER (r, s) signature sequence roundtrip + trailing-byte rejection
+        let r = cp_v_draw_big(mut t, 16u64).add(std.bigint.BigInt.one())
+        let s = cp_v_draw_big(mut t, 16u64).add(std.bigint.BigInt.one())
+        let sig_der = der_seq(der_concat([der_integer(r), der_integer(s)]))
+        let .Some((dr, ds)) = der_parse_sig_rs(sig_der) else { return false }
+        if dr != r || ds != s { return false }
+
+        let trailing = sig_der.clone()
+        trailing.push(0x00u8)
+        if der_parse_sig_rs(trailing) is .Some(_) { return false }
+
+        let pem = pem_encode("VERIFY DER", sig_der)
+        let .Some((lbl, dec)) = pem_decode_first(pem) else { return false }
+        lbl == "VERIFY DER" && dec == sig_der
+    }
+}
+
+test "crypto_prim property ecdsa p256 and secp256k1 sign verify and tamper rejection" {
+    let seed = std.bytes.of_str("floci-verify-ecdsa-fast-seed-01")
+    let p256_pub = ecc_spki_der_from_seed("ECC_NIST_P256", seed)
+    let k1_pub = ecc_spki_der_from_seed("ECC_SECG_P256K1", seed)
+
+    verify.property(name: "cp_ecdsa_roundtrip", seed: 303u64, trials: 4u64) { mut t =>
+        let msg = t.bytes(32u64)
+        let use_k1 = t.bool()
+        let spec = if use_k1 { "ECC_SECG_P256K1" } else { "ECC_NIST_P256" }
+        let pub_der = if use_k1 { k1_pub } else { p256_pub }
+
+        let sig = ecdsa_sign(spec, seed, "ECDSA_SHA_256", "RAW", msg)
+        if !ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", msg, sig) {
+            return false
+        }
+        // Tamper 1 byte in message -> verification must reject
+        let bad_msg = msg.clone()
+        if bad_msg.is_empty() {
+            bad_msg.push(0x01u8)
+        } else {
+            let idx = t.pick(bad_msg.len())
+            bad_msg[idx] = bad_msg[idx] ^ 0xFFu8
+        }
+        if ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", bad_msg, sig) {
+            return false
+        }
+        // Tamper 1 byte in signature -> verification must reject
+        let bad_sig = sig.clone()
+        let sidx = t.pick(bad_sig.len())
+        bad_sig[sidx] = bad_sig[sidx] ^ 0x01u8
+        !ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", msg, bad_sig)
+    }
+}
+
+// =============================================================================
+// 3. Fuzzable VM Tape Root (DER / ASN.1 / X.509 Decoders)
+// =============================================================================
+
+test "fuzz crypto_prim der asn1 and x509 decoders" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(96u64)
+    let wrapped = der_wrap(0x04u8, raw)
+    assert der_read_tlv(wrapped, 0u64) is .Some(_)
+    if der_read_tlv(raw, 0u64) is .Some(tlv) {
+        assert tlv.next_pos > 0u64 && tlv.next_pos <= raw.len()
+        let val = copy_slice_to_vec(raw, tlv.val_start, tlv.val_end)
+        let re = der_wrap(tlv.tag, val)
+        let .Some(tlv2) = der_read_tlv(re, 0u64) else {
+            assert false
+            return
+        }
+        let val2 = copy_slice_to_vec(re, tlv2.val_start, tlv2.val_end)
+        assert tlv2.tag == tlv.tag && val2 == val
+    }
+    let _ = der_read_nonneg_int(raw, 0u64)
+    let _ = der_parse_sig_rs(raw)
+    let _ = der_parse_spki_bit_string(raw, [0x30u8, 0x03u8, 0x05u8, 0x00u8])
+
+    let cur = DerCursor { data: raw.clone(), pos: 0u64 }
+    let steps: u64 = 0u64
+    while cur.remaining() > 0u64 && steps < 8u64 {
+        let before = cur.remaining()
+        match cur.read_elem() {
+            .Some(_) => assert cur.remaining() < before,
+            .None => break,
+        }
+        steps += 1u64
+    }
+
+    let pem_txt = if (seed & 1u64) == 0u64 {
+        pem_encode("CERTIFICATE", raw)
+    } else {
+        t.utf8(96u64)
+    }
+    let _ = pem_decode_first(pem_txt)
+    let _ = parse_x509_cert_pem(pem_txt)
+    let _ = parse_private_key_pem(pem_txt)
+}

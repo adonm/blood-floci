@@ -16,10 +16,10 @@ icon: check
 | **Python (`sdk-test-python`)** | **718 / 718 (100%)** | Full suite including all 14 live MQTT 3.1.1/5.0, Shadow, QoS 1 offline queue & LWT tests + 8/8 IAM enforcement & legacy `DynamoDB_20111205` |
 | **Node.js (`sdk-test-node`)** | **117 / 117 (v0.2.0)** | 11/11 suites (Neptune, S3 Tables, DynamoDB + conformance, CloudFormation, Secrets Manager, SSM, KMS, IAM, STS); 459/490 across full HTTP/1.1 & `--tls` suite |
 | **Go (`sdk-test-go`)** | **39 / 39 (100%)** | `TestIoT` (13/13), `TestS3*` (8/8), `TestGlue` (CBOR), `TestCognito*`, `TestLambda*`, `TestPipes`, `TestKinesis` including binary event-stream `SubscribeToShard`, and `TestRdsDataApiGoSdk*` (MySQL/PostgreSQL V1/V2) |
-| **Blood Workspace** | **368 / 368 (100%)** | `283` pure VM tests (21 `caps: []` packages: unit, `verify` PBT/stateful models/mutation gates, `@budget`, 12 VM fuzz roots) + `85` native tests (6 native packages: `69` fast fake-layer/Memory-vs-WAL/SDK-compat + `16` `@tag("slow")` live TCP/subprocess/Podman); `20` `-O3` microbenchmarks; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 new findings) |
+| **Blood Workspace** | **457 / 457 (100%)** | `334` pure VM tests (22 `caps: []` packages: unit, `verify` PBT/stateful models/`Spec.refine_out` proofs/mutation gates, `26` `@budget`, `23` VM fuzz roots) + `123` native tests (6 native packages: `106` fast fake-layer/refinement/Memory-vs-WAL/SDK-compat + `17` `@tag("slow")` live TCP/subprocess/Podman); `--guard`, `--asan`, `--tsan` clean; `38` `-O3` microbenchmarks across `13` packages; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 new findings) |
 
 ## Service Coverage
 
-- **152 AWS services** (`10,186` operations) via dedicated pure-Blood service packages plus the botocore-compiled (`1.43.108`) `pkg/universal` fallback engine.
+- **153 AWS services** (`10,241` operations) via dedicated pure-Blood service packages plus the botocore-compiled (`1.43.108`) `pkg/universal` fallback engine.
 - **6 AWS wire protocols:** JSON 1.0/1.1, Query XML, EC2 Query XML, REST-XML, REST-JSON, and Smithy RPC v2 CBOR.
 - **Specialized stateful engines:** S3 (path + virtual-hosted, `aws-chunked`, multipart, checksums), DynamoDB (PartiQL, PITR, Streams, Global Tables, Transactions), SQS/SNS/EventBridge/Step Functions (ASL + JSONata), IAM/STS/KMS/Cognito/SSM/Secrets Manager, CloudFormation, API Gateway v1/v2, S3 Tables + Apache Iceberg REST, Kinesis (`SubscribeToShard` binary event stream), IoT Core + MQTT 3.1.1/5.0, and RDS/Aurora/DocumentDB/Neptune + RDS Data API.

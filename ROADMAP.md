@@ -2,7 +2,7 @@
 
 `0.x` tracks AWS service parity, multi-SDK compatibility, container backends, and deep Blood `0.0.28` architectural alignment. **`1.0.0`** is reserved for sharded concurrency, per-entity crash-safe persistence, 100% cross-SDK parity, and audited TLS/crypto.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) and the [Bloody documentation site](docs/) for the current 27-package design, capability map, and known architectural constraints.
+See [ARCHITECTURE.md](ARCHITECTURE.md) and the [Bloody documentation site](docs/) for the current 28-package design, capability map, and known architectural constraints.
 
 ---
 
@@ -57,9 +57,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and the [Bloody documentation site](docs/
 - [x] **Single source of truth for service catalog metadata:** Made `pkg/core/catalog.blood` (`SERVICE_CATALOG_COUNT = 153u64`) the canonical 153-service SSoT, synchronized `pkg/universal/catalog_data.blood` (153 services, 10,241 operations) and `tools/gen_universal_catalog.py --check`, and added an enforced 1:1 parity test in `pkg/universal/universal_tests.blood`.
 
 ### Track B5 — Verification & Sanitizer Expansion
-- [ ] **Expand `pkg/verify` to all 27 packages:** Add `verify_tests.blood` (properties, state machines, `verify.breaks` mutation gates, and VM fuzz roots) to the 14 currently uncovered packages — prioritizing `pkg/rds`, `pkg/s3tables`, `pkg/lambda`, `pkg/apigateway`, `pkg/cognito`, `pkg/cloudformation`, `pkg/streaming`, `pkg/universal`, and `pkg/docker`.
-- [ ] **Add `verify.refine` refinement checks:** Prove refinement between simplified specifications and real implementations for `pkg/rds` (`bsqlite` SQL translator / transaction semantics), `pkg/s3tables` (Iceberg atomic commits), `pkg/stepfunctions` (ASL state machine execution), and `pkg/universal` vs specialized service handlers.
-- [ ] **Sanitizer & determinism CI gates:** Add periodic/PR CI jobs running `blood test --guard`, `--asan`, `--tsan`, and longer VM `--fuzz` sweeps on native and pure suites.
+- [x] **Expand `pkg/verify` to all 28 packages:** Added dedicated `verify_tests.blood` suites to all 15 previously uncovered packages (`apigateway`, `bench`, `cloudformation`, `cloudwatch`, `cognito`, `crypto_prim`, `docker`, `ec2`, `edge`, `lambda`, `rds`, `s3tables`, `secretsmanager`, `streaming`, `universal`), reaching **28/28 packages** (`79` randomized properties & differential checks, `22` stateful `Model`/`Sut` explorers, `78` `verify.breaks` mutation gates, `26` `@budget` contracts, and `23` seeded/coverage-guided VM fuzz roots across all `22` pure `caps: []` packages; **457/457** workspace tests passing).
+- [x] **Add `verify.refine` refinement checks:** Proved full snapshot-backed `Spec.refine_out` / `try_refine_out` refinement with planted-fault mutation gates across 5 critical subsystems: `pkg/rds` (`bsqlite` SQL translation & ACID transactions), `pkg/s3tables` (Iceberg atomic commits & optimistic concurrency), `pkg/stepfunctions` (ASL state machine execution), `pkg/universal` (multi-protocol CRUD & framing), and `pkg/gateway` (specialized vs universal service routing with lazy `UniversalCatalog` loading).
+- [x] **Sanitizer & determinism CI gates:** Added `mise run test-guard`, `test-asan`, `test-tsan`, `test-sanitizers`, and `test-fuzz-deep` tasks plus a dedicated `sanitizers` job in `.github/workflows/ci.yml` running `--guard`, `--asan`, and `--tsan` on every push/PR alongside scheduled/manual nightly full pure `--guard` + `--seeds 32` + `--fuzz 10s` sweeps.
 
 ---
 

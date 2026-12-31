@@ -198,7 +198,7 @@ Verified against upstream [floci-io/floci](https://github.com/floci-io/floci) `c
 | **Python (`sdk-test-python`)** | **718 / 718 (100%)** | Full suite including all 14 live MQTT 3.1.1/5.0, Shadow, QoS 1 offline queue & LWT tests + 8/8 IAM enforcement & legacy `DynamoDB_20111205` |
 | **Node.js (`sdk-test-node`)** | **117 / 117 (v0.2.0)** | 11/11 suites (Neptune, S3 Tables, DynamoDB + conformance, CloudFormation, Secrets Manager, SSM, KMS, IAM, STS); 459/490 across full HTTP/1.1 & `--tls` suite |
 | **Go (`sdk-test-go`)** | **39 / 39 tests (100%)** | `TestIoT` (13/13), `TestS3*` (8/8), `TestGlue` (CBOR), `TestCognito*`, `TestLambda*`, `TestPipes`, `TestKinesis` including binary event-stream `SubscribeToShard`, and `TestRdsDataApiGoSdk*` (MySQL/PostgreSQL V1/V2) |
-| **Blood Workspace** | **392 / 392 (100%)** | 289 pure VM tests (21 `caps: []` packages: unit, `verify` PBT/stateful models/mutation gates, 25 `@budget` contracts, 12 VM fuzz roots) + 103 native tests (6 native packages: 86 fast fake-layer/per-entity-persistence/SDK-compat + 17 `@tag("slow")` live TCP/subprocess/Podman); 38 `-O3` microbenchmarks across 13 packages; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 new findings) |
+| **Blood Workspace** | **457 / 457 (100%)** | 334 pure VM tests (22 `caps: []` packages: unit, `verify` PBT/stateful models/`Spec.refine_out` proofs/mutation gates, 26 `@budget` contracts, 23 VM fuzz roots) + 123 native tests (6 native packages: 106 fast fake-layer/refinement/per-entity-persistence/SDK-compat + 17 `@tag("slow")` live TCP/subprocess/Podman); `--guard`, `--asan`, and `--tsan` clean; 38 `-O3` microbenchmarks across 13 packages; `blood check`, `blood lint` (0 warnings), `bandage audit` (0 new findings) |
 
 ## Architecture
 
@@ -281,10 +281,11 @@ Requires [Blood `0.0.28`](https://github.com/anomalyco/blood) (auto-installed vi
 mise run check       # blood check --all-errors
 mise run lint        # blood lint (0 warnings/errors)
 mise run audit       # bandage audit (0 new findings)
-mise run test-fast   # 283 pure VM tests + 69 fast native tests (--skip-tag slow)
-mise run test        # 283 pure VM tests + 85 native I/O & integration tests
-mise run test-fuzz   # 12 VM fuzz roots (--seeds 16 + --fuzz 2s)
-mise run bench-micro # 20 Blood -O3 microbenchmarks across 7 packages
+mise run test-fast       # 334 pure VM tests + 106 fast native tests (--skip-tag slow)
+mise run test            # 334 pure VM tests + 123 native I/O & integration tests
+mise run test-fuzz       # 23 VM fuzz roots across all 22 pure packages (--seeds 16 + --fuzz 2s)
+mise run test-sanitizers # --guard, --asan, and --tsan native verification gates
+mise run bench-micro     # 38 Blood -O3 microbenchmarks across 13 packages
 mise run build       # build/blood-floci
 mise run bench       # build & run pure-Blood floci-bench suite
 mise run oci         # build OCI image with bpack (no Docker daemon)

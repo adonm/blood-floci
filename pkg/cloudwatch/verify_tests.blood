@@ -1,0 +1,275 @@
+/// Stateful model checking, conformance, mutation gates, property tests, and fuzzing for `floci_cloudwatch`.
+namespace floci_cloudwatch
+
+// state_code: 0=Absent, 1=INSUFFICIENT_DATA, 2=OK, 3=ALARM
+@derive(Copy, Eq, Hash)
+priv struct CwAlarmState {
+    pub alarm_exists: bool,
+    pub state_code: u8,
+    pub points_put: u8,
+    pub last_high: bool,
+}
+
+@derive(Copy, Eq)
+priv enum CwAct {
+    PutAlarm,
+    PutLow,
+    PutHigh,
+    DeleteAlarm,
+}
+
+@derive(Copy)
+priv struct CwAlarmModel {}
+
+impl verify.Model<CwAlarmState, CwAct> for CwAlarmModel {
+    fn init(_m: Self, mut out: Vec<CwAlarmState>) {
+        out.push(CwAlarmState { alarm_exists: false, state_code: 0u8, points_put: 0u8, last_high: false })
+    }
+
+    fn actions(_m: Self, s: CwAlarmState, mut out: Vec<CwAct>) {
+        if !s.alarm_exists {
+            out.push(.PutAlarm)
+        } else {
+            out.push(.DeleteAlarm)
+        }
+        if s.points_put < 3u8 {
+            out.push(.PutLow)
+            out.push(.PutHigh)
+        }
+    }
+
+    fn step(_m: Self, s: CwAlarmState, a: CwAct) -> Option<CwAlarmState> {
+        match a {
+            .PutAlarm => {
+                if s.alarm_exists { return .None }
+                let next_code = if s.points_put == 0u8 { 1u8 } else if s.last_high { 3u8 } else { 2u8 }
+                .Some(CwAlarmState { alarm_exists: true, state_code: next_code, points_put: s.points_put, last_high: s.last_high })
+            },
+            .PutLow => {
+                if s.points_put >= 3u8 { return .None }
+                let next_code = if s.alarm_exists { 2u8 } else { 0u8 }
+                .Some(CwAlarmState { alarm_exists: s.alarm_exists, state_code: next_code, points_put: s.points_put + 1u8, last_high: false })
+            },
+            .PutHigh => {
+                if s.points_put >= 3u8 { return .None }
+                let next_code = if s.alarm_exists { 3u8 } else { 0u8 }
+                .Some(CwAlarmState { alarm_exists: s.alarm_exists, state_code: next_code, points_put: s.points_put + 1u8, last_high: true })
+            },
+            .DeleteAlarm => {
+                if !s.alarm_exists { return .None }
+                .Some(CwAlarmState { alarm_exists: false, state_code: 0u8, points_put: s.points_put, last_high: s.last_high })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: CwAlarmState, mut broken: Vec<verify.FailureId>) {
+        if !s.alarm_exists && s.state_code != 0u8 {
+            broken.push(verify.FailureId.invariant("alarm_state", .Custom("state_without_alarm")))
+        }
+        if s.alarm_exists && s.points_put == 0u8 && s.state_code != 1u8 {
+            broken.push(verify.FailureId.invariant("alarm_init", .Custom("expected_insufficient_data")))
+        }
+        if s.alarm_exists && s.points_put > 0u8 {
+            let want = if s.last_high { 3u8 } else { 2u8 }
+            if s.state_code != want {
+                broken.push(verify.FailureId.invariant("alarm_threshold", .Custom("threshold_state_mismatch")))
+            }
+        }
+    }
+}
+
+impl verify.Named<CwAct> for CwAlarmModel {
+    fn action_name(_m: Self, a: CwAct) -> str {
+        match a {
+            .PutAlarm => "PutMetricAlarm",
+            .PutLow => "PutMetricLow",
+            .PutHigh => "PutMetricHigh",
+            .DeleteAlarm => "DeleteAlarms",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CwFault {
+    None,
+    FlipComparison,
+    StickInsufficient,
+}
+
+priv struct CwAlarmSut {
+    pub state: CloudWatchState,
+    pub seq: u8,
+    pub last_high: bool,
+    pub fault: CwFault,
+}
+
+priv fn cw_v_query(form: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body_str(form)
+}
+
+priv fn cw_v_logs_req(body: str) -> floci_core.AwsRequest {
+    floci_core.AwsRequest.new(.Post, "/")
+        .with_header("Content-Type", "application/x-amz-json-1.1")
+        .with_body_str(body)
+}
+
+impl verify.Sut<CwAlarmState, CwAct> for CwAlarmSut {
+    fn reset(mut sut: Self) {
+        sut.state = CloudWatchState.new(901u64)
+        sut.seq = 0u8
+        sut.last_high = false
+    }
+
+    fn apply(mut sut: Self, a: CwAct) fails { verify.Refused } {
+        match a {
+            .PutAlarm => {
+                let op = if sut.fault is .FlipComparison { "LessThanThreshold" } else { "GreaterThanThreshold" }
+                let r = sut.state.handle_metrics_query("PutMetricAlarm", cw_v_query(
+                    "AlarmName=cpu-hi&Namespace=VApp&MetricName=CPU&Statistic=Average&Period=60&EvaluationPeriods=1&Threshold=50&ComparisonOperator=$op",
+                ))
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+            .PutLow => {
+                let min_idx = sut.seq
+                sut.seq += 1u8
+                sut.last_high = false
+                let r = sut.state.handle_metrics_query("PutMetricData", cw_v_query(
+                    "Namespace=VApp&MetricData.member.1.MetricName=CPU&MetricData.member.1.Value=20&MetricData.member.1.Timestamp=2025-01-01T00:0$min_idx:15Z",
+                ))
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+            .PutHigh => {
+                let min_idx = sut.seq
+                sut.seq += 1u8
+                sut.last_high = true
+                let r = sut.state.handle_metrics_query("PutMetricData", cw_v_query(
+                    "Namespace=VApp&MetricData.member.1.MetricName=CPU&MetricData.member.1.Value=80&MetricData.member.1.Timestamp=2025-01-01T00:0$min_idx:15Z",
+                ))
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+            .DeleteAlarm => {
+                let r = sut.state.handle_metrics_query("DeleteAlarms", cw_v_query("AlarmNames.member.1=cpu-hi"))
+                if r.status != 200u16 { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> CwAlarmState {
+        let alarms = describe_alarms_internal(sut.state, "000000000000", "us-east-1", ["cpu-hi"], .None, .None, .None)
+        if alarms.is_empty() {
+            return CwAlarmState { alarm_exists: false, state_code: 0u8, points_put: sut.seq, last_high: sut.last_high }
+        }
+        let sv = alarms[0u64].state_value
+        let code: u8 = if sut.fault is .StickInsufficient {
+            1u8
+        } else if sv == "INSUFFICIENT_DATA" {
+            1u8
+        } else if sv == "OK" {
+            2u8
+        } else if sv == "ALARM" {
+            3u8
+        } else {
+            255u8
+        }
+        CwAlarmState { alarm_exists: true, state_code: code, points_put: sut.seq, last_high: sut.last_high }
+    }
+}
+
+test "cloudwatch verify alarm model explore conform and mutation gate" {
+    let sp = verify.spec<CwAlarmModel, CwAlarmState, CwAct>(CwAlarmModel {})
+    let explored = sp.try_explore(.{ name: "cw_alarm_transitions" })
+    explored.verdict.assert_proved()
+
+    let sut = CwAlarmSut { state: CloudWatchState.new(901u64), seq: 0u8, last_high: false, fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "cw_alarm_conform" })
+
+    let m_flip = CwAlarmSut { state: CloudWatchState.new(901u64), seq: 0u8, last_high: false, fault: .FlipComparison }
+    let m_stick = CwAlarmSut { state: CloudWatchState.new(901u64), seq: 0u8, last_high: false, fault: .StickInsufficient }
+    verify.assert_all_break([
+        verify.breaks("flip_alarm_comparison", sp.try_conform(explored.space, mut m_flip, .{ name: "cw_mut_flip" }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("stick_insufficient_data", sp.try_conform(explored.space, mut m_stick, .{ name: "cw_mut_stick" }), .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+test "cloudwatch property metric statistics and log event ordering" {
+    verify.property(name: "cw_metrics_and_logs_invariants", seed: 9101u64, trials: 48u64, shrink_replays: 64u64) { mut t =>
+        let cw = CloudWatchState.new(9101u64)
+        // 1. MetricPoint.SoA statistics conservation inside one 60s bucket
+        let n = t.uint_span(1u64, 8u64)
+        let sum_i: i64 = 0i64
+        let min_i: i64 = 10_000i64
+        let max_i: i64 = -10_000i64
+        let form = "Namespace=PropNS"
+        for i in 0u64..n {
+            let v = t.int_span(-100i64, 200i64)
+            sum_i += v
+            if v < min_i { min_i = v }
+            if v > max_i { max_i = v }
+            let idx = i + 1u64
+            let sec = 10u64 + i
+            form.push("&MetricData.member.$idx.MetricName=Lat&MetricData.member.$idx.Value=$v&MetricData.member.$idx.Timestamp=2025-01-01T00:00:${sec}Z")
+        }
+        let pr = cw.handle_metrics_query("PutMetricData", cw_v_query(form))
+        if pr.status != 200u16 { return false }
+        let dps = get_metric_statistics_internal(
+            cw, "000000000000", "us-east-1", "PropNS", "Lat", [], 1_735_689_600_000i64, 1_735_689_660_000i64, 60i64, .None,
+        )
+        if dps.len() != 1u64 { return false }
+        let dp = dps[0u64]
+        let nf = n.to_f64()
+        let avg = dp.sum / dp.sample_count
+        if dp.sample_count != nf || dp.sum != sum_i.to_f64() || dp.min_val != min_i.to_f64() || dp.max_val != max_i.to_f64() {
+            return false
+        }
+        if dp.min_val > avg + 0.0001 || avg > dp.max_val + 0.0001 { return false }
+
+        // 2. Log events: single out-of-order batch rejected; separate calls sorted and paginated without loss
+        let _ = cw.handle_logs("CreateLogGroup", cw_v_logs_req(r#"{"logGroupName":"/p/g"}"#))
+        let _ = cw.handle_logs("CreateLogStream", cw_v_logs_req(r#"{"logGroupName":"/p/g","logStreamName":"s1"}"#))
+        let bad_batch = cw.handle_logs("PutLogEvents", cw_v_logs_req(
+            r#"{"logGroupName":"/p/g","logStreamName":"s1","logEvents":[{"timestamp":1700000005000,"message":"b"},{"timestamp":1700000001000,"message":"a"}]}"#,
+        ))
+        if bad_batch.response.status != 400u16 { return false }
+        let m = t.uint_span(2u64, 7u64)
+        for i in 0u64..m {
+            let ts = 1_700_000_000_000i64 + t.int_span(0i64, 50i64) * 1000i64
+            let put_l = cw.handle_logs("PutLogEvents", cw_v_logs_req(
+                "{\"logGroupName\":\"/p/g\",\"logStreamName\":\"s1\",\"logEvents\":[{\"timestamp\":$ts,\"message\":\"m-$i\"}]}",
+            ))
+            if put_l.response.status != 200u16 { return false }
+        }
+        let get_l = cw.handle_logs("GetLogEvents", cw_v_logs_req(r#"{"logGroupName":"/p/g","logStreamName":"s1","startFromHead":true,"limit":20}"#))
+        if get_l.response.status != 200u16 { return false }
+        let evs = floci_core.json_list(floci_core.parse_json_or_empty(get_l.response.body), "events")
+        if evs.len() != m { return false }
+        let prev_ts: i64 = 0i64
+        for ev in evs {
+            let ts = floci_core.json_i64(ev, "timestamp") ?? -1i64
+            if ts < prev_ts { return false }
+            prev_ts = ts
+        }
+        true
+    }
+}
+
+test "fuzz cloudwatch metrics alarms and logs handlers" (seed: u64, mut t: std.Tape) {
+    let cw = CloudWatchState.new(seed ^ 0x9191u64)
+    let raw = t.utf8(96u64)
+    let word = t.ascii(16u64)
+
+    let _ = cw.handle_metrics_query("PutMetricData", cw_v_query(raw))
+    let _ = cw.handle_metrics_query("GetMetricStatistics", cw_v_query(raw))
+    let _ = cw.handle_metrics_query("PutMetricAlarm", cw_v_query(raw))
+    let _ = cw.handle_metrics_query("DescribeAlarms", cw_v_query("AlarmNamePrefix=$word"))
+
+    let _ = cw.handle_logs("CreateLogGroup", cw_v_logs_req(raw))
+    let _ = cw.handle_logs("PutLogEvents", cw_v_logs_req(raw))
+    let _ = cw.handle_logs("FilterLogEvents", cw_v_logs_req(raw))
+    let _ = cw.handle_logs("StartQuery", cw_v_logs_req(raw))
+
+    let t1 = parse_timestamp_str_ms(raw)
+    let t2 = parse_timestamp_str_ms(raw)
+    assert t1 == t2
+}
