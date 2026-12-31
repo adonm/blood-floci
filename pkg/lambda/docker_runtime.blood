@@ -15,12 +15,13 @@ pub struct LambdaDockerConfig {
     pub host_alias: str = "",
     pub ca_host_path: str = "",
     pub instance_id: str = "",
+    pub runtime_dir: str = "",
     pub warm_pool_enabled: bool = true,
 }
 
-/// Active warm Lambda RIE container tracked for fast reuse across invocations.
-@derive(Eq, Show)
-pub struct WarmLambdaSlot {
+/// Active warm Lambda RIE container handle owned linearly by `LambdaWarmPool`.
+/// Must be explicitly closed via `WarmLambdaSlot.close` so container and workdir cleanup are compile-time checked.
+pub linear struct WarmLambdaSlot {
     pub fn_key: str,
     pub function_name: str,
     pub code_sha256: str,
@@ -33,17 +34,151 @@ pub struct WarmLambdaSlot {
     pub last_log_unix_secs: i64,
 }
 
-/// Bounded warm container pool keyed by function identity (`account|region|name|version`).
+/// Copyable metadata snapshot of a warm Lambda slot for read-only diagnostics (`/_floci/containers`).
 @derive(Eq, Show)
-pub struct LambdaWarmPool {
-    pub slots: Map<str, WarmLambdaSlot>,
+pub struct WarmLambdaSlotInfo {
+    pub fn_key: str,
+    pub function_name: str,
+    pub container_id: str,
+    pub image: str,
+    pub rie_port: u16,
+    pub last_used_ms: i64,
+}
+
+/// Produces a copyable metadata snapshot of a linear `WarmLambdaSlot`.
+pub fn WarmLambdaSlot.info(slot: WarmLambdaSlot) -> WarmLambdaSlotInfo {
+    WarmLambdaSlotInfo {
+        fn_key: slot.fn_key.clone(),
+        function_name: slot.function_name.clone(),
+        container_id: slot.container_id.clone(),
+        image: slot.image.clone(),
+        rie_port: slot.rie_port,
+        last_used_ms: slot.last_used_ms,
+    }
+}
+
+/// Consumes a linear `WarmLambdaSlot`, removing its container (when a Docker client is available) and work directory.
+pub fn WarmLambdaSlot.close(
+    move slot: WarmLambdaSlot,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { std.sys.Net, std.sys.Fs } {
+    let WarmLambdaSlot { container_id, work_dir, .. } = move slot
+    if client_opt is .Some(client) {
+        match try client.remove_container(container_id, floci_docker.DockerRemoveOptions.force_all()) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    if !work_dir.is_empty() {
+        match try std.sys.Fs.remove_tree(work_dir) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}
+
+/// Bounded linear warm container pool keyed by function identity (`account|region|name|version`).
+pub linear struct LambdaWarmPool {
+    pub slots: Vec<WarmLambdaSlot>,
     pub max_slots: u64,
 }
 
 pub fn LambdaWarmPool.new(max_slots: u64 = LAMBDA_WARM_POOL_MAX) -> LambdaWarmPool {
     LambdaWarmPool {
-        slots: Map.new(),
+        slots: Vec.new_linear<WarmLambdaSlot>(),
         max_slots,
+    }
+}
+
+pub fn LambdaWarmPool.is_empty(pool: LambdaWarmPool) -> bool {
+    pool.slots.is_empty_linear()
+}
+
+pub fn LambdaWarmPool.take_slot(mut pool: LambdaWarmPool, fn_key: str) -> Option<WarmLambdaSlot> {
+    let old = std.mem.replace(mut pool.slots, Vec.new_linear<WarmLambdaSlot>())
+    let kept = Vec.new_linear<WarmLambdaSlot>()
+    let found: Option<WarmLambdaSlot> = .None
+    old.drain_with { move slot =>
+        if slot.fn_key == fn_key && found is .None {
+            let prev = std.mem.replace(mut found, .Some(move slot))
+            if move prev is .Some(dup) {
+                kept.push_linear(move dup)
+            }
+        } else {
+            kept.push_linear(move slot)
+        }
+    }
+    let replaced = std.mem.replace(mut pool.slots, move kept)
+    replaced.drain_with { move slot =>
+        let WarmLambdaSlot { .. } = move slot
+    }
+    move found
+}
+
+pub fn LambdaWarmPool.put_slot(mut pool: LambdaWarmPool, move slot: WarmLambdaSlot) {
+    let existing = pool.take_slot(slot.fn_key)
+    if move existing is .Some(old) {
+        let WarmLambdaSlot { .. } = move old
+    }
+    pool.slots.push_linear(move slot)
+}
+
+/// Consumes a linear `WarmLambdaSlot` through the injected `floci_docker.DockerEngine` service.
+pub fn WarmLambdaSlot.close_with_engine(
+    move slot: WarmLambdaSlot,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { floci_docker.DockerEngine, std.sys.Fs } {
+    let WarmLambdaSlot { container_id, work_dir, .. } = move slot
+    if client_opt is .Some(client) {
+        match try floci_docker.DockerEngine.remove_container(client, container_id, floci_docker.DockerRemoveOptions.force_all()) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    if !work_dir.is_empty() {
+        match try std.sys.Fs.remove_tree(work_dir) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}
+
+/// Evicts warm containers for a function through the injected `floci_docker.DockerEngine` service.
+pub fn LambdaWarmPool.invalidate_function_with_engine(
+    mut pool: LambdaWarmPool,
+    account_id: str,
+    aws_region: str,
+    function_name: str,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { floci_docker.DockerEngine, std.sys.Fs } {
+    let prefix = "$account_id|$aws_region|$function_name|"
+    let old = std.mem.replace(mut pool.slots, Vec.new_linear<WarmLambdaSlot>())
+    let kept = Vec.new_linear<WarmLambdaSlot>()
+    old.drain_with { move slot =>
+        if slot.fn_key.starts_with(prefix) {
+            slot.close_with_engine(client_opt.clone())
+        } else {
+            kept.push_linear(move slot)
+        }
+    }
+    let replaced = std.mem.replace(mut pool.slots, move kept)
+    replaced.drain_with { move slot => slot.close_with_engine(client_opt.clone()) }
+}
+
+/// Consumes a linear `LambdaWarmPool` through the injected `floci_docker.DockerEngine` service.
+pub fn LambdaWarmPool.close_with_engine(
+    move pool: LambdaWarmPool,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { floci_docker.DockerEngine, std.sys.Fs } {
+    let LambdaWarmPool { slots, .. } = move pool
+    slots.drain_with { move slot =>
+        slot.close_with_engine(client_opt.clone())
+    }
+}
+
+/// Consumes a linear `LambdaWarmPool`, stopping and removing every warm container and its work directory.
+pub fn LambdaWarmPool.close(
+    move pool: LambdaWarmPool,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { std.sys.Net, std.sys.Fs } {
+    provide { floci_docker.DockerEngine.Live } {
+        pool.close_with_engine(client_opt)
     }
 }
 
@@ -117,18 +252,6 @@ pub fn warm_slot_key(fn_cfg: LambdaFunction) -> str {
     "${fn_cfg.account_id}|${fn_cfg.aws_region}|${fn_cfg.function_name}|${fn_cfg.version}"
 }
 
-priv fn remove_warm_slot_resources(
-    slot: WarmLambdaSlot,
-    client_opt: Option<floci_docker.DockerClient>,
-) needs { std.sys.Net, std.sys.Fs } {
-    if client_opt is .Some(client) {
-        let _ = try client.remove_container(slot.container_id, floci_docker.DockerRemoveOptions.force_all())
-    }
-    if !slot.work_dir.is_empty() {
-        let _ = try std.sys.Fs.remove_tree(slot.work_dir)
-    }
-}
-
 /// Evicts any warm containers belonging to `(account_id, aws_region, function_name)` (all versions).
 pub fn LambdaWarmPool.invalidate_function(
     mut pool: LambdaWarmPool,
@@ -138,17 +261,17 @@ pub fn LambdaWarmPool.invalidate_function(
     client_opt: Option<floci_docker.DockerClient>,
 ) needs { std.sys.Net, std.sys.Fs } {
     let prefix = "$account_id|$aws_region|$function_name|"
-    let to_remove: Vec<str> = []
-    for k in pool.slots.keys_view() {
-        if k.starts_with(prefix) {
-            to_remove.push(k.clone())
+    let old = std.mem.replace(mut pool.slots, Vec.new_linear<WarmLambdaSlot>())
+    let kept = Vec.new_linear<WarmLambdaSlot>()
+    old.drain_with { move slot =>
+        if slot.fn_key.starts_with(prefix) {
+            slot.close(client_opt.clone())
+        } else {
+            kept.push_linear(move slot)
         }
     }
-    for k in to_remove {
-        if pool.slots.remove(k) is .Some(slot) {
-            remove_warm_slot_resources(slot, client_opt)
-        }
-    }
+    let replaced = std.mem.replace(mut pool.slots, move kept)
+    replaced.drain_with { move slot => slot.close(client_opt.clone()) }
 }
 
 /// Evicts and removes every warm container in the pool.
@@ -156,10 +279,9 @@ pub fn LambdaWarmPool.clear_all(
     mut pool: LambdaWarmPool,
     client_opt: Option<floci_docker.DockerClient>,
 ) needs { std.sys.Net, std.sys.Fs } {
-    let vals = pool.slots.values()
-    pool.slots.clear()
-    for slot in vals {
-        remove_warm_slot_resources(slot, client_opt)
+    let old = std.mem.replace(mut pool.slots, Vec.new_linear<WarmLambdaSlot>())
+    old.drain_with { move slot =>
+        slot.close(client_opt.clone())
     }
 }
 
@@ -168,20 +290,21 @@ fn LambdaWarmPool.evict_lru_if_full(
     mut pool: LambdaWarmPool,
     client_opt: Option<floci_docker.DockerClient>,
 ) needs { std.sys.Net, std.sys.Fs } {
-    if pool.slots.len() < pool.max_slots {
+    let n = pool.slots.len_linear()
+    if n < pool.max_slots {
         return
     }
     let oldest_key: Option<str> = .None
     let oldest_ts: i64 = 9_223_372_036_854_775_807i64
-    for entry in pool.slots.entries() {
-        if entry.1.last_used_ms < oldest_ts {
-            oldest_ts = entry.1.last_used_ms
-            oldest_key = .Some(entry.0.clone())
+    for i in 0u64..n {
+        if pool.slots[i].last_used_ms < oldest_ts {
+            oldest_ts = pool.slots[i].last_used_ms
+            oldest_key = .Some(pool.slots[i].fn_key.clone())
         }
     }
     if oldest_key is .Some(k) {
-        if pool.slots.remove(k) is .Some(slot) {
-            remove_warm_slot_resources(slot, client_opt)
+        if pool.take_slot(k) is .Some(slot) {
+            slot.close(client_opt)
         }
     }
 }
@@ -324,7 +447,7 @@ pub fn run_docker_lambda(
 
     // 1. Warm RIE hit path
     if use_rie {
-        if warm_pool.slots.get_cloned(fn_key) is .Some(existing) {
+        if warm_pool.take_slot(fn_key) is .Some(existing) {
             let matches_code = existing.code_sha256 == fn_cfg.code_sha256 && existing.revision_id == fn_cfg.revision_id
             let alive = if matches_code {
                 match try client.inspect_container(existing.container_id) {
@@ -335,21 +458,18 @@ pub fn run_docker_lambda(
                 false
             }
             if matches_code && alive {
-                let updated = existing
-                match invoke_rie_slot(client, mut updated, payload, now_ms) {
+                match invoke_rie_slot(client, mut existing, payload, now_ms) {
                     .Ok(res) => {
-                        warm_pool.slots.insert(fn_key.clone(), updated)
+                        warm_pool.put_slot(move existing)
                         return res
                     },
                     .Err(_) => {
                         // Container died mid-request; evict and cold-start below.
-                        let _ = warm_pool.slots.remove(fn_key)
-                        remove_warm_slot_resources(updated, .Some(client.clone()))
+                        existing.close(.Some(client.clone()))
                     },
                 }
             } else {
-                let _ = warm_pool.slots.remove(fn_key)
-                remove_warm_slot_resources(existing, .Some(client.clone()))
+                existing.close(.Some(client.clone()))
             }
         }
     }
@@ -363,7 +483,7 @@ pub fn run_docker_lambda(
     }
 
     // 3. Prepare task/opt extraction directory for Zip packages
-    let work_dir = make_work_dir(request_id)
+    let work_dir = make_work_dir(request_id, docker_cfg.runtime_dir)
     let task_dir = "$work_dir/task"
     let opt_dir = "$work_dir/opt"
     let is_provided = floci_core.ascii_lower(fn_cfg.runtime).starts_with("provided")
@@ -432,12 +552,11 @@ pub fn run_docker_lambda(
             }
             match invoke_rie_slot(client, mut slot, payload, now_ms) {
                 .Ok(res) => {
-                    warm_pool.slots.insert(fn_key, slot)
+                    warm_pool.put_slot(move slot)
                     return res
                 },
                 .Err(err_msg) => {
-                    let _ = try client.remove_container(cid)
-                    let _ = try std.sys.Fs.remove_tree(work_dir)
+                    slot.close(.Some(client.clone()))
                     return (build_error_payload("Runtime.InvokeError", err_msg, []), .Some("Unhandled"), [err_msg])
                 },
             }

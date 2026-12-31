@@ -5,9 +5,9 @@ namespace floci_rds
 const RDS_DOCKER_ADMIN_USER: str = "rdsadmin"
 const RDS_DOCKER_LOOPBACK_IP: u32 = 0x7F00_0001u32
 
-/// Running Docker/Podman database container metadata tracked by `RdsSqlRuntime`.
-@derive(Eq, Show)
-pub struct DockerPgSlot {
+/// Running Docker/Podman database container handle owned linearly by `RdsSqlRuntime`.
+/// Must be explicitly consumed via `DockerPgSlot.close` so container teardown is compile-time checked.
+pub linear struct DockerPgSlot {
     pub db_key: str,
     pub container_id: str,
     pub host_ip: u32,
@@ -20,6 +20,99 @@ pub struct DockerPgSlot {
     pub image: str,
     pub logical_replication: bool,
     pub engine_kind: DockerDbEngine = .Postgres,
+}
+
+/// Non-linear snapshot metadata of a running `DockerPgSlot` for read-only diagnostics.
+@derive(Eq, Show)
+pub struct DockerPgSlotInfo {
+    pub db_key: str,
+    pub container_id: str,
+    pub host_ip: u32,
+    pub backend_port: u16,
+    pub db_name: str,
+    pub image: str,
+    pub logical_replication: bool,
+    pub engine_kind: DockerDbEngine = .Postgres,
+}
+
+/// Produces a copyable metadata snapshot of a linear `DockerPgSlot`.
+pub fn DockerPgSlot.info(slot: DockerPgSlot) -> DockerPgSlotInfo {
+    DockerPgSlotInfo {
+        db_key: slot.db_key.clone(),
+        container_id: slot.container_id.clone(),
+        host_ip: slot.host_ip,
+        backend_port: slot.backend_port,
+        db_name: slot.db_name.clone(),
+        image: slot.image.clone(),
+        logical_replication: slot.logical_replication,
+        engine_kind: slot.engine_kind,
+    }
+}
+
+/// Stops and removes a database container via the injected `floci_docker.DockerEngine` service.
+pub fn docker_stop_and_remove_with_engine(
+    client: floci_docker.DockerClient,
+    container_id: str,
+) needs { floci_docker.DockerEngine } {
+    match try floci_docker.DockerEngine.stop_container(client, container_id, 5u64) {
+        .Ok(_) | .Err(_) => (),
+    }
+    match try floci_docker.DockerEngine.remove_container(client, container_id, floci_docker.DockerRemoveOptions.force_all()) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+/// Captures a PostgreSQL/MySQL logical dump via the injected `floci_docker.DockerEngine` service.
+pub fn docker_capture_snapshot_with_engine(
+    client: floci_docker.DockerClient,
+    slot: DockerPgSlot,
+) -> Result<str, SqlExecError> needs { floci_docker.DockerEngine } {
+    let res = match slot.engine_kind {
+        .Postgres => try floci_docker.DockerEngine.exec_run(
+            client,
+            slot.container_id,
+            ["pg_dump", "-U", slot.admin_user.clone(), "-d", slot.db_name.clone()],
+            ["PGPASSWORD=${slot.admin_password}"],
+        ),
+        .Mysql | .Mariadb => try floci_docker.DockerEngine.exec_run(
+            client,
+            slot.container_id,
+            ["mysqldump", "-h", "127.0.0.1", "-u", slot.admin_user.clone(), slot.db_name.clone()],
+            ["MYSQL_PWD=${slot.admin_password}"],
+        ),
+        .Docdb | .Neptune => return .Ok(""),
+    }
+    match res {
+        .Ok(er) => {
+            if er.exit_code == 0i64 {
+                .Ok(er.stdout)
+            } else {
+                .Err(SqlExecError { sqlstate: "08006", message: "snapshot dump failed: ${er.stderr}" })
+            }
+        },
+        .Err(e) => .Err(SqlExecError { sqlstate: "08006", message: "snapshot exec failed: $e" }),
+    }
+}
+
+/// Consumes a linear `DockerPgSlot` via the injected `floci_docker.DockerEngine` service.
+pub fn DockerPgSlot.close_with_engine(
+    move slot: DockerPgSlot,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { floci_docker.DockerEngine } {
+    let DockerPgSlot { container_id, .. } = move slot
+    if client_opt is .Some(client) {
+        docker_stop_and_remove_with_engine(client, container_id)
+    }
+}
+
+/// Consumes a linear `DockerPgSlot`, stopping and removing its container when a Docker client is available.
+pub fn DockerPgSlot.close(
+    move slot: DockerPgSlot,
+    client_opt: Option<floci_docker.DockerClient>,
+) needs { std.sys.Net } {
+    provide { floci_docker.DockerEngine.Live } {
+        slot.close_with_engine(client_opt)
+    }
 }
 
 /// Live linear slot owning an open PostgreSQL backend transaction for RDS Data API.
@@ -806,15 +899,12 @@ pub fn docker_start_postgres(
         engine_kind: .Postgres,
     }
     if open_cfg.logical_replication {
-        match docker_set_logical_replication(client, slot, true, mut rng) {
-            .Ok(updated) => return .Ok(updated),
-            .Err(e) => {
-                let _ = try client.remove_container(slot.container_id)
-                return .Err(e)
-            },
+        if docker_set_logical_replication(client, mut slot, true, mut rng) is .Err(e) {
+            slot.close(.Some(client.clone()))
+            return .Err(e)
         }
     }
-    .Ok(slot)
+    .Ok(move slot)
 }
 
 priv fn wait_mysql_admin_ping(
@@ -1084,10 +1174,10 @@ pub fn docker_start_engine(
 /// container, re-inspects its mapped host port, and waits for PostgreSQL readiness.
 pub fn docker_set_logical_replication(
     client: floci_docker.DockerClient,
-    slot: DockerPgSlot,
+    mut slot: DockerPgSlot,
     enabled: bool,
     mut rng: floci_core.Rng64,
-) -> Result<DockerPgSlot, SqlExecError> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock } {
     let wal_val = if enabled { "logical" } else { "replica" }
     let conn_res = PgWireClient.connect_and_auth(
         PgConnectParams {
@@ -1135,10 +1225,9 @@ pub fn docker_set_logical_replication(
         )
         if move probe is .Ok((pg, _)) {
             pg.close()
-            let updated = slot.clone()
-            updated.backend_port = new_port
-            updated.logical_replication = enabled
-            return .Ok(updated)
+            slot.backend_port = new_port
+            slot.logical_replication = enabled
+            return .Ok(())
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
     }

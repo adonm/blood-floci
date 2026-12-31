@@ -185,7 +185,7 @@ pub fn build_ecs_container_spec(
 priv fn write_ecs_enriched_task(
     mut w: std.json.Writer,
     task: floci_platform.EcsTask,
-    slot_opt: Option<EcsTaskContainerSlot>,
+    ctrs_opt: Option<Vec<EcsContainerInstance>>,
 ) {
     w.begin_object()
     w.field_str("taskArn", task.arn)
@@ -201,8 +201,8 @@ priv fn write_ecs_enriched_task(
     w.field_i64("createdAt", task.created_at)
     w.key("containers")
     w.begin_array()
-    if slot_opt is .Some(slot) {
-        for c in slot.containers {
+    if ctrs_opt is .Some(ctrs) {
+        for c in ctrs {
             w.begin_object()
             w.field_str("containerArn", "${task.arn}/${c.name}")
             w.field_str("taskArn", task.arn)
@@ -254,7 +254,7 @@ pub fn ContainerBackendManager.start_ecs_tasks_for_response(
     }
     let reach = m.host_reachability(cfg, client)
     let base_url = cfg.effective_base_url()
-    let enriched: Vec<(floci_platform.EcsTask, Option<EcsTaskContainerSlot>)> = []
+    let enriched: Vec<(floci_platform.EcsTask, Option<Vec<EcsContainerInstance>>)> = []
 
     for i in 0u64..items.len() {
         let task_arn = floci_core.json_str_or(items[i], "taskArn", "")
@@ -324,6 +324,7 @@ pub fn ContainerBackendManager.start_ecs_tasks_for_response(
                 exit_code: .None,
             })
         }
+        let ctrs_snap = instances.clone()
         let slot = EcsTaskContainerSlot {
             task_key: tkey.clone(),
             cluster_name: task.cluster_name.clone(),
@@ -333,8 +334,8 @@ pub fn ContainerBackendManager.start_ecs_tasks_for_response(
             aws_region: task.aws_region.clone(),
             containers: instances,
         }
-        m.ecs_tasks.insert(tkey, slot.clone())
-        enriched.push((task, .Some(slot)))
+        m.ecs_tasks.push_linear(move slot)
+        enriched.push((task, .Some(ctrs_snap)))
     }
 
     let w = std.json.Writer.new()
@@ -362,7 +363,7 @@ pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
     req_id: str,
     now_ms: i64,
 ) -> floci_core.AwsResponse needs { std.sys.Net } {
-    if m.ecs_tasks.is_empty() {
+    if m.ecs_tasks.is_empty_linear() {
         return resp
     }
     let .Some(client) = m.resolve_client(cfg) else { return resp }
@@ -389,11 +390,12 @@ pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
             continue
         }
         let .Some(task) = platform.containers.ecs_tasks.lookup_str(found_key) else { continue }
-        let slot_opt = m.ecs_tasks.get_cloned(found_key)
-        if slot_opt is .Some(slot) {
+        if find_ecs_task_idx(m.ecs_tasks, found_key) is .Some(tidx) {
             let any_running = false
             let updated_ctrs: Vec<EcsContainerInstance> = []
-            for c in slot.containers {
+            let acct_id = m.ecs_tasks[tidx].account_id.clone()
+            let reg_id = m.ecs_tasks[tidx].aws_region.clone()
+            for c in m.ecs_tasks[tidx].containers {
                 let nc = c.clone()
                 if (try client.inspect_container(nc.container_id)) is .Ok(info) {
                     if info.running {
@@ -408,8 +410,8 @@ pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
                     if (try client.container_logs_since(nc.container_id, nc.last_log_unix_secs)) is .Ok((os, es)) {
                         ingest_container_logs_to_cw(
                             mut cw,
-                            slot.account_id,
-                            slot.aws_region,
+                            acct_id,
+                            reg_id,
                             nc.log_group,
                             nc.log_stream,
                             os,
@@ -421,16 +423,16 @@ pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
                 }
                 updated_ctrs.push(nc)
             }
-            slot.containers = updated_ctrs
-            if !any_running && !slot.containers.is_empty() {
+            let ctrs_snap = updated_ctrs.clone()
+            m.ecs_tasks[tidx].containers = updated_ctrs
+            if !any_running && !m.ecs_tasks[tidx].containers.is_empty() {
                 task.last_status = "STOPPED"
                 if task.stopped_reason.is_empty() {
                     task.stopped_reason = "Essential container in task exited"
                 }
                 let _ = platform.containers.ecs_tasks.put(found_key.clone(), task.clone())
             }
-            m.ecs_tasks.insert(found_key, slot.clone())
-            write_ecs_enriched_task(mut w, task, .Some(slot))
+            write_ecs_enriched_task(mut w, task, .Some(ctrs_snap))
         } else {
             write_ecs_enriched_task(mut w, task, .None)
         }
@@ -453,22 +455,9 @@ pub fn ContainerBackendManager.stop_ecs_task_by_arn(
     cfg: floci_core.EmulatorConfig,
     task_arn: str,
 ) needs { std.sys.Net } {
-    let target_key = ""
-    for pair in m.ecs_tasks.entries() {
-        if pair.1.task_arn == task_arn {
-            target_key = pair.0.clone()
-            break
-        }
-    }
-    if target_key.is_empty() {
-        return
-    }
-    let .Some(slot) = m.ecs_tasks.remove(target_key) else { return }
-    if m.resolve_client(cfg) is .Some(client) {
-        for c in slot.containers {
-            stop_and_remove_quiet(client, c.container_id)
-        }
-    }
+    let .Some(slot) = take_ecs_task_by_arn(mut m.ecs_tasks, task_arn) else { return }
+    let client_opt = m.resolve_client(cfg)
+    slot.close(client_opt)
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +655,7 @@ pub fn ContainerBackendManager.try_handle_batch(
             )
         }
         let log_stream = "${jd.name}/default/$job_id"
-        m.batch_jobs.insert(job_id.clone(), BatchJobRunSlot {
+        m.batch_jobs.push_linear(BatchJobRunSlot {
             job_id: job_id.clone(),
             job_name: job_name.clone(),
             job_arn: job_arn.clone(),
@@ -702,58 +691,57 @@ pub fn ContainerBackendManager.try_handle_batch(
         w.key("jobs")
         w.begin_array()
         for jid in ids {
-            let .Some(slot) = m.batch_jobs.get_cloned(jid) else { continue }
-            if slot.status == "RUNNING" {
-                if (try client.inspect_container(slot.container_id)) is .Ok(info) {
+            let .Some(bidx) = find_batch_job_idx(m.batch_jobs, jid) else { continue }
+            if m.batch_jobs[bidx].status == "RUNNING" {
+                if (try client.inspect_container(m.batch_jobs[bidx].container_id)) is .Ok(info) {
                     if !info.running {
-                        slot.exit_code = .Some(info.exit_code)
-                        slot.stopped_at_ms = now_ms
+                        m.batch_jobs[bidx].exit_code = .Some(info.exit_code)
+                        m.batch_jobs[bidx].stopped_at_ms = now_ms
                         if info.exit_code == 0i64 {
-                            slot.status = "SUCCEEDED"
-                            slot.status_reason = "Essential container in task exited"
+                            m.batch_jobs[bidx].status = "SUCCEEDED"
+                            m.batch_jobs[bidx].status_reason = "Essential container in task exited"
                         } else {
-                            slot.status = "FAILED"
-                            slot.status_reason = "Essential container in task exited with status ${info.exit_code}"
+                            m.batch_jobs[bidx].status = "FAILED"
+                            m.batch_jobs[bidx].status_reason = "Essential container in task exited with status ${info.exit_code}"
                         }
-                        if !slot.logs_ingested {
-                            if (try client.container_logs(slot.container_id)) is .Ok((os, es)) {
+                        if !m.batch_jobs[bidx].logs_ingested {
+                            if (try client.container_logs(m.batch_jobs[bidx].container_id)) is .Ok((os, es)) {
                                 ingest_container_logs_to_cw(
                                     mut cw,
-                                    slot.account_id,
-                                    slot.aws_region,
+                                    m.batch_jobs[bidx].account_id,
+                                    m.batch_jobs[bidx].aws_region,
                                     "/aws/batch/job",
-                                    slot.log_stream_name,
+                                    m.batch_jobs[bidx].log_stream_name,
                                     os,
                                     es,
                                     now_ms,
                                 )
                             }
-                            slot.logs_ingested = true
+                            m.batch_jobs[bidx].logs_ingested = true
                         }
-                        m.batch_jobs.insert(jid.clone(), slot.clone())
                     }
                 }
             }
             w.begin_object()
-            w.field_str("jobArn", slot.job_arn)
-            w.field_str("jobName", slot.job_name)
-            w.field_str("jobId", slot.job_id)
-            w.field_str("jobQueue", slot.job_queue)
-            w.field_str("jobDefinition", slot.job_definition)
-            w.field_str("status", slot.status)
-            if !slot.status_reason.is_empty() {
-                w.field_str("statusReason", slot.status_reason)
+            w.field_str("jobArn", m.batch_jobs[bidx].job_arn)
+            w.field_str("jobName", m.batch_jobs[bidx].job_name)
+            w.field_str("jobId", m.batch_jobs[bidx].job_id)
+            w.field_str("jobQueue", m.batch_jobs[bidx].job_queue)
+            w.field_str("jobDefinition", m.batch_jobs[bidx].job_definition)
+            w.field_str("status", m.batch_jobs[bidx].status)
+            if !m.batch_jobs[bidx].status_reason.is_empty() {
+                w.field_str("statusReason", m.batch_jobs[bidx].status_reason)
             }
-            w.field_i64("createdAt", slot.created_at_ms)
-            w.field_i64("startedAt", slot.started_at_ms)
-            if slot.stopped_at_ms > 0i64 {
-                w.field_i64("stoppedAt", slot.stopped_at_ms)
+            w.field_i64("createdAt", m.batch_jobs[bidx].created_at_ms)
+            w.field_i64("startedAt", m.batch_jobs[bidx].started_at_ms)
+            if m.batch_jobs[bidx].stopped_at_ms > 0i64 {
+                w.field_i64("stoppedAt", m.batch_jobs[bidx].stopped_at_ms)
             }
             w.key("container")
             w.begin_object()
-            w.field_str("image", slot.image)
-            w.field_str("logStreamName", slot.log_stream_name)
-            if slot.exit_code is .Some(ec) {
+            w.field_str("image", m.batch_jobs[bidx].image)
+            w.field_str("logStreamName", m.batch_jobs[bidx].log_stream_name)
+            if m.batch_jobs[bidx].exit_code is .Some(ec) {
                 w.field_i64("exitCode", ec)
             }
             w.end_object()
@@ -768,12 +756,11 @@ pub fn ContainerBackendManager.try_handle_batch(
         let body = floci_core.parse_json_or_empty(req.body)
         let jid = floci_core.json_str_or(body, "jobId", "")
         let reason = floci_core.json_str_or(body, "reason", "Terminated by user")
-        if m.batch_jobs.get_cloned(jid) is .Some(slot) {
-            stop_and_remove_quiet(client, slot.container_id)
-            slot.status = "FAILED"
-            slot.status_reason = reason
-            slot.stopped_at_ms = now_ms
-            m.batch_jobs.insert(jid, slot)
+        if find_batch_job_idx(m.batch_jobs, jid) is .Some(bidx) {
+            stop_and_remove_quiet(client, m.batch_jobs[bidx].container_id)
+            m.batch_jobs[bidx].status = "FAILED"
+            m.batch_jobs[bidx].status_reason = reason
+            m.batch_jobs[bidx].stopped_at_ms = now_ms
         }
         return .Some(floci_core.AwsResponse.ok_json("{}").with_request_id(req_id))
     }
@@ -987,7 +974,7 @@ pub fn ContainerBackendManager.try_handle_codebuild(
         let seq = m.next_seq()
         let build_id = "$proj_name:floci-build-$seq"
         let build_arn = floci_core.build_arn(req.caller.partition, "codebuild", aws_region, acct, "build/$build_id")
-        let work_dir = "/tmp/floci-cb-${m.instance_id}-$seq"
+        let work_dir = "${m.work_base()}/cb-${m.instance_id}-$seq"
         let _ = try std.sys.Fs.make_dir_all(work_dir)
         // Optional S3 source staging
         let src_loc = floci_core.json_str_or(body, "sourceLocationOverride", proj.source_location)
@@ -1047,12 +1034,12 @@ pub fn ContainerBackendManager.try_handle_codebuild(
             log_stream,
             logs_ingested: false,
         }
-        m.codebuild_builds.insert(build_id, slot.clone())
         let w = std.json.Writer.new()
         w.begin_object()
         w.key("build")
         write_codebuild_build_json(mut w, slot)
         w.end_object()
+        m.codebuild_builds.push_linear(move slot)
         return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
     }
 
@@ -1065,36 +1052,35 @@ pub fn ContainerBackendManager.try_handle_codebuild(
         w.begin_array()
         let not_found: Vec<str> = []
         for bid in ids {
-            let .Some(slot) = m.codebuild_builds.get_cloned(bid) else {
+            let .Some(cidx) = find_codebuild_idx(m.codebuild_builds, bid) else {
                 not_found.push(bid.clone())
                 continue
             }
-            if slot.build_status == "IN_PROGRESS" {
-                if (try client.inspect_container(slot.container_id)) is .Ok(info) {
+            if m.codebuild_builds[cidx].build_status == "IN_PROGRESS" {
+                if (try client.inspect_container(m.codebuild_builds[cidx].container_id)) is .Ok(info) {
                     if !info.running {
-                        slot.end_time_secs = now_secs
-                        slot.current_phase = "COMPLETED"
-                        slot.build_status = if info.exit_code == 0i64 { "SUCCEEDED" } else { "FAILED" }
-                        if !slot.logs_ingested {
-                            if (try client.container_logs(slot.container_id)) is .Ok((os, es)) {
+                        m.codebuild_builds[cidx].end_time_secs = now_secs
+                        m.codebuild_builds[cidx].current_phase = "COMPLETED"
+                        m.codebuild_builds[cidx].build_status = if info.exit_code == 0i64 { "SUCCEEDED" } else { "FAILED" }
+                        if !m.codebuild_builds[cidx].logs_ingested {
+                            if (try client.container_logs(m.codebuild_builds[cidx].container_id)) is .Ok((os, es)) {
                                 ingest_container_logs_to_cw(
                                     mut cw,
-                                    slot.account_id,
-                                    slot.aws_region,
-                                    slot.log_group,
-                                    slot.log_stream,
+                                    m.codebuild_builds[cidx].account_id,
+                                    m.codebuild_builds[cidx].aws_region,
+                                    m.codebuild_builds[cidx].log_group,
+                                    m.codebuild_builds[cidx].log_stream,
                                     os,
                                     es,
                                     now_ms,
                                 )
                             }
-                            slot.logs_ingested = true
+                            m.codebuild_builds[cidx].logs_ingested = true
                         }
-                        m.codebuild_builds.insert(bid.clone(), slot.clone())
                     }
                 }
             }
-            write_codebuild_build_json(mut w, slot)
+            write_codebuild_build_json(mut w, m.codebuild_builds[cidx])
         }
         w.end_array()
         w.key("buildsNotFound")
@@ -1106,21 +1092,20 @@ pub fn ContainerBackendManager.try_handle_codebuild(
     if operation == "StopBuild" {
         let body = floci_core.parse_json_or_empty(req.body)
         let bid = floci_core.json_str_or(body, "id", "")
-        let .Some(slot) = m.codebuild_builds.get_cloned(bid) else {
+        let .Some(cidx) = find_codebuild_idx(m.codebuild_builds, bid) else {
             return .Some(
                 floci_core.AwsError.not_found("ResourceNotFoundException", "Build '$bid' not found")
                     .to_json_response("application/x-amz-json-1.1", req_id),
             )
         }
-        stop_and_remove_quiet(client, slot.container_id)
-        slot.build_status = "STOPPED"
-        slot.current_phase = "COMPLETED"
-        slot.end_time_secs = now_secs
-        m.codebuild_builds.insert(bid, slot.clone())
+        stop_and_remove_quiet(client, m.codebuild_builds[cidx].container_id)
+        m.codebuild_builds[cidx].build_status = "STOPPED"
+        m.codebuild_builds[cidx].current_phase = "COMPLETED"
+        m.codebuild_builds[cidx].end_time_secs = now_secs
         let w = std.json.Writer.new()
         w.begin_object()
         w.key("build")
-        write_codebuild_build_json(mut w, slot)
+        write_codebuild_build_json(mut w, m.codebuild_builds[cidx])
         w.end_object()
         return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
     }
@@ -1365,7 +1350,7 @@ pub fn ContainerBackendManager.try_handle_athena(
         }
 
         let start_ns = std.sys.Clock.now()
-        let work_dir = "/tmp/floci-athena-${m.instance_id}-$seq"
+        let work_dir = "${m.work_base()}/athena-${m.instance_id}-$seq"
         let _ = try std.sys.Fs.make_dir_all(work_dir)
         defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
 
@@ -1378,7 +1363,7 @@ pub fn ContainerBackendManager.try_handle_athena(
         let raw_image = cfg.athena_duckdb_image.clone()
         let image = client.ensure_image(raw_image) catch {
             e => {
-                m.athena_queries.insert(qid.clone(), AthenaQuerySlot {
+                m.athena_queries.push_linear(AthenaQuerySlot {
                     query_execution_id: qid.clone(),
                     query,
                     database: db,
@@ -1440,7 +1425,7 @@ pub fn ContainerBackendManager.try_handle_athena(
             ("FAILED", msg, [], [])
         }
 
-        m.athena_queries.insert(qid.clone(), AthenaQuerySlot {
+        m.athena_queries.push_linear(AthenaQuerySlot {
             query_execution_id: qid.clone(),
             query,
             database: db,
@@ -1464,7 +1449,7 @@ pub fn ContainerBackendManager.try_handle_athena(
     if operation == "GetQueryExecution" {
         let body = floci_core.parse_json_or_empty(req.body)
         let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
-        let .Some(slot) = m.athena_queries.get_cloned(qid) else {
+        let .Some(aidx) = find_athena_idx(m.athena_queries, qid) else {
             return .Some(
                 floci_core.AwsError.bad_request("InvalidRequestException", "QueryExecution $qid was not found")
                     .to_json_response("application/x-amz-json-1.1", req_id),
@@ -1473,7 +1458,7 @@ pub fn ContainerBackendManager.try_handle_athena(
         let w = std.json.Writer.new()
         w.begin_object()
         w.key("QueryExecution")
-        write_athena_query_exec(mut w, slot)
+        write_athena_query_exec(mut w, m.athena_queries[aidx])
         w.end_object()
         return .Some(floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id))
     }
@@ -1481,7 +1466,7 @@ pub fn ContainerBackendManager.try_handle_athena(
     if operation == "GetQueryResults" {
         let body = floci_core.parse_json_or_empty(req.body)
         let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
-        let .Some(slot) = m.athena_queries.get_cloned(qid) else {
+        let .Some(aidx) = find_athena_idx(m.athena_queries, qid) else {
             return .Some(
                 floci_core.AwsError.bad_request("InvalidRequestException", "QueryExecution $qid was not found")
                     .to_json_response("application/x-amz-json-1.1", req_id),
@@ -1495,10 +1480,10 @@ pub fn ContainerBackendManager.try_handle_athena(
         w.begin_object()
         w.key("ColumnInfo")
         w.begin_array()
-        for col in slot.columns {
+        for col in m.athena_queries[aidx].columns {
             w.begin_object()
             w.field_str("CatalogName", "hive")
-            w.field_str("SchemaName", slot.database)
+            w.field_str("SchemaName", m.athena_queries[aidx].database)
             w.field_str("TableName", "")
             w.field_str("Name", col)
             w.field_str("Label", col)
@@ -1512,11 +1497,11 @@ pub fn ContainerBackendManager.try_handle_athena(
         w.key("Rows")
         w.begin_array()
         // AWS Athena includes the header row first in `ResultSet.Rows`
-        if !slot.columns.is_empty() {
+        if !m.athena_queries[aidx].columns.is_empty() {
             w.begin_object()
             w.key("Data")
             w.begin_array()
-            for col in slot.columns {
+            for col in m.athena_queries[aidx].columns {
                 w.begin_object()
                 w.field_str("VarCharValue", col)
                 w.end_object()
@@ -1524,7 +1509,7 @@ pub fn ContainerBackendManager.try_handle_athena(
             w.end_array()
             w.end_object()
         }
-        for row in slot.rows {
+        for row in m.athena_queries[aidx].rows {
             w.begin_object()
             w.key("Data")
             w.begin_array()
@@ -1545,10 +1530,9 @@ pub fn ContainerBackendManager.try_handle_athena(
     if operation == "StopQueryExecution" {
         let body = floci_core.parse_json_or_empty(req.body)
         let qid = floci_core.json_str_or(body, "QueryExecutionId", "")
-        if m.athena_queries.get_cloned(qid) is .Some(slot) {
-            if slot.state == "RUNNING" || slot.state == "QUEUED" {
-                slot.state = "CANCELLED"
-                m.athena_queries.insert(qid, slot)
+        if find_athena_idx(m.athena_queries, qid) is .Some(aidx) {
+            if m.athena_queries[aidx].state == "RUNNING" || m.athena_queries[aidx].state == "QUEUED" {
+                m.athena_queries[aidx].state = "CANCELLED"
             }
         }
         return .Some(floci_core.AwsResponse.json_amz11(200u16, "{}").with_request_id(req_id))
