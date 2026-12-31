@@ -1,6 +1,6 @@
 /// Pure-Blood live TCP MQTT 3.1.1 & MQTT 5.0 broker for AWS IoT Core (`port 1883` by default).
 ///
-/// Runs in a dedicated `std.sys.Thread` driven by `std.sys.Poll` + non-blocking `std.sys.Net`,
+/// Runs as a structured task under `std.tasks.Tasks` (`PoolTasks`) driven by `std.sys.Poll` + non-blocking `std.sys.Net` with cooperative `CancelSource`/`CancelToken` shutdown,
 /// supporting:
 /// - MQTT 3.1.1 (protocol level 4) and MQTT 5.0 (protocol level 5) CONNECT/CONNACK
 /// - SUBSCRIBE/SUBACK, UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP, DISCONNECT
@@ -160,22 +160,23 @@ pub fn MqttGatewayBridge.import_json(mut b: MqttGatewayBridge, data: str) {
     }
 }
 
-/// Linear handle to a running background MQTT broker thread.
-pub linear struct MqttServerHandle {
-    priv bridge: std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    priv thread: std.sys.Thread<()>,
+/// Bound linear MQTT TCP broker ready to run inside a structured `scope { fork { ... } }` task
+/// with cooperative `CancelSource` shutdown.
+pub linear struct BoundMqttBroker {
     pub port: u16,
+    priv listener: std.os.Fd,
+    priv bridge: std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
+    priv account_id: str,
+    priv aws_region: str,
 }
 
-/// Requests graceful shutdown of the MQTT broker thread, joins it, and releases the shared bridge.
-pub fn MqttServerHandle.stop_and_join(move h: MqttServerHandle) {
-    let MqttServerHandle { bridge, thread, port: _ } = move h
-    std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(bridge, { mut b =>
-        b.stop = true
-    })
-    std.sys.Thread.join<()>(move thread)
+/// Closes a `BoundMqttBroker` that was bound but never started.
+pub fn BoundMqttBroker.close(move b: BoundMqttBroker) needs { std.sys.Net } {
+    let BoundMqttBroker { port: _, listener, bridge, account_id: _, aws_region: _ } = move b
+    match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }
     std.sync.Shared.release_mutex<MqttGatewayBridge>(move bridge)
 }
+
 
 pub struct MqttQueuedMsg {
     pub topic: str,
@@ -861,15 +862,13 @@ priv fn handle_bridge_cmd(
     }
 }
 
-priv linear struct MqttThreadArgs {
-    priv listener: std.os.Fd,
-    priv bridge: std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
-    priv account_id: str,
-    priv aws_region: str,
-}
-
-priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let MqttThreadArgs { listener, bridge, account_id, aws_region } = move args
+/// Runs the bound MQTT broker loop cooperatively until `cancel` is triggered, the enclosing
+/// task scope is cancelled, or `bridge.stop` is set.
+pub fn BoundMqttBroker.run(
+    move broker: BoundMqttBroker,
+    cancel: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let BoundMqttBroker { port: _, listener, bridge, account_id, aws_region } = move broker
     defer std.sync.Shared.release_mutex<MqttGatewayBridge>(move bridge)
 
     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
@@ -900,8 +899,12 @@ priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys
     st.sessions = init_sessions
     st.retained = init_retained
     let events: Vec<std.sys.PollEvent> = []
+    let cancel_tok = cancel.token()
 
     loop {
+        if cancel.is_cancelled() || cancel_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            break
+        }
         let (should_stop, should_reset, cmds): (bool, bool, Vec<MqttBridgeCmd>) =
             std.sync.Shared.with_mutex<MqttGatewayBridge, (bool, bool, Vec<MqttBridgeCmd>)>(bridge, { mut b =>
                 let taken = std.mem.take(mut b.pending_cmds)
@@ -964,62 +967,45 @@ priv fn mqtt_broker_loop(move args: MqttThreadArgs) needs { std.sys.Net, std.sys
     match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
 }
 
-/// Starts the background MQTT 3.1.1/5.0 TCP broker if `mqtt_port > 0` and the port is available.
-/// Returns `.None` gracefully if disabled (`mqtt_port == 0`) or if the port is already in use.
-pub fn start_mqtt_broker(
+/// Binds the TCP MQTT 3.1.1 / 5.0 broker listener synchronously, returning a `BoundMqttBroker`
+/// ready to execute inside a structured `scope` task.
+pub fn BoundMqttBroker.bind(
     bind_host: str,
-    mqtt_port: u16,
+    port: u16,
     bridge: view std.sync.Shared<std.sync.Mutex<MqttGatewayBridge>>,
     account_id: str,
     aws_region: str,
-) -> Option<MqttServerHandle> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
-    if mqtt_port == 0u16 {
+) -> Option<BoundMqttBroker> needs { std.sys.Net } {
+    if port == 0u16 {
         return .None
     }
-    let ip_u32 = parse_bind_ipv4(bind_host)
-    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: ip_u32 }, port: mqtt_port }
+    let ip = parse_bind_ipv4(bind_host)
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: ip },
+        port,
+    }
     let opts = std.sys.ListenOptions {
         reuse_addr: true,
         reuse_port: false,
         backlog: 128i32,
         v6_only: .None,
     }
-    let ln_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, opts)
-    let listener = match move ln_res {
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, opts)
+    let listener = match move listener_res {
         .Ok(fd) => move fd,
         .Err(_) => return .None,
     }
     let bound_port = match try std.sys.Net.local_port(listener) {
         .Ok(p) => p,
-        .Err(_) => mqtt_port,
+        .Err(_) => port,
     }
-    let thread_bridge = std.sync.Shared.share(bridge)
-    let handle_bridge = std.sync.Shared.share(bridge)
-    let targs = MqttThreadArgs {
+    .Some(BoundMqttBroker {
+        port: bound_port,
         listener: move listener,
-        bridge: move thread_bridge,
+        bridge: std.sync.Shared.share(bridge),
         account_id: account_id.clone(),
         aws_region: aws_region.clone(),
-    }
-    let spawned = std.sys.Thread.spawn<MqttThreadArgs, ()>(
-        move targs,
-        std.sys.Thread.Options {},
-        { move a => mqtt_broker_loop(move a) },
-    )
-    match move spawned {
-        .Ok(thread) => .Some(MqttServerHandle {
-            bridge: move handle_bridge,
-            thread: move thread,
-            port: bound_port,
-        }),
-        .Err(err) => {
-            let MqttThreadArgs { listener: ln, bridge: tb, .. } = move err.arg
-            match try std.sys.Net.close(move ln) { .Ok(_) => (), .Err(_) => () }
-            std.sync.Shared.release_mutex<MqttGatewayBridge>(move tb)
-            std.sync.Shared.release_mutex<MqttGatewayBridge>(move handle_bridge)
-            .None
-        },
-    }
+    })
 }
 
 /// Synchronously disconnects an MQTT client via the bridge (waiting until the broker thread

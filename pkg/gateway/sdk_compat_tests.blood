@@ -957,7 +957,7 @@ test "sdk compat 6: Edge, EC2 Family, ELB/ELBv2, AutoScaling, AppConfig, Platfor
 
 @tag("slow")
 test "sdk compat 7: live loopback TCP HTTP/1.1 + MQTT 3.1.1/5.0 + PGv3 wire protocol conformance" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let now: i64 = std.sys.Clock.wall().ns / 1_000_000i64
         let cfg = floci_core.EmulatorConfig.default()
         cfg.host = "127.0.0.1"
@@ -965,39 +965,57 @@ test "sdk compat 7: live loopback TCP HTTP/1.1 + MQTT 3.1.1/5.0 + PGv3 wire prot
         cfg.mqtt_port = 0u16
         cfg.tls_enabled = false
         let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
-        let ca = gw.ca.clone()
+        let ca = gw.ca_bundle()
 
-        // Start live MQTT 3.1.1/5.0 TCP broker and PGv3 TCP server on shared gateway bridges
-        let mqtt_opt = start_mqtt_broker("127.0.0.1", 19889u16, gw.mqtt_bridge, "000000000000", "us-east-1")
-        let .Some(mqtt_h) = move mqtt_opt else { gw.close(); assert false; return }
-        let mqtt_port = mqtt_h.port
-        defer mqtt_h.stop_and_join()
+        // Bind live MQTT 3.1.1/5.0 TCP broker and PGv3 TCP server for structured tasks
+        let mqtt_opt = BoundMqttBroker.bind("127.0.0.1", 19889u16, gw.mqtt_bridge, "000000000000", "us-east-1")
+        let .Some(mqtt_broker) = move mqtt_opt else { gw.close(); assert false; return }
+        let mqtt_port = mqtt_broker.port
+        let mqtt_box = std.sync.Mutex.new<Option<BoundMqttBroker>>(.Some(move mqtt_broker))
+        let pg_srv = BoundPgServer.new("127.0.0.1", gw.rds_bridge, ca)
+        let pg_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move pg_srv))
+        let aux_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move aux_cancel)
 
-        let pg_opt = start_pg_server("127.0.0.1", gw.rds_bridge, ca)
-        let .Some(pg_h) = move pg_opt else { gw.close(); assert false; return }
-        defer pg_h.stop_and_join()
-
-        let gw_lock = std.sync.Shared.new_mutex<FlociGateway>(move gw)
-        defer std.sync.Shared.release_mutex_with<FlociGateway>(move gw_lock, { move inner => inner.close() })
+        let gw_shared = std.sync.Shared.new<FlociGateway>(move gw)
+        defer std.sync.Shared.release_with<FlociGateway>(move gw_shared, { move inner => inner.close() })
 
         let handle_box = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None)
         defer std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_box, { move opt =>
             if move opt is .Some(h) { h.release() }
         })
 
-        provide { std.tasks.PoolTasks, tls.Unaudited } {
+        {
             scope {
+                let t_mqtt = fork {
+                    let taken = mqtt_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                    if move taken is .Some(b) {
+                        b.run(aux_cancel)
+                    }
+                }
+                let t_pg = fork {
+                    let taken = pg_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                    if move taken is .Some(s) {
+                        s.run(aux_cancel)
+                    }
+                }
+                defer {
+                    aux_cancel.cancel()
+                    t_mqtt.join_ok()
+                    t_pg.join_ok()
+                    if move (std.sync.Mutex.into_inner(move mqtt_box)) is .Some(um) { um.close() }
+                    if move (std.sync.Mutex.into_inner(move pg_box)) is .Some(up) { up.close() }
+                }
                 let t_srv = fork {
-                    let gw_srv = std.sync.Shared.share(gw_lock)
-                    defer std.sync.Shared.release_mutex_with<FlociGateway>(move gw_srv, { move inner => inner.close() })
+                    let gw_srv = std.sync.Shared.share(gw_shared)
+                    defer std.sync.Shared.release_with<FlociGateway>(move gw_srv, { move inner => inner.close() })
                     let sc = build_server_config(cfg)
                     match try http.BoundServer.bind(move sc) {
                         .Ok((server, handle)) => {
                             defer handle.release()
                             let p = handle.port()
-                            std.sync.Shared.with_mutex<FlociGateway, ()>(gw_srv, { mut g =>
-                                g.cfg.port = p
-                                g.cfg.base_url = "http://127.0.0.1:$p"
+                            std.sync.Shared.with<FlociGateway, ()>(gw_srv, { g =>
+                                g.cfg.with({ mut c => c.port = p; c.base_url = "http://127.0.0.1:$p" })
                             })
                             let h_out = handle.share()
                             std.sync.Shared.with_mutex<Option<http.ServerHandle>, ()>(handle_box, { mut slot =>

@@ -330,7 +330,7 @@ test "cli env stdio and clock helpers under fake layers" {
 }
 
 test "run_emulator returns exit code 1 when custom TLS cert cannot be loaded" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let cfg = floci_core.EmulatorConfig.default()
         cfg.tls_enabled = true
         cfg.tls_cert_path = "/nonexistent/blood-floci-cert.pem"
@@ -368,4 +368,482 @@ test "ContainerBackendManager linear close and reconcile via DockerEngine.Fake" 
     let removed = std.sync.Shared.with_mutex<floci_docker.FakeDockerState, Vec<str>>(shared, { s => s.removed_ids.clone() })
     assert removed.contains("stale-ec")
     assert removed.contains("live-ec")
+}
+
+
+test "arbitrary-depth router accepts 20+ segment S3 keys, trailing slashes, and %2F encoded paths" {
+    let b = http.RouterBuilder.new()
+    register_aws_routes(mut b) catch { _ => { assert false; return } }
+    let router = b.compile() catch { _ => { assert false; return } }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+
+    let cases: Vec<(http.Method, str)> = [
+        (.Get, "/"),
+        (.Put, "/my-bucket"),
+        (.Get, "/my-bucket/"),
+        (.Put, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/leaf.txt"),
+        (.Get, "/my-bucket/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/s20/s21/s22/s23/s24/s25/deep.bin"),
+        (.Head, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
+        (.Delete, "/my-bucket/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/file.txt"),
+        (.Put, "/my-bucket/dir%2Fsub/file.txt"),
+        (.Post, "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A000000000000%3Afunction%3Amy-fn/invocations"),
+        (.Get, "/tables/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fmybkt/ns1/tbl1/metadata-location"),
+    ]
+    for tc in cases {
+        let m = router.match_target_bytes(tc.0, std.bytes.of_str(tc.1), mut spans)
+        match m {
+            .Found { policy, .. } => {
+                assert policy.body_plan is http.BodyPlan.Worker { .. }
+            },
+            _ => {
+                assert false
+            },
+        }
+    }
+}
+
+/// Message sent to the deterministic cooperative MQTT control actor over `std.sync.Channel`.
+priv enum MqttControlMsg {
+    Publish {
+        topic: str,
+        payload: Vec<u8>,
+        retain: bool,
+        qos: u8,
+    },
+    Subscribe {
+        client_id: str,
+        filter: str,
+        qos: u8,
+    },
+    DeleteConnection {
+        client_id: str,
+    },
+    QueryRetained,
+}
+
+/// Reply emitted by the deterministic cooperative MQTT control actor over `std.sync.Sink`.
+@derive(Copy, Eq, Show)
+priv enum MqttControlReply {
+    Delivered { matched: u64 },
+    Subscribed,
+    Disconnected { existed: bool },
+    RetainedCount(u64),
+    Cancelled,
+}
+
+
+/// Message sent to the deterministic cooperative PostgreSQL listener/auth control actor.
+@derive(Copy, Eq, Show)
+priv enum PgControlMsg {
+    BindListener { port: u16, force_ssl: bool },
+    UnbindListener { port: u16 },
+    EvaluateStartup { port: u16, is_tls: bool },
+    ListCount,
+}
+
+/// Reply emitted by the deterministic cooperative PostgreSQL control actor.
+@derive(Copy, Eq, Show)
+priv enum PgControlReply {
+    Bound(u16),
+    Unbound(u16),
+    StartupAllowed,
+    StartupRejectedSslRequired,
+    StartupPortNotFound,
+    ListenerCount(u64),
+    Cancelled,
+}
+
+
+priv fn mqtt_apply_control_msg(
+    mut subs: Map<str, Vec<(str, u8)>>,
+    mut retained: Map<str, Vec<u8>>,
+    msg: MqttControlMsg,
+) -> MqttControlReply {
+    match msg {
+        .Subscribe { client_id, filter, qos } => {
+            let list = subs.lookup_str(client_id) ?? []
+            list.push((filter.clone(), qos))
+            let _ = subs.put(client_id.clone(), list)
+            MqttControlReply.Subscribed
+        },
+        .Publish { topic, payload, retain, qos: _ } => {
+            if retain {
+                if payload.is_empty() {
+                    let _ = retained.remove(topic)
+                } else {
+                    let _ = retained.put(topic.clone(), payload.clone())
+                }
+            }
+            let matched: u64 = 0u64
+            for pair in subs.entries() {
+                for sub in pair.1 {
+                    if floci_platform.mqtt_topic_matches(sub.0, topic) {
+                        matched += 1u64
+                        break
+                    }
+                }
+            }
+            MqttControlReply.Delivered { matched }
+        },
+        .DeleteConnection { client_id } => {
+            let existed = subs.remove(client_id) is .Some(_)
+            MqttControlReply.Disconnected { existed }
+        },
+        .QueryRetained => MqttControlReply.RetainedCount(retained.len()),
+    }
+}
+
+/// Cooperative, `Channel`-driven MQTT control actor that runs cleanly under both `PoolTasks` and
+/// `Tasks.Deterministic` + `SimClock` with zero OS sockets or real sleeps.
+priv fn run_mqtt_control_actor(
+    cmd_ch: view std.sync.Channel<MqttControlMsg>,
+    reply_sink: view std.sync.Sink<MqttControlReply>,
+    cancel: std.tasks.CancelSource,
+    tick_ms: i64,
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let subs: Map<str, Vec<(str, u8)>> = Map.new()
+    let retained: Map<str, Vec<u8>> = Map.new()
+    let handled: u64 = 0u64
+    let cancel_tok = cancel.token()
+
+    loop {
+        if cancel.is_cancelled() || cancel_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            let _ = reply_sink.try_send(MqttControlReply.Cancelled)
+            break
+        }
+        match cmd_ch.try_recv() {
+            .Ok(msg) => {
+                handled += 1u64
+                let rep = mqtt_apply_control_msg(mut subs, mut retained, msg)
+                let _ = reply_sink.try_send(rep)
+            },
+            .Err(.Closed) => break,
+            .Err(.Empty) => {
+                if tick_ms <= 0i64 {
+                    break
+                }
+                match try std.tasks.sleep(std.time.millis(tick_ms)) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        let _ = reply_sink.try_send(MqttControlReply.Cancelled)
+                        break
+                    },
+                }
+            },
+        }
+    }
+    handled
+}
+
+
+/// Cooperative, `Channel`-driven PostgreSQL listener & `rds.force_ssl` control actor that runs
+/// deterministically under `Tasks.Deterministic` + `SimClock` as well as `PoolTasks`.
+priv fn run_pg_control_actor(
+    cmd_ch: view std.sync.Channel<PgControlMsg>,
+    reply_sink: view std.sync.Sink<PgControlReply>,
+    cancel: std.tasks.CancelSource,
+    sync_ms: i64,
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let listeners: Map<u16, bool> = Map.new()
+    let handled: u64 = 0u64
+    let cancel_tok = cancel.token()
+
+    loop {
+        if cancel.is_cancelled() || cancel_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            let _ = reply_sink.try_send(PgControlReply.Cancelled)
+            break
+        }
+        match cmd_ch.try_recv() {
+            .Ok(msg) => {
+                handled += 1u64
+                match msg {
+                    .BindListener { port, force_ssl } => {
+                        let _ = listeners.put(port, force_ssl)
+                        let _ = reply_sink.try_send(PgControlReply.Bound(port))
+                    },
+                    .UnbindListener { port } => {
+                        let _ = listeners.remove(port)
+                        let _ = reply_sink.try_send(PgControlReply.Unbound(port))
+                    },
+                    .EvaluateStartup { port, is_tls } => {
+                        match listeners.get_cloned(port) {
+                            .None => {
+                                let _ = reply_sink.try_send(PgControlReply.StartupPortNotFound)
+                            },
+                            .Some(force_ssl) => {
+                                if force_ssl && !is_tls {
+                                    let _ = reply_sink.try_send(PgControlReply.StartupRejectedSslRequired)
+                                } else {
+                                    let _ = reply_sink.try_send(PgControlReply.StartupAllowed)
+                                }
+                            },
+                        }
+                    },
+                    .ListCount => {
+                        let _ = reply_sink.try_send(PgControlReply.ListenerCount(listeners.len()))
+                    },
+                }
+            },
+            .Err(.Closed) => break,
+            .Err(.Empty) => {
+                if sync_ms > 0i64 {
+                    match try std.tasks.sleep(std.time.millis(sync_ms)) {
+                        .Ok(_) => (),
+                        .Err(_) => {
+                            let _ = reply_sink.try_send(PgControlReply.Cancelled)
+                            break
+                        },
+                    }
+                } else {
+                    break
+                }
+            },
+        }
+    }
+    handled
+}
+
+
+test "deterministic MQTT and PG control actors handle messages and cancel cooperatively under Tasks.Deterministic + SimClock" {
+    // Part A: Deterministic execution under Tasks.Deterministic + SimClock (zero real OS sleeps)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // MQTT control actor: subscribe, retained publish, wildcard match, query retained, disconnect
+        let m_cmd = std.sync.Channel.unbounded<MqttControlMsg>()
+        let m_rep = std.sync.Channel.unbounded<MqttControlReply>()
+        let m_rep_sink = m_rep.sink()
+        let m_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move m_cancel)
+
+        assert m_cmd.try_send(MqttControlMsg.Subscribe { client_id: "c1", filter: "sensors/+/temp", qos: 1u8 }) is .Ok(_)
+        assert m_cmd.try_send(MqttControlMsg.Subscribe { client_id: "c2", filter: "sensors/#", qos: 0u8 }) is .Ok(_)
+        assert m_cmd.try_send(MqttControlMsg.Publish { topic: "sensors/lab1/temp", payload: std.bytes.of_str("22.5"), retain: true, qos: 1u8 }) is .Ok(_)
+        assert m_cmd.try_send(MqttControlMsg.QueryRetained) is .Ok(_)
+        assert m_cmd.try_send(MqttControlMsg.DeleteConnection { client_id: "c1" }) is .Ok(_)
+        assert m_cmd.try_send(MqttControlMsg.Publish { topic: "sensors/lab1/temp", payload: std.bytes.of_str("23.0"), retain: false, qos: 0u8 }) is .Ok(_)
+        std.sync.Channel.close(m_cmd)
+
+        let handled_mqtt = scope {
+            let t = fork { run_mqtt_control_actor(m_cmd, m_rep_sink, m_cancel, 5i64) }
+            t.join_ok()
+        }
+        assert handled_mqtt == 6u64
+        assert m_rep.try_recv() is .Ok(.Subscribed)
+        assert m_rep.try_recv() is .Ok(.Subscribed)
+        assert m_rep.try_recv() is .Ok(.Delivered { matched: 2u64 })
+        assert m_rep.try_recv() is .Ok(.RetainedCount(1u64))
+        assert m_rep.try_recv() is .Ok(.Disconnected { existed: true })
+        assert m_rep.try_recv() is .Ok(.Delivered { matched: 1u64 })
+
+        // Verify cooperative cancellation when CancelSource is already cancelled
+        let m_cmd2 = std.sync.Channel.unbounded<MqttControlMsg>()
+        let m_cancel2 = std.tasks.CancelSource.new()
+        m_cancel2.cancel()
+        let handled_cancelled = run_mqtt_control_actor(m_cmd2, m_rep_sink, m_cancel2, 50i64)
+        assert handled_cancelled == 0u64
+        assert m_rep.try_recv() is .Ok(.Cancelled)
+        std.tasks.CancelSource.close(move m_cancel2)
+        std.sync.Channel.release(move m_cmd2)
+        std.sync.Sink.release(move m_rep_sink)
+        std.sync.Channel.release(move m_cmd)
+        std.sync.Channel.release(move m_rep)
+
+        // PG control actor: bind listener with force_ssl, reject plain, allow TLS, count, unbind
+        let p_cmd = std.sync.Channel.unbounded<PgControlMsg>()
+        let p_rep = std.sync.Channel.unbounded<PgControlReply>()
+        let p_rep_sink = p_rep.sink()
+        let p_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move p_cancel)
+
+        assert p_cmd.try_send(PgControlMsg.BindListener { port: 7042u16, force_ssl: true }) is .Ok(_)
+        assert p_cmd.try_send(PgControlMsg.EvaluateStartup { port: 7042u16, is_tls: false }) is .Ok(_)
+        assert p_cmd.try_send(PgControlMsg.EvaluateStartup { port: 7042u16, is_tls: true }) is .Ok(_)
+        assert p_cmd.try_send(PgControlMsg.ListCount) is .Ok(_)
+        assert p_cmd.try_send(PgControlMsg.UnbindListener { port: 7042u16 }) is .Ok(_)
+        assert p_cmd.try_send(PgControlMsg.EvaluateStartup { port: 7042u16, is_tls: true }) is .Ok(_)
+        std.sync.Channel.close(p_cmd)
+
+        let handled_pg = scope {
+            let t = fork { run_pg_control_actor(p_cmd, p_rep_sink, p_cancel, 5i64) }
+            t.join_ok()
+        }
+        assert handled_pg == 6u64
+        assert p_rep.try_recv() is .Ok(.Bound(7042u16))
+        assert p_rep.try_recv() is .Ok(.StartupRejectedSslRequired)
+        assert p_rep.try_recv() is .Ok(.StartupAllowed)
+        assert p_rep.try_recv() is .Ok(.ListenerCount(1u64))
+        assert p_rep.try_recv() is .Ok(.Unbound(7042u16))
+        assert p_rep.try_recv() is .Ok(.StartupPortNotFound)
+
+        std.sync.Sink.release(move p_rep_sink)
+        std.sync.Channel.release(move p_cmd)
+        std.sync.Channel.release(move p_rep)
+    }
+
+    // Part B: Live concurrent cooperative CancelToken shutdown under PoolTasks
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m_cmd = std.sync.Channel.unbounded<MqttControlMsg>()
+        defer std.sync.Channel.release(move m_cmd)
+        let m_rep = std.sync.Channel.unbounded<MqttControlReply>()
+        defer std.sync.Channel.release(move m_rep)
+        let m_rep_sink = m_rep.sink()
+        defer std.sync.Sink.release(move m_rep_sink)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        let handled = scope {
+            let t = fork { run_mqtt_control_actor(m_cmd, m_rep_sink, cancel, 5i64) }
+            assert m_cmd.try_send(MqttControlMsg.Subscribe { client_id: "live", filter: "a/#", qos: 0u8 }) is .Ok(_)
+            let r1 = m_rep.recv() catch { std.sync.ChannelClosed {} => MqttControlReply.Cancelled }
+            assert r1 == MqttControlReply.Subscribed
+            cancel.cancel()
+            t.join_ok()
+        }
+        assert handled == 1u64
+        let r2 = m_rep.recv() catch { std.sync.ChannelClosed {} => MqttControlReply.Subscribed }
+        assert r2 == MqttControlReply.Cancelled
+    }
+}
+
+test "sharded FlociGateway executes S3, DynamoDB, SQS, and KMS concurrently without contention or deadlock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let now: i64 = 1_767_052_800_000i64
+        let cfg = floci_core.EmulatorConfig.default()
+        let gw = FlociGateway.open(cfg, now) catch { _ => { assert false; return } }
+        let gw_shared = std.sync.Shared.new<FlociGateway>(move gw)
+        defer std.sync.Shared.release_with<FlociGateway>(move gw_shared, { move inner => inner.close() })
+
+        // Pre-create bucket, table, queue, and KMS key
+        let queue_url_box = std.sync.Mutex.new<str>("")
+        let key_id_box = std.sync.Mutex.new<str>("")
+        std.sync.Shared.with<FlociGateway, ()>(gw_shared, { g =>
+            assert g.handle_aws_request(floci_core.AwsRequest.new(.Put, "/conc-bkt"), now).status == 200u16
+
+            let ct = floci_core.AwsRequest.new(.Post, "/")
+                .with_header("X-Amz-Target", "DynamoDB_20120810.CreateTable")
+                .with_header("Content-Type", "application/x-amz-json-1.0")
+                .with_body_str("{\"TableName\":\"conc-tbl\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}")
+            assert g.handle_aws_request(ct, now).status == 200u16
+
+            let cq = floci_core.AwsRequest.new(.Post, "/")
+                .with_header("X-Amz-Target", "AmazonSQS.CreateQueue")
+                .with_header("Content-Type", "application/x-amz-json-1.0")
+                .with_body_str("{\"QueueName\":\"conc-q\"}")
+            let cq_r = g.handle_aws_request(cq, now)
+            assert cq_r.status == 200u16
+            let qurl = floci_core.json_str_or(floci_core.parse_json_or_empty(cq_r.body), "QueueUrl", "")
+            assert !qurl.is_empty()
+            queue_url_box.with({ mut q => q = qurl })
+
+            let ck = floci_core.AwsRequest.new(.Post, "/")
+                .with_header("X-Amz-Target", "TrentService.CreateKey")
+                .with_header("Content-Type", "application/x-amz-json-1.1")
+                .with_body_str("{}")
+            let ck_r = g.handle_aws_request(ck, now)
+            assert ck_r.status == 200u16
+            let kmeta = floci_core.json_get(floci_core.parse_json_or_empty(ck_r.body), "KeyMetadata")
+            let kid = match kmeta {
+                .Some(km) => floci_core.json_str_or(km, "KeyId", ""),
+                .None => "",
+            }
+            assert !kid.is_empty()
+            key_id_box.with({ mut k => k = kid })
+        })
+
+        let qurl = std.sync.Mutex.into_inner(move queue_url_box)
+        let kid = std.sync.Mutex.into_inner(move key_id_box)
+
+        // Run 4 independent service workloads in parallel across Shared<FlociGateway>
+        let (s3_ok, ddb_ok, sqs_ok, kms_ok): (u64, u64, u64, u64) = scope {
+            let t_s3 = fork {
+                let gw_s = std.sync.Shared.share(gw_shared)
+                defer std.sync.Shared.release_with<FlociGateway>(move gw_s, { move inner => inner.close() })
+                let ok: u64 = 0u64
+                for i in 0u64..20u64 {
+                    let put_r = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_s, { g =>
+                        g.handle_aws_request(
+                            floci_core.AwsRequest.new(.Put, "/conc-bkt/item-$i.txt").with_body_str("s3-val-$i"),
+                            now + i.to_i64(),
+                        )
+                    })
+                    let get_r = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_s, { g =>
+                        g.handle_aws_request(floci_core.AwsRequest.new(.Get, "/conc-bkt/item-$i.txt"), now + i.to_i64())
+                    })
+                    if put_r.status == 200u16 && get_r.status == 200u16 && get_r.body_str() == "s3-val-$i" {
+                        ok += 1u64
+                    }
+                }
+                ok
+            }
+
+            let t_ddb = fork {
+                let gw_d = std.sync.Shared.share(gw_shared)
+                defer std.sync.Shared.release_with<FlociGateway>(move gw_d, { move inner => inner.close() })
+                let ok: u64 = 0u64
+                for i in 0u64..20u64 {
+                    let pi = floci_core.AwsRequest.new(.Post, "/")
+                        .with_header("X-Amz-Target", "DynamoDB_20120810.PutItem")
+                        .with_header("Content-Type", "application/x-amz-json-1.0")
+                        .with_body_str("{\"TableName\":\"conc-tbl\",\"Item\":{\"pk\":{\"S\":\"k-$i\"},\"v\":{\"S\":\"v-$i\"}}}")
+                    let gi = floci_core.AwsRequest.new(.Post, "/")
+                        .with_header("X-Amz-Target", "DynamoDB_20120810.GetItem")
+                        .with_header("Content-Type", "application/x-amz-json-1.0")
+                        .with_body_str("{\"TableName\":\"conc-tbl\",\"Key\":{\"pk\":{\"S\":\"k-$i\"}}}")
+                    let pr = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_d, { g => g.handle_aws_request(pi.clone(), now + i.to_i64()) })
+                    let gr = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_d, { g => g.handle_aws_request(gi.clone(), now + i.to_i64()) })
+                    if pr.status == 200u16 && gr.status == 200u16 && gr.body_str().contains("v-$i") {
+                        ok += 1u64
+                    }
+                }
+                ok
+            }
+
+            let t_sqs = fork {
+                let gw_q = std.sync.Shared.share(gw_shared)
+                defer std.sync.Shared.release_with<FlociGateway>(move gw_q, { move inner => inner.close() })
+                let ok: u64 = 0u64
+                for i in 0u64..20u64 {
+                    let sm = floci_core.AwsRequest.new(.Post, "/")
+                        .with_header("X-Amz-Target", "AmazonSQS.SendMessage")
+                        .with_header("Content-Type", "application/x-amz-json-1.0")
+                        .with_body_str("{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"msg-$i\"}")
+                    let sr = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_q, { g => g.handle_aws_request(sm.clone(), now + i.to_i64()) })
+                    if sr.status == 200u16 && sr.body_str().contains("MessageId") {
+                        ok += 1u64
+                    }
+                }
+                ok
+            }
+
+            let t_kms = fork {
+                let gw_k = std.sync.Shared.share(gw_shared)
+                defer std.sync.Shared.release_with<FlociGateway>(move gw_k, { move inner => inner.close() })
+                let ok: u64 = 0u64
+                for i in 0u64..20u64 {
+                    let pt_b64 = std.enc.base64_str(std.bytes.of_str("secret-$i"), .Standard)
+                    let enc_req = floci_core.AwsRequest.new(.Post, "/")
+                        .with_header("X-Amz-Target", "TrentService.Encrypt")
+                        .with_header("Content-Type", "application/x-amz-json-1.1")
+                        .with_body_str("{\"KeyId\":\"$kid\",\"Plaintext\":\"$pt_b64\"}")
+                    let er = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_k, { g => g.handle_aws_request(enc_req.clone(), now + i.to_i64()) })
+                    let ct_b64 = floci_core.json_str_or(floci_core.parse_json_or_empty(er.body), "CiphertextBlob", "")
+                    let dec_req = floci_core.AwsRequest.new(.Post, "/")
+                        .with_header("X-Amz-Target", "TrentService.Decrypt")
+                        .with_header("Content-Type", "application/x-amz-json-1.1")
+                        .with_body_str("{\"CiphertextBlob\":\"$ct_b64\"}")
+                    let dr = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(gw_k, { g => g.handle_aws_request(dec_req.clone(), now + i.to_i64()) })
+                    if er.status == 200u16 && dr.status == 200u16 && floci_core.json_str_or(floci_core.parse_json_or_empty(dr.body), "Plaintext", "") == pt_b64 {
+                        ok += 1u64
+                    }
+                }
+                ok
+            }
+
+            (t_s3.join_ok(), t_ddb.join_ok(), t_sqs.join_ok(), t_kms.join_ok())
+        }
+
+        assert s3_ok == 20u64
+        assert ddb_ok == 20u64
+        assert sqs_ok == 20u64
+        assert kms_ok == 20u64
+    }
 }

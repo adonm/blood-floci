@@ -29,33 +29,35 @@ pub fn parse_bind_ipv4(host: str) -> u32 {
     (a << 24u32) | (b << 16u32) | (c << 8u32) | d
 }
 
-/// Registers every HTTP method & path depth up to 12 segments with `BodyPlan.Worker`
-/// so blocking container/process calls offload cleanly off the ingress reactor thread.
-priv fn register_encoded_aws_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+/// Registers arbitrary-depth catch-all routes (`/*rest`) plus encoded prefix routes for AWS
+/// ARN/key segments carrying percent-encoded slashes (`%2F`), all with `BodyPlan.Worker` so
+/// blocking container/process calls offload cleanly off the ingress reactor thread.
+pub fn register_aws_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let worker_catchall = http.RoutePolicy {
+        encoding: http.ParamEncoding.Strict,
+        body_plan: http.BodyPlan.Worker {},
+    }
     let enc = http.RoutePolicy {
         encoding: http.ParamEncoding.Encoded,
         body_plan: http.BodyPlan.Worker {},
     }
     let methods: Vec<http.Method> = [.Get, .Head, .Post, .Put, .Delete, .Patch, .Options]
-    let patterns: Vec<str> = [
+    // Encoded `{param}` prefixes permit raw `%2F` in AWS ARN / S3 key segments while terminal
+    // `*rest` wildcards match arbitrarily deep S3 object paths without any segment depth cap.
+    let encoded_patterns: Vec<str> = [
         "/{p1}",
         "/{p1}/{p2}",
         "/{p1}/{p2}/{p3}",
         "/{p1}/{p2}/{p3}/{p4}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}",
-        "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}",
+        "/{p1}/{p2}/{p3}/{p4}/*rest",
     ]
     let rid: u32 = 1u32
     for m in methods {
-        b.add(m, "/", rid, enc)?
+        b.add(m, "/", rid, worker_catchall)?
         rid += 1u32
-        for pat in patterns {
+        b.add(m, "/*rest", rid, worker_catchall)?
+        rid += 1u32
+        for pat in encoded_patterns {
             b.add(m, pat, rid, enc)?
             rid += 1u32
         }
@@ -63,7 +65,7 @@ priv fn register_encoded_aws_routes(mut b: http.RouterBuilder) fails { http.Rout
 }
 
 priv fn dispatch_gateway_http_request(
-    gw_lock: std.sync.Shared<std.sync.Mutex<FlociGateway>>,
+    gw: std.sync.Shared<FlociGateway>,
     req: http.Request,
 ) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
@@ -71,45 +73,56 @@ priv fn dispatch_gateway_http_request(
     let aws_req = http_to_aws_request(req, floci_core.CallerContext.default())
     // Run Lambda invocations lock-free so containerized/process handlers can call back into blood-floci.
     if extract_lambda_invoke_path_name(aws_req) is .Some(raw_name) {
-        let prep = std.sync.Shared.with_mutex<FlociGateway, GatewayLambdaPrep>(
-            gw_lock,
-            { mut g => g.prepare_offloaded_lambda_invoke(move aws_req, raw_name, now_ms) },
+        let prep = std.sync.Shared.with<FlociGateway, GatewayLambdaPrep>(
+            gw,
+            { g => g.prepare_offloaded_lambda_invoke(aws_req.clone(), raw_name, now_ms) },
         )
         let aws_resp = match move prep {
             .Immediate(r) => r,
             .Run(p) => {
                 let (done_prep, exec_out) = floci_lambda.run_prepared_lambda_invoke(move p)
                 let end_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                std.sync.Shared.with_mutex<FlociGateway, floci_core.AwsResponse>(
-                    gw_lock,
-                    { mut g => g.finish_offloaded_lambda_invoke(move done_prep, exec_out, end_ms) },
+                let done_box = std.sync.Mutex.new<Option<floci_lambda.PreparedLambdaInvoke>>(.Some(move done_prep))
+                let fin_resp = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
+                    gw,
+                    { g =>
+                        let taken = done_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                        match move taken {
+                            .Some(dp) => g.finish_offloaded_lambda_invoke(move dp, exec_out, end_ms),
+                            .None => floci_core.AwsResponse.empty(500u16),
+                        }
+                    },
                 )
+                if move (std.sync.Mutex.into_inner(move done_box)) is .Some(unspent) {
+                    unspent.close()
+                }
+                fin_resp
             },
         }
         return http.Outcome.Reply(aws_to_http_response_for_method(move aws_resp, is_head))
     }
-    let aws_resp = std.sync.Shared.with_mutex<FlociGateway, floci_core.AwsResponse>(
-        gw_lock,
-        { mut g => g.handle_aws_request(move aws_req, now_ms) },
+    let aws_resp = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(
+        gw,
+        { g => g.handle_aws_request(aws_req.clone(), now_ms) },
     )
     http.Outcome.Reply(aws_to_http_response_for_method(move aws_resp, is_head))
 }
 
-priv layer GatewayExchange(gw_lock: std.sync.Shared<std.sync.Mutex<FlociGateway>>): http.Exchange
+priv layer GatewayExchange(gw: std.sync.Shared<FlociGateway>): http.Exchange
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_encoded_aws_routes(mut b)?
+        register_aws_routes(mut b)?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_gateway_http_request(gw_lock, req)
+        dispatch_gateway_http_request(gw, req)
     }
 }
 
-priv layer GatewayWorkerHandler(gw_lock: std.sync.Shared<std.sync.Mutex<FlociGateway>>): http.WorkerHandler
+priv layer GatewayWorkerHandler(gw: std.sync.Shared<FlociGateway>): http.WorkerHandler
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_gateway_http_request(gw_lock, req)
+        dispatch_gateway_http_request(gw, req)
     }
 }
 
@@ -230,11 +243,11 @@ priv fn run_server_loop(
     }
 }
 
-/// Runs a `BoundServer` backed by `gw_lock` with an active `http.WorkerPool` under `PoolTasks`
-/// so blocking container/process calls never stall the HTTP reactor or deadlock callbacks.
+/// Runs a `BoundServer` backed by sharded `Shared<FlociGateway>` with an active `http.WorkerPool`
+/// under `PoolTasks` so independent AWS services execute in parallel across worker threads.
 pub fn serve_bound(
     move server: http.BoundServer,
-    gw_lock: std.sync.Shared<std.sync.Mutex<FlociGateway>>,
+    gw: std.sync.Shared<FlociGateway>,
     tls_enabled: bool,
     ca: FlociCaBundle,
     watch_signals: bool,
@@ -249,8 +262,8 @@ pub fn serve_bound(
     std.tasks.Tasks,
     tls.Tls,
 } fails { GatewayError } {
-        let max_w = http.WorkerPool.max_workers()
-        let desired_w = if max_w >= 8u64 { 8u64 } else if max_w >= 2u64 { max_w } else { 0u64 }
+    let max_w = http.WorkerPool.max_workers()
+    let desired_w = if max_w >= 8u64 { 8u64 } else if max_w >= 2u64 { max_w } else { 0u64 }
     if desired_w >= 2u64 {
         let pool_res = try http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 128u64 },
@@ -260,10 +273,10 @@ pub fn serve_bound(
         match move pool_res {
             .Ok(pool) => {
                 defer pool.release()
-                let gw_worker = std.sync.Shared.share(gw_lock)
-                defer std.sync.Shared.release_mutex_with<FlociGateway>(move gw_worker, { move inner => inner.close() })
+                let gw_worker = std.sync.Shared.share(gw)
+                defer std.sync.Shared.release_with<FlociGateway>(move gw_worker, { move inner => inner.close() })
                 let run_err: Option<GatewayError> = provide {
-                    GatewayExchange(gw_lock),
+                    GatewayExchange(gw),
                     GatewayWorkerHandler(gw_worker),
                     http.Ticker.None,
                     http.SseHub.None,
@@ -292,7 +305,7 @@ pub fn serve_bound(
         }
     }
     provide {
-        GatewayExchange(gw_lock),
+        GatewayExchange(gw),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,
@@ -302,7 +315,8 @@ pub fn serve_bound(
     }
 }
 
-/// Opens `FlociGateway`, binds the TCP listener, prints the banner, and serves until SIGINT/SIGTERM.
+/// Opens `FlociGateway`, binds the HTTP/MQTT/PG listeners, prints the banner, and serves under
+/// structured concurrency (`scope` + `CancelSource`) until SIGINT/SIGTERM.
 pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
     std.sys.Fs,
     std.sys.Process,
@@ -312,11 +326,10 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
     std.sys.Poll,
     std.sys.Signals,
     std.sys.Stdio,
-    std.sys.Threads,
     std.tasks.Tasks,
     tls.Tls,
 } {
-    // Mask SIGINT/SIGTERM before spawning background threads so child threads inherit the mask
+    // Mask SIGINT/SIGTERM before spawning background tasks so worker threads inherit the mask
     // and signals always land cleanly on the main loop's signalfd for deterministic cleanup.
     let pre_signals: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
     defer {
@@ -331,33 +344,19 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
             return 1u8
         },
     }
-    let ca = gw.ca.clone()
+    let ca = gw.ca_bundle()
     let mqtt_bridge_ref = std.sync.Shared.share(gw.mqtt_bridge)
     let rds_bridge_ref = std.sync.Shared.share(gw.rds_bridge)
-    let gw_lock = std.sync.Shared.new_mutex<FlociGateway>(move gw)
+    let gw_shared = std.sync.Shared.new<FlociGateway>(move gw)
     defer {
-        std.sync.Shared.release_mutex_with<FlociGateway>(move gw_lock, { move inner => inner.close() })
-    }
-    let mqtt_handle = start_mqtt_broker(cfg.host, cfg.mqtt_port, mqtt_bridge_ref, cfg.default_account_id, cfg.default_region)
-    std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge_ref)
-    defer {
-        match move mqtt_handle {
-            .Some(h) => h.stop_and_join(),
-            .None => (),
-        }
-    }
-    let pg_handle = start_pg_server(cfg.host, rds_bridge_ref, ca.clone())
-    std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move rds_bridge_ref, { move b => b.close() })
-    defer {
-        match move pg_handle {
-            .Some(h) => h.stop_and_join(),
-            .None => (),
-        }
+        std.sync.Shared.release_with<FlociGateway>(move gw_shared, { move inner => inner.close() })
     }
 
     let srv_cfg = build_server_config(cfg)
     let (server, handle) = http.BoundServer.bind(move srv_cfg) catch {
         e => {
+            std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge_ref)
+            std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move rds_bridge_ref, { move b => b.close() })
             std.sys.Stdio.eprintln("blood-floci: failed to bind ${cfg.host}:${cfg.port}: $e")
             return 1u8
         },
@@ -366,17 +365,55 @@ pub fn run_emulator(cfg: floci_core.EmulatorConfig) -> u8 needs {
 
     let eff_cfg = cfg.clone()
     eff_cfg.port = handle.port()
-    std.sync.Shared.with_mutex<FlociGateway, ()>(gw_lock, { mut g =>
-        g.cfg.port = eff_cfg.port
+    std.sync.Shared.with<FlociGateway, ()>(gw_shared, { g =>
+        g.set_port(eff_cfg.port)
     })
+
+    let mqtt_opt = BoundMqttBroker.bind(cfg.host, cfg.mqtt_port, mqtt_bridge_ref, cfg.default_account_id, cfg.default_region)
+    std.sync.Shared.release_mutex<MqttGatewayBridge>(move mqtt_bridge_ref)
+    let pg_srv = BoundPgServer.new(cfg.host, rds_bridge_ref, ca.clone())
+    std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move rds_bridge_ref, { move b => b.close() })
+
+    let aux_cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move aux_cancel)
+
     let banner = startup_banner(eff_cfg)
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(banner))
 
-    serve_bound(move server, gw_lock, eff_cfg.tls_enabled, ca, true) catch {
-        e => {
-            std.sys.Stdio.eprintln("blood-floci: server error: $e")
-            return 1u8
-        },
+    let exit_code: u8 = 0u8
+    scope {
+        let mqtt_box = std.sync.Mutex.new<Option<BoundMqttBroker>>(move mqtt_opt)
+        let t_mqtt = fork {
+            let taken = mqtt_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+            if move taken is .Some(broker) {
+                broker.run(aux_cancel)
+            }
+        }
+        let pg_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move pg_srv))
+        let t_pg = fork {
+            let taken = pg_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+            if move taken is .Some(pg) {
+                pg.run(aux_cancel)
+            }
+        }
+        defer {
+            aux_cancel.cancel()
+            t_mqtt.join_ok()
+            t_pg.join_ok()
+            if move (std.sync.Mutex.into_inner(move mqtt_box)) is .Some(unstarted_m) {
+                unstarted_m.close()
+            }
+            if move (std.sync.Mutex.into_inner(move pg_box)) is .Some(unstarted_p) {
+                unstarted_p.close()
+            }
+        }
+
+        serve_bound(move server, gw_shared, eff_cfg.tls_enabled, ca, true) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-floci: server error: $e")
+                exit_code = 1u8
+            },
+        }
     }
-    0u8
+    exit_code
 }

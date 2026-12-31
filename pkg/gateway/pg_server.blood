@@ -33,21 +33,37 @@ pub fn PgRuntimeBridge.close(move b: PgRuntimeBridge) needs { std.sys.Fs, std.sy
     rt.close()
 }
 
-/// Handle to the running background PostgreSQL wire server thread.
-pub linear struct PgServerHandle {
+/// Linear PostgreSQL v3 wire-protocol server ready to run inside a structured `scope { fork { ... } }`
+/// task with cooperative `CancelSource` shutdown.
+pub linear struct BoundPgServer {
+    priv bind_ip: u32,
     priv bridge: std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
-    priv thread: std.sys.Thread<()>,
+    priv ca: FlociCaBundle,
+    priv seed: u64,
 }
 
-/// Requests graceful shutdown of the PG wire server thread, joins it, and releases the shared bridge.
-pub fn PgServerHandle.stop_and_join(move h: PgServerHandle) needs { std.sys.Fs, std.sys.Net } {
-    let PgServerHandle { bridge, thread } = move h
-    std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(bridge, { mut b =>
-        b.stop = true
-    })
-    std.sys.Thread.join<()>(move thread)
+/// Creates a `BoundPgServer` backed by `bridge` and `ca`.
+pub fn BoundPgServer.new(
+    bind_host: str,
+    bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
+    ca: FlociCaBundle,
+) -> BoundPgServer needs { std.sys.Clock } {
+    let bind_ip = parse_bind_ipv4(bind_host)
+    let seed = (std.sys.Clock.wall().ns.to_u64()) ^ 0x5047_5351_4C5F_544Cu64
+    BoundPgServer {
+        bind_ip,
+        bridge: std.sync.Shared.share(bridge),
+        ca: ca.clone(),
+        seed,
+    }
+}
+
+/// Releases a `BoundPgServer` without starting it.
+pub fn BoundPgServer.close(move s: BoundPgServer) needs { std.sys.Fs, std.sys.Net } {
+    let BoundPgServer { bind_ip: _, bridge, ca: _, seed: _ } = move s
     std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
 }
+
 
 priv linear enum PgTlsState {
     Plain,
@@ -864,13 +880,6 @@ priv fn pg_flush_all_and_gc(
     empty_tmp.drain_with { move c => pg_close_conn(move c, mut poller) }
 }
 
-priv linear struct PgThreadArgs {
-    priv bind_ip: u32,
-    priv bridge: std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
-    priv ca: FlociCaBundle,
-    priv seed: u64,
-}
-
 priv fn pg_handle_backend_event(
     mut st: PgServerState,
     ev: std.sys.PollEvent,
@@ -919,13 +928,76 @@ priv fn pg_handle_backend_event(
     }
 }
 
-priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let PgThreadArgs { bind_ip, bridge, ca, seed } = move args
+priv fn pg_handle_client_event(
+    mut st: PgServerState,
+    ev: std.sys.PollEvent,
+    tls_srv: tls.TlsServer,
+    bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
+    now_ms: i64,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if ev.writable {
+        if pg_find_conn_by_token(st, ev.token.raw) is .Some(cur_idx) {
+            if !pg_flush_client_tx(mut st.conns[cur_idx]) {
+                st.conns[cur_idx].should_close = true
+            }
+        }
+    }
+    let eof = false
+    if ev.readable {
+        loop {
+            let .Some(cur_idx) = pg_find_conn_by_token(st, ev.token.raw) else { break }
+            let chunk = std.bytes.Bytes.with_capacity(65536u64)
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(st.conns[cur_idx].fd, mut chunk, 65536u64)
+            match got {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        eof = true
+                        break
+                    }
+                    pg_handle_conn_bytes(
+                        mut st.conns[cur_idx],
+                        chunk.view_of(),
+                        tls_srv,
+                        mut st.rng,
+                        bridge,
+                        now_ms,
+                        mut poller,
+                        mut st.next_token,
+                    )
+                    if st.conns[cur_idx].should_close {
+                        break
+                    }
+                },
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        break
+                    }
+                    eof = true
+                    break
+                },
+            }
+        }
+    }
+    if eof || ev.hangup || ev.error {
+        if pg_find_conn_by_token(st, ev.token.raw) is .Some(cur_idx) {
+            st.conns[cur_idx].should_close = true
+        }
+    }
+}
+
+/// Runs the multi-port PostgreSQL v3 + TLS 1.3 wire server loop cooperatively until `cancel` is
+/// triggered, the enclosing task scope is cancelled, or `bridge.stop` is set.
+pub fn BoundPgServer.run(
+    move srv: BoundPgServer,
+    cancel: std.tasks.CancelSource,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let BoundPgServer { bind_ip, bridge, ca, seed } = move srv
     defer std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
 
     let tls_srv_res: Result<tls.TlsServer, CaError> = try build_pg_tls_server(ca)
     let tls_srv = match move tls_srv_res {
-        .Ok(srv) => move srv,
+        .Ok(ts) => move ts,
         .Err(_) => return,
     }
     defer tls_srv.close()
@@ -941,8 +1013,12 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
         b.stop = false
     })
     let events: Vec<std.sys.PollEvent> = []
+    let cancel_tok = cancel.token()
 
     loop {
+        if cancel.is_cancelled() || cancel_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            break
+        }
         let (should_stop, desired): (bool, Map<u16, floci_rds.PgListenerConfig>) =
             std.sync.Shared.with_mutex<PgRuntimeBridge, (bool, Map<u16, floci_rds.PgListenerConfig>)>(
                 bridge,
@@ -962,54 +1038,7 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
             if pg_find_listener_by_token(st, ev.token.raw) is .Some(lidx) {
                 pg_accept_pending(mut st, mut poller, lidx, desired, tls_srv)
             } else if pg_find_conn_by_token(st, ev.token.raw) is .Some(_) {
-                if ev.writable {
-                    if pg_find_conn_by_token(st, ev.token.raw) is .Some(cur_idx) {
-                        if !pg_flush_client_tx(mut st.conns[cur_idx]) {
-                            st.conns[cur_idx].should_close = true
-                        }
-                    }
-                }
-                let eof = false
-                if ev.readable {
-                    loop {
-                        let .Some(cur_idx) = pg_find_conn_by_token(st, ev.token.raw) else { break }
-                        let chunk = std.bytes.Bytes.with_capacity(65536u64)
-                        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(st.conns[cur_idx].fd, mut chunk, 65536u64)
-                        match got {
-                            .Ok(n) => {
-                                if n == 0u64 {
-                                    eof = true
-                                    break
-                                }
-                                pg_handle_conn_bytes(
-                                    mut st.conns[cur_idx],
-                                    chunk.view_of(),
-                                    tls_srv,
-                                    mut st.rng,
-                                    bridge,
-                                    now_ms,
-                                    mut poller,
-                                    mut st.next_token,
-                                )
-                                if st.conns[cur_idx].should_close {
-                                    break
-                                }
-                            },
-                            .Err(err) => {
-                                if err.kind is .WouldBlock {
-                                    break
-                                }
-                                eof = true
-                                break
-                            },
-                        }
-                    }
-                }
-                if eof || ev.hangup || ev.error {
-                    if pg_find_conn_by_token(st, ev.token.raw) is .Some(cur_idx) {
-                        st.conns[cur_idx].should_close = true
-                    }
-                }
+                pg_handle_client_event(mut st, ev, tls_srv, bridge, now_ms, mut poller)
             } else if pg_find_conn_by_backend_token(st, ev.token.raw) is .Some(_) {
                 pg_handle_backend_event(mut st, ev)
             }
@@ -1022,43 +1051,8 @@ priv fn pg_server_loop(move args: PgThreadArgs) needs { std.sys.Fs, std.sys.Net,
     match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
 }
 
-/// Starts the background PostgreSQL wire-protocol + TLS 1.3 TCP server thread.
-pub fn start_pg_server(
-    bind_host: str,
-    bridge: view std.sync.Shared<std.sync.Mutex<PgRuntimeBridge>>,
-    ca: FlociCaBundle,
-) -> Option<PgServerHandle> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
-    let bind_ip = parse_bind_ipv4(bind_host)
-    let thread_bridge = std.sync.Shared.share(bridge)
-    let handle_bridge = std.sync.Shared.share(bridge)
-    let seed = (std.sys.Clock.wall().ns.to_u64()) ^ 0x5047_5351_4C5F_544Cu64
-    let targs = PgThreadArgs {
-        bind_ip,
-        bridge: move thread_bridge,
-        ca: ca.clone(),
-        seed,
-    }
-    let spawned = std.sys.Thread.spawn<PgThreadArgs, ()>(
-        move targs,
-        std.sys.Thread.Options {},
-        { move a => pg_server_loop(move a) },
-    )
-    match move spawned {
-        .Ok(thread) => .Some(PgServerHandle {
-            bridge: move handle_bridge,
-            thread: move thread,
-        }),
-        .Err(err) => {
-            let PgThreadArgs { bridge: tb, .. } = move err.arg
-            std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move tb, { move b => b.close() })
-            std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move handle_bridge, { move b => b.close() })
-            .None
-        },
-    }
-}
-
 test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let now_ms = 1_767_052_800_000i64
         let ca = generate_local_ca(0xCAFE_BABEu64, now_ms) catch { _ => {
             assert false
@@ -1076,40 +1070,7 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
         let backend_port = match try std.sys.Net.local_port(backend_ln) { .Ok(p) => p, .Err(_) => 0u16 }
         assert backend_port > 0u16
 
-        let mock_thread_res = std.sys.Thread.spawn<std.os.Fd, ()>(
-            move backend_ln,
-            std.sys.Thread.Options {},
-            { move listen_fd =>
-                defer { match try std.sys.Net.close(move listen_fd) { .Ok(_) => (), .Err(_) => () } }
-                for _ in 0u64..2u64 {
-                    let .Ok(cfd) = (try std.sys.Net.accept(listen_fd)) else { break }
-                    match try std.sys.Net.send(cfd, std.bytes.of_str("HELLO-BACKEND\n")) { .Ok(_) => (), .Err(_) => () }
-                    let req_buf = std.bytes.Bytes.new()
-                    for _ in 0u64..100u64 {
-                        let chunk = std.bytes.Bytes.with_capacity(1024u64)
-                        match try std.sys.Net.recv_upto(cfd, mut chunk, 1024u64) {
-                            .Ok(n) => {
-                                if n == 0u64 { break }
-                                pg_append_bytes(mut req_buf, chunk.view_of())
-                                if std.text.from_utf8_lossy(req_buf.view_of()).contains("\n") { break }
-                            },
-                            .Err(_) => break,
-                        }
-                    }
-                    let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
-                    match try std.sys.Net.send(cfd, std.bytes.of_str("ECHO:$req_txt")) { .Ok(_) => (), .Err(_) => () }
-                    match try std.sys.Net.close(move cfd) { .Ok(_) => (), .Err(_) => () }
-                }
-            },
-        )
-        let mock_thread = match move mock_thread_res {
-            .Ok(t) => move t,
-            .Err(err) => {
-                match try std.sys.Net.close(move err.arg) { .Ok(_) => (), .Err(_) => () }
-                assert false
-                return
-            },
-        }
+        let backend_box = std.sync.Mutex.new<Option<std.os.Fd>>(.Some(move backend_ln))
 
         // Allocate two free ephemeral ports for the RawTcp and TlsTcp relay listeners.
         let raw_port: u16 = 0u16
@@ -1165,18 +1126,57 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
             })
         })
 
-        let srv_opt = start_pg_server("127.0.0.1", bridge, ca)
-        let .Some(srv) = move srv_opt else {
-            std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-            std.sys.Thread.join<()>(move mock_thread)
-            assert false
-            return
-        }
+        defer std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
+        let pg_srv = BoundPgServer.new("127.0.0.1", bridge, ca)
+        let pg_box = std.sync.Mutex.new<Option<BoundPgServer>>(.Some(move pg_srv))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        scope {
+            let t_mock = fork {
+                let taken = backend_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(listen_fd) {
+                    defer { match try std.sys.Net.close(move listen_fd) { .Ok(_) => (), .Err(_) => () } }
+                    for _ in 0u64..2u64 {
+                        let .Ok(cfd) = (try std.sys.Net.accept(listen_fd)) else { break }
+                        match try std.sys.Net.send(cfd, std.bytes.of_str("HELLO-BACKEND\n")) { .Ok(_) => (), .Err(_) => () }
+                        let req_buf = std.bytes.Bytes.new()
+                        for _ in 0u64..100u64 {
+                            let chunk = std.bytes.Bytes.with_capacity(1024u64)
+                            match try std.sys.Net.recv_upto(cfd, mut chunk, 1024u64) {
+                                .Ok(n) => {
+                                    if n == 0u64 { break }
+                                    pg_append_bytes(mut req_buf, chunk.view_of())
+                                    if std.text.from_utf8_lossy(req_buf.view_of()).contains("\n") { break }
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+                        match try std.sys.Net.send(cfd, std.bytes.of_str("ECHO:$req_txt")) { .Ok(_) => (), .Err(_) => () }
+                        match try std.sys.Net.close(move cfd) { .Ok(_) => (), .Err(_) => () }
+                    }
+                }
+            }
+            let t_pg = fork {
+                let taken = pg_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(s) {
+                    s.run(cancel)
+                }
+            }
+            defer {
+                cancel.cancel()
+                t_pg.join_ok()
+                t_mock.join_ok()
+                if move (std.sync.Mutex.into_inner(move pg_box)) is .Some(unstarted) {
+                    unstarted.close()
+                }
+                if move (std.sync.Mutex.into_inner(move backend_box)) is .Some(unstarted_fd) {
+                    match try std.sys.Net.close(move unstarted_fd) { .Ok(_) => (), .Err(_) => () }
+                }
+            }
 
         let .Ok(wait_poll) = (try std.sys.Poll.open()) else {
-            srv.stop_and_join()
-            std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-            std.sys.Thread.join<()>(move mock_thread)
             assert false
             return
         }
@@ -1203,9 +1203,6 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
                 }
             }
             let .Some(raw_fd) = move raw_opt else {
-                srv.stop_and_join()
-                std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-                std.sys.Thread.join<()>(move mock_thread)
                 assert false
                 return
             }
@@ -1259,9 +1256,6 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
                 }
             }
             let .Some(tls_fd) = move tls_opt else {
-                srv.stop_and_join()
-                std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-                std.sys.Thread.join<()>(move mock_thread)
                 assert false
                 return
             }
@@ -1313,9 +1307,6 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
             }
             if move hs_opt is .Some(rem_hs) { let _ = rem_hs.abort() }
             let .Some(sess) = move sess_opt else {
-                srv.stop_and_join()
-                std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-                std.sys.Thread.join<()>(move mock_thread)
                 assert false
                 return
             }
@@ -1360,8 +1351,6 @@ test "pg_server RawTcp and TlsTcp bidirectional loopback relay" {
             assert tls_txt.contains("ECHO:PING-TLS")
         }
 
-        srv.stop_and_join()
-        std.sync.Shared.release_mutex_with<PgRuntimeBridge>(move bridge, { move b => b.close() })
-        std.sys.Thread.join<()>(move mock_thread)
+        }
     }
 }
