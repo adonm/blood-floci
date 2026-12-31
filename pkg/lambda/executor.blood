@@ -1,1073 +1,491 @@
-/// Pure-Blood AWS Lambda execution engine:
-/// - ZIP & Layer extraction via pure-Blood `zip.Archive` into per-invocation temp directories
-/// - Real local subprocess execution for Python 3 (`python3.*`), Node.js (`nodejs*`), and custom `provided*` (`./bootstrap`)
-/// - Pure-Blood Docker Engine HTTP-over-Unix-socket execution (`.Docker` mode)
-/// - Deterministic zero-subprocess `.Mock` mode
+/// Pure-Blood AWS Lambda execution engine: ZIP/Layer extraction, local Python/Node/provided subprocesses,
+/// Docker/Podman container execution, and deterministic zero-subprocess `.Mock` mode.
 namespace floci_lambda
 
 priv const LOG_TAIL_MAX_BYTES: u64 = 4096u64
 
 /// Typed execution setup error used by ZIP unpacking and context staging.
 @derive(Eq, Show)
-pub struct LambdaExecError {
-    pub message: str,
-}
+pub struct LambdaExecError { pub message: str }
 
 /// Internal execution result produced by `execute_function`.
 pub struct ExecutionOutput {
-    pub payload: Vec<u8>,
-    pub function_error: Option<str>,
-    pub log_tail: str,
-    pub logs: LambdaLogOutput,
+    pub payload: Vec<u8>, pub function_error: Option<str>, pub log_tail: str, pub logs: LambdaLogOutput,
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct LambdaErrorPayloadDto { pub error_message: str, pub error_type: str, pub stack_trace: Vec<str> }
+
+@derive(std.Json)
+priv struct LambdaCtxDto {
+    pub task_dir: str, pub opt_dir: str, pub handler: str, pub function_name: str,
+    pub function_version: str, pub invoked_function_arn: str, pub memory_limit_in_mb: i64,
+    pub aws_request_id: str, pub log_group_name: str, pub log_stream_name: str,
+    pub timeout_ms: i64, pub event_path: str, pub result_path: str, pub env: Map<str, str>,
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct MockExecResultDto {
+    pub status_code: i64, pub function_name: str, pub function_version: str,
+    pub runtime: str, pub handler: str, @std.Json(raw: true) pub event: str,
 }
 
 priv const PYTHON_SHIM: str = r#"
 import importlib, json, os, sys, time, traceback
-
 def main():
-    ctx_path = sys.argv[1]
-    with open(ctx_path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-
-    for k, v in cfg.get("env", {}).items():
-        os.environ[str(k)] = str(v)
-
-    task_dir = cfg["task_dir"]
-    opt_dir = cfg["opt_dir"]
-    extra_paths = [
-        task_dir,
-        os.path.join(opt_dir, "python"),
-        os.path.join(opt_dir, "python", "lib", "python3", "site-packages"),
-        opt_dir,
-    ]
-    for p in reversed(extra_paths):
-        if os.path.isdir(p) and p not in sys.path:
-            sys.path.insert(0, p)
-
+    with open(sys.argv[1], "r", encoding="utf-8") as f: cfg = json.load(f)
+    for k, v in cfg.get("env", {}).items(): os.environ[str(k)] = str(v)
+    task_dir, opt_dir = cfg["task_dir"], cfg["opt_dir"]
+    for p in reversed([task_dir, os.path.join(opt_dir, "python"), os.path.join(opt_dir, "python", "lib", "python3", "site-packages"), opt_dir]):
+        if os.path.isdir(p) and p not in sys.path: sys.path.insert(0, p)
     class LambdaContext:
         def __init__(self, c):
-            self.function_name = c["function_name"]
-            self.function_version = c["function_version"]
-            self.invoked_function_arn = c["invoked_function_arn"]
-            self.memory_limit_in_mb = str(c["memory_limit_in_mb"])
-            self.aws_request_id = c["aws_request_id"]
-            self.log_group_name = c["log_group_name"]
-            self.log_stream_name = c["log_stream_name"]
-            self.identity = None
-            self.client_context = None
+            self.function_name, self.function_version = c["function_name"], c["function_version"]
+            self.invoked_function_arn, self.memory_limit_in_mb = c["invoked_function_arn"], str(c["memory_limit_in_mb"])
+            self.aws_request_id, self.log_group_name, self.log_stream_name = c["aws_request_id"], c["log_group_name"], c["log_stream_name"]
+            self.identity, self.client_context = None, None
             self._deadline = time.monotonic() + (float(c.get("timeout_ms", 3000)) / 1000.0)
-
         def get_remaining_time_in_millis(self):
             rem = int((self._deadline - time.monotonic()) * 1000.0)
             return rem if rem > 0 else 0
-
-    with open(cfg["event_path"], "rb") as ef:
-        raw_event = ef.read()
-    if raw_event.strip():
-        event = json.loads(raw_event.decode("utf-8"))
-    else:
-        event = {}
-
-    ctx = LambdaContext(cfg)
-    result_path = cfg["result_path"]
-
+    with open(cfg["event_path"], "rb") as ef: raw_event = ef.read()
+    event = json.loads(raw_event.decode("utf-8")) if raw_event.strip() else {}
+    ctx, result_path = LambdaContext(cfg), cfg["result_path"]
     try:
-        handler_spec = cfg["handler"]
-        dot = handler_spec.rfind(".")
-        if dot <= 0 or dot >= len(handler_spec) - 1:
-            raise ValueError("Invalid handler format: " + handler_spec)
-        mod_part = handler_spec[:dot].replace("/", ".")
-        fn_name = handler_spec[dot + 1:]
-        mod = importlib.import_module(mod_part)
-        fn = getattr(mod, fn_name)
-        res = fn(event, ctx)
-        out_json = json.dumps({"ok": True, "result": res})
-        with open(result_path, "w", encoding="utf-8") as rf:
-            rf.write(out_json)
+        hs = cfg["handler"]; dot = hs.rfind(".")
+        if dot <= 0 or dot >= len(hs) - 1: raise ValueError("Invalid handler format: " + hs)
+        mod = importlib.import_module(hs[:dot].replace("/", "."))
+        res = getattr(mod, hs[dot + 1:])(event, ctx)
+        with open(result_path, "w", encoding="utf-8") as rf: rf.write(json.dumps({"ok": True, "result": res}))
     except Exception as exc:
-        tb = traceback.format_tb(exc.__traceback__)
-        err_obj = {
-            "errorMessage": str(exc),
-            "errorType": type(exc).__name__,
-            "stackTrace": tb,
-        }
-        sys.stderr.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
-        sys.stderr.flush()
-        with open(result_path, "w", encoding="utf-8") as rf:
-            rf.write(json.dumps({"ok": False, "error": err_obj}))
+        err_obj = {"errorMessage": str(exc), "errorType": type(exc).__name__, "stackTrace": traceback.format_tb(exc.__traceback__)}
+        sys.stderr.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__))); sys.stderr.flush()
+        with open(result_path, "w", encoding="utf-8") as rf: rf.write(json.dumps({"ok": False, "error": err_obj}))
         sys.exit(1)
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
 "#
 
 priv const NODE_SHIM: str = r#"
-const fs = require("fs");
-const path = require("path");
-const Module = require("module");
-const { pathToFileURL } = require("url");
-
+const fs = require("fs"), path = require("path"), Module = require("module"), { pathToFileURL } = require("url");
 async function main() {
-  const ctxPath = process.argv[process.argv.length - 1];
-  const cfg = JSON.parse(fs.readFileSync(ctxPath, "utf8"));
-
-  if (cfg.env && typeof cfg.env === "object") {
-    for (const [k, v] of Object.entries(cfg.env)) {
-      process.env[k] = String(v);
-    }
-  }
-
-  const extraNodePaths = [
-    path.join(cfg.opt_dir, "nodejs", "node_modules"),
-    path.join(cfg.opt_dir, "node_modules"),
-    cfg.opt_dir,
-    cfg.task_dir,
-  ].filter((p) => fs.existsSync(p));
-  if (extraNodePaths.length > 0) {
-    process.env.NODE_PATH = extraNodePaths.concat(process.env.NODE_PATH ? [process.env.NODE_PATH] : []).join(path.delimiter);
+  const cfg = JSON.parse(fs.readFileSync(process.argv[process.argv.length - 1], "utf8"));
+  if (cfg.env && typeof cfg.env === "object") for (const [k, v] of Object.entries(cfg.env)) process.env[k] = String(v);
+  const extraPaths = [path.join(cfg.opt_dir, "nodejs", "node_modules"), path.join(cfg.opt_dir, "node_modules"), cfg.opt_dir, cfg.task_dir].filter((p) => fs.existsSync(p));
+  if (extraPaths.length > 0) {
+    process.env.NODE_PATH = extraPaths.concat(process.env.NODE_PATH ? [process.env.NODE_PATH] : []).join(path.delimiter);
     Module._initPaths();
   }
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
-    try {
-      return origLoad.apply(this, arguments);
-    } catch (e) {
-      if (request !== "@aws-sdk/client-sqs" || !e || e.code !== "MODULE_NOT_FOUND") {
-        throw e;
-      }
-      const http = require("http");
-      const https = require("https");
-      class SendMessageCommand { constructor(input) { this.op = "SendMessage"; this.input = input || {}; } }
-      class SendMessageBatchCommand { constructor(input) { this.op = "SendMessageBatch"; this.input = input || {}; } }
-      class ReceiveMessageCommand { constructor(input) { this.op = "ReceiveMessage"; this.input = input || {}; } }
-      class DeleteMessageCommand { constructor(input) { this.op = "DeleteMessage"; this.input = input || {}; } }
+    try { return origLoad.apply(this, arguments); } catch (e) {
+      if (request !== "@aws-sdk/client-sqs" || !e || e.code !== "MODULE_NOT_FOUND") throw e;
+      const http = require("http"), https = require("https");
+      const mkCmd = (op) => class { constructor(input) { this.op = op; this.input = input || {}; } };
       class SQSClient {
-        constructor(clientCfg) { this.cfg = clientCfg || {}; }
+        constructor(c) { this.cfg = c || {}; }
         send(cmd) {
           return new Promise((resolve, reject) => {
-            const ep = this.cfg.endpoint
-              || process.env.AWS_ENDPOINT_URL_SQS
-              || process.env.AWS_ENDPOINT_URL
-              || (cmd.input && cmd.input.QueueUrl)
-              || "http://127.0.0.1:4566";
-            const u = new URL(String(ep));
-            const payload = JSON.stringify(cmd.input || {});
+            const ep = this.cfg.endpoint || process.env.AWS_ENDPOINT_URL_SQS || process.env.AWS_ENDPOINT_URL || (cmd.input && cmd.input.QueueUrl) || "http://127.0.0.1:4566";
+            const u = new URL(String(ep)), payload = JSON.stringify(cmd.input || {});
             const region = this.cfg.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
-            const transport = u.protocol === "https:" ? https : http;
-            const req = transport.request({
+            const req = (u.protocol === "https:" ? https : http).request({
               hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
-              port: u.port || (u.protocol === "https:" ? 443 : 80),
-              path: "/",
-              method: "POST",
+              port: u.port || (u.protocol === "https:" ? 443 : 80), path: "/", method: "POST",
               headers: {
-                "Content-Type": "application/x-amz-json-1.0",
-                "X-Amz-Target": "AmazonSQS." + cmd.op,
+                "Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "AmazonSQS." + cmd.op,
                 "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/" + region + "/sqs/aws4_request, SignedHeaders=host, Signature=00",
                 "Content-Length": Buffer.byteLength(payload),
               },
             }, (res) => {
-              let data = "";
-              res.on("data", (chunk) => { data += chunk; });
+              let data = ""; res.on("data", (c) => { data += c; });
               res.on("end", () => {
-                let parsed = {};
-                try { parsed = data ? JSON.parse(data) : {}; } catch (_) {}
-                if (res.statusCode >= 400) {
-                  const err = new Error(parsed.message || parsed.Message || ("SQS HTTP " + res.statusCode));
-                  err.name = parsed.__type || "SQSServiceException";
-                  reject(err);
-                } else {
-                  resolve(parsed);
-                }
+                let parsed = {}; try { parsed = data ? JSON.parse(data) : {}; } catch (_) {}
+                if (res.statusCode >= 400) { const err = new Error(parsed.message || parsed.Message || ("SQS HTTP " + res.statusCode)); err.name = parsed.__type || "SQSServiceException"; reject(err); }
+                else resolve(parsed);
               });
             });
-            req.on("error", reject);
-            req.write(payload);
-            req.end();
+            req.on("error", reject); req.write(payload); req.end();
           });
         }
       }
-      return { SQSClient, SendMessageCommand, SendMessageBatchCommand, ReceiveMessageCommand, DeleteMessageCommand };
+      return { SQSClient, SendMessageCommand: mkCmd("SendMessage"), SendMessageBatchCommand: mkCmd("SendMessageBatch"), ReceiveMessageCommand: mkCmd("ReceiveMessage"), DeleteMessageCommand: mkCmd("DeleteMessage") };
     }
   };
-
   const rawEvent = fs.readFileSync(cfg.event_path, "utf8");
   const event = rawEvent.trim() ? JSON.parse(rawEvent) : {};
-
   const deadline = Date.now() + (Number(cfg.timeout_ms) || 3000);
-  let resolveCb, rejectCb;
-  let settled = false;
+  let resolveCb, rejectCb, settled = false;
   const cbPromise = new Promise((res, rej) => {
     resolveCb = (val) => { if (!settled) { settled = true; res(val); } };
     rejectCb = (err) => { if (!settled) { settled = true; rej(err); } };
   });
-
+  const toErr = (e) => (e instanceof Error ? e : new Error(String(e)));
   const context = {
-    functionName: cfg.function_name,
-    functionVersion: cfg.function_version,
-    invokedFunctionArn: cfg.invoked_function_arn,
-    memoryLimitInMB: String(cfg.memory_limit_in_mb),
-    awsRequestId: cfg.aws_request_id,
-    logGroupName: cfg.log_group_name,
-    logStreamName: cfg.log_stream_name,
-    callbackWaitsForEmptyEventLoop: true,
+    functionName: cfg.function_name, functionVersion: cfg.function_version, invokedFunctionArn: cfg.invoked_function_arn,
+    memoryLimitInMB: String(cfg.memory_limit_in_mb), awsRequestId: cfg.aws_request_id,
+    logGroupName: cfg.log_group_name, logStreamName: cfg.log_stream_name, callbackWaitsForEmptyEventLoop: true,
     getRemainingTimeInMillis: () => Math.max(0, deadline - Date.now()),
-    succeed: (val) => resolveCb(val),
-    fail: (err) => rejectCb(err instanceof Error ? err : new Error(String(err))),
-    done: (err, val) => (err ? rejectCb(err instanceof Error ? err : new Error(String(err))) : resolveCb(val)),
+    succeed: (v) => resolveCb(v), fail: (e) => rejectCb(toErr(e)), done: (e, v) => (e ? rejectCb(toErr(e)) : resolveCb(v)),
   };
-
   try {
-    const handlerSpec = cfg.handler || "";
-    const dot = handlerSpec.lastIndexOf(".");
-    if (dot <= 0 || dot >= handlerSpec.length - 1) {
-      throw new Error("Invalid handler format: " + handlerSpec);
-    }
-    const fileRel = handlerSpec.slice(0, dot);
-    const exportName = handlerSpec.slice(dot + 1);
-    const candidates = [
-      path.resolve(cfg.task_dir, fileRel + ".js"),
-      path.resolve(cfg.task_dir, fileRel + ".cjs"),
-      path.resolve(cfg.task_dir, fileRel + ".mjs"),
-      path.resolve(cfg.task_dir, fileRel),
-    ];
-    let modPath = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile()) || path.resolve(cfg.task_dir, fileRel);
+    const hs = cfg.handler || "", dot = hs.lastIndexOf(".");
+    if (dot <= 0 || dot >= hs.length - 1) throw new Error("Invalid handler format: " + hs);
+    const fileRel = hs.slice(0, dot), exportName = hs.slice(dot + 1);
+    const cands = [".js", ".cjs", ".mjs", ""].map((ext) => path.resolve(cfg.task_dir, fileRel + ext));
+    const modPath = cands.find((p) => fs.existsSync(p) && fs.statSync(p).isFile()) || path.resolve(cfg.task_dir, fileRel);
     let mod;
-    if (modPath.endsWith(".mjs")) {
-      mod = await import(pathToFileURL(modPath).href);
-    } else {
-      try {
-        mod = require(modPath);
-      } catch (reqErr) {
-        if (reqErr && (reqErr.code === "ERR_REQUIRE_ESM" || String(reqErr.message || "").includes("ES Module"))) {
-          mod = await import(pathToFileURL(modPath).href);
-        } else {
-          throw reqErr;
-        }
-      }
+    if (modPath.endsWith(".mjs")) mod = await import(pathToFileURL(modPath).href);
+    else {
+      try { mod = require(modPath); }
+      catch (re) { if (re && (re.code === "ERR_REQUIRE_ESM" || String(re.message || "").includes("ES Module"))) mod = await import(pathToFileURL(modPath).href); else throw re; }
     }
     let fn = mod[exportName];
-    if (typeof fn !== "function" && mod.default && typeof mod.default[exportName] === "function") {
-      fn = mod.default[exportName];
-    }
-    if (typeof fn !== "function") {
-      throw new Error("Handler '" + exportName + "' is not a function in " + fileRel);
-    }
-
-    const callback = (err, val) => {
-      if (err) rejectCb(err instanceof Error ? err : new Error(String(err)));
-      else resolveCb(val);
-    };
-
-    const ret = fn(event, context, callback);
-    let value;
-    if (ret && typeof ret.then === "function") {
-      value = await ret;
-    } else if (settled) {
-      value = await cbPromise;
-    } else if (fn.length >= 3) {
-      value = await cbPromise;
-    } else {
-      value = ret;
-    }
+    if (typeof fn !== "function" && mod.default && typeof mod.default[exportName] === "function") fn = mod.default[exportName];
+    if (typeof fn !== "function") throw new Error("Handler '" + exportName + "' is not a function in " + fileRel);
+    const ret = fn(event, context, (err, val) => (err ? rejectCb(toErr(err)) : resolveCb(val)));
+    const value = (ret && typeof ret.then === "function") ? await ret : (settled || fn.length >= 3) ? await cbPromise : ret;
     fs.writeFileSync(cfg.result_path, JSON.stringify({ ok: true, result: value === undefined ? null : value }), "utf8");
   } catch (err) {
-    const errObj = {
-      errorMessage: err && err.message ? String(err.message) : String(err),
-      errorType: err && err.name ? String(err.name) : "Error",
-      stackTrace: err && err.stack ? String(err.stack).split("\n") : [],
-    };
+    const errObj = { errorMessage: err && err.message ? String(err.message) : String(err), errorType: err && err.name ? String(err.name) : "Error", stackTrace: err && err.stack ? String(err.stack).split("\n") : [] };
     console.error(err && err.stack ? err.stack : String(err));
     fs.writeFileSync(cfg.result_path, JSON.stringify({ ok: false, error: errObj }), "utf8");
     process.exit(1);
   }
 }
-
 main();
 "#
 
-/// Validates a relative ZIP entry path against zip-slip traversal.
 priv fn is_safe_zip_path(rel: str) -> bool {
-    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") {
-        return false
-    }
-    for i in 0..rel.len() {
-        let b = rel.byte(i)
-        if b == 0u8 || b == '\\' {
-            return false
-        }
-    }
-    let parts = rel.split("/")
-    for part in parts {
-        if part == ".." {
-            return false
-        }
-    }
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") { return false }
+    for i in 0..rel.len() { let b = rel.byte(i); if b == 0u8 || b == '\\' { return false } }
+    for part in rel.split("/") { if part == ".." { return false } }
     true
 }
 
-/// Returns the parent directory prefix of a `/`-separated relative path, or `""`.
 priv fn rel_parent_dir(rel: str) -> str {
     let i = rel.len()
-    while i > 0u64 {
-        i -= 1u64
-        if rel.byte(i) == '/' {
-            return rel[0..i].clone()
-        }
-    }
+    while i > 0u64 { i -= 1u64; if rel.byte(i) == '/' { return rel[0..i].clone() } }
     ""
 }
 
-/// Sets POSIX permission mode bits on `path` using `std.sys.set_file_mode`.
 priv fn chmod_file(path: str, mode: u32) needs { std.sys.Fs } {
-    let fd_res = try std.sys.Fs.open(path, .Read)
-    match move fd_res {
-        .Ok(fd) => {
-            let _ = try std.sys.set_file_mode(fd, mode)
-            std.sys.Fs.close_quiet(move fd)
-        },
-        .Err(_) => (),
+    if move (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+        let _ = try std.sys.set_file_mode(fd, mode)
+        std.sys.Fs.close_quiet(move fd)
     }
 }
 
 /// Extracts a ZIP archive into `dest_dir` using pure-Blood `zip.Archive`.
-/// Preserves Unix executable permissions and marks `bootstrap` executable when requested.
-pub fn extract_zip_to_dir(
-    zip_bytes: [u8],
-    dest_dir: str,
-    make_bootstrap_exec: bool,
-) needs { std.sys.Fs } fails { LambdaExecError } {
-    std.sys.Fs.make_dir_all(dest_dir) catch {
-        e => fail LambdaExecError { message: "failed to create extraction dir $dest_dir: $e" },
-    }
-    if zip_bytes.len() == 0u64 {
-        return
-    }
-    let archive = zip.Archive.from_bytes(zip_bytes) catch {
-        e => fail LambdaExecError { message: "invalid deployment ZIP archive: $e" },
-    }
+pub fn extract_zip_to_dir(zip_bytes: [u8], dest_dir: str, make_bootstrap_exec: bool) needs { std.sys.Fs } fails { LambdaExecError } {
+    std.sys.Fs.make_dir_all(dest_dir) catch { e => fail LambdaExecError { message: "failed to create extraction dir $dest_dir: $e" } }
+    if zip_bytes.len() == 0u64 { return }
+    let archive = zip.Archive.from_bytes(zip_bytes) catch { e => fail LambdaExecError { message: "invalid deployment ZIP archive: $e" } }
     let opts = zip.Options.default()
     let entries = archive.entries()
     for i in 0..entries.len() {
         let entry_path = entries[i].path.clone()
-        if entry_path.is_empty() {
-            continue
-        }
-        if !is_safe_zip_path(entry_path) {
-            fail LambdaExecError { message: "unsafe path in ZIP archive: $entry_path" }
-        }
+        if entry_path.is_empty() { continue }
+        if !is_safe_zip_path(entry_path) { fail LambdaExecError { message: "unsafe path in ZIP archive: $entry_path" } }
         if entry_path.ends_with("/") {
-            let dir_path = "$dest_dir/$entry_path"
-            std.sys.Fs.make_dir_all(dir_path) catch {
-                e => fail LambdaExecError { message: "failed to create dir $dir_path: $e" },
-            }
+            std.sys.Fs.make_dir_all("$dest_dir/$entry_path") catch { e => fail LambdaExecError { message: "failed to create dir $dest_dir/$entry_path: $e" } }
             continue
         }
         let parent = rel_parent_dir(entry_path)
         if !parent.is_empty() {
-            let parent_full = "$dest_dir/$parent"
-            std.sys.Fs.make_dir_all(parent_full) catch {
-                e => fail LambdaExecError { message: "failed to create parent dir $parent_full: $e" },
-            }
+            std.sys.Fs.make_dir_all("$dest_dir/$parent") catch { e => fail LambdaExecError { message: "failed to create parent dir $dest_dir/$parent: $e" } }
         }
-        let data = archive.bytes_at(i, opts) catch {
-            e => fail LambdaExecError { message: "failed to inflate ZIP entry $entry_path: $e" },
-        }
+        let data = archive.bytes_at(i, opts) catch { e => fail LambdaExecError { message: "failed to inflate ZIP entry $entry_path: $e" } }
         let full_path = "$dest_dir/$entry_path"
-        std.sys.Fs.write(full_path, data) catch {
-            e => fail LambdaExecError { message: "failed to write extracted file $full_path: $e" },
-        }
+        std.sys.Fs.write(full_path, data) catch { e => fail LambdaExecError { message: "failed to write extracted file $full_path: $e" } }
         let unix_mode = (entries[i].external_attrs >> 16u32) & 0o777u32
-        let is_bootstrap = make_bootstrap_exec
-            && (entry_path == "bootstrap" || entry_path.ends_with("/bootstrap"))
-        if (unix_mode & 0o111u32) != 0u32 || is_bootstrap {
+        if (unix_mode & 0o111u32) != 0u32 || (make_bootstrap_exec && (entry_path == "bootstrap" || entry_path.ends_with("/bootstrap"))) {
             chmod_file(full_path, 0o755u32)
         }
     }
 }
 
+priv fn stage_code_dirs(
+    fn_cfg: LambdaFunction, layer_zips: Vec<Vec<u8>>, task_dir: str, opt_dir: str, make_bootstrap_exec: bool,
+) needs { std.sys.Fs } fails { LambdaExecError } {
+    std.sys.Fs.make_dir_all(task_dir) catch { e => fail LambdaExecError { message: "mkdir $task_dir: $e" } }
+    std.sys.Fs.make_dir_all(opt_dir) catch { e => fail LambdaExecError { message: "mkdir $opt_dir: $e" } }
+    if !fn_cfg.code_bytes.bytes.is_empty() { extract_zip_to_dir(fn_cfg.code_bytes.bytes, task_dir, make_bootstrap_exec)? }
+    for lz in layer_zips { if !lz.is_empty() { extract_zip_to_dir(lz, opt_dir, make_bootstrap_exec)? } }
+}
+
 /// Builds a Lambda JSON error payload (`{"errorMessage": ..., "errorType": ..., "stackTrace": [...]}`).
 pub fn build_error_payload(error_type: str, error_message: str, stack_trace: Vec<str>) -> Vec<u8> {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("errorMessage", error_message)
-    w.field_str("errorType", error_type)
-    w.key("stackTrace")
-    floci_core.write_str_list(mut w, stack_trace)
-    w.end_object()
-    std.bytes.Bytes.into_vec(w.finish_bytes())
+    std.bytes.of_str(floci_core.json_encode_str(LambdaErrorPayloadDto {
+        error_message: error_message.clone(), error_type: error_type.clone(), stack_trace: stack_trace.clone(),
+    }))
 }
 
 /// Builds the complete Lambda execution environment variable map.
 pub fn build_runtime_env_map(
-    fn_cfg: LambdaFunction,
-    task_dir: str,
-    opt_dir: str,
-    log_group: str,
-    log_stream: str,
-    endpoint_url: str,
+    fn_cfg: LambdaFunction, task_dir: str, opt_dir: str, log_group: str, log_stream: str, endpoint_url: str,
 ) -> Map<str, str> {
     let env: Map<str, str> = Map.new()
     let _ = env.put("AWS_LAMBDA_FUNCTION_NAME", fn_cfg.function_name.clone())
-    let _ = env.put("AWS_LAMBDA_FUNCTION_VERSION", fn_cfg.version.clone())
     let _ = env.put("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "${fn_cfg.memory_size}")
     let _ = env.put("AWS_LAMBDA_FUNCTION_TIMEOUT", "${fn_cfg.timeout}")
     let _ = env.put("AWS_LAMBDA_LOG_GROUP_NAME", log_group.clone())
     let _ = env.put("AWS_LAMBDA_LOG_STREAM_NAME", log_stream.clone())
     let _ = env.put("AWS_REGION", fn_cfg.aws_region.clone())
     let _ = env.put("AWS_DEFAULT_REGION", fn_cfg.aws_region.clone())
-    let _ = env.put("AWS_ACCESS_KEY_ID", "test")
-    let _ = env.put("AWS_SECRET_ACCESS_KEY", "test")
-    if !endpoint_url.is_empty() {
-        let _ = env.put("AWS_ENDPOINT_URL", endpoint_url.clone())
-    }
-    if !fn_cfg.handler.is_empty() {
-        let _ = env.put("_HANDLER", fn_cfg.handler.clone())
-    }
-    let _ = env.put("LAMBDA_TASK_ROOT", task_dir.clone())
-    let _ = env.put("LAMBDA_OPT_ROOT", opt_dir.clone())
+    let _ = env.put("AWS_ACCESS_KEY_ID", "test"); let _ = env.put("AWS_SECRET_ACCESS_KEY", "test")
+    if !endpoint_url.is_empty() { let _ = env.put("AWS_ENDPOINT_URL", endpoint_url.clone()) }
+    if !fn_cfg.handler.is_empty() { let _ = env.put("_HANDLER", fn_cfg.handler.clone()) }
+    let _ = env.put("LAMBDA_TASK_ROOT", task_dir.clone()); let _ = env.put("LAMBDA_OPT_ROOT", opt_dir.clone())
     let _ = env.put("AWS_LAMBDA_LOG_FORMAT", fn_cfg.log_format.clone())
-    if fn_cfg.application_log_level is .Some(lvl) {
-        let _ = env.put("AWS_LAMBDA_LOG_LEVEL", lvl.clone())
-    }
-    let user_pairs = fn_cfg.environment.entries()
-    for pair in user_pairs {
-        let _ = env.put(pair.0.clone(), pair.1.clone())
-    }
-    // Function version always reflects the executed version.
+    if fn_cfg.application_log_level is .Some(lvl) { let _ = env.put("AWS_LAMBDA_LOG_LEVEL", lvl.clone()) }
+    floci_core.tags_apply_map(mut env, fn_cfg.environment)
     let _ = env.put("AWS_LAMBDA_FUNCTION_VERSION", fn_cfg.version.clone())
     env
 }
 
-/// Extracts `host:port` authority from an HTTP/HTTPS URL, falling back to `127.0.0.1:4566`.
-priv fn extract_url_authority(url: str) -> str {
-    let rest = if url.starts_with("https://") {
-        url[8..url.len()].clone()
-    } else if url.starts_with("http://") {
-        url[7..url.len()].clone()
-    } else {
-        url.clone()
-    }
-    let slash_opt: Option<u64> = try rest.find("/")
-    let auth = match slash_opt {
-        .Some(idx) => rest[0..idx].clone(),
-        .None => rest,
-    }
-    if auth.is_empty() {
-        "127.0.0.1:4566"
-    } else {
-        auth
-    }
-}
-
-/// Rewrites container-only callback aliases (`host.docker.internal`, `host.containers.internal`)
-/// to the local gateway authority when running in host `.Process` mode, and trusts local self-signed
-/// HTTPS when TLS callbacks are configured.
+/// Rewrites container-only callback aliases to local gateway authority in `.Process` mode.
 pub fn adjust_process_env_for_host_callbacks(mut env: Map<str, str>, endpoint_url: str) {
-    let local_auth = extract_url_authority(endpoint_url)
+    let local_auth = extract_authority(endpoint_url, "127.0.0.1:4566")
     let has_https = endpoint_url.starts_with("https://")
-    let pairs = env.entries()
-    for p in pairs {
+    for p in env.entries() {
         let v = p.1
-        if v.starts_with("https://") {
-            has_https = true
-        }
-        let next = v
-            .replace("host.docker.internal:4566", local_auth)
-            .replace("host.containers.internal:4566", local_auth)
-            .replace("host.docker.internal", local_auth)
-            .replace("host.containers.internal", local_auth)
-        if next != v {
-            let _ = env.put(p.0.clone(), next)
-        }
+        if v.starts_with("https://") { has_https = true }
+        let next = v.replace("host.docker.internal:4566", local_auth).replace("host.containers.internal:4566", local_auth)
+            .replace("host.docker.internal", local_auth).replace("host.containers.internal", local_auth)
+        if next != v { let _ = env.put(p.0.clone(), next) }
     }
-    if has_https && !env.contains("NODE_TLS_REJECT_UNAUTHORIZED") {
-        let _ = env.put("NODE_TLS_REJECT_UNAUTHORIZED", "0")
-    }
+    if has_https && !env.contains("NODE_TLS_REJECT_UNAUTHORIZED") { let _ = env.put("NODE_TLS_REJECT_UNAUTHORIZED", "0") }
 }
 
 priv fn append_nonempty_lines(mut dst: Vec<str>, text: str) {
-    if text.is_empty() {
-        return
-    }
-    let raw_lines = text.split("\n")
-    let n = raw_lines.len()
-    for i in 0..n {
-        let line = raw_lines[i]
-        // Drop single trailing empty line caused by final `\n`.
-        if i + 1u64 == n && line.is_empty() {
-            continue
-        }
-        dst.push(line.clone())
-    }
+    if text.is_empty() { return }
+    let raw = text.split("\n")
+    for i in 0..raw.len() { if !(i + 1u64 == raw.len() && raw[i].is_empty()) { dst.push(raw[i].clone()) } }
 }
 
 priv fn truncate_log_tail(full_text: str) -> str {
-    if full_text.len() <= LOG_TAIL_MAX_BYTES {
-        return full_text.clone()
-    }
+    if full_text.len() <= LOG_TAIL_MAX_BYTES { return full_text.clone() }
     let start = full_text.len() - LOG_TAIL_MAX_BYTES
-    let safe_start = full_text.floor_char_boundary(start)
-    if safe_start < start && safe_start < full_text.len() {
-        // Move forward past partial UTF-8 character so slice stays <= 4096 bytes.
-        let dec = std.text.decode_char(full_text, safe_start)
-        let next_pos = safe_start + dec.len
-        if next_pos <= full_text.len() {
-            return full_text[next_pos..full_text.len()].clone()
-        }
+    let safe = full_text.floor_char_boundary(start)
+    if safe < start && safe < full_text.len() {
+        let next = safe + std.text.decode_char(full_text, safe).len
+        if next <= full_text.len() { return full_text[next..full_text.len()].clone() }
     }
-    full_text[safe_start..full_text.len()].clone()
+    full_text[safe..full_text.len()].clone()
 }
 
-priv fn build_logs_and_tail(
-    fn_cfg: LambdaFunction,
-    log_group: str,
-    log_stream: str,
-    request_id: str,
-    now_ms: i64,
-    duration_ms: u64,
-    captured_lines: Vec<str>,
-) -> (str, LambdaLogOutput) {
-    let billed_ms = if duration_ms == 0u64 { 1u64 } else { duration_ms }
+priv fn log_group_and_stream(fn_cfg: LambdaFunction, request_id: str, now_ms: i64) -> (str, str) {
+    let lg = if fn_cfg.log_group.is_empty() { "/aws/lambda/${fn_cfg.function_name}" } else { fn_cfg.log_group.clone() }
+    (lg, "${format_log_date_prefix(now_ms)}/[${fn_cfg.version}]${request_id.replace("-", "")}")
+}
+
+priv fn finish_exec_output(
+    fn_cfg: LambdaFunction, log_group: str, log_stream: str, request_id: str,
+    now_ms: i64, start_ns: u64, payload: Vec<u8>, function_error: Option<str>, captured_lines: Vec<str>,
+) -> ExecutionOutput needs { std.sys.Clock } {
+    let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    let billed_ms = if dur_ms == 0u64 { 1u64 } else { dur_ms }
     let used_mb = if fn_cfg.memory_size > 32i64 { 32i64 } else { fn_cfg.memory_size }
-    let lines: Vec<str> = []
-    lines.push("START RequestId: $request_id Version: ${fn_cfg.version}")
-    for l in captured_lines {
-        lines.push(l.clone())
-    }
+    let lines: Vec<str> = ["START RequestId: $request_id Version: ${fn_cfg.version}"]
+    for l in captured_lines { lines.push(l.clone()) }
     lines.push("END RequestId: $request_id")
-    lines.push("REPORT RequestId: $request_id\tDuration: ${duration_ms}.00 ms\tBilled Duration: ${billed_ms} ms\tMemory Size: ${fn_cfg.memory_size} MB\tMax Memory Used: ${used_mb} MB")
-    let joined = std.text.join(lines, "\n")
-    let tail = truncate_log_tail(joined)
-    let log_out = LambdaLogOutput {
-        log_group: log_group.clone(),
-        log_stream: log_stream.clone(),
-        timestamp_ms: now_ms,
-        lines,
+    lines.push("REPORT RequestId: $request_id\tDuration: ${dur_ms}.00 ms\tBilled Duration: ${billed_ms} ms\tMemory Size: ${fn_cfg.memory_size} MB\tMax Memory Used: ${used_mb} MB")
+    let tail = truncate_log_tail(std.text.join(lines, "\n"))
+    ExecutionOutput {
+        payload: payload.clone(), function_error: function_error.clone(), log_tail: tail,
+        logs: LambdaLogOutput { log_group: log_group.clone(), log_stream: log_stream.clone(), timestamp_ms: now_ms, lines },
     }
-    (tail, log_out)
 }
 
 priv fn write_ctx_and_event(
-    work_dir: str,
-    task_dir: str,
-    opt_dir: str,
-    fn_cfg: LambdaFunction,
-    invoked_arn: str,
-    request_id: str,
-    log_group: str,
-    log_stream: str,
-    env_map: Map<str, str>,
-    payload: [u8],
+    work_dir: str, task_dir: str, opt_dir: str, fn_cfg: LambdaFunction, invoked_arn: str,
+    request_id: str, log_group: str, log_stream: str, env_map: Map<str, str>, payload: [u8],
 ) -> (str, str) needs { std.sys.Fs } fails { LambdaExecError } {
-    let event_path = "$work_dir/_floci_event.json"
-    let result_path = "$work_dir/_floci_result.json"
-    let ctx_path = "$work_dir/_floci_ctx.json"
-
-    let event_vec: Vec<u8> = []
-    for i in 0..payload.len() {
-        event_vec.push(payload[i])
-    }
-    std.sys.Fs.write(event_path, event_vec) catch {
-        e => fail LambdaExecError { message: "failed to write event file: $e" },
-    }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("task_dir", task_dir)
-    w.field_str("opt_dir", opt_dir)
-    w.field_str("handler", fn_cfg.handler)
-    w.field_str("function_name", fn_cfg.function_name)
-    w.field_str("function_version", fn_cfg.version)
-    w.field_str("invoked_function_arn", invoked_arn)
-    w.field_i64("memory_limit_in_mb", fn_cfg.memory_size)
-    w.field_str("aws_request_id", request_id)
-    w.field_str("log_group_name", log_group)
-    w.field_str("log_stream_name", log_stream)
-    w.field_i64("timeout_ms", fn_cfg.timeout * 1000i64)
-    w.field_str("event_path", event_path)
-    w.field_str("result_path", result_path)
-    w.key("env")
-    floci_core.write_str_map(mut w, env_map)
-    w.end_object()
-
-    std.sys.Fs.write(ctx_path, std.bytes.Bytes.into_vec(w.finish_bytes())) catch {
-        e => fail LambdaExecError { message: "failed to write context file: $e" },
-    }
+    let (event_path, result_path, ctx_path) = ("$work_dir/_floci_event.json", "$work_dir/_floci_result.json", "$work_dir/_floci_ctx.json")
+    let ev: Vec<u8> = []; for i in 0..payload.len() { ev.push(payload[i]) }
+    std.sys.Fs.write(event_path, ev) catch { e => fail LambdaExecError { message: "failed to write event file: $e" } }
+    let ctx_json = floci_core.json_encode_str(LambdaCtxDto {
+        task_dir: task_dir.clone(), opt_dir: opt_dir.clone(), handler: fn_cfg.handler.clone(),
+        function_name: fn_cfg.function_name.clone(), function_version: fn_cfg.version.clone(),
+        invoked_function_arn: invoked_arn.clone(), memory_limit_in_mb: fn_cfg.memory_size,
+        aws_request_id: request_id.clone(), log_group_name: log_group.clone(), log_stream_name: log_stream.clone(),
+        timeout_ms: fn_cfg.timeout * 1000i64, event_path: event_path.clone(), result_path: result_path.clone(),
+        env: floci_core.sorted_map_copy<str>(env_map),
+    })
+    std.sys.Fs.write(ctx_path, std.bytes.of_str(ctx_json)) catch { e => fail LambdaExecError { message: "failed to write context file: $e" } }
     (ctx_path, result_path)
 }
 
-priv fn read_shim_result(
-    result_path: str,
-    out: std.sys.Output,
-    runtime_label: str,
-) -> (Vec<u8>, Option<str>) needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(result_path) catch { std.sys.IoError { .. } => false }
-    if exists {
-        let raw_res = try std.sys.Fs.read(result_path)
-        if raw_res is .Ok(raw) {
-            if floci_core.parse_json(raw) is .Some(v) {
-                let ok = floci_core.json_bool(v, "ok") ?? false
-                if ok {
-                    if floci_core.json_get(v, "result") is .Some(res_val) {
-                        return (std.bytes.of_str(floci_core.json_encode(res_val)), .None)
-                    }
-                    return (std.bytes.of_str("null"), .None)
-                } else {
-                    if floci_core.json_get(v, "error") is .Some(err_val) {
-                        return (std.bytes.of_str(floci_core.json_encode(err_val)), .Some("Unhandled"))
-                    }
-                    return (build_error_payload("Runtime.HandlerError", "Handler failed", []), .Some("Unhandled"))
-                }
+priv fn read_shim_result(result_path: str, out: std.sys.Output, runtime_label: str) -> (Vec<u8>, Option<str>) needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(result_path) catch { std.sys.IoError { .. } => false }) {
+        if (try std.sys.Fs.read(result_path)) is .Ok(raw) && floci_core.parse_json(raw) is .Some(v) {
+            if floci_core.json_bool(v, "ok") ?? false {
+                let res = if floci_core.json_get(v, "result") is .Some(rv) { floci_core.json_encode(rv) } else { "null" }
+                return (std.bytes.of_str(res), .None)
             }
+            if floci_core.json_get(v, "error") is .Some(ev) { return (std.bytes.of_str(floci_core.json_encode(ev)), .Some("Unhandled")) }
+            return (build_error_payload("Runtime.HandlerError", "Handler failed", []), .Some("Unhandled"))
         }
     }
-    if out.timed_out {
-        return (build_error_payload("Sandbox.Timedout", "Task timed out", []), .Some("Unhandled"))
-    }
-    let msg = if !out.stderr.trim().is_empty() {
-        out.stderr.trim()
-    } else if !out.stdout.trim().is_empty() {
-        out.stdout.trim()
-    } else {
-        "$runtime_label process exited without returning a result"
-    }
+    if out.timed_out { return (build_error_payload("Sandbox.Timedout", "Task timed out", []), .Some("Unhandled")) }
+    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() }
+        else if !out.stdout.trim().is_empty() { out.stdout.trim() }
+        else { "$runtime_label process exited without returning a result" }
     (build_error_payload("Runtime.ExitError", msg, []), .Some("Unhandled"))
 }
 
 priv fn timeout_ns_for(timeout_secs: i64) -> u64 {
-    let clamped = if timeout_secs <= 0i64 {
-        3i64
-    } else if timeout_secs > 900i64 {
-        900i64
-    } else {
-        timeout_secs
-    }
+    let clamped = if timeout_secs <= 0i64 { 3i64 } else if timeout_secs > 900i64 { 900i64 } else { timeout_secs }
     (clamped.to_u64() + 5u64) * 1_000_000_000u64
 }
 
 priv fn run_script_runtime(
-    program: str,
-    flag: str,
-    shim: str,
-    runtime_label: str,
-    work_dir: str,
-    task_dir: str,
-    opt_dir: str,
-    fn_cfg: LambdaFunction,
-    invoked_arn: str,
-    request_id: str,
-    log_group: str,
-    log_stream: str,
-    env_map: Map<str, str>,
-    payload: [u8],
+    program: str, flag: str, shim: str, runtime_label: str, work_dir: str, task_dir: str, opt_dir: str,
+    fn_cfg: LambdaFunction, invoked_arn: str, request_id: str, log_group: str, log_stream: str,
+    env_map: Map<str, str>, payload: [u8],
 ) -> (Vec<u8>, Option<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
     let (ctx_path, result_path) = write_ctx_and_event(
-        work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,
-        log_group, log_stream, env_map, payload,
-    ) catch {
-        LambdaExecError { message } => return (build_error_payload("Runtime.InitError", message, []), .Some("Unhandled"), []),
-    }
+        work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id, log_group, log_stream, env_map, payload,
+    ) catch { LambdaExecError { message } => return (build_error_payload("Runtime.InitError", message, []), .Some("Unhandled"), []) }
     let cmd = std.sys.command(program)
-    cmd.args.push(flag.clone())
-    cmd.args.push(shim.clone())
-    cmd.args.push(ctx_path)
-    cmd.cwd = task_dir.clone()
-    cmd.timeout_ns = timeout_ns_for(fn_cfg.timeout)
-
-    let run_res = try std.sys.Process.run_status(cmd)
-    match run_res {
+    cmd.args.push(flag.clone()); cmd.args.push(shim.clone()); cmd.args.push(ctx_path)
+    cmd.cwd = task_dir.clone(); cmd.timeout_ns = timeout_ns_for(fn_cfg.timeout)
+    match try std.sys.Process.run_status(cmd) {
         .Ok(out) => {
             let lines: Vec<str> = []
-            append_nonempty_lines(mut lines, out.stdout)
-            append_nonempty_lines(mut lines, out.stderr)
+            append_nonempty_lines(mut lines, out.stdout); append_nonempty_lines(mut lines, out.stderr)
             let (resp_bytes, fn_err) = read_shim_result(result_path, out, runtime_label)
             (resp_bytes, fn_err, lines)
         },
-        .Err(io_err) => {
-            let msg = "failed to spawn $program: $io_err"
-            (build_error_payload("Runtime.SpawnError", msg, []), .Some("Unhandled"), [msg])
-        },
+        .Err(io_err) => docker_err_tuple("Runtime.SpawnError", "failed to spawn $program: $io_err"),
     }
 }
 
 priv fn run_provided_runtime(
-    task_dir: str,
-    opt_dir: str,
-    fn_cfg: LambdaFunction,
-    env_map: Map<str, str>,
-    payload: [u8],
+    task_dir: str, opt_dir: str, fn_cfg: LambdaFunction, env_map: Map<str, str>, payload: [u8],
 ) -> (Vec<u8>, Option<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
-    let task_boot = "$task_dir/bootstrap"
-    let opt_boot = "$opt_dir/bootstrap"
-    let boot_path = if (std.sys.Fs.exists(task_boot) catch { std.sys.IoError { .. } => false }) {
-        task_boot
-    } else if (std.sys.Fs.exists(opt_boot) catch { std.sys.IoError { .. } => false }) {
-        opt_boot
-    } else {
-        let msg = "bootstrap executable not found in deployment package or layers"
-        return (build_error_payload("Runtime.InvalidEntrypoint", msg, []), .Some("Unhandled"), [msg])
-    }
+    let (task_boot, opt_boot) = ("$task_dir/bootstrap", "$opt_dir/bootstrap")
+    let boot_path = if (std.sys.Fs.exists(task_boot) catch { std.sys.IoError { .. } => false }) { task_boot }
+        else if (std.sys.Fs.exists(opt_boot) catch { std.sys.IoError { .. } => false }) { opt_boot }
+        else { return docker_err_tuple("Runtime.InvalidEntrypoint", "bootstrap executable not found in deployment package or layers") }
     chmod_file(boot_path, 0o755u32)
-
     let cmd = std.sys.command("/usr/bin/env")
-    let pairs = env_map.entries()
-    pairs.sort_by({ a, b => a.0.cmp(b.0) })
-    for p in pairs {
-        cmd.args.push("${p.0}=${p.1}")
-    }
-    cmd.args.push(boot_path)
-    cmd.cwd = task_dir.clone()
-    cmd.timeout_ns = timeout_ns_for(fn_cfg.timeout)
-
-    let spawned = try std.sys.spawn_stdin(cmd)
-    match move spawned {
-        .Err(e) => {
-            let msg = "failed to spawn bootstrap: $e"
-            (build_error_payload("Runtime.SpawnError", msg, []), .Some("Unhandled"), [msg])
-        },
+    for p in floci_core.sorted_map_copy<str>(env_map).entries() { cmd.args.push("${p.0}=${p.1}") }
+    cmd.args.push(boot_path); cmd.cwd = task_dir.clone(); cmd.timeout_ns = timeout_ns_for(fn_cfg.timeout)
+    match move (try std.sys.spawn_stdin(cmd)) {
+        .Err(e) => docker_err_tuple("Runtime.SpawnError", "failed to spawn bootstrap: $e"),
         .Ok(child) => {
-            let write_ok = if payload.len() > 0u64 {
-                (try child.write_all(payload)) is .Ok(_)
-            } else {
-                true
-            }
-            let out_res = if write_ok {
-                try std.sys.PipeChild.close(move child)
-            } else {
-                // Even if child closed stdin early, reap it cleanly to capture its output.
-                try std.sys.PipeChild.close(move child)
-            }
-            match out_res {
-                .Err(e) => {
-                    let msg = "bootstrap execution failed: $e"
-                    (build_error_payload("Runtime.ExitError", msg, []), .Some("Unhandled"), [msg])
-                },
+            if payload.len() > 0u64 { let _ = try child.write_all(payload) }
+            match try std.sys.PipeChild.close(move child) {
+                .Err(e) => docker_err_tuple("Runtime.ExitError", "bootstrap execution failed: $e"),
                 .Ok(out) => {
                     let lines: Vec<str> = []
                     append_nonempty_lines(mut lines, out.stderr)
-                    if out.timed_out {
-                        return (build_error_payload("Sandbox.Timedout", "Task timed out", []), .Some("Unhandled"), lines)
-                    }
-                    let exited_ok = match out.status {
-                        .Code { code } => code == 0u8,
-                        _ => false,
-                    }
-                    if exited_ok {
-                        (std.bytes.of_str(out.stdout), .None, lines)
-                    } else {
-                        let msg = if !out.stderr.trim().is_empty() {
-                            out.stderr.trim()
-                        } else if !out.stdout.trim().is_empty() {
-                            out.stdout.trim()
-                        } else {
-                            "bootstrap exited with non-zero status"
-                        }
-                        (build_error_payload("Runtime.ExitError", msg, []), .Some("Unhandled"), lines)
-                    }
+                    if out.timed_out { return (build_error_payload("Sandbox.Timedout", "Task timed out", []), .Some("Unhandled"), lines) }
+                    if out.status is .Code { code: 0u8 } { return (std.bytes.of_str(out.stdout), .None, lines) }
+                    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() }
+                        else if !out.stdout.trim().is_empty() { out.stdout.trim() }
+                        else { "bootstrap exited with non-zero status" }
+                    (build_error_payload("Runtime.ExitError", msg, []), .Some("Unhandled"), lines)
                 },
             }
         },
     }
 }
 
-
-
 priv fn make_work_dir(request_id: str, base_dir: str = "") -> str needs { std.sys.Process, std.sys.Random } {
     let pid = std.sys.Process.pid()
-    let rand_hex = match (try std.sys.Random.bytes(8u64)) {
-        .Ok(bs) => std.enc.hex_str(bs),
-        .Err(_) => request_id.replace("-", "")[0..12u64].clone(),
-    }
-    let root = if !base_dir.is_empty() {
-        floci_core.trim_trailing_slashes(base_dir)
-    } else {
-        std.path.temp_base_of_in(.Posix, "")
-    }
+    let rand_hex = match try std.sys.Random.bytes(8u64) { .Ok(bs) => std.enc.hex_str(bs), .Err(_) => request_id.replace("-", "")[0..12u64].clone() }
+    let root = if !base_dir.is_empty() { floci_core.trim_trailing_slashes(base_dir) } else { std.path.temp_base_of_in(.Posix, "") }
     "$root/floci-lambda-${pid}-${rand_hex}"
 }
 
 /// Executes a Lambda function under `.Mock`, `.Process`, `.Auto`, or `.Docker` mode.
 pub fn execute_function(
-    fn_cfg: LambdaFunction,
-    layer_zips: Vec<Vec<u8>>,
-    payload: [u8],
-    mode: floci_core.LambdaExecutorMode,
-    docker_socket: str,
-    endpoint_url: str,
-    request_id: str,
-    now_ms: i64,
-    invoked_arn: str,
+    fn_cfg: LambdaFunction, layer_zips: Vec<Vec<u8>>, payload: [u8], mode: floci_core.LambdaExecutorMode,
+    docker_socket: str, endpoint_url: str, request_id: str, now_ms: i64, invoked_arn: str,
 ) -> ExecutionOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
     let ephem_pool = LambdaWarmPool.new(0u64)
     defer ephem_pool.close(.None)
-    let cfg = LambdaDockerConfig {
-        docker_socket: docker_socket.clone(),
-        warm_pool_enabled: false,
-    }
     execute_function_with_pool(
-        fn_cfg,
-        layer_zips,
-        payload,
-        mode,
-        cfg,
-        mut ephem_pool,
-        endpoint_url,
-        request_id,
-        now_ms,
-        invoked_arn,
+        fn_cfg, layer_zips, payload, mode, LambdaDockerConfig { docker_socket: docker_socket.clone(), warm_pool_enabled: false },
+        mut ephem_pool, endpoint_url, request_id, now_ms, invoked_arn,
     )
 }
 
 /// Executes a Lambda function using a persistent [[LambdaWarmPool]] and [[LambdaDockerConfig]].
 pub fn execute_function_with_pool(
-    fn_cfg: LambdaFunction,
-    layer_zips: Vec<Vec<u8>>,
-    payload: [u8],
-    mode: floci_core.LambdaExecutorMode,
-    docker_cfg: LambdaDockerConfig,
-    mut warm_pool: LambdaWarmPool,
-    endpoint_url: str,
-    request_id: str,
-    now_ms: i64,
-    invoked_arn: str,
+    fn_cfg: LambdaFunction, layer_zips: Vec<Vec<u8>>, payload: [u8], mode: floci_core.LambdaExecutorMode,
+    docker_cfg: LambdaDockerConfig, mut warm_pool: LambdaWarmPool, endpoint_url: str,
+    request_id: str, now_ms: i64, invoked_arn: str,
 ) -> ExecutionOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
     let start_ns = std.sys.Clock.now()
-    let log_group = if fn_cfg.log_group.is_empty() {
-        "/aws/lambda/${fn_cfg.function_name}"
-    } else {
-        fn_cfg.log_group.clone()
-    }
-    let date_prefix = format_log_date_prefix(now_ms)
-    let stream_hex = request_id.replace("-", "")
-    let log_stream = "$date_prefix/[${fn_cfg.version}]$stream_hex"
-
+    let (log_group, log_stream) = log_group_and_stream(fn_cfg, request_id, now_ms)
     if mode == .Mock {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_i64("statusCode", 200i64)
-        w.field_str("functionName", fn_cfg.function_name)
-        w.field_str("functionVersion", fn_cfg.version)
-        w.field_str("runtime", fn_cfg.runtime)
-        w.field_str("handler", fn_cfg.handler)
-        w.key("event")
-        if floci_core.parse_json(payload) is .Some(ev) {
-            floci_core.write_json_value(mut w, ev)
-        } else {
-            let txt = std.text.from_utf8_lossy(payload)
-            w.str(txt)
-        }
-        w.end_object()
-        let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-        let (tail, logs) = build_logs_and_tail(
-            fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms,
-            ["Mock execution for ${fn_cfg.function_name}"],
-        )
-        return ExecutionOutput {
-            payload: std.bytes.Bytes.into_vec(w.finish_bytes()),
-            function_error: .None,
-            log_tail: tail,
-            logs,
-        }
+        let ev_raw = if floci_core.parse_json(payload) is .Some(ev) { ev.encode() }
+            else { floci_core.json_encode_str<str>(std.text.from_utf8_lossy(payload)) }
+        let out_bytes = std.bytes.of_str(floci_core.json_encode_str(MockExecResultDto {
+            status_code: 200i64, function_name: fn_cfg.function_name.clone(), function_version: fn_cfg.version.clone(),
+            runtime: fn_cfg.runtime.clone(), handler: fn_cfg.handler.clone(), event: ev_raw,
+        }))
+        return finish_exec_output(fn_cfg, log_group, log_stream, request_id, now_ms, start_ns, out_bytes, .None, ["Mock execution for ${fn_cfg.function_name}"])
     }
-
-    // Check container execution path (.Docker, .Auto when daemon reachable, or PackageType=Image in .Auto/.Docker)
-    let want_docker = mode == .Docker || mode == .Auto
-    if want_docker {
-        let client_opt = resolve_lambda_docker_client(docker_cfg)
-        if client_opt is .Some(client) {
+    if mode == .Docker || mode == .Auto {
+        if resolve_lambda_docker_client(docker_cfg) is .Some(client) {
             let env_map = build_runtime_env_map(fn_cfg, "/var/task", "/opt", log_group, log_stream, endpoint_url)
-            let (resp_payload, fn_error, captured_lines) = run_docker_lambda(
-                client,
-                docker_cfg,
-                mut warm_pool,
-                fn_cfg,
-                layer_zips,
-                env_map,
-                payload,
-                endpoint_url,
-                request_id,
-                now_ms,
-                invoked_arn,
-            )
-            let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-            let (tail, logs) = build_logs_and_tail(
-                fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, captured_lines,
-            )
-            return ExecutionOutput {
-                payload: resp_payload,
-                function_error: fn_error,
-                log_tail: tail,
-                logs,
-            }
+            let (rp, fe, lines) = run_docker_lambda(client, docker_cfg, mut warm_pool, fn_cfg, layer_zips, env_map, payload, endpoint_url, request_id, now_ms, invoked_arn)
+            return finish_exec_output(fn_cfg, log_group, log_stream, request_id, now_ms, start_ns, rp, fe, lines)
         } else if mode == .Docker {
             let msg = "Docker/Podman daemon not reachable at ${docker_cfg.docker_socket}"
-            let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-            let (tail, logs) = build_logs_and_tail(
-                fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, [msg.clone()],
-            )
-            return ExecutionOutput {
-                payload: build_error_payload("Runtime.DockerUnavailable", msg, []),
-                function_error: .Some("Unhandled"),
-                log_tail: tail,
-                logs,
-            }
+            return finish_exec_output(fn_cfg, log_group, log_stream, request_id, now_ms, start_ns, build_error_payload("Runtime.DockerUnavailable", msg, []), .Some("Unhandled"), [msg])
         }
     }
-
     let work_dir = make_work_dir(request_id, docker_cfg.runtime_dir)
-    let task_dir = "$work_dir/task"
-    let opt_dir = "$work_dir/opt"
+    let (task_dir, opt_dir) = ("$work_dir/task", "$work_dir/opt")
     defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
-
     let rt_lower = floci_core.ascii_lower(fn_cfg.runtime)
     let is_provided = rt_lower.starts_with("provided")
-
-    let setup_err: Option<str> = try {
-        std.sys.Fs.make_dir_all(task_dir) catch { e => fail LambdaExecError { message: "mkdir $task_dir: $e" } }
-        std.sys.Fs.make_dir_all(opt_dir) catch { e => fail LambdaExecError { message: "mkdir $opt_dir: $e" } }
-        if !fn_cfg.code_bytes.is_empty() {
-            extract_zip_to_dir(fn_cfg.code_bytes, task_dir, is_provided)?
-        }
-        for lz in layer_zips {
-            if !lz.is_empty() {
-                extract_zip_to_dir(lz, opt_dir, is_provided)?
-            }
-        }
-        .None
-    } catch {
-        LambdaExecError { message } => .Some(message),
+    if (try stage_code_dirs(fn_cfg, layer_zips, task_dir, opt_dir, is_provided)) is .Err(e) {
+        return finish_exec_output(fn_cfg, log_group, log_stream, request_id, now_ms, start_ns, build_error_payload("Runtime.CodeUnpackError", e.message, []), .Some("Unhandled"), [e.message])
     }
-
-    if setup_err is .Some(err_msg) {
-        let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-        let (tail, logs) = build_logs_and_tail(
-            fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, [err_msg.clone()],
-        )
-        return ExecutionOutput {
-            payload: build_error_payload("Runtime.CodeUnpackError", err_msg, []),
-            function_error: .Some("Unhandled"),
-            log_tail: tail,
-            logs,
-        }
-    }
-
     let env_map = build_runtime_env_map(fn_cfg, task_dir, opt_dir, log_group, log_stream, endpoint_url)
     adjust_process_env_for_host_callbacks(mut env_map, endpoint_url)
-
-    let (resp_payload, fn_error, captured_lines): (Vec<u8>, Option<str>, Vec<str>) = if rt_lower.starts_with("python") {
-        run_script_runtime(
-            "python3", "-c", PYTHON_SHIM, "python3",
-            work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,
-            log_group, log_stream, env_map, payload,
-        )
+    let (rp, fe, lines) = if rt_lower.starts_with("python") {
+        run_script_runtime("python3", "-c", PYTHON_SHIM, "python3", work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id, log_group, log_stream, env_map, payload)
     } else if rt_lower.starts_with("node") {
-        run_script_runtime(
-            "node", "-e", NODE_SHIM, "node",
-            work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,
-            log_group, log_stream, env_map, payload,
-        )
+        run_script_runtime("node", "-e", NODE_SHIM, "node", work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id, log_group, log_stream, env_map, payload)
     } else if is_provided {
         run_provided_runtime(task_dir, opt_dir, fn_cfg, env_map, payload)
-    } else {
-        let msg = "Unsupported runtime: ${fn_cfg.runtime}"
-        (build_error_payload("Runtime.InvalidRuntime", msg, []), .Some("Unhandled"), [msg])
-    }
-
-    let dur_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-    let (tail, logs) = build_logs_and_tail(
-        fn_cfg, log_group, log_stream, request_id, now_ms, dur_ms, captured_lines,
-    )
-    ExecutionOutput {
-        payload: resp_payload,
-        function_error: fn_error,
-        log_tail: tail,
-        logs,
-    }
+    } else { docker_err_tuple("Runtime.InvalidRuntime", "Unsupported runtime: ${fn_cfg.runtime}") }
+    finish_exec_output(fn_cfg, log_group, log_stream, request_id, now_ms, start_ns, rp, fe, lines)
 }
-/// Spawns a Python or Node.js Lambda handler in a detached background process so that async
-/// triggers (such as Cognito `CustomEmailSender`) can call back into the gateway HTTP server
-/// without blocking the reactor thread. The temporary workspace is removed on process exit.
+
+/// Spawns a Python or Node.js Lambda handler in a detached background process for async callbacks.
 pub fn spawn_function_detached(
-    fn_cfg: LambdaFunction,
-    layer_zips: Vec<Vec<u8>>,
-    payload: [u8],
-    endpoint_url: str,
-    request_id: str,
-    now_ms: i64,
-    invoked_arn: str,
+    fn_cfg: LambdaFunction, layer_zips: Vec<Vec<u8>>, payload: [u8],
+    endpoint_url: str, request_id: str, now_ms: i64, invoked_arn: str,
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let rt_lower = floci_core.ascii_lower(fn_cfg.runtime)
-    let is_node = rt_lower.starts_with("nodejs")
-    let is_py = rt_lower.starts_with("python")
-    if !is_node && !is_py {
-        return false
-    }
+    let (is_node, is_py) = (rt_lower.starts_with("nodejs"), rt_lower.starts_with("python"))
+    if !is_node && !is_py { return false }
     let work_dir = make_work_dir(request_id)
-    let task_dir = "$work_dir/task"
-    let opt_dir = "$work_dir/opt"
-
-    let setup_ok: bool = try {
-        std.sys.Fs.make_dir_all(task_dir) catch { _ => fail LambdaExecError { message: "mkdir task" } }
-        std.sys.Fs.make_dir_all(opt_dir) catch { _ => fail LambdaExecError { message: "mkdir opt" } }
-        if !fn_cfg.code_bytes.is_empty() {
-            extract_zip_to_dir(fn_cfg.code_bytes, task_dir, false)?
-        }
-        for lz in layer_zips {
-            if !lz.is_empty() {
-                extract_zip_to_dir(lz, opt_dir, false)?
-            }
-        }
-        true
-    } catch {
-        LambdaExecError { .. } => false,
+    let (task_dir, opt_dir) = ("$work_dir/task", "$work_dir/opt")
+    if (try stage_code_dirs(fn_cfg, layer_zips, task_dir, opt_dir, false)) is .Err(_) {
+        let _ = try std.sys.Fs.remove_tree(work_dir); return false
     }
-    if !setup_ok {
-        let _ = try std.sys.Fs.remove_tree(work_dir)
-        return false
-    }
-
-    let log_group = if fn_cfg.log_group.is_empty() {
-        "/aws/lambda/${fn_cfg.function_name}"
-    } else {
-        fn_cfg.log_group.clone()
-    }
-    let date_prefix = format_log_date_prefix(now_ms)
-    let stream_hex = request_id.replace("-", "")
-    let log_stream = "$date_prefix/[${fn_cfg.version}]$stream_hex"
+    let (log_group, log_stream) = log_group_and_stream(fn_cfg, request_id, now_ms)
     let env_map = build_runtime_env_map(fn_cfg, task_dir, opt_dir, log_group, log_stream, endpoint_url)
-
-    let ctx_res: Option<(str, str)> = try {
-        let pair = write_ctx_and_event(
-            work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id,
-            log_group, log_stream, env_map, payload,
-        )?
-        .Some(pair)
-    } catch {
-        LambdaExecError { .. } => .None,
+    let .Ok((ctx_path, _)) = try write_ctx_and_event(work_dir, task_dir, opt_dir, fn_cfg, invoked_arn, request_id, log_group, log_stream, env_map, payload) else {
+        let _ = try std.sys.Fs.remove_tree(work_dir); return false
     }
-    let .Some((ctx_path, _res_path)) = ctx_res else {
-        let _ = try std.sys.Fs.remove_tree(work_dir)
-        return false
+    let (shim_path, shim_src, prog) = if is_node { ("$work_dir/shim.js", NODE_SHIM, "node") } else { ("$work_dir/shim.py", PYTHON_SHIM, "python3") }
+    if (try std.sys.Fs.write(shim_path, std.bytes.of_str(shim_src))) is .Err(_) {
+        let _ = try std.sys.Fs.remove_tree(work_dir); return false
     }
-
-    let shim_path = if is_node { "$work_dir/shim.js" } else { "$work_dir/shim.py" }
-    let shim_src = if is_node { NODE_SHIM } else { PYTHON_SHIM }
-    let prog = if is_node { "node" } else { "python3" }
-    let wrote = (try std.sys.Fs.write(shim_path, std.bytes.of_str(shim_src))) is .Ok(_)
-    if !wrote {
-        let _ = try std.sys.Fs.remove_tree(work_dir)
-        return false
-    }
-
     let cmd = std.sys.command("/bin/sh")
-    cmd.args.push("-c")
-    cmd.args.push("(\"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1; rm -rf \"$4\") </dev/null >/dev/null 2>&1 &")
-    cmd.args.push("floci-lambda-bg")
-    cmd.args.push(prog)
-    cmd.args.push(shim_path)
-    cmd.args.push(ctx_path)
-    cmd.args.push(work_dir)
-    cmd.cwd = task_dir
-    cmd.timeout_ns = 5_000_000_000u64
+    for a in ["-c", "(\"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1; rm -rf \"$4\") </dev/null >/dev/null 2>&1 &", "floci-lambda-bg", prog, shim_path, ctx_path, work_dir] {
+        cmd.args.push(a.clone())
+    }
+    cmd.cwd = task_dir; cmd.timeout_ns = 5_000_000_000u64
     (try std.sys.Process.run_status(cmd)) is .Ok(_)
 }
