@@ -672,3 +672,339 @@ test "sqs hot queue helpers obey allocation budgets" {
     let _ = s.create_queue("hot-q", std.SecureMap.with_key(floci_core.default_sip_key()), std.SecureMap.with_key(floci_core.default_sip_key()), caller)?
     assert sqs_budget_get_queue_url(s, "hot-q", caller)? > 0u64
 }
+
+// =============================================================================
+// 5. Property Test: Typed @derive(std.Json, std.Draw) Snapshot Roundtrip
+// =============================================================================
+
+test "sqs snapshot json roundtrip property and empty defaults" {
+    let .Some(empty_snap) = floci_core.json_decode_str<SqsSnapshot>("{}") else {
+        assert false
+        return
+    }
+    assert empty_snap.rng_state == .None
+    assert empty_snap.queues.is_empty()
+
+    verify.property(name: "sqs_snapshot_json_roundtrip", seed: 7201u64, trials: 50u64) { mut t =>
+        let snap = std.Draw.draw<SqsSnapshot>(mut t)
+        let encoded = floci_core.json_encode_str<SqsSnapshot>(snap)
+        let .Some(decoded) = floci_core.json_decode_str<SqsSnapshot>(encoded) else { return false }
+        decoded == snap
+    }
+
+    // Verify per-entity KV export_entities / import_entities roundtrip
+    let s1 = SqsState.new(91u64)
+    let caller = sqs_caller_at(1_700_000_000_000i64)
+    let q = s1.create_queue("ent-q", std.SecureMap.with_key(floci_core.default_sip_key()), std.SecureMap.with_key(floci_core.default_sip_key()), caller)?
+    let _ = s1.send_message(q.url, .Some("hello-ent"), .None, .None, .None, std.SecureMap.with_key(floci_core.default_sip_key()), .None, caller)?
+    let recs = s1.export_entities()
+    let s2 = SqsState.new(1u64)
+    s2.import_entities(recs)
+    assert s2.export_json() == s1.export_json()
+}
+
+// =============================================================================
+// 6. Differential Test (`verify.compare`): AWS JSON 1.0 vs AWS Query XML Parity
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum SqsProtoOp {
+    CreateQueue { q_idx: u8, vis_secs: u8 },
+    GetQueueUrl { q_idx: u8 },
+    ListQueues,
+    SetVisibility { q_idx: u8, vis_secs: u8 },
+    GetAttributes { q_idx: u8 },
+    TagQueue { q_idx: u8, tag_idx: u8 },
+    ListTags { q_idx: u8 },
+    SendMessage { q_idx: u8, body_idx: u8, attr_idx: u8 },
+    ReceiveMessage { q_idx: u8, max_msgs: u8 },
+    DeleteLast { q_idx: u8 },
+    PurgeQueue { q_idx: u8 },
+    AdvanceTime { secs: u8 },
+}
+
+@derive(Eq, Show)
+priv struct SqsProtoTrace {
+    pub ops: Vec<SqsProtoOp>,
+}
+
+@derive(Eq, Show)
+priv struct SqsProtoStepResult {
+    pub status: u16,
+    pub primary: str,
+    pub secondary: str,
+}
+
+@derive(Eq, Show)
+priv struct SqsProtoOutcome {
+    pub steps: Vec<SqsProtoStepResult>,
+}
+
+priv fn sqs_diff_qname(idx: u8) -> str {
+    "diff-q-${idx}"
+}
+
+priv fn sqs_diff_qurl(idx: u8) -> str {
+    "http://localhost:4566/000000000000/diff-q-${idx}"
+}
+
+priv fn sqs_diff_body(idx: u8) -> str {
+    "payload-${idx}"
+}
+
+priv fn draw_sqs_proto_trace(mut t: std.Tape) -> SqsProtoTrace {
+    let n = t.uint_span(4u64, 16u64)
+    let ops: Vec<SqsProtoOp> = []
+    for _ in 0u64..n {
+        let q_idx = t.pick(2u64).to_u8()
+        let kind = t.pick(12u64)
+        let op: SqsProtoOp = if kind == 0u64 {
+            .CreateQueue { q_idx, vis_secs: t.uint_span(5u64, 30u64).to_u8() }
+        } else if kind == 1u64 {
+            .GetQueueUrl { q_idx }
+        } else if kind == 2u64 {
+            .ListQueues
+        } else if kind == 3u64 {
+            .SetVisibility { q_idx, vis_secs: t.uint_span(5u64, 30u64).to_u8() }
+        } else if kind == 4u64 {
+            .GetAttributes { q_idx }
+        } else if kind == 5u64 {
+            .TagQueue { q_idx, tag_idx: t.pick(3u64).to_u8() }
+        } else if kind == 6u64 {
+            .ListTags { q_idx }
+        } else if kind == 7u64 {
+            .SendMessage { q_idx, body_idx: t.pick(4u64).to_u8(), attr_idx: t.pick(3u64).to_u8() }
+        } else if kind == 8u64 {
+            .ReceiveMessage { q_idx, max_msgs: t.uint_span(1u64, 3u64).to_u8() }
+        } else if kind == 9u64 {
+            .DeleteLast { q_idx }
+        } else if kind == 10u64 {
+            .PurgeQueue { q_idx }
+        } else {
+            .AdvanceTime { secs: t.uint_span(1u64, 20u64).to_u8() }
+        }
+        ops.push(op)
+    }
+    SqsProtoTrace { ops }
+}
+
+priv fn sqs_xml_result_node(resp: floci_core.AwsResponse, op: str) -> Option<floci_core.XmlNode> {
+    let .Some(root) = floci_core.parse_xml(resp.body) else { return .None }
+    root.child("${op}Result")
+}
+
+priv fn run_sqs_proto_trace(trace: SqsProtoTrace, use_query: bool) -> SqsProtoOutcome {
+    let s = SqsState.new(4242u64)
+    let now_ms: i64 = 1_700_000_000_000i64
+    let last_rh: Map<str, str> = Map.new()
+    let steps: Vec<SqsProtoStepResult> = []
+
+    for op in trace.ops {
+        match op {
+            .CreateQueue { q_idx, vis_secs } => {
+                let qn = sqs_diff_qname(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("CreateQueue", sqs_make_json_req("{\"QueueName\":\"$qn\",\"Attributes\":{\"VisibilityTimeout\":\"$vis_secs\"}}", now_ms))
+                } else {
+                    s.handle_query("CreateQueue", sqs_make_query_req("Action=CreateQueue&QueueName=$qn&Attribute.1.Name=VisibilityTimeout&Attribute.1.Value=$vis_secs", now_ms))
+                }
+                let url = if resp.status == 200u16 {
+                    if !use_query {
+                        floci_core.json_str_or(floci_core.parse_json_or_empty(resp.body), "QueueUrl", "")
+                    } else {
+                        sqs_xml_result_node(resp, "CreateQueue").and_then({ move n => n.child_text("QueueUrl") }) ?? ""
+                    }
+                } else { "" }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: url, secondary: "" })
+            },
+            .GetQueueUrl { q_idx } => {
+                let qn = sqs_diff_qname(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("GetQueueUrl", sqs_make_json_req("{\"QueueName\":\"$qn\"}", now_ms))
+                } else {
+                    s.handle_query("GetQueueUrl", sqs_make_query_req("Action=GetQueueUrl&QueueName=$qn", now_ms))
+                }
+                let url = if resp.status == 200u16 {
+                    if !use_query {
+                        floci_core.json_str_or(floci_core.parse_json_or_empty(resp.body), "QueueUrl", "")
+                    } else {
+                        sqs_xml_result_node(resp, "GetQueueUrl").and_then({ move n => n.child_text("QueueUrl") }) ?? ""
+                    }
+                } else { "" }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: url, secondary: "" })
+            },
+            .ListQueues => {
+                let resp = if !use_query {
+                    s.handle_json("ListQueues", sqs_make_json_req("{}", now_ms))
+                } else {
+                    s.handle_query("ListQueues", sqs_make_query_req("Action=ListQueues", now_ms))
+                }
+                let urls: Vec<str> = if !use_query {
+                    floci_core.json_str_list(floci_core.parse_json_or_empty(resp.body), "QueueUrls")
+                } else {
+                    let out: Vec<str> = []
+                    if sqs_xml_result_node(resp, "ListQueues") is .Some(res) {
+                        for c in res.children_named("QueueUrl") {
+                            out.push(c.text.clone())
+                        }
+                    }
+                    out
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: std.text.join(urls, ","), secondary: "" })
+            },
+            .SetVisibility { q_idx, vis_secs } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("SetQueueAttributes", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"Attributes\":{\"VisibilityTimeout\":\"$vis_secs\"}}", now_ms))
+                } else {
+                    s.handle_query("SetQueueAttributes", sqs_make_query_req("Action=SetQueueAttributes&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&Attribute.1.Name=VisibilityTimeout&Attribute.1.Value=$vis_secs", now_ms))
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: "", secondary: "" })
+            },
+            .GetAttributes { q_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("GetQueueAttributes", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"AttributeNames\":[\"VisibilityTimeout\",\"ApproximateNumberOfMessages\"]}", now_ms))
+                } else {
+                    s.handle_query("GetQueueAttributes", sqs_make_query_req("Action=GetQueueAttributes&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&AttributeName.1=VisibilityTimeout&AttributeName.2=ApproximateNumberOfMessages", now_ms))
+                }
+                let summary = if resp.status == 200u16 {
+                    if !use_query {
+                        let am = floci_core.json_str_secure_map(floci_core.parse_json_or_empty(resp.body), "Attributes", floci_core.default_sip_key())
+                        "${am.get_cloned_str("VisibilityTimeout") ?? ""}|${am.get_cloned_str("ApproximateNumberOfMessages") ?? ""}"
+                    } else {
+                        let vt = ""
+                        let cnt = ""
+                        if sqs_xml_result_node(resp, "GetQueueAttributes") is .Some(res) {
+                            for a in res.children_named("Attribute") {
+                                let nm = a.child_text("Name") ?? ""
+                                let vl = a.child_text("Value") ?? ""
+                                if nm == "VisibilityTimeout" { vt = vl.clone() }
+                                if nm == "ApproximateNumberOfMessages" { cnt = vl.clone() }
+                            }
+                        }
+                        "$vt|$cnt"
+                    }
+                } else { "" }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: summary, secondary: "" })
+            },
+            .TagQueue { q_idx, tag_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("TagQueue", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"Tags\":{\"k$tag_idx\":\"v$tag_idx\"}}", now_ms))
+                } else {
+                    s.handle_query("TagQueue", sqs_make_query_req("Action=TagQueue&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&Tag.1.Key=k$tag_idx&Tag.1.Value=v$tag_idx", now_ms))
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: "", secondary: "" })
+            },
+            .ListTags { q_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("ListQueueTags", sqs_make_json_req("{\"QueueUrl\":\"$qu\"}", now_ms))
+                } else {
+                    s.handle_query("ListQueueTags", sqs_make_query_req("Action=ListQueueTags&QueueUrl=${floci_core.percent_encode_uri(qu, true)}", now_ms))
+                }
+                let summary = if resp.status == 200u16 {
+                    let parts: Vec<str> = []
+                    if !use_query {
+                        let tm = floci_core.json_str_secure_map(floci_core.parse_json_or_empty(resp.body), "Tags", floci_core.default_sip_key())
+                        let ents = floci_core.secure_map_entries(tm)
+                        ents.sort_by({ a, b => a.0.cmp(b.0) })
+                        for p in ents { parts.push("${p.0}=${p.1}") }
+                    } else if sqs_xml_result_node(resp, "ListQueueTags") is .Some(res) {
+                        for tnode in res.children_named("Tag") {
+                            parts.push("${tnode.child_text("Key") ?? ""}=${tnode.child_text("Value") ?? ""}")
+                        }
+                    }
+                    std.text.join(parts, ",")
+                } else { "" }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: summary, secondary: "" })
+            },
+            .SendMessage { q_idx, body_idx, attr_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let bd = sqs_diff_body(body_idx)
+                let resp = if !use_query {
+                    s.handle_json("SendMessage", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"MessageBody\":\"$bd\",\"MessageAttributes\":{\"tag\":{\"DataType\":\"String\",\"StringValue\":\"a$attr_idx\"}}}", now_ms))
+                } else {
+                    s.handle_query("SendMessage", sqs_make_query_req("Action=SendMessage&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&MessageBody=$bd&MessageAttribute.1.Name=tag&MessageAttribute.1.Value.DataType=String&MessageAttribute.1.Value.StringValue=a$attr_idx", now_ms))
+                }
+                let mid = ""
+                let md5 = ""
+                if resp.status == 200u16 {
+                    if !use_query {
+                        let d = floci_core.parse_json_or_empty(resp.body)
+                        mid = floci_core.json_str_or(d, "MessageId", "")
+                        md5 = "${floci_core.json_str_or(d, "MD5OfMessageBody", "")}|${floci_core.json_str_or(d, "MD5OfMessageAttributes", "")}"
+                    } else if sqs_xml_result_node(resp, "SendMessage") is .Some(res) {
+                        mid = res.child_text("MessageId") ?? ""
+                        md5 = "${res.child_text("MD5OfMessageBody") ?? ""}|${res.child_text("MD5OfMessageAttributes") ?? ""}"
+                    }
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: mid, secondary: md5 })
+            },
+            .ReceiveMessage { q_idx, max_msgs } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("ReceiveMessage", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"MaxNumberOfMessages\":$max_msgs,\"MessageAttributeNames\":[\"All\"]}", now_ms))
+                } else {
+                    s.handle_query("ReceiveMessage", sqs_make_query_req("Action=ReceiveMessage&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&MaxNumberOfMessages=$max_msgs&MessageAttributeName.1=All", now_ms))
+                }
+                let parts: Vec<str> = []
+                if resp.status == 200u16 {
+                    if !use_query {
+                        for m in floci_core.json_list(floci_core.parse_json_or_empty(resp.body), "Messages") {
+                            let mid = floci_core.json_str_or(m, "MessageId", "")
+                            let bd = floci_core.json_str_or(m, "Body", "")
+                            let md5a = floci_core.json_str_or(m, "MD5OfMessageAttributes", "")
+                            let rh = floci_core.json_str_or(m, "ReceiptHandle", "")
+                            if !rh.is_empty() { let _ = last_rh.put(qu.clone(), rh) }
+                            parts.push("$mid:$bd:$md5a")
+                        }
+                    } else if sqs_xml_result_node(resp, "ReceiveMessage") is .Some(res) {
+                        for m in res.children_named("Message") {
+                            let mid = m.child_text("MessageId") ?? ""
+                            let bd = m.child_text("Body") ?? ""
+                            let md5a = m.child_text("MD5OfMessageAttributes") ?? ""
+                            let rh = m.child_text("ReceiptHandle") ?? ""
+                            if !rh.is_empty() { let _ = last_rh.put(qu.clone(), rh) }
+                            parts.push("$mid:$bd:$md5a")
+                        }
+                    }
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: std.text.join(parts, ";"), secondary: "" })
+            },
+            .DeleteLast { q_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let rh = last_rh.get_cloned(qu) ?? "missing-handle"
+                let resp = if !use_query {
+                    s.handle_json("DeleteMessage", sqs_make_json_req("{\"QueueUrl\":\"$qu\",\"ReceiptHandle\":\"$rh\"}", now_ms))
+                } else {
+                    s.handle_query("DeleteMessage", sqs_make_query_req("Action=DeleteMessage&QueueUrl=${floci_core.percent_encode_uri(qu, true)}&ReceiptHandle=${floci_core.percent_encode_uri(rh, true)}", now_ms))
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: "", secondary: "" })
+            },
+            .PurgeQueue { q_idx } => {
+                let qu = sqs_diff_qurl(q_idx)
+                let resp = if !use_query {
+                    s.handle_json("PurgeQueue", sqs_make_json_req("{\"QueueUrl\":\"$qu\"}", now_ms))
+                } else {
+                    s.handle_query("PurgeQueue", sqs_make_query_req("Action=PurgeQueue&QueueUrl=${floci_core.percent_encode_uri(qu, true)}", now_ms))
+                }
+                steps.push(SqsProtoStepResult { status: resp.status, primary: "", secondary: "" })
+            },
+            .AdvanceTime { secs } => {
+                now_ms += secs.to_i64() * 1000i64
+            },
+        }
+    }
+    SqsProtoOutcome { steps }
+}
+
+test "sqs verify.compare differential aws json 1.0 vs aws query xml parity" {
+    verify.compare<SqsProtoTrace, SqsProtoOutcome>(
+        .{ name: "sqs_json10_vs_query_xml", seed: 7202u64, trials: 40u64, shrink_replays: 16u64 },
+        { mut t => draw_sqs_proto_trace(mut t) },
+        { trace => run_sqs_proto_trace(trace, false) },
+        { trace => run_sqs_proto_trace(trace, true) },
+    )
+}
