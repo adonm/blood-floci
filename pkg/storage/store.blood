@@ -1,883 +1,356 @@
 /// Account-scoped key/value and external binary blob persistence for blood-floci.
-///
-/// Implements distinct semantics for all four Floci storage modes:
-/// - `Memory`: pure in-memory store with zero KV or filesystem writes.
-/// - `Wal`: append-only `kv.KvDb` WAL (`Durability.Async`, `auto_compact: false`) plus atomic external blobs without full compaction/fsync on every op.
-/// - `Hybrid`: in-memory fast path for reads & writes with dirty-entity/blob buffering, flushing atomically (`Durability.Ordered`) on threshold, explicit `flush()`, or `close()`.
-/// - `Persistent`: synchronous atomic `kv.WriteBatch` commits (`Durability.Stable`) plus durable external binary blobs on every mutating request.
+/// Modes: `Memory` (pure in-memory), `Wal` (`Durability.Async`, `auto_compact: false`),
+/// `Hybrid` (in-memory read/write + dirty buffering flushed on threshold/`flush`/`close` with `Durability.Ordered`),
+/// and `Persistent` (synchronous `Durability.Stable` `kv.WriteBatch` + durable blobs).
 namespace floci_storage
 
 @derive(Eq, Show)
-pub enum StorageError {
-    Io(str),
-    Kv(str),
-}
+pub enum StorageError { Io(str), Kv(str) }
 
-/// Key/value entry returned from prefix scans.
 @derive(Eq, Show)
-pub struct StoreEntry {
-    pub key: str,
-    pub value: Vec<u8>,
-}
+pub struct StoreEntry { pub key: str, pub value: Vec<u8> }
 
 /// Default dirty-mutation threshold before `Hybrid` mode auto-flushes to disk.
 pub const DEFAULT_HYBRID_FLUSH_THRESHOLD: u64 = 32u64
 
-/// Pure in-memory account-scoped key-value store (usable in pure `caps: []` contexts and VM tests).
-pub struct MemoryStore {
-    priv entries: Map<str, Vec<u8>>,
-}
-
-pub fn MemoryStore.new() -> MemoryStore {
-    MemoryStore { entries: Map.new() }
-}
-
-pub fn MemoryStore.put(mut s: MemoryStore, key: str, value: [u8]) {
-    let owned: Vec<u8> = Vec.with_capacity(value.len())
-    for i in 0..value.len() {
-        owned.push(value[i])
-    }
-    let _ = s.entries.put(key.clone(), move owned)
-}
-
-pub fn MemoryStore.get(s: MemoryStore, key: str) -> Option<Vec<u8>> {
-    s.entries.lookup_str(key)
-}
-
-pub fn MemoryStore.delete(mut s: MemoryStore, key: str) -> bool {
-    s.entries.remove(key) is .Some(_)
-}
-
-pub fn MemoryStore.contains(s: MemoryStore, key: str) -> bool {
-    s.entries.contains_str(key)
-}
-
-pub fn MemoryStore.scan_prefix(s: MemoryStore, prefix: str) -> Vec<StoreEntry> {
-    let out: Vec<StoreEntry> = []
-    let pairs = s.entries.entries()
-    for pair in pairs {
-        if pair.0.starts_with(prefix) {
-            out.push(StoreEntry { key: pair.0.clone(), value: pair.1.clone() })
-        }
-    }
-    out.sort_by({ a, b => a.key.cmp(b.key) })
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
     out
 }
 
-pub fn MemoryStore.delete_prefix(mut s: MemoryStore, prefix: str) -> u64 {
-    let keys = s.entries.keys()
-    let removed: u64 = 0u64
-    for k in keys {
-        if k.starts_with(prefix) {
-            if s.entries.remove(k) is .Some(_) {
-                removed += 1u64
-            }
-        }
+/// Pure in-memory account-scoped key-value store (usable in pure `caps: []` contexts and VM tests).
+pub struct MemoryStore { priv entries: Map<str, Vec<u8>> }
+pub fn MemoryStore.new() -> MemoryStore { MemoryStore { entries: Map.new() } }
+pub fn MemoryStore.put(mut s: MemoryStore, key: str, value: [u8]) { let _ = s.entries.put(key.clone(), clone_bytes(value)) }
+pub fn MemoryStore.get(s: MemoryStore, key: str) -> Option<Vec<u8>> { s.entries.lookup_str(key) }
+pub fn MemoryStore.delete(mut s: MemoryStore, key: str) -> bool { s.entries.remove(key) is .Some(_) }
+pub fn MemoryStore.contains(s: MemoryStore, key: str) -> bool { s.entries.contains_str(key) }
+pub fn MemoryStore.clear(mut s: MemoryStore) { s.entries.clear() }
+pub fn MemoryStore.len(s: MemoryStore) -> u64 { s.entries.len() }
+pub fn MemoryStore.scan_prefix(s: MemoryStore, prefix: str) -> Vec<StoreEntry> {
+    let out: Vec<StoreEntry> = []
+    for pair in s.entries.entries() {
+        if pair.0.starts_with(prefix) { out.push(StoreEntry { key: pair.0.clone(), value: pair.1.clone() }) }
     }
+    out.sort_by({ a, b => a.key.cmp(b.key) }); out
+}
+pub fn MemoryStore.delete_prefix(mut s: MemoryStore, prefix: str) -> u64 {
+    let removed: u64 = 0u64
+    for k in s.entries.keys() { if k.starts_with(prefix) && s.entries.remove(k) is .Some(_) { removed += 1u64 } }
     removed
 }
 
-pub fn MemoryStore.clear(mut s: MemoryStore) {
-    s.entries.clear()
-}
-
-pub fn MemoryStore.len(s: MemoryStore) -> u64 {
-    s.entries.len()
-}
-
 /// Persistent LSM key/value store backed by Blood's `kv.KvDb` (`B2W2` WAL + `B2SST01` tables).
-pub linear struct PersistentStore {
-    priv dir: str,
-    priv durability: kv.Durability,
-    priv db: kv.KvDb,
-}
-
+pub linear struct PersistentStore { priv dir: str, priv durability: kv.Durability, priv db: kv.KvDb }
 priv fn kv_config_for_mode(mode: floci_core.StorageMode) -> kv.Config {
     match mode {
-        .Wal => kv.Config {
-            durability: kv.Durability.Async,
-            auto_compact: false,
-        },
-        .Hybrid => kv.Config {
-            durability: kv.Durability.Ordered,
-            auto_compact: true,
-        },
-        _ => kv.Config {
-            durability: kv.Durability.Stable,
-            auto_compact: true,
-        },
+        .Wal => kv.Config { durability: kv.Durability.Async, auto_compact: false },
+        .Hybrid => kv.Config { durability: kv.Durability.Ordered, auto_compact: true },
+        _ => kv.Config { durability: kv.Durability.Stable, auto_compact: true },
     }
 }
-
-pub fn PersistentStore.open(dir: str) -> PersistentStore needs { std.sys.Fs } fails { StorageError } {
-    PersistentStore.open_with_mode(.Persistent, dir)?
+priv fn PersistentStore.commit_batch(mut s: PersistentStore, batch: kv.WriteBatch, op: str) needs { std.sys.Fs } fails { StorageError } {
+    s.db.write_batch_with(batch, s.durability) catch { e => fail StorageError.Kv("$op: $e") }
 }
-
-pub fn PersistentStore.open_with_mode(
-    mode: floci_core.StorageMode,
-    dir: str,
-) -> PersistentStore needs { std.sys.Fs } fails { StorageError } {
+pub fn PersistentStore.open(dir: str) -> PersistentStore needs { std.sys.Fs } fails { StorageError } { PersistentStore.open_with_mode(.Persistent, dir)? }
+pub fn PersistentStore.open_with_mode(mode: floci_core.StorageMode, dir: str) -> PersistentStore needs { std.sys.Fs } fails { StorageError } {
     std.sys.Fs.make_dir_all(dir) catch { e => fail StorageError.Io("make_dir_all $dir: $e") }
     let cfg = kv_config_for_mode(mode)
     let db = kv.KvDb.open_with(dir, cfg) catch { e => fail StorageError.Kv("kv open $dir: $e") }
     PersistentStore { dir: dir.clone(), durability: cfg.durability, db }
 }
-
-pub fn PersistentStore.dir(s: PersistentStore) -> str {
-    s.dir.clone()
-}
-
-pub fn PersistentStore.durability(s: PersistentStore) -> kv.Durability {
-    s.durability
-}
-
+pub fn PersistentStore.dir(s: PersistentStore) -> str { s.dir.clone() }
+pub fn PersistentStore.durability(s: PersistentStore) -> kv.Durability { s.durability }
 pub fn PersistentStore.put(mut s: PersistentStore, key: str, value: [u8]) needs { std.sys.Fs } fails { StorageError } {
-    let batch = kv.WriteBatch.new()
-    batch.put(std.bytes.of_str(key), value)
-    s.db.write_batch_with(batch, s.durability) catch { e => fail StorageError.Kv("kv put $key: $e") }
+    let b = kv.WriteBatch.new(); b.put(std.bytes.of_str(key), value); s.commit_batch(b, "kv put $key")?
 }
-
 pub fn PersistentStore.get(mut s: PersistentStore, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
-    let kbytes = std.bytes.of_str(key)
-    s.db.get(kbytes) catch { e => fail StorageError.Kv("kv get $key: $e") }
+    s.db.get(std.bytes.of_str(key)) catch { e => fail StorageError.Kv("kv get $key: $e") }
 }
-
 pub fn PersistentStore.delete(mut s: PersistentStore, key: str) needs { std.sys.Fs } fails { StorageError } {
-    let batch = kv.WriteBatch.new()
-    batch.delete(std.bytes.of_str(key))
-    s.db.write_batch_with(batch, s.durability) catch { e => fail StorageError.Kv("kv delete $key: $e") }
+    let b = kv.WriteBatch.new(); b.delete(std.bytes.of_str(key)); s.commit_batch(b, "kv delete $key")?
 }
-
-pub fn PersistentStore.apply_batch(
-    mut s: PersistentStore,
-    puts: [StoreEntry],
-    deletes: [str],
-) needs { std.sys.Fs } fails { StorageError } {
-    if puts.len() == 0u64 && deletes.len() == 0u64 {
-        return
-    }
-    let batch = kv.WriteBatch.new()
-    for i in 0..puts.len() {
-        let ent = puts[i]
-        batch.put(std.bytes.of_str(ent.key), ent.value)
-    }
-    for i in 0..deletes.len() {
-        batch.delete(std.bytes.of_str(deletes[i]))
-    }
-    s.db.write_batch_with(batch, s.durability) catch { e => fail StorageError.Kv("kv batch: $e") }
+pub fn PersistentStore.apply_batch(mut s: PersistentStore, puts: [StoreEntry], deletes: [str]) needs { std.sys.Fs } fails { StorageError } {
+    if puts.len() == 0u64 && deletes.len() == 0u64 { return }
+    let b = kv.WriteBatch.new()
+    for i in 0..puts.len() { b.put(std.bytes.of_str(puts[i].key), puts[i].value) }
+    for i in 0..deletes.len() { b.delete(std.bytes.of_str(deletes[i])) }
+    s.commit_batch(b, "kv batch")?
 }
-
 pub fn PersistentStore.scan_prefix(s: PersistentStore, prefix: str) -> Vec<StoreEntry> needs { std.sys.Fs } fails { StorageError } {
-    let pbytes = std.bytes.of_str(prefix)
-    let raw_entries = s.db.scan_prefix(pbytes) catch { e => fail StorageError.Kv("kv scan $prefix: $e") }
+    let raw = s.db.scan_prefix(std.bytes.of_str(prefix)) catch { e => fail StorageError.Kv("kv scan $prefix: $e") }
     let out: Vec<StoreEntry> = []
-    for ent in raw_entries {
-        let k_opt: Option<str> = try std.text.from_utf8_slice(ent.key)
-        let .Some(k) = k_opt else { continue }
-        out.push(StoreEntry { key: k, value: ent.value.clone() })
-    }
+    for ent in raw { if (try std.text.from_utf8_slice(ent.key)) is .Ok(k) { out.push(StoreEntry { key: k, value: ent.value.clone() }) } }
     out
 }
-
 pub fn PersistentStore.clear_all(mut s: PersistentStore) needs { std.sys.Fs } fails { StorageError } {
     let all = s.scan_prefix("")?
-    if all.is_empty() {
-        return
-    }
-    let batch = kv.WriteBatch.new()
-    for ent in all {
-        batch.delete(std.bytes.of_str(ent.key))
-    }
-    s.db.write_batch_with(batch, s.durability) catch { e => fail StorageError.Kv("kv clear_all: $e") }
+    if all.is_empty() { return }
+    let b = kv.WriteBatch.new()
+    for ent in all { b.delete(std.bytes.of_str(ent.key)) }
+    s.commit_batch(b, "kv clear_all")?
 }
-
 pub fn PersistentStore.flush(mut s: PersistentStore) needs { std.sys.Fs } fails { StorageError } {
     s.db.flush() catch { e => fail StorageError.Kv("kv flush: $e") }
 }
-
 pub fn PersistentStore.close(move s: PersistentStore) needs { std.sys.Fs } {
-    let PersistentStore { dir: _, durability: _, db } = move s
-    db.close_quiet()
+    let PersistentStore { db, .. } = move s; db.close_quiet()
 }
 
 priv fn restore_persistent(mut slot: Option<PersistentStore>, move store: PersistentStore) needs { std.sys.Fs } {
-    let prev = std.mem.replace<Option<PersistentStore>>(mut slot, .Some(move store))
-    match move prev {
-        .None => (),
-        .Some(old) => old.close(),
-    }
+    if std.mem.replace<Option<PersistentStore>>(mut slot, .Some(move store)) is .Some(old) { old.close() }
+}
+priv fn with_persistent<T>(mut slot: Option<PersistentStore>, f: (mut PersistentStore) -> Result<T, StorageError>) -> Option<T> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(p) = std.mem.replace<Option<PersistentStore>>(mut slot, .None) else { return .None }
+    let store = move p; let res = f(mut store); restore_persistent(mut slot, move store)
+    match res { .Ok(v) => .Some(v), .Err(e) => fail e }
 }
 
-priv fn valid_blob_hash(hash: str) -> bool {
-    if hash.is_empty() || hash.len() > 128u64 {
-        return false
-    }
-    std.enc.is_lower_hex(hash)
-}
-
+priv fn valid_blob_hash(hash: str) -> bool { !hash.is_empty() && hash.len() <= 128u64 && std.enc.is_lower_hex(hash) }
 priv fn blobs_dir_path(base_dir: str) -> str {
     let clean = floci_core.trim_trailing_slashes(base_dir)
     if clean.is_empty() { "blobs" } else { "$clean/blobs" }
 }
-
-priv fn blob_file_path(base_dir: str, hash: str) -> str {
-    let dir = blobs_dir_path(base_dir)
-    "$dir/$hash.blob"
-}
-
-priv fn write_blob_file(
-    base_dir: str,
-    mode: floci_core.StorageMode,
-    hash: str,
-    data: [u8],
-) needs { std.sys.Fs } fails { StorageError } {
-    if !valid_blob_hash(hash) {
-        fail StorageError.Io("invalid blob hash: $hash")
-    }
+priv fn blob_file_path(base_dir: str, hash: str) -> str { "${blobs_dir_path(base_dir)}/$hash.blob" }
+priv fn write_blob_file(base_dir: str, mode: floci_core.StorageMode, hash: str, data: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    if !valid_blob_hash(hash) { fail StorageError.Io("invalid blob hash: $hash") }
     let dir = blobs_dir_path(base_dir)
     std.sys.Fs.make_dir_all(dir) catch { e => fail StorageError.Io("make_dir_all $dir: $e") }
     let path = blob_file_path(base_dir, hash)
     match mode {
-        .Persistent => {
-            let owned: Vec<u8> = Vec.with_capacity(data.len())
-            for i in 0..data.len() {
-                owned.push(data[i])
-            }
-            std.sys.Fs.write(path, owned) catch { e => fail StorageError.Io("write blob $hash: $e") }
-        },
-        _ => {
-            std.sys.Fs.write_atomic(path, data) catch { e => fail StorageError.Io("write_atomic blob $hash: $e") }
-        },
+        .Persistent => std.sys.Fs.write(path, clone_bytes(data)) catch { e => fail StorageError.Io("write blob $hash: $e") },
+        _ => std.sys.Fs.write_atomic(path, data) catch { e => fail StorageError.Io("write_atomic blob $hash: $e") },
     }
 }
-
 priv fn read_blob_file(base_dir: str, hash: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if !valid_blob_hash(hash) {
-        return .None
-    }
-    let path = blob_file_path(base_dir, hash)
-    let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
-    bytes_opt
+    if !valid_blob_hash(hash) { return .None }
+    let res: Option<Vec<u8>> = try std.sys.Fs.read(blob_file_path(base_dir, hash)); res
 }
-
 priv fn remove_blob_file(base_dir: str, hash: str) needs { std.sys.Fs } {
-    if !valid_blob_hash(hash) {
-        return
-    }
-    let path = blob_file_path(base_dir, hash)
-    let _ = try std.sys.Fs.remove(path)
+    if valid_blob_hash(hash) { let _ = try std.sys.Fs.remove(blob_file_path(base_dir, hash)) }
 }
-
 priv fn list_disk_blob_hashes(base_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let dir = blobs_dir_path(base_dir)
-    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(blobs_dir_path(base_dir))
     let .Some(entries) = entries_opt else { return [] }
     let out: Vec<str> = []
     for ent in entries {
         if ent.name.ends_with(".blob") && ent.name.len() > 5u64 {
             let hash = ent.name[0u64..(ent.name.len() - 5u64)].clone()
-            if valid_blob_hash(hash) {
-                out.push(hash)
-            }
+            if valid_blob_hash(hash) { out.push(hash) }
         }
     }
-    out.sort_by({ a, b => a.cmp(b) })
-    out
-}
-
-priv fn remove_all_disk_blobs(base_dir: str) needs { std.sys.Fs } {
-    for h in list_disk_blob_hashes(base_dir) {
-        remove_blob_file(base_dir, h)
-    }
+    out.sort_by({ a, b => a.cmp(b) }); out
 }
 
 /// Unified storage engine supporting `Memory`, `Wal`, `Hybrid`, and `Persistent` modes
 /// plus external content-addressed binary blobs (`<data-dir>/blobs/<sha256>.blob`).
 pub linear struct StateStore {
-    priv mode: floci_core.StorageMode,
-    priv dir: str,
-    priv mem: MemoryStore,
-    priv mem_blobs: Map<str, Vec<u8>>,
-    priv persistent: Option<PersistentStore>,
-    priv dirty_puts: Map<str, bool>,
-    priv dirty_deletes: Map<str, bool>,
-    priv dirty_blob_puts: Map<str, bool>,
-    priv dirty_blob_deletes: Map<str, bool>,
-    priv entity_hashes: Map<str, u64>,
-    priv hybrid_flush_threshold: u64,
-    priv disk_write_ops: u64,
-    priv disk_blob_writes: u64,
+    priv mode: floci_core.StorageMode, priv dir: str, priv mem: MemoryStore,
+    priv mem_blobs: Map<str, Vec<u8>>, priv persistent: Option<PersistentStore>,
+    priv dirty_keys: Map<str, bool>, priv dirty_blobs: Map<str, bool>,
+    priv entity_hashes: Map<str, u64>, priv hybrid_flush_threshold: u64,
+    priv disk_write_ops: u64, priv disk_blob_writes: u64,
 }
-
 priv fn init_store_fields(
-    mode: floci_core.StorageMode,
-    dir: str,
-    move mem: MemoryStore,
-    move persistent: Option<PersistentStore>,
-    move entity_hashes: Map<str, u64>,
+    mode: floci_core.StorageMode, dir: str, move mem: MemoryStore,
+    move persistent: Option<PersistentStore>, move entity_hashes: Map<str, u64>,
 ) -> StateStore {
     StateStore {
-        mode,
-        dir: dir.clone(),
-        mem: move mem,
-        mem_blobs: Map.new(),
-        persistent: move persistent,
-        dirty_puts: Map.new(),
-        dirty_deletes: Map.new(),
-        dirty_blob_puts: Map.new(),
-        dirty_blob_deletes: Map.new(),
-        entity_hashes: move entity_hashes,
-        hybrid_flush_threshold: DEFAULT_HYBRID_FLUSH_THRESHOLD,
-        disk_write_ops: 0u64,
-        disk_blob_writes: 0u64,
+        mode, dir: dir.clone(), mem: move mem, mem_blobs: Map.new(), persistent: move persistent,
+        dirty_keys: Map.new(), dirty_blobs: Map.new(), entity_hashes: move entity_hashes,
+        hybrid_flush_threshold: DEFAULT_HYBRID_FLUSH_THRESHOLD, disk_write_ops: 0u64, disk_blob_writes: 0u64,
     }
 }
-
-priv fn open_persistent_state(
-    mode: floci_core.StorageMode,
-    dir: str,
-) -> StateStore needs { std.sys.Fs } fails { StorageError } {
+pub fn StateStore.open(mode: floci_core.StorageMode, dir: str) -> StateStore needs { std.sys.Fs } fails { StorageError } {
+    if mode == .Memory { return StateStore.in_memory() }
     let p = PersistentStore.open_with_mode(mode, dir)?
-    let mem = MemoryStore.new()
-    let hashes: Map<str, u64> = Map.new()
+    errdefer p.close()
+    let mem = MemoryStore.new(); let hashes: Map<str, u64> = Map.new()
+    if mode == .Hybrid {
+        for ent in p.scan_prefix("")? { mem.put(ent.key, ent.value); let _ = hashes.put(ent.key.clone(), std.hash.xxh64(ent.value, 0u64)) }
+    }
     init_store_fields(mode, dir, move mem, .Some(move p), move hashes)
 }
-
-pub fn StateStore.open(mode: floci_core.StorageMode, dir: str) -> StateStore needs { std.sys.Fs } fails { StorageError } {
-    match mode {
-        .Memory => StateStore.in_memory(),
-        .Hybrid => {
-            let p = PersistentStore.open_with_mode(.Hybrid, dir)?
-            errdefer p.close()
-            let mem = MemoryStore.new()
-            let existing = p.scan_prefix("")?
-            let hashes: Map<str, u64> = Map.new()
-            for ent in existing {
-                mem.put(ent.key, ent.value)
-                let _ = hashes.put(ent.key.clone(), std.hash.xxh64(ent.value, 0u64))
-            }
-            init_store_fields(.Hybrid, dir, move mem, .Some(move p), move hashes)
-        },
-        .Wal => open_persistent_state(.Wal, dir)?,
-        .Persistent => open_persistent_state(.Persistent, dir)?,
-    }
-}
-
 pub fn StateStore.in_memory() -> StateStore {
-    let mem = MemoryStore.new()
-    let no_persistent: Option<PersistentStore> = .None
-    let hashes: Map<str, u64> = Map.new()
-    init_store_fields(.Memory, "", move mem, move no_persistent, move hashes)
+    let none_p: Option<PersistentStore> = .None
+    init_store_fields(.Memory, "", MemoryStore.new(), move none_p, Map.new())
 }
-
-pub fn StateStore.mode(s: StateStore) -> floci_core.StorageMode {
-    s.mode
-}
-
-pub fn StateStore.dir(s: StateStore) -> str {
-    s.dir.clone()
-}
-
-pub fn StateStore.is_persistent(s: StateStore) -> bool {
-    s.persistent is .Some(_)
-}
-
-pub fn StateStore.dirty_count(s: StateStore) -> u64 {
-    s.dirty_puts.len() + s.dirty_deletes.len() + s.dirty_blob_puts.len() + s.dirty_blob_deletes.len()
-}
-
-pub fn StateStore.disk_writes(s: StateStore) -> u64 {
-    s.disk_write_ops
-}
-
-pub fn StateStore.disk_blob_writes(s: StateStore) -> u64 {
-    s.disk_blob_writes
-}
-
-pub fn StateStore.set_hybrid_flush_threshold(mut s: StateStore, threshold: u64) {
-    s.hybrid_flush_threshold = if threshold == 0u64 { 1u64 } else { threshold }
-}
-
-/// Seeds the incremental entity-hash index from entries loaded at startup so unchanged entities
-/// are skipped on subsequent `sync_entities` calls.
+pub fn StateStore.mode(s: StateStore) -> floci_core.StorageMode { s.mode }
+pub fn StateStore.dir(s: StateStore) -> str { s.dir.clone() }
+pub fn StateStore.is_persistent(s: StateStore) -> bool { s.persistent is .Some(_) }
+pub fn StateStore.dirty_count(s: StateStore) -> u64 { s.dirty_keys.len() + s.dirty_blobs.len() }
+pub fn StateStore.disk_writes(s: StateStore) -> u64 { s.disk_write_ops }
+pub fn StateStore.disk_blob_writes(s: StateStore) -> u64 { s.disk_blob_writes }
+pub fn StateStore.set_hybrid_flush_threshold(mut s: StateStore, threshold: u64) { s.hybrid_flush_threshold = if threshold == 0u64 { 1u64 } else { threshold } }
 pub fn StateStore.seed_entity_hashes(mut s: StateStore, entries: [StoreEntry]) {
-    for i in 0..entries.len() {
-        let ent = entries[i]
-        let _ = s.entity_hashes.put(ent.key.clone(), std.hash.xxh64(ent.value, 0u64))
-    }
+    for i in 0..entries.len() { let _ = s.entity_hashes.put(entries[i].key.clone(), std.hash.xxh64(entries[i].value, 0u64)) }
 }
 
 /// Builds a canonical Floci account-namespaced storage key (`<account_id>/<service>/<key>`).
 pub fn scoped_key(account_id: str, service: str, key: str) -> str
     requires !account_id.is_empty() && !service.is_empty()
     ensures { r => r.len() == account_id.len() + service.len() + key.len() + 2u64 }
-{
-    "$account_id/$service/$key"
-}
+{ "$account_id/$service/$key" }
 
 /// Builds a canonical per-entity key (`<service>/<account_id>/<aws_region>/<id>`).
 pub fn entity_key(service: str, account_id: str, aws_region: str, id: str) -> str
     requires !service.is_empty() && !account_id.is_empty() && !aws_region.is_empty() && !id.is_empty()
-{
-    floci_core.entity_key(service, account_id, aws_region, id)
-}
+{ floci_core.entity_key(service, account_id, aws_region, id) }
 
+priv fn StateStore.is_blob_deleted(s: StateStore, hash: str) -> bool { s.dirty_blobs.lookup_str(hash) == .Some(false) }
 priv fn StateStore.maybe_auto_flush_hybrid(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
-    if s.mode == .Hybrid && s.dirty_count() >= s.hybrid_flush_threshold {
-        s.flush_hybrid_dirty()?
-    }
+    if s.mode == .Hybrid && s.dirty_count() >= s.hybrid_flush_threshold { s.flush_hybrid_dirty()? }
 }
-
 priv fn StateStore.flush_hybrid_dirty(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
-    if s.dirty_count() == 0u64 {
-        return
-    }
+    if s.dirty_count() == 0u64 { return }
+    let blob_puts: Vec<str> = []; let blob_deletes: Vec<str> = []
+    for pair in s.dirty_blobs.entries() { if pair.1 { blob_puts.push(pair.0.clone()) } else { blob_deletes.push(pair.0.clone()) } }
     // 1. Flush dirty binary blobs first so KV metadata never points at an unwritten blob.
-    let blob_puts = s.dirty_blob_puts.keys()
     for h in blob_puts {
-        if s.mem_blobs.lookup_str(h) is .Some(bytes) {
-            write_blob_file(s.dir, s.mode, h, bytes)?
-            s.disk_blob_writes += 1u64
-        }
+        if s.mem_blobs.lookup_str(h) is .Some(bytes) { write_blob_file(s.dir, s.mode, h, bytes)?; s.disk_blob_writes += 1u64 }
+        let _ = s.dirty_blobs.remove(h)
     }
-    s.dirty_blob_puts.clear()
-
     // 2. Atomically commit dirty KV puts + deletes in a single WriteBatch.
-    let puts: Vec<StoreEntry> = []
-    for k in s.dirty_puts.keys() {
-        if s.mem.get(k) is .Some(v) {
-            puts.push(StoreEntry { key: k.clone(), value: v })
-        }
+    let puts: Vec<StoreEntry> = []; let deletes: Vec<str> = []
+    for pair in s.dirty_keys.entries() {
+        if pair.1 { if s.mem.get(pair.0) is .Some(v) { puts.push(StoreEntry { key: pair.0.clone(), value: v }) } }
+        else { deletes.push(pair.0.clone()) }
     }
-    let deletes = s.dirty_deletes.keys()
-    if !puts.is_empty() || !deletes.is_empty() {
-        s.with_persistent_batch(puts, deletes)?
-    }
-    s.dirty_puts.clear()
-    s.dirty_deletes.clear()
-
+    if !puts.is_empty() || !deletes.is_empty() { s.with_persistent_batch(puts, deletes)? }
+    s.dirty_keys.clear()
     // 3. Remove unreferenced blobs only after KV metadata no longer references them.
-    let blob_deletes = s.dirty_blob_deletes.keys()
-    for h in blob_deletes {
-        remove_blob_file(s.dir, h)
-    }
-    s.dirty_blob_deletes.clear()
+    for h in blob_deletes { remove_blob_file(s.dir, h) }
+    s.dirty_blobs.clear()
 }
 
 pub fn StateStore.put(mut s: StateStore, key: str, value: [u8]) needs { std.sys.Fs } fails { StorageError } {
-    if s.mode == .Memory {
-        s.mem.put(key, value)
-        return
-    }
-    if s.mode == .Hybrid {
-        s.mem.put(key, value)
-        let _ = s.dirty_deletes.remove(key)
-        let _ = s.dirty_puts.put(key.clone(), true)
-        s.maybe_auto_flush_hybrid()?
-        return
-    }
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => s.mem.put(key, value),
-        .Some(p) => {
-            let store = move p
-            let res: Result<(), StorageError> = try store.put(key, value)
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(_) => {
-                    s.disk_write_ops += 1u64
-                },
-                .Err(e) => fail e,
-            }
-        },
-    }
-}
-
-pub fn StateStore.put_str(mut s: StateStore, key: str, value: str) needs { std.sys.Fs } fails { StorageError } {
-    let bytes = std.bytes.of_str(value)
-    s.put(key, bytes)?
-}
-
-pub fn StateStore.get(mut s: StateStore, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
     if s.mode == .Memory || s.mode == .Hybrid {
-        return s.mem.get(key)
+        s.mem.put(key, value)
+        if s.mode == .Hybrid { let _ = s.dirty_keys.put(key.clone(), true); s.maybe_auto_flush_hybrid()? }
+        return
     }
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => s.mem.get(key),
-        .Some(p) => {
-            let store = move p
-            let res: Result<Option<Vec<u8>>, StorageError> = try store.get(key)
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(v) => v,
-                .Err(e) => fail e,
-            }
-        },
-    }
+    if with_persistent<()>(mut s.persistent, { mut p => try p.put(key, value) })? is .Some(_) { s.disk_write_ops += 1u64 }
+    else { s.mem.put(key, value) }
 }
-
+pub fn StateStore.put_str(mut s: StateStore, key: str, value: str) needs { std.sys.Fs } fails { StorageError } { s.put(key, std.bytes.of_str(value))? }
+pub fn StateStore.get(mut s: StateStore, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    if s.mode == .Memory || s.mode == .Hybrid { return s.mem.get(key) }
+    match with_persistent<Option<Vec<u8>>>(mut s.persistent, { mut p => try p.get(key) })? { .Some(v) => v, .None => s.mem.get(key) }
+}
 pub fn StateStore.get_str(mut s: StateStore, key: str) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
     let .Some(bytes) = s.get(key)? else { return .None }
-    let text_opt: Option<str> = try std.text.from_utf8(bytes)
-    let .Some(text) = text_opt else { return .None }
-    .Some(text)
+    let text_opt: Option<str> = try std.text.from_utf8(bytes); text_opt
 }
-
 pub fn StateStore.delete(mut s: StateStore, key: str) needs { std.sys.Fs } fails { StorageError } {
     let _ = s.entity_hashes.remove(key)
-    if s.mode == .Memory {
+    if s.mode == .Memory || s.mode == .Hybrid {
         let _ = s.mem.delete(key)
+        if s.mode == .Hybrid { let _ = s.dirty_keys.put(key.clone(), false); s.maybe_auto_flush_hybrid()? }
         return
     }
-    if s.mode == .Hybrid {
-        let _ = s.mem.delete(key)
-        let _ = s.dirty_puts.remove(key)
-        let _ = s.dirty_deletes.put(key.clone(), true)
-        s.maybe_auto_flush_hybrid()?
-        return
-    }
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => {
-            let _ = s.mem.delete(key)
-        },
-        .Some(p) => {
-            let store = move p
-            let res: Result<(), StorageError> = try store.delete(key)
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(_) => {
-                    s.disk_write_ops += 1u64
-                },
-                .Err(e) => fail e,
-            }
-        },
-    }
+    if with_persistent<()>(mut s.persistent, { mut p => try p.delete(key) })? is .Some(_) { s.disk_write_ops += 1u64 }
+    else { let _ = s.mem.delete(key) }
 }
-
-/// Applies puts and deletes atomically in one `kv.WriteBatch` (or buffers them in `Hybrid` mode).
-pub fn StateStore.apply_batch(
-    mut s: StateStore,
-    puts: [StoreEntry],
-    deletes: [str],
-) needs { std.sys.Fs } fails { StorageError } {
-    if puts.len() == 0u64 && deletes.len() == 0u64 {
-        return
-    }
-    if s.mode == .Memory {
-        for i in 0..puts.len() {
-            s.mem.put(puts[i].key, puts[i].value)
-        }
-        for i in 0..deletes.len() {
-            let _ = s.mem.delete(deletes[i])
-        }
-        return
-    }
-    if s.mode == .Hybrid {
-        for i in 0..puts.len() {
-            let ent = puts[i]
-            s.mem.put(ent.key, ent.value)
-            let _ = s.dirty_deletes.remove(ent.key)
-            let _ = s.dirty_puts.put(ent.key.clone(), true)
-        }
-        for i in 0..deletes.len() {
-            let dk = deletes[i]
-            let _ = s.mem.delete(dk)
-            let _ = s.dirty_puts.remove(dk)
-            let _ = s.dirty_deletes.put(dk.clone(), true)
-        }
-        s.maybe_auto_flush_hybrid()?
+pub fn StateStore.apply_batch(mut s: StateStore, puts: [StoreEntry], deletes: [str]) needs { std.sys.Fs } fails { StorageError } {
+    if puts.len() == 0u64 && deletes.len() == 0u64 { return }
+    if s.mode == .Memory || s.mode == .Hybrid {
+        let hybrid = s.mode == .Hybrid
+        for i in 0..puts.len() { s.mem.put(puts[i].key, puts[i].value); if hybrid { let _ = s.dirty_keys.put(puts[i].key.clone(), true) } }
+        for i in 0..deletes.len() { let _ = s.mem.delete(deletes[i]); if hybrid { let _ = s.dirty_keys.put(deletes[i].clone(), false) } }
+        if hybrid { s.maybe_auto_flush_hybrid()? }
         return
     }
     s.with_persistent_batch(puts, deletes)?
 }
-
-priv fn StateStore.with_persistent_batch(
-    mut s: StateStore,
-    puts: [StoreEntry],
-    deletes: [str],
-) needs { std.sys.Fs } fails { StorageError } {
-    let mut_count = puts.len() + deletes.len()
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => (),
-        .Some(p) => {
-            let store = move p
-            let res: Result<(), StorageError> = try store.apply_batch(puts, deletes)
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(_) => {
-                    s.disk_write_ops += mut_count
-                },
-                .Err(e) => fail e,
-            }
-        },
-    }
+priv fn StateStore.with_persistent_batch(mut s: StateStore, puts: [StoreEntry], deletes: [str]) needs { std.sys.Fs } fails { StorageError } {
+    if with_persistent<()>(mut s.persistent, { mut p => try p.apply_batch(puts, deletes) })? is .Some(_) { s.disk_write_ops += puts.len() + deletes.len() }
 }
 
-priv fn StateStore.collect_changed_entity(
-    mut s: StateStore,
-    rec: floci_core.EntityRecord,
-    mut puts: Vec<StoreEntry>,
-) {
-    let bytes = std.bytes.of_str(rec.json)
-    let h = std.hash.xxh64(bytes, 0u64)
-    let unchanged = match s.entity_hashes.lookup_str(rec.key) {
-        .Some(prev) => prev == h,
-        .None => false,
-    }
-    if !unchanged {
-        puts.push(StoreEntry { key: rec.key.clone(), value: move bytes })
-        let _ = s.entity_hashes.put(rec.key.clone(), h)
+priv fn StateStore.collect_changed_entity(mut s: StateStore, rec: floci_core.EntityRecord, mut puts: Vec<StoreEntry>) {
+    let bytes = std.bytes.of_str(rec.json); let h = std.hash.xxh64(bytes, 0u64)
+    if s.entity_hashes.lookup_str(rec.key) != .Some(h) {
+        puts.push(StoreEntry { key: rec.key.clone(), value: move bytes }); let _ = s.entity_hashes.put(rec.key.clone(), h)
     }
 }
-
-priv fn StateStore.cache_mem_blob(mut s: StateStore, hash: str, data: [u8]) {
-    let owned: Vec<u8> = Vec.with_capacity(data.len())
-    for i in 0..data.len() {
-        owned.push(data[i])
-    }
-    let _ = s.mem_blobs.put(hash.clone(), move owned)
-}
-
-/// Incrementally synchronizes per-entity records under `service_prefix`, writing only newly
-/// created or modified keys and emitting tombstones for deleted keys in one atomic batch.
-/// Returns the number of KV keys mutated.
-pub fn StateStore.sync_entities(
-    mut s: StateStore,
-    service_prefix: str,
-    records: [floci_core.EntityRecord],
-) -> u64 needs { std.sys.Fs } fails { StorageError } {
-    let seen: Map<str, bool> = Map.new()
-    let puts: Vec<StoreEntry> = []
-    for i in 0..records.len() {
-        let rec = records[i]
-        let _ = seen.put(rec.key.clone(), true)
-        s.collect_changed_entity(rec, mut puts)
-    }
-
-    let deletes: Vec<str> = []
-    for k in s.entity_hashes.keys() {
-        if k.starts_with(service_prefix) && !seen.contains_str(k) {
-            deletes.push(k.clone())
-        }
-    }
-    for dk in deletes {
-        let _ = s.entity_hashes.remove(dk)
-    }
-
+/// Incrementally synchronizes per-entity records under `service_prefix` in one atomic batch.
+pub fn StateStore.sync_entities(mut s: StateStore, service_prefix: str, records: [floci_core.EntityRecord]) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let seen: Map<str, bool> = Map.new(); let puts: Vec<StoreEntry> = []; let deletes: Vec<str> = []
+    for i in 0..records.len() { let _ = seen.put(records[i].key.clone(), true); s.collect_changed_entity(records[i], mut puts) }
+    for k in s.entity_hashes.keys() { if k.starts_with(service_prefix) && !seen.contains_str(k) { deletes.push(k.clone()) } }
+    for dk in deletes { let _ = s.entity_hashes.remove(dk) }
     let mutated = puts.len() + deletes.len()
-    if mutated > 0u64 {
-        s.apply_batch(puts, deletes)?
-    }
+    if mutated > 0u64 { s.apply_batch(puts, deletes)? }
     mutated
 }
 
 /// Stores a raw binary blob addressed by its SHA-256 hex digest under `<data-dir>/blobs/<hash>.blob`.
-pub fn StateStore.put_blob(
-    mut s: StateStore,
-    hash: str,
-    data: [u8],
-) needs { std.sys.Fs } fails { StorageError } {
-    if hash.is_empty() {
+pub fn StateStore.put_blob(mut s: StateStore, hash: str, data: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    if hash.is_empty() { return }
+    if s.mode == .Memory || s.mode == .Hybrid {
+        let _ = s.mem_blobs.put(hash.clone(), clone_bytes(data))
+        if s.mode == .Hybrid { let _ = s.dirty_blobs.put(hash.clone(), true); s.maybe_auto_flush_hybrid()? }
         return
     }
-    if s.mode == .Memory {
-        s.cache_mem_blob(hash, data)
-        return
-    }
-    if s.mode == .Hybrid {
-        s.cache_mem_blob(hash, data)
-        let _ = s.dirty_blob_deletes.remove(hash)
-        let _ = s.dirty_blob_puts.put(hash.clone(), true)
-        s.maybe_auto_flush_hybrid()?
-        return
-    }
-    // Skip redundant disk write when content-addressed blob already exists on disk.
-    let path = blob_file_path(s.dir, hash)
-    let already_exists = match try std.sys.Fs.exists(path) { .Ok(v) => v, .Err(_) => false }
-    if !already_exists {
-        write_blob_file(s.dir, s.mode, hash, data)?
-        s.disk_blob_writes += 1u64
+    if !(std.sys.Fs.exists(blob_file_path(s.dir, hash)) catch { std.sys.IoError { .. } => false }) {
+        write_blob_file(s.dir, s.mode, hash, data)?; s.disk_blob_writes += 1u64
     }
 }
-
-/// Reads a raw binary blob by its SHA-256 hex digest.
 pub fn StateStore.get_blob(s: StateStore, hash: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if hash.is_empty() {
-        return .Some([])
-    }
-    if s.mem_blobs.lookup_str(hash) is .Some(cached) {
-        return .Some(cached)
-    }
-    if s.mode == .Memory {
-        return .None
-    }
-    if s.dirty_blob_deletes.contains_str(hash) {
-        return .None
-    }
+    if hash.is_empty() { return .Some([]) }
+    if s.mem_blobs.lookup_str(hash) is .Some(cached) { return .Some(cached) }
+    if s.mode == .Memory || s.is_blob_deleted(hash) { return .None }
     read_blob_file(s.dir, hash)
 }
-
-/// Deletes a raw binary blob by its SHA-256 hex digest.
 pub fn StateStore.delete_blob(mut s: StateStore, hash: str) needs { std.sys.Fs } {
-    if hash.is_empty() {
-        return
-    }
+    if hash.is_empty() { return }
     let _ = s.mem_blobs.remove(hash)
-    if s.mode == .Memory {
-        return
-    }
-    if s.mode == .Hybrid {
-        let _ = s.dirty_blob_puts.remove(hash)
-        let _ = s.dirty_blob_deletes.put(hash.clone(), true)
-        return
-    }
+    if s.mode == .Memory { return }
+    if s.mode == .Hybrid { let _ = s.dirty_blobs.put(hash.clone(), false); return }
     remove_blob_file(s.dir, hash)
 }
-
-/// Lists all blob hashes currently stored (in memory and/or on disk).
 pub fn StateStore.list_blob_hashes(s: StateStore) -> Vec<str> needs { std.sys.Fs } {
     let seen: Map<str, bool> = Map.new()
-    for h in s.mem_blobs.keys() {
-        let _ = seen.put(h.clone(), true)
-    }
-    if s.mode != .Memory {
-        for h in list_disk_blob_hashes(s.dir) {
-            if !s.dirty_blob_deletes.contains_str(h) {
-                let _ = seen.put(h.clone(), true)
-            }
-        }
-    }
-    let out = seen.keys()
-    out.sort_by({ a, b => a.cmp(b) })
-    out
+    for h in s.mem_blobs.keys() { let _ = seen.put(h.clone(), true) }
+    if s.mode != .Memory { for h in list_disk_blob_hashes(s.dir) { if !s.is_blob_deleted(h) { let _ = seen.put(h.clone(), true) } } }
+    let out = seen.keys(); out.sort_by({ a, b => a.cmp(b) }); out
 }
-
-/// Deletes any stored binary blobs whose SHA-256 digest is absent from `active_hashes`.
-/// Returns the number of unreferenced blobs removed.
 pub fn StateStore.gc_blobs(mut s: StateStore, active_hashes: [str]) -> u64 needs { std.sys.Fs } {
     let keep: Map<str, bool> = Map.new()
-    for i in 0..active_hashes.len() {
-        if !active_hashes[i].is_empty() {
-            let _ = keep.put(active_hashes[i].clone(), true)
-        }
-    }
-    let existing = s.list_blob_hashes()
+    for i in 0..active_hashes.len() { if !active_hashes[i].is_empty() { let _ = keep.put(active_hashes[i].clone(), true) } }
     let removed: u64 = 0u64
-    for h in existing {
-        if !keep.contains_str(h) {
-            s.delete_blob(h)
-            removed += 1u64
-        }
-    }
+    for h in s.list_blob_hashes() { if !keep.contains_str(h) { s.delete_blob(h); removed += 1u64 } }
     removed
 }
-
-/// Applies an incremental `EntityDelta` (blob puts, atomic KV puts/deletes, and optional blob GC).
-/// Returns the number of KV keys written/deleted.
-pub fn StateStore.apply_entity_delta(
-    mut s: StateStore,
-    delta: floci_core.EntityDelta,
-) -> u64 needs { std.sys.Fs } fails { StorageError } {
-    for bp in delta.blob_puts {
-        s.put_blob(bp.hash, bp.data)?
-    }
-    let puts: Vec<StoreEntry> = []
-    for rec in delta.puts {
-        s.collect_changed_entity(rec, mut puts)
-    }
-    let deletes: Vec<str> = []
-    for dk in delta.deletes {
-        let _ = s.entity_hashes.remove(dk)
-        deletes.push(dk.clone())
-    }
+pub fn StateStore.apply_entity_delta(mut s: StateStore, delta: floci_core.EntityDelta) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    for bp in delta.blob_puts { s.put_blob(bp.hash, bp.data)? }
+    let puts: Vec<StoreEntry> = []; let deletes: Vec<str> = []
+    for rec in delta.puts { s.collect_changed_entity(rec, mut puts) }
+    for dk in delta.deletes { let _ = s.entity_hashes.remove(dk); deletes.push(dk.clone()) }
     let mutated = puts.len() + deletes.len()
-    if mutated > 0u64 {
-        s.apply_batch(puts, deletes)?
-    }
-    if delta.active_blobs is .Some(active) {
-        let _ = s.gc_blobs(active)
-    }
+    if mutated > 0u64 { s.apply_batch(puts, deletes)? }
+    if delta.active_blobs is .Some(active) { let _ = s.gc_blobs(active) }
     mutated
 }
 
 pub fn StateStore.scan_prefix(s: StateStore, prefix: str) -> Vec<StoreEntry> needs { std.sys.Fs } fails { StorageError } {
-    if s.mode == .Memory || s.mode == .Hybrid {
-        return s.mem.scan_prefix(prefix)
-    }
-    match s.persistent {
-        .None => s.mem.scan_prefix(prefix),
-        .Some(p) => p.scan_prefix(prefix)?,
-    }
+    if s.mode == .Memory || s.mode == .Hybrid { return s.mem.scan_prefix(prefix) }
+    match s.persistent { .None => s.mem.scan_prefix(prefix), .Some(p) => p.scan_prefix(prefix)? }
 }
-
 pub fn StateStore.clear_all(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
-    s.mem.clear()
-    s.mem_blobs.clear()
-    s.dirty_puts.clear()
-    s.dirty_deletes.clear()
-    s.dirty_blob_puts.clear()
-    s.dirty_blob_deletes.clear()
-    s.entity_hashes.clear()
-    if s.mode == .Memory {
-        return
-    }
-    remove_all_disk_blobs(s.dir)
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => (),
-        .Some(p) => {
-            let store = move p
-            let res: Result<(), StorageError> = try store.clear_all()
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(_) => (),
-                .Err(e) => fail e,
-            }
-        },
-    }
+    s.mem.clear(); s.mem_blobs.clear(); s.dirty_keys.clear(); s.dirty_blobs.clear(); s.entity_hashes.clear()
+    if s.mode == .Memory { return }
+    for h in list_disk_blob_hashes(s.dir) { remove_blob_file(s.dir, h) }
+    let _ = with_persistent<()>(mut s.persistent, { mut p => try p.clear_all() })?
 }
-
 pub fn StateStore.flush(mut s: StateStore) needs { std.sys.Fs } fails { StorageError } {
-    if s.mode == .Memory {
-        return
-    }
-    if s.mode == .Hybrid {
-        s.flush_hybrid_dirty()?
-    }
-    match std.mem.replace<Option<PersistentStore>>(mut s.persistent, .None) {
-        .None => (),
-        .Some(p) => {
-            let store = move p
-            let res: Result<(), StorageError> = try store.flush()
-            restore_persistent(mut s.persistent, move store)
-            match res {
-                .Ok(_) => (),
-                .Err(e) => fail e,
-            }
-        },
-    }
+    if s.mode == .Memory { return }
+    if s.mode == .Hybrid { s.flush_hybrid_dirty()? }
+    let _ = with_persistent<()>(mut s.persistent, { mut p => try p.flush() })?
 }
-
 pub fn StateStore.close(move s: StateStore) needs { std.sys.Fs } {
     let store = move s
-    if store.mode == .Hybrid {
-        let _ = try store.flush_hybrid_dirty()
-    }
-    let StateStore {
-        mode: _,
-        dir: _,
-        mem: _,
-        mem_blobs: _,
-        persistent,
-        dirty_puts: _,
-        dirty_deletes: _,
-        dirty_blob_puts: _,
-        dirty_blob_deletes: _,
-        entity_hashes: _,
-        hybrid_flush_threshold: _,
-        disk_write_ops: _,
-        disk_blob_writes: _,
-    } = move store
-    match move persistent {
-        .None => (),
-        .Some(p) => p.close(),
-    }
+    if store.mode == .Hybrid { let _ = try store.flush_hybrid_dirty() }
+    let StateStore { persistent, .. } = move store
+    if move persistent is .Some(p) { p.close() }
 }
