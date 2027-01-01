@@ -2,6 +2,25 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.5.0] - 2027-01-01
+
+### Added
+- **Cross-Package Property, Fuzz & `@budget` Verification**:
+  - Added VM fuzz tests for `pkg/gateway` (HTTP parsing / SigV4 / routing), `pkg/rds` (PostgreSQL v3 wire protocol), and `pkg/lambda` (ARN / qualifier / invoke parsing).
+  - Deepened stateful `verify.spec` models in `pkg/dynamodb` (PutItem/UpdateItem/DeleteItem + Query/Scan/GSI consistency + mutation gate) and `pkg/ec2` (VPC/Subnet/ENI/EIP referential integrity).
+  - Added `@budget` allocation wrappers in `pkg/ec2` and `pkg/lambda`; upgraded 174 test assertions to Blood `0.0.30` `std.r#test.assert_contains` / `assert_ne` / `assert_close`.
+- **Shared `floci_core` Helpers (`pkg/core`)**: Added `json_wrap_str`, `ok_amz10_wrap`, `ok_amz11_wrap`, `ok_rest_wrap`, `split_path_segments`, `sorted_map_entries`, `sorted_map_collect`, `sorted_nested_tags`, `bytes_clone`, `bytes_slice_to_vec`, `parse_u64_opt`, `find_byte_from`, `json_decode_bytes_or_default`, `json_decode_body_or_default`, `entity_record`, `XmlWriter.to_xml_ns`, `map_vec`, `filtered_sorted`, and `filtered_page`; pruned unused legacy helpers.
+
+### Changed
+- **Blood `0.0.30` Upgrade**: Updated `workspace.blood`, `package.lock` (15 first-party Blood packages), `mise.toml`, and CI/release workflows to `0.0.30`; migrated `pkg/gateway/metrics.blood` to the unified generic `metrics.Registry.register(...)` API; replaced manual polling sleeps in `pkg/gateway` tests with `std.r#test.wait_until`; adopted zero-allocation `std.enc.base64_decoded_len`.
+- **Second-Pass Codebase Consolidation (-6.4% from `v0.4.0`)**: Reduced workspace LOC from **95,165 → 89,092 (-6,073 LOC)** — **-57.1%** vs the pre-halving `207,661` LOC baseline — without breaking public APIs, wire/snapshot compatibility, or tests (**491/491** VM and native tests passing, 0 lint warnings/errors, 0 new Bandage findings):
+  - `pkg/rds` **-1,486 (-19.1%)**: `@derive(floci_core.AwsQuery)` request DTOs across clusters/proxies/snapshots/instances/groups, shared XML envelope helpers, deduplicated lookup/lifecycle/record emission.
+  - `pkg/cloudformation` **-840 (-34.7%)**: unified Query/form parsing via `query_and_form`, derived request DTOs, consolidated stack/change-set/template/evaluator helpers.
+  - `pkg/platform` **-819 (-14.5%)**: derived Redshift/ElastiCache query DTOs, shared scope/DTO/tag/list helpers across Glue, Config, IoT, ECS/EKS, ECR, AppConfig, S3 Vectors.
+  - `pkg/edge` **-547 (-21.4%)** and `pkg/ec2` **-174**: derived SES v1/EC2 query DTOs, 12 manual `AwsXml` impls replaced with `@derive(floci_core.AwsXml)` + compact XML helpers, deduplicated Route53/CloudFront/Resolver/ACM responses.
+  - `pkg/cloudwatch` **-407 (-15.8%)**, `pkg/eventbridge` **-109**, `pkg/s3tables` **-159**, `pkg/streaming` **-227**, `pkg/kms` **-118**, `pkg/secretsmanager` **-106**, `pkg/cognito` **-66**, `pkg/bench` **-41**, `pkg/ssm` **-41**, and **-84** across `sqs`/`sns`/`stepfunctions`/`universal`.
+  - Deduplicated bloated example tests across 20 packages (**-734 test LOC**, all 491 tests preserved) and consolidated duplicate `map_vec` / `filtered_sorted` / `filtered_page` helpers into `floci_core`.
+
 ## [v0.4.0] - 2027-01-01
 
 ### Added
