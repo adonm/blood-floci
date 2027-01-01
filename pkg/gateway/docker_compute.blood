@@ -19,6 +19,19 @@ priv fn ingest_container_logs_to_cw(
     for line in split_log_lines(err_s) { cw.ingest_log_line(account_id, aws_region, log_group, log_stream, now_ms, line) }
 }
 
+priv fn poll_container_job_completion(
+    client: docker.DockerClient, cid: str, mut cw: floci_cloudwatch.CloudWatchState,
+    account_id: str, aws_region: str, log_group: str, log_stream: str, mut logs_ingested: bool, now_ms: i64,
+) -> Option<i64> needs { std.sys.Net, std.sys.Unix } {
+    let .Ok(info) = try client.inspect_container(cid) else { return .None }
+    if info.running { return .None }
+    if !logs_ingested {
+        if (try client.container_logs(cid)) is .Ok((os, es)) { ingest_container_logs_to_cw(mut cw, account_id, aws_region, log_group, log_stream, os, es, now_ms) }
+        logs_ingested = true
+    }
+    .Some(info.exit_code)
+}
+
 priv fn merge_env_list(base: Vec<str>, overrides: Map<str, str>) -> Vec<str> {
     let m: Map<str, str> = Map.new()
     for kv in base { if (try kv.find("=")) is .Ok(eq) { let _ = m.put(kv[0u64..eq].clone(), kv[eq + 1u64..kv.len()].clone()) } }
@@ -32,12 +45,16 @@ priv fn merge_env_list(base: Vec<str>, overrides: Map<str, str>) -> Vec<str> {
 
 priv fn parse_kv_name_value_array(val_opt: Option<std.json.Value>) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
-    let .Some(.List { items }) = val_opt else { return out }
+    merge_kv_env(mut out, val_opt)
+    out
+}
+
+priv fn merge_kv_env(mut env: Map<str, str>, val_opt: Option<std.json.Value>) {
+    let .Some(.List { items }) = val_opt else { return }
     for i in 0u64..items.len() {
         let k = floci_core.json_str_or(items[i], "name", "")
-        if !k.is_empty() { let _ = out.put(k, floci_core.json_str_or(items[i], "value", "")) }
+        if !k.is_empty() { let _ = env.put(k, floci_core.json_str_or(items[i], "value", "")) }
     }
-    out
 }
 
 priv fn apply_compute_spec_env(
@@ -349,7 +366,7 @@ pub fn ContainerBackendManager.try_handle_batch(
         if floci_core.json_get(body, "containerOverrides") is .Some(ov) {
             let ov_cmd = floci_core.json_str_list(ov, "command")
             if !ov_cmd.is_empty() { cmd = ov_cmd }
-            for p in parse_kv_name_value_array(floci_core.json_get(ov, "environment")).entries() { let _ = env.put(p.0.clone(), p.1.clone()) }
+            merge_kv_env(mut env, floci_core.json_get(ov, "environment"))
             if floci_core.json_i64(ov, "memory") is .Some(om) { mem = om }
         }
         let job_id = "floci-batch-${m.next_seq()}"
@@ -370,18 +387,12 @@ pub fn ContainerBackendManager.try_handle_batch(
             let .Some(bidx) = slot_find(m.batch_jobs, jid) else { continue }
             let cid = m.batch_jobs[bidx].first_cid()
             if m.batch_jobs[bidx].meta.status == "RUNNING" {
-                if (try client.inspect_container(cid)) is .Ok(info) && !info.running {
-                    m.batch_jobs[bidx].meta.exit_code = .Some(info.exit_code)
+                let (acct_j, reg_j, ls_j) = (m.batch_jobs[bidx].meta.account_id.clone(), m.batch_jobs[bidx].meta.aws_region.clone(), m.batch_jobs[bidx].meta.log_stream_name.clone())
+                if poll_container_job_completion(client, cid, mut cw, acct_j, reg_j, "/aws/batch/job", ls_j, mut m.batch_jobs[bidx].meta.logs_ingested, now_ms) is .Some(ec) {
+                    m.batch_jobs[bidx].meta.exit_code = .Some(ec)
                     m.batch_jobs[bidx].meta.stopped_at_ms = now_ms
-                    m.batch_jobs[bidx].meta.status = if info.exit_code == 0i64 { "SUCCEEDED" } else { "FAILED" }
-                    m.batch_jobs[bidx].meta.status_reason = if info.exit_code == 0i64 { "Essential container in task exited" } else { "Essential container in task exited with status ${info.exit_code}" }
-                    if !m.batch_jobs[bidx].meta.logs_ingested {
-                        if (try client.container_logs(cid)) is .Ok((os, es)) {
-                            let mt = m.batch_jobs[bidx].meta
-                            ingest_container_logs_to_cw(mut cw, mt.account_id, mt.aws_region, "/aws/batch/job", mt.log_stream_name, os, es, now_ms)
-                        }
-                        m.batch_jobs[bidx].meta.logs_ingested = true
-                    }
+                    m.batch_jobs[bidx].meta.status = if ec == 0i64 { "SUCCEEDED" } else { "FAILED" }
+                    m.batch_jobs[bidx].meta.status_reason = if ec == 0i64 { "Essential container in task exited" } else { "Essential container in task exited with status $ec" }
                 }
             }
             let mt = m.batch_jobs[bidx].meta
@@ -479,16 +490,14 @@ pub fn ContainerBackendManager.try_handle_codebuild(
     if operation == "CreateProject" || operation == "UpdateProject" {
         let name = floci_core.json_str_or(body, "name", "")
         if !name.is_empty() {
-            let prev = m.codebuild_projects.get_cloned(name)
-            let image = if prev is .Some(p) { p.image.clone() } else { "alpine:3.21" }
-            let buildspec = if prev is .Some(p) { p.buildspec.clone() } else { "" }
-            let src_type = if prev is .Some(p) { p.source_type.clone() } else { "NO_SOURCE" }
-            let src_loc = if prev is .Some(p) { p.source_location.clone() } else { "" }
-            let env = if prev is .Some(p) { p.env.clone() } else { Map.new() }
+            let (image, buildspec, src_type, src_loc, env) = match m.codebuild_projects.get_cloned(name) {
+                .Some(p) => (p.image.clone(), p.buildspec.clone(), p.source_type.clone(), p.source_location.clone(), p.env.clone()),
+                .None => ("alpine:3.21", "", "NO_SOURCE", "", Map.new<str, str>()),
+            }
             if floci_core.json_get(body, "environment") is .Some(ev) {
                 let img = floci_core.json_str_or(ev, "image", "")
                 if !img.is_empty() { image = img }
-                for pair in parse_kv_name_value_array(floci_core.json_get(ev, "environmentVariables")).entries() { let _ = env.put(pair.0.clone(), pair.1.clone()) }
+                merge_kv_env(mut env, floci_core.json_get(ev, "environmentVariables"))
             }
             if floci_core.json_get(body, "source") is .Some(sv) {
                 let (bs, st, sl) = (floci_core.json_str_or(sv, "buildspec", ""), floci_core.json_str_or(sv, "type", ""), floci_core.json_str_or(sv, "location", ""))
@@ -511,7 +520,7 @@ pub fn ContainerBackendManager.try_handle_codebuild(
         let cmds = parse_buildspec_commands(if !bs_ov.is_empty() { bs_ov } else { proj.buildspec })
         if cmds.is_empty() { cmds.push("echo 'blood-floci codebuild: empty buildspec'") }
         let env = proj.env.clone()
-        for p in parse_kv_name_value_array(floci_core.json_get(body, "environmentVariablesOverride")).entries() { let _ = env.put(p.0.clone(), p.1.clone()) }
+        merge_kv_env(mut env, floci_core.json_get(body, "environmentVariablesOverride"))
         let img_ov = floci_core.json_str_or(body, "imageOverride", "")
         let raw_image = if !img_ov.is_empty() { img_ov } else { proj.image.clone() }
         let seq = m.next_seq()
@@ -544,17 +553,11 @@ pub fn ContainerBackendManager.try_handle_codebuild(
             let .Some(cidx) = slot_find(m.codebuild_builds, bid) else { not_found.push(bid.clone()); continue }
             let cid = m.codebuild_builds[cidx].first_cid()
             if m.codebuild_builds[cidx].meta.build_status == "IN_PROGRESS" {
-                if (try client.inspect_container(cid)) is .Ok(info) && !info.running {
+                let (acct_b, reg_b, lg_b, ls_b) = (m.codebuild_builds[cidx].meta.account_id.clone(), m.codebuild_builds[cidx].meta.aws_region.clone(), m.codebuild_builds[cidx].meta.log_group.clone(), m.codebuild_builds[cidx].meta.log_stream.clone())
+                if poll_container_job_completion(client, cid, mut cw, acct_b, reg_b, lg_b, ls_b, mut m.codebuild_builds[cidx].meta.logs_ingested, now_ms) is .Some(ec) {
                     m.codebuild_builds[cidx].meta.end_time_secs = now_secs
                     m.codebuild_builds[cidx].meta.current_phase = "COMPLETED"
-                    m.codebuild_builds[cidx].meta.build_status = if info.exit_code == 0i64 { "SUCCEEDED" } else { "FAILED" }
-                    if !m.codebuild_builds[cidx].meta.logs_ingested {
-                        if (try client.container_logs(cid)) is .Ok((os, es)) {
-                            let mt = m.codebuild_builds[cidx].meta
-                            ingest_container_logs_to_cw(mut cw, mt.account_id, mt.aws_region, mt.log_group, mt.log_stream, os, es, now_ms)
-                        }
-                        m.codebuild_builds[cidx].meta.logs_ingested = true
-                    }
+                    m.codebuild_builds[cidx].meta.build_status = if ec == 0i64 { "SUCCEEDED" } else { "FAILED" }
                 }
             }
             builds.push(cb_build_dto(m.codebuild_builds[cidx].meta))
@@ -643,7 +646,7 @@ priv struct AthStatusDto {
     pub state: str, @std.Json(omit_empty: true) pub state_change_reason: str,
     pub submission_date_time: i64, @std.Json(omit_empty: true) pub completion_date_time: Option<i64>,
 }
-@derive(std.Json) @std.Json(rename_all: "PascalCase")
+@derive(Copy, std.Json) @std.Json(rename_all: "PascalCase")
 priv struct AthStatsDto { pub engine_execution_time_in_millis: i64, pub data_scanned_in_bytes: i64 }
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 priv struct AthExecDto {
@@ -713,16 +716,10 @@ pub fn ContainerBackendManager.try_handle_athena(
         let s3_buckets = extract_s3_buckets_in_sql(query)
         if !s3_buckets.is_empty() { stage_s3_buckets_to_dir(s3, acct, s3_buckets, work_dir) }
         let rewritten_sql = rewrite_athena_sql_for_staged_s3(query, s3_buckets)
-        let image = client.ensure_image(cfg.athena_duckdb_image) catch {
-            e => {
-                m.athena_queries.push(AthenaQueryMeta {
-                    query_execution_id: qid.clone(), query, database: db, work_group, output_location: out_loc,
-                    state: "FAILED", state_change_reason: "failed to pull DuckDB image ${cfg.athena_duckdb_image}: $e",
-                    submission_secs: now_secs, completion_secs: now_secs, engine_ms: 0i64, columns: [], rows: [],
-                })
-                return .Some(floci_core.AwsResponse.json_amz11(200u16, "{\"QueryExecutionId\":\"$qid\"}").with_request_id(req_id))
-            },
-        }
+        let image = client.ensure_image(cfg.athena_duckdb_image) catch { e => {
+            m.athena_queries.push(AthenaQueryMeta { query_execution_id: qid.clone(), query, database: db, work_group, output_location: out_loc, state: "FAILED", state_change_reason: "failed to pull DuckDB image ${cfg.athena_duckdb_image}: $e", submission_secs: now_secs, completion_secs: now_secs, engine_ms: 0i64, columns: [], rows: [] })
+            return .Some(floci_core.AwsResponse.json_amz11(200u16, "{\"QueryExecutionId\":\"$qid\"}").with_request_id(req_id))
+        } }
         let cid = client.create_container(build_athena_duckdb_spec(image, rewritten_sql, work_dir, m.instance_id, qid)) catch {
             e => return amz_err("InternalServerException", "failed to create DuckDB container: $e", req_id),
         }

@@ -244,6 +244,33 @@ priv fn wait_container_port(
     .Ok(())
 }
 
+priv fn start_service_slot(
+    mut slots: Vec<ManagedSlot<ServiceMeta>>, client: docker.DockerClient, slot_key: str,
+    raw_image: str, label: str, make_spec: (str) -> docker.DockerContainerSpec,
+    port_key: str, sec_port_key: str, fixed_port: u16, http_path: str, retries: u64, delay_ms: u64, meta_base: ServiceMeta,
+) -> Result<ServiceMeta, str> needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
+    let (cid, image) = match launch_container(client, raw_image, label, make_spec) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (port, sec_port): (u16, u16) = if fixed_port > 0u16 { (fixed_port, 0u16) } else {
+        match try client.inspect_container(cid) {
+            .Ok(info) => (info.mapped_ports.get_cloned(port_key) ?? 0u16, if sec_port_key.is_empty() { 0u16 } else { info.mapped_ports.get_cloned(sec_port_key) ?? 0u16 }),
+            .Err(_) => (0u16, 0u16),
+        }
+    }
+    if wait_container_port(client, cid, port, http_path, retries, delay_ms, label) is .Err(e) { return .Err(e) }
+    let meta = meta_base.clone(); meta.image = image; meta.host_port = port; meta.secondary_port = sec_port
+    slots.push_linear(ManagedSlot.single(slot_key, cid, meta.clone()))
+    .Ok(meta)
+}
+
+priv fn sorted_slot_metas(slots: Vec<ManagedSlot<ServiceMeta>>, by_key: bool) -> Vec<(str, ServiceMeta)> {
+    let order: Vec<(str, u64)> = []
+    for i in 0u64..slots.len_linear() { order.push((if by_key { slots[i].key.clone() } else { slots[i].meta.resource_name.clone() }, i)) }
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<(str, ServiceMeta)> = []
+    for e in order { out.push((slots[e.1].key.clone(), slots[e.1].meta.clone())) }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Pure container spec builders
 // ---------------------------------------------------------------------------
@@ -346,14 +373,10 @@ pub fn ContainerBackendManager.start_elasticache(
     let is_mc = floci_core.eq_ascii_ci(engine, "memcached")
     let raw_img = if is_mc { cfg.elasticache_memcached_image.clone() } else { cfg.elasticache_valkey_image.clone() }
     let inst = m.instance_id.clone()
-    let (cid, image) = match launch_container(client, raw_img, "ElastiCache", { img => build_elasticache_container_spec(engine, img, inst, cluster_id) }) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let port = inspect_mapped_port(client, cid, if is_mc { "11211/tcp" } else { "6379/tcp" })
-    if wait_container_port(client, cid, port, "", 100u64, 50u64, "ElastiCache") is .Err(e) { return .Err(e) }
-    m.elasticache_slots.push_linear(ManagedSlot.single(slot_key, cid, ServiceMeta {
-        service: "elasticache", resource_name: cluster_id.clone(), arn: arn.clone(), account_id: account_id.clone(),
-        aws_region: aws_region.clone(), image, host_port: port, secondary_port: 0u16, extra: engine.clone(), username: "",
-    }))
-    .Ok(.Some(("127.0.0.1", port)))
+    let base = ServiceMeta { service: "elasticache", resource_name: cluster_id.clone(), arn: arn.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(), image: "", host_port: 0u16, secondary_port: 0u16, extra: engine.clone(), username: "" }
+    match start_service_slot(mut m.elasticache_slots, client, slot_key, raw_img, "ElastiCache", { img => build_elasticache_container_spec(engine, img, inst, cluster_id) }, if is_mc { "11211/tcp" } else { "6379/tcp" }, "", 0u16, "", 100u64, 50u64, base) {
+        .Ok(meta) => .Ok(.Some(("127.0.0.1", meta.host_port))), .Err(e) => .Err(e),
+    }
 }
 
 pub fn ContainerBackendManager.stop_elasticache(
@@ -445,25 +468,13 @@ pub fn ContainerBackendManager.try_handle_opensearch(
         let dkey = floci_core.ascii_lower(dname)
         if slot_find(m.opensearch_slots, dkey) is .Some(_) { return rest_err("ResourceAlreadyExistsException", "Domain $dname already exists", req_id, 400u16) }
         let inst = m.instance_id.clone()
-        let (cid, image) = match launch_container(client, cfg.opensearch_image, "OpenSearch", { img => build_opensearch_container_spec(img, inst, dname) }) { .Ok(v) => v, .Err(e) => return rest_err("InternalException", e, req_id) }
-        let port = inspect_mapped_port(client, cid, "9200/tcp")
-        if wait_container_port(client, cid, port, "/_cluster/health", 240u64, 250u64, "OpenSearch") is .Err(e) { return rest_err("InternalException", e, req_id) }
-        let meta = ServiceMeta {
-            service: "opensearch", resource_name: dname.clone(),
-            arn: floci_core.build_arn(req.caller.partition, "es", req.caller.aws_region, req.caller.account_id, "domain/$dname"),
-            account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(), image,
-            host_port: port, secondary_port: 0u16, extra: floci_core.json_str_or(body, "EngineVersion", "OpenSearch_2.18"), username: "",
-        }
-        let resp = rest_wrap_dto("DomainStatus", os_status_dto(meta, cfg.port, false), req_id)
-        m.opensearch_slots.push_linear(ManagedSlot.single(dkey, cid, meta))
-        return resp
+        let base = ServiceMeta { service: "opensearch", resource_name: dname.clone(), arn: floci_core.build_arn(req.caller.partition, "es", req.caller.aws_region, req.caller.account_id, "domain/$dname"), account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(), image: "", host_port: 0u16, secondary_port: 0u16, extra: floci_core.json_str_or(body, "EngineVersion", "OpenSearch_2.18"), username: "" }
+        let meta = match start_service_slot(mut m.opensearch_slots, client, dkey, cfg.opensearch_image, "OpenSearch", { img => build_opensearch_container_spec(img, inst, dname) }, "9200/tcp", "", 0u16, "/_cluster/health", 240u64, 250u64, base) { .Ok(mt) => mt, .Err(e) => return rest_err("InternalException", e, req_id) }
+        return rest_wrap_dto("DomainStatus", os_status_dto(meta, cfg.port, false), req_id)
     }
     if segs.len() == 3u64 && segs[2u64] == "domain" && (req.method is .Get) {
-        let names: Vec<str> = []
-        for i in 0u64..m.opensearch_slots.len_linear() { names.push(m.opensearch_slots[i].meta.resource_name.clone()) }
-        names.sort()
         let items: Vec<OsDomainNameItemDto> = []
-        for dn in names { items.push(OsDomainNameItemDto { domain_name: dn.clone(), engine_type: "OpenSearch" }) }
+        for e in sorted_slot_metas(m.opensearch_slots, false) { items.push(OsDomainNameItemDto { domain_name: e.1.resource_name.clone(), engine_type: "OpenSearch" }) }
         return rest_wrap_dto("DomainNames", items, req_id)
     }
     if segs.len() == 3u64 && segs[2u64] == "domain-info" && (req.method is .Post) {
@@ -532,21 +543,14 @@ pub fn ContainerBackendManager.try_handle_msk(
         if cname.is_empty() { return rest_err("BadRequestException", "clusterName is required", req_id, 400u16) }
         let .Some(host_port) = docker.allocate_ephemeral_host_port() else { return rest_err("InternalServerErrorException", "failed to reserve host port for MSK broker", req_id) }
         let inst = m.instance_id.clone()
-        let (cid, image) = match launch_container(client, cfg.msk_image, "MSK", { img => build_msk_container_spec(img, host_port, inst, cname) }) { .Ok(v) => v, .Err(e) => return rest_err("InternalServerErrorException", e, req_id) }
-        if wait_container_port(client, cid, host_port, "", 160u64, 100u64, "MSK Redpanda") is .Err(e) { return rest_err("InternalServerErrorException", e, req_id) }
         let arn = floci_core.build_arn(req.caller.partition, "kafka", req.caller.aws_region, req.caller.account_id, "cluster/$cname/floci-${m.next_seq()}")
-        m.msk_slots.push_linear(ManagedSlot.single(arn, cid, ServiceMeta {
-            service: "msk", resource_name: cname.clone(), arn: arn.clone(), account_id: req.caller.account_id.clone(),
-            aws_region: req.caller.aws_region.clone(), image, host_port, secondary_port: 0u16, extra: "PLAINTEXT", username: "",
-        }))
+        let base = ServiceMeta { service: "msk", resource_name: cname.clone(), arn: arn.clone(), account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(), image: "", host_port: 0u16, secondary_port: 0u16, extra: "PLAINTEXT", username: "" }
+        if start_service_slot(mut m.msk_slots, client, arn, cfg.msk_image, "MSK Redpanda", { img => build_msk_container_spec(img, host_port, inst, cname) }, "", "", host_port, "", 160u64, 100u64, base) is .Err(e) { return rest_err("InternalServerErrorException", e, req_id) }
         return .Some(floci_core.AwsResponse.ok_json("{\"clusterArn\":\"$arn\",\"clusterName\":\"$cname\",\"state\":\"ACTIVE\"}").with_request_id(req_id))
     }
     if rest_len == 0u64 && (req.method is .Get) {
-        let order: Vec<(str, u64)> = []
-        for i in 0u64..m.msk_slots.len_linear() { order.push((m.msk_slots[i].meta.resource_name.clone(), i)) }
-        order.sort_by({ a, b => a.0.cmp(b.0) })
         let items: Vec<MskClusterInfoDto> = []
-        for e in order { items.push(msk_info_dto(m.msk_slots[e.1].meta)) }
+        for e in sorted_slot_metas(m.msk_slots, false) { items.push(msk_info_dto(e.1)) }
         return rest_wrap_dto("clusterInfoList", items, req_id)
     }
     if rest_len == 2u64 && segs[cidx + 2u64] == "bootstrap-brokers" && (req.method is .Get) {
@@ -603,29 +607,16 @@ pub fn ContainerBackendManager.try_handle_mq(
         if bname.is_empty() { return rest_err("BadRequestException", "brokerName is required", req_id, 400u16) }
         let (user, pass) = extract_mq_credentials(body)
         let inst = m.instance_id.clone()
-        let (cid, image) = match launch_container(client, cfg.mq_rabbitmq_image, "MQ", { img => build_mq_container_spec(img, user, pass, inst, bname) }) { .Ok(v) => v, .Err(e) => return rest_err("InternalServerErrorException", e, req_id) }
-        let (amqp_port, mgmt_port) = match try client.inspect_container(cid) {
-            .Ok(info) => (info.mapped_ports.get_cloned("5672/tcp") ?? 0u16, info.mapped_ports.get_cloned("15672/tcp") ?? 0u16),
-            .Err(_) => (0u16, 0u16),
-        }
-        if wait_container_port(client, cid, amqp_port, "", 160u64, 150u64, "RabbitMQ broker") is .Err(e) { return rest_err("InternalServerErrorException", e, req_id) }
         let bid = "b-floci-${m.next_seq()}"
         let arn = floci_core.build_arn(req.caller.partition, "mq", req.caller.aws_region, req.caller.account_id, "broker:$bname:$bid")
-        m.mq_slots.push_linear(ManagedSlot.single(bid, cid, ServiceMeta {
-            service: "mq", resource_name: bname, arn: arn.clone(), account_id: req.caller.account_id.clone(),
-            aws_region: req.caller.aws_region.clone(), image, host_port: amqp_port, secondary_port: mgmt_port,
-            extra: floci_core.json_str_or(body, "engineType", "RABBITMQ"), username: user,
-        }))
+        let base = ServiceMeta { service: "mq", resource_name: bname.clone(), arn: arn.clone(), account_id: req.caller.account_id.clone(), aws_region: req.caller.aws_region.clone(), image: "", host_port: 0u16, secondary_port: 0u16, extra: floci_core.json_str_or(body, "engineType", "RABBITMQ"), username: user.clone() }
+        if start_service_slot(mut m.mq_slots, client, bid, cfg.mq_rabbitmq_image, "RabbitMQ broker", { img => build_mq_container_spec(img, user, pass, inst, bname) }, "5672/tcp", "15672/tcp", 0u16, "", 160u64, 150u64, base) is .Err(e) { return rest_err("InternalServerErrorException", e, req_id) }
         return .Some(floci_core.AwsResponse.ok_json("{\"brokerArn\":\"$arn\",\"brokerId\":\"$bid\"}").with_request_id(req_id))
     }
     if segs.len() == 2u64 && (req.method is .Get) {
-        let order: Vec<(str, u64)> = []
-        for i in 0u64..m.mq_slots.len_linear() { order.push((m.mq_slots[i].key.clone(), i)) }
-        order.sort_by({ a, b => a.0.cmp(b.0) })
         let items: Vec<MqSummaryDto> = []
-        for e in order {
-            let mt = m.mq_slots[e.1].meta
-            items.push(MqSummaryDto { broker_arn: mt.arn.clone(), broker_id: m.mq_slots[e.1].key.clone(), broker_name: mt.resource_name.clone(), broker_state: "RUNNING", engine_type: mt.extra.clone() })
+        for e in sorted_slot_metas(m.mq_slots, true) {
+            items.push(MqSummaryDto { broker_arn: e.1.arn.clone(), broker_id: e.0.clone(), broker_name: e.1.resource_name.clone(), broker_state: "RUNNING", engine_type: e.1.extra.clone() })
         }
         return rest_wrap_dto("brokerSummaries", items, req_id)
     }
@@ -655,28 +646,26 @@ pub fn ContainerBackendManager.try_handle_mq(
 // Diagnostics (`/_floci/containers`) and clean teardown
 // ---------------------------------------------------------------------------
 
-priv fn push_service_records(mut out: Vec<ManagedContainerInfo>, slots: Vec<ManagedSlot<ServiceMeta>>, scheme: str, suffix: str) {
-    for i in 0u64..slots.len_linear() {
-        let mt = slots[i].meta
-        out.push(ManagedContainerInfo {
-            service: mt.service.clone(), resource: mt.resource_name.clone(), container_id: slots[i].first_cid(),
-            image: mt.image.clone(), host_port: mt.host_port, secondary_port: mt.secondary_port,
-            endpoint: "${scheme}127.0.0.1:${mt.host_port}${suffix}", status: "running",
-        })
+priv fn make_service_record(mt: ServiceMeta, cid: str, scheme: str, suffix: str) -> ManagedContainerInfo {
+    ManagedContainerInfo {
+        service: mt.service.clone(), resource: mt.resource_name.clone(), container_id: cid.clone(),
+        image: mt.image.clone(), host_port: mt.host_port, secondary_port: mt.secondary_port,
+        endpoint: "${scheme}127.0.0.1:${mt.host_port}${suffix}", status: "running",
     }
+}
+
+priv fn push_service_records(mut out: Vec<ManagedContainerInfo>, slots: Vec<ManagedSlot<ServiceMeta>>, scheme: str, suffix: str) {
+    for i in 0u64..slots.len_linear() { out.push(make_service_record(slots[i].meta, slots[i].first_cid(), scheme, suffix)) }
+}
+
+priv fn push_job_record(mut out: Vec<ManagedContainerInfo>, service: str, resource: str, cid: str, image: str, status: str) {
+    out.push(ManagedContainerInfo { service: service.clone(), resource: resource.clone(), container_id: cid.clone(), image: image.clone(), host_port: 0u16, secondary_port: 0u16, endpoint: "", status: status.clone() })
 }
 
 pub fn ContainerBackendManager.list_managed_records(m: ContainerBackendManager) -> Vec<ManagedContainerInfo> {
     let out: Vec<ManagedContainerInfo> = []
     push_service_records(mut out, m.elasticache_slots, "", "")
-    if m.ecr_registry is .Some(reg) {
-        let mt = reg.meta
-        out.push(ManagedContainerInfo {
-            service: mt.service.clone(), resource: mt.resource_name.clone(), container_id: reg.first_cid(),
-            image: mt.image.clone(), host_port: mt.host_port, secondary_port: 0u16,
-            endpoint: "http://127.0.0.1:${mt.host_port}/v2/", status: "running",
-        })
-    }
+    if m.ecr_registry is .Some(reg) { out.push(make_service_record(reg.meta, reg.first_cid(), "http://", "/v2/")) }
     push_service_records(mut out, m.opensearch_slots, "http://", "")
     push_service_records(mut out, m.msk_slots, "", "")
     push_service_records(mut out, m.mq_slots, "amqp://", "")
@@ -693,11 +682,11 @@ pub fn ContainerBackendManager.list_managed_records(m: ContainerBackendManager) 
     }
     for i in 0u64..m.batch_jobs.len_linear() {
         let mt = m.batch_jobs[i].meta
-        out.push(ManagedContainerInfo { service: "batch", resource: "${mt.job_name}/${mt.job_id}", container_id: m.batch_jobs[i].first_cid(), image: mt.image.clone(), host_port: 0u16, secondary_port: 0u16, endpoint: "", status: mt.status.clone() })
+        push_job_record(mut out, "batch", "${mt.job_name}/${mt.job_id}", m.batch_jobs[i].first_cid(), mt.image, mt.status)
     }
     for i in 0u64..m.codebuild_builds.len_linear() {
         let mt = m.codebuild_builds[i].meta
-        out.push(ManagedContainerInfo { service: "codebuild", resource: "${mt.project_name}/${mt.build_id}", container_id: m.codebuild_builds[i].first_cid(), image: mt.image.clone(), host_port: 0u16, secondary_port: 0u16, endpoint: "", status: mt.build_status.clone() })
+        push_job_record(mut out, "codebuild", "${mt.project_name}/${mt.build_id}", m.codebuild_builds[i].first_cid(), mt.image, mt.build_status)
     }
     out
 }
@@ -707,19 +696,14 @@ pub fn ContainerBackendManager.shutdown_all(
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
     let client_opt: Option<docker.DockerClient> = if m.client_cache is .Some(c) { .Some(c.clone()) } else if cfg.any_docker_backend_enabled() { m.resolve_client(cfg) } else { .None }
     let (cids, dirs): (Vec<str>, Vec<str>) = ([], [])
-    drain_slot_resources(mut m.elasticache_slots, mut cids, mut dirs)
-    if move std.mem.replace(mut m.ecr_registry, .None) is .Some(reg) { collect_one_slot(move reg, mut cids, mut dirs) }
-    drain_slot_resources(mut m.opensearch_slots, mut cids, mut dirs)
-    drain_slot_resources(mut m.msk_slots, mut cids, mut dirs)
-    drain_slot_resources(mut m.mq_slots, mut cids, mut dirs)
-    drain_slot_resources(mut m.ecs_tasks, mut cids, mut dirs)
-    drain_slot_resources(mut m.batch_jobs, mut cids, mut dirs)
+    drain_slot_resources(mut m.elasticache_slots, mut cids, mut dirs); drain_slot_resources(mut m.opensearch_slots, mut cids, mut dirs)
+    drain_slot_resources(mut m.msk_slots, mut cids, mut dirs); drain_slot_resources(mut m.mq_slots, mut cids, mut dirs)
+    drain_slot_resources(mut m.ecs_tasks, mut cids, mut dirs); drain_slot_resources(mut m.batch_jobs, mut cids, mut dirs)
     drain_slot_resources(mut m.codebuild_builds, mut cids, mut dirs)
+    if move std.mem.replace(mut m.ecr_registry, .None) is .Some(reg) { collect_one_slot(move reg, mut cids, mut dirs) }
     if client_opt is .Some(client) { for cid in cids { stop_and_remove_quiet(client, cid) } }
     for d in dirs { cleanup_dir_quiet(d) }
-    m.athena_queries.clear()
-    m.batch_job_defs.clear()
-    m.codebuild_projects.clear()
+    m.athena_queries.clear(); m.batch_job_defs.clear(); m.codebuild_projects.clear()
 }
 
 pub fn ContainerBackendManager.reconcile_with_engine(m: ContainerBackendManager, client: docker.DockerClient) -> u64 needs { docker.DockerEngine } {
@@ -734,14 +718,11 @@ pub fn ContainerBackendManager.close_with_engine(
         ecs_tasks, batch_jobs, codebuild_builds, ..
     } = move m
     let (cids, dirs): (Vec<str>, Vec<str>) = ([], [])
-    collect_slot_resources(move elasticache_slots, mut cids, mut dirs)
-    if move ecr_registry is .Some(reg) { collect_one_slot(move reg, mut cids, mut dirs) }
-    collect_slot_resources(move opensearch_slots, mut cids, mut dirs)
-    collect_slot_resources(move msk_slots, mut cids, mut dirs)
-    collect_slot_resources(move mq_slots, mut cids, mut dirs)
-    collect_slot_resources(move ecs_tasks, mut cids, mut dirs)
-    collect_slot_resources(move batch_jobs, mut cids, mut dirs)
+    collect_slot_resources(move elasticache_slots, mut cids, mut dirs); collect_slot_resources(move opensearch_slots, mut cids, mut dirs)
+    collect_slot_resources(move msk_slots, mut cids, mut dirs); collect_slot_resources(move mq_slots, mut cids, mut dirs)
+    collect_slot_resources(move ecs_tasks, mut cids, mut dirs); collect_slot_resources(move batch_jobs, mut cids, mut dirs)
     collect_slot_resources(move codebuild_builds, mut cids, mut dirs)
+    if move ecr_registry is .Some(reg) { collect_one_slot(move reg, mut cids, mut dirs) }
     if client_opt is .Some(client) {
         for cid in cids {
             let _ = try docker.DockerEngine.stop_container(client, cid, 2u64)

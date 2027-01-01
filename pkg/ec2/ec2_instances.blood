@@ -156,28 +156,55 @@ priv fn match_capacity_reservations(
     []
 }
 
-priv fn handle_run_instances(mut s: Ec2State, p: floci_core.QueryParams, account_id: str, aws_region: str, now_ms: i64, request_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
-    let tag_specs = parse_tag_specifications(p, "TagSpecification")
-    validate_tag_specs_ci(tag_specs)?
-    let q = floci_core.parse_aws_query<RunInstancesQuery>(p)?
-    let lt_data_opt: Option<LaunchTemplateData> = .None
+priv struct ResolvedRunSpec {
+    image_id: str,
+    itype: str,
+    key_name: str,
+    user_data: str,
+    sg_ids: Vec<str>,
+    sg_names: Vec<str>,
+    cap_pref: str,
+    cap_target_id: str,
+    cap_group_arn: str,
+    tag_specs: Vec<TagSpecRecord>,
+}
+
+priv struct ResolvedRunNet {
+    subnet_id: str,
+    vpc_id: str,
+    az: str,
+    az_id: str,
+    sub_opt: Option<Subnet>,
+    sg_ids: Vec<str>,
+}
+
+priv struct AttachedEniInfo {
+    eni_id: str,
+    priv_ip: str,
+    pub_ip: str,
+    priv_dns: str,
+    pub_dns: str,
+}
+
+priv fn resolve_run_lt_data(s: Ec2State, account_id: str, aws_region: str, q: RunInstancesQuery) -> Option<LaunchTemplateData> fails { floci_core.AwsError } {
     let (lt_id, lt_name) = (non_empty_opt(q.lt_id), non_empty_opt(q.lt_name))
-    if lt_id is .Some(_) || lt_name is .Some(_) {
-        let .Some(lt_key) = find_lt_key(s, account_id, aws_region, lt_id, lt_name) else {
-            fail floci_core.AwsError.bad_request("InvalidLaunchTemplateId.NotFound", "The specified launch template does not exist.")
-        }
-        if s.st.launch_templates.lookup_str(lt_key) is .Some(lt) {
-            let ver_str = pick_str(q.lt_version, "$$Default")
-            let .Some(ver) = resolve_lt_version(lt, ver_str) else {
-                fail floci_core.AwsError.bad_request("InvalidLaunchTemplateVersion.NotFound", "Launch template version '$ver_str' not found.")
-            }
-            lt_data_opt = .Some(ver.data)
-        }
+    if lt_id is .None && lt_name is .None { return .None }
+    let .Some(lt_key) = find_lt_key(s, account_id, aws_region, lt_id, lt_name) else {
+        fail floci_core.AwsError.bad_request("InvalidLaunchTemplateId.NotFound", "The specified launch template does not exist.")
     }
+    let .Some(lt) = s.st.launch_templates.lookup_str(lt_key) else { return .None }
+    let ver_str = pick_str(q.lt_version, "$$Default")
+    let .Some(ver) = resolve_lt_version(lt, ver_str) else {
+        fail floci_core.AwsError.bad_request("InvalidLaunchTemplateVersion.NotFound", "Launch template version '$ver_str' not found.")
+    }
+    .Some(ver.data)
+}
+
+priv fn merge_run_launch_spec(s: Ec2State, p: floci_core.QueryParams, q: RunInstancesQuery, account_id: str, aws_region: str, move tag_specs: Vec<TagSpecRecord>) -> ResolvedRunSpec fails { floci_core.AwsError } {
     let (image_id, itype, key_name, user_data) = (q.image_id.clone(), q.instance_type.clone(), q.key_name.clone(), q.user_data.clone())
     let (sg_ids, sg_names) = (ec2_list_strict(p, "SecurityGroupId"), ec2_list_strict(p, "SecurityGroup"))
     let (cap_pref, cap_target_id, cap_group_arn) = (q.cap_pref.clone(), q.cap_id.clone(), q.cap_arn.clone())
-    if lt_data_opt is .Some(ltd) {
+    if resolve_run_lt_data(s, account_id, aws_region, q)? is .Some(ltd) {
         image_id = pick_str(image_id, ltd.image_id); itype = pick_str(itype, ltd.instance_type)
         key_name = pick_str(key_name, ltd.key_name); user_data = pick_str(user_data, ltd.user_data)
         if sg_ids.is_empty() && !ltd.security_group_ids.is_empty() { sg_ids = ltd.security_group_ids }
@@ -188,15 +215,30 @@ priv fn handle_run_instances(mut s: Ec2State, p: floci_core.QueryParams, account
     }
     if image_id.is_empty() { fail floci_core.AwsError.bad_request("MissingParameter", "The request must contain the parameter ImageId.") }
     if itype.is_empty() { itype = "t3.micro" }
-    let max_count = p.get_u64("MaxCount") ?? (p.get_u64("MinCount") ?? 1u64)
-    let count = if max_count > 0u64 { max_count } else { 1u64 }
-    let (tenancy, placement_group) = (pick_str(q.placement_tenancy, "default"), q.placement_group.clone())
-    let supplied_eni_id = q.ni_id.clone()
+    ResolvedRunSpec { image_id, itype, key_name, user_data, sg_ids, sg_names, cap_pref, cap_target_id, cap_group_arn, tag_specs }
+}
+
+priv fn resolve_run_sg_ids(s: Ec2State, p: floci_core.QueryParams, account_id: str, aws_region: str, vpc_id: str, move sg_ids: Vec<str>, sg_names: Vec<str>) -> Vec<str> {
+    if sg_ids.is_empty() && !sg_names.is_empty() {
+        for gn in sg_names {
+            for sg in scoped_values(s.security_groups, account_id, aws_region) {
+                if sg.vpc_id == vpc_id && sg.group_name == gn { sg_ids.push(sg.group_id.clone()) }
+            }
+        }
+    }
+    if sg_ids.is_empty() {
+        let ni_sgs = ec2_list_strict(p, "NetworkInterface.1.SecurityGroupId")
+        if !ni_sgs.is_empty() { sg_ids = ni_sgs }
+        else if find_default_sg_for_vpc(s, account_id, aws_region, vpc_id) is .Some(dg) { sg_ids = [dg] }
+    }
+    sg_ids
+}
+
+priv fn resolve_run_network(s: Ec2State, p: floci_core.QueryParams, q: RunInstancesQuery, account_id: str, aws_region: str, move sg_ids: Vec<str>, sg_names: Vec<str>) -> ResolvedRunNet fails { floci_core.AwsError } {
     let subnet_id = if !q.subnet_id.is_empty() { q.subnet_id.clone() } else { q.ni_subnet_id.clone() }
-    let assoc_pub = p.get_bool("NetworkInterface.1.AssociatePublicIpAddress")
     let (vpc_id, az, az_id, sub_opt): (str, str, str, Option<Subnet>) = ("", q.placement_az.clone(), "", .None)
-    if !supplied_eni_id.is_empty() {
-        let ni = lookup_scoped(s.st.network_interfaces, account_id, aws_region, supplied_eni_id, "InvalidNetworkInterfaceID.NotFound", "Network interface '$supplied_eni_id' not found.")?
+    if !q.ni_id.is_empty() {
+        let ni = lookup_scoped(s.st.network_interfaces, account_id, aws_region, q.ni_id, "InvalidNetworkInterfaceID.NotFound", "Network interface '${q.ni_id}' not found.")?
         subnet_id = ni.subnet_id; vpc_id = ni.vpc_id; az = ni.availability_zone; az_id = az_id_for_zone(aws_region, az)
         if sg_ids.is_empty() { sg_ids = ni.group_ids }
         sub_opt = s.subnets.lookup_str(scope_key(account_id, aws_region, subnet_id))
@@ -212,83 +254,96 @@ priv fn handle_run_instances(mut s: Ec2State, p: floci_core.QueryParams, account
         let sub = lookup_scoped(s.subnets, account_id, aws_region, subnet_id, "InvalidSubnetID.NotFound", "The subnet ID '$subnet_id' does not exist")?
         vpc_id = sub.vpc_id.clone(); az = sub.availability_zone.clone(); az_id = sub.availability_zone_id.clone(); sub_opt = .Some(sub)
     }
-    if sg_ids.is_empty() && !sg_names.is_empty() {
-        for gn in sg_names {
-            for sg in scoped_values(s.security_groups, account_id, aws_region) {
-                if sg.vpc_id == vpc_id && sg.group_name == gn { sg_ids.push(sg.group_id.clone()) }
-            }
+    let resolved_sgs = resolve_run_sg_ids(s, p, account_id, aws_region, vpc_id, move sg_ids, sg_names)
+    ResolvedRunNet { subnet_id, vpc_id, az, az_id, sub_opt, sg_ids: resolved_sgs }
+}
+
+priv fn consume_cr_for_launch(mut s: Ec2State, matched_cr_keys: Vec<str>, idx: u64) -> str {
+    if idx >= matched_cr_keys.len() { return "" }
+    let ck = matched_cr_keys[idx].clone()
+    let .Some(cr) = s.st.capacity_reservations.lookup_str(ck) else { return "" }
+    if cr.available_instance_count > 0u64 { cr.available_instance_count -= 1u64 }
+    let cr_id = cr.reservation_id.clone()
+    let _ = s.st.capacity_reservations.put(ck, move cr)
+    cr_id
+}
+
+priv fn attach_or_create_primary_eni(
+    mut s: Ec2State, idx: u64, supplied_eni_id: str, inst_id: str, account_id: str, aws_region: str, now_ms: i64,
+    net: ResolvedRunNet, assoc_pub: Option<bool>, eni_tags: Map<str, str>,
+) -> AttachedEniInfo {
+    if idx == 0u64 && !supplied_eni_id.is_empty() {
+        let nkey = scope_key(account_id, aws_region, supplied_eni_id)
+        let .Some(ni) = s.st.network_interfaces.lookup_str(nkey) else {
+            return AttachedEniInfo { eni_id: "", priv_ip: "", pub_ip: "", priv_dns: "", pub_dns: "" }
         }
+        ni.status = "in-use"
+        ni.attachment = .Some(EniAttachment {
+            attachment_id: next_ec2_id(mut s, "eni-attach", 17u64), instance_id: inst_id.clone(),
+            instance_owner_id: account_id.clone(), attach_time_ms: Ec2IsoTimeXml { ms: now_ms },
+        })
+        let (eni_id, priv_ip, priv_dns) = (ni.eni_id.clone(), ni.private_ip.clone(), ni.private_dns_name.clone())
+        let (pub_ip, pub_dns) = if ni.association is .Some(a) { (a.public_ip.clone(), a.public_dns_name.clone()) } else { ("", "") }
+        let _ = s.st.network_interfaces.put(nkey, move ni)
+        sync_eni_addresses_instance(mut s, account_id, aws_region, eni_id, inst_id)
+        return AttachedEniInfo { eni_id, priv_ip, pub_ip, priv_dns, pub_dns }
     }
-    if sg_ids.is_empty() {
-        let ni_sgs = ec2_list_strict(p, "NetworkInterface.1.SecurityGroupId")
-        if !ni_sgs.is_empty() { sg_ids = ni_sgs }
-        else if find_default_sg_for_vpc(s, account_id, aws_region, vpc_id) is .Some(dg) { sg_ids = [dg] }
-    }
-    let matched_cr_keys = match_capacity_reservations(s, account_id, aws_region, itype, az, tenancy, cap_pref, cap_target_id, cap_group_arn, count)?
+    let sub = net.sub_opt.clone() ?? Subnet { subnet_id: net.subnet_id.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(), vpc_id: net.vpc_id.clone(), cidr_block: "172.31.0.0/20", availability_zone: net.az.clone(), availability_zone_id: net.az_id.clone() }
+    let eni_id = next_ec2_id(mut s, "eni", 17u64)
+    let priv_ip = allocate_subnet_private_ip(s, sub, .None)
+    let priv_dns = if priv_ip.is_empty() { "" } else { private_dns_for(priv_ip, aws_region) }
+    let (pub_ip, pub_dns) = ("", "")
+    let eni_assoc: Option<EniAssociation> = if assoc_pub ?? sub.map_public_ip_on_launch {
+        let pip = next_public_ip(mut s); let pdns = public_dns_for(pip, aws_region)
+        pub_ip = pip.clone(); pub_dns = pdns.clone()
+        .Some(EniAssociation { ip_owner_id: "amazon", public_dns_name: pdns, public_ip: pip })
+    } else { .None }
+    let init_pips: Vec<EniPrivateIp> = if !priv_ip.is_empty() { [EniPrivateIp { private_ip: priv_ip.clone(), private_dns_name: priv_dns.clone(), primary: true, association: eni_assoc.clone() }] } else { [] }
+    let _ = s.st.network_interfaces.put(scope_key(account_id, aws_region, eni_id), NetworkInterface {
+        eni_id: eni_id.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(),
+        subnet_id: net.subnet_id.clone(), vpc_id: net.vpc_id.clone(), availability_zone: net.az.clone(),
+        description: "Primary network interface", status: "in-use", mac_address: next_mac_address(mut s),
+        private_ip: priv_ip.clone(), private_dns_name: priv_dns.clone(), private_ips: init_pips,
+        group_ids: net.sg_ids.clone(), association: eni_assoc,
+        attachment: .Some(EniAttachment {
+            attachment_id: next_ec2_id(mut s, "eni-attach", 17u64), instance_id: inst_id.clone(),
+            instance_owner_id: account_id.clone(), attach_time_ms: Ec2IsoTimeXml { ms: now_ms }, delete_on_termination: true,
+        }),
+        tags: eni_tags.clone(),
+    })
+    AttachedEniInfo { eni_id, priv_ip, pub_ip, priv_dns, pub_dns }
+}
+
+priv fn handle_run_instances(mut s: Ec2State, p: floci_core.QueryParams, account_id: str, aws_region: str, now_ms: i64, request_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
+    let tag_specs = parse_tag_specifications(p, "TagSpecification")
+    validate_tag_specs_ci(tag_specs)?
+    let q = floci_core.parse_aws_query<RunInstancesQuery>(p)?
+    let spec = merge_run_launch_spec(s, p, q, account_id, aws_region, move tag_specs)?
+    let max_count = p.get_u64("MaxCount") ?? (p.get_u64("MinCount") ?? 1u64)
+    let count = if max_count > 0u64 { max_count } else { 1u64 }
+    let (tenancy, placement_group) = (pick_str(q.placement_tenancy, "default"), q.placement_group.clone())
+    let assoc_pub = p.get_bool("NetworkInterface.1.AssociatePublicIpAddress")
+    let net = resolve_run_network(s, p, q, account_id, aws_region, move spec.sg_ids, spec.sg_names)?
+    let matched_cr_keys = match_capacity_reservations(s, account_id, aws_region, spec.itype, net.az, tenancy, spec.cap_pref, spec.cap_target_id, spec.cap_group_arn, count)?
     check_dry_run(p)?
-    let (res_id, inst_tags, eni_tags) = (next_ec2_id(mut s, "r", 17u64), tags_for_resource_type(tag_specs, "instance"), tags_for_resource_type(tag_specs, "network-interface"))
-    let (arch, root_dev) = if s.st.images.lookup_str(scope_key(account_id, aws_region, image_id)) is .Some(img) {
+    let (res_id, inst_tags, eni_tags) = (next_ec2_id(mut s, "r", 17u64), tags_for_resource_type(spec.tag_specs, "instance"), tags_for_resource_type(spec.tag_specs, "network-interface"))
+    let (arch, root_dev) = if s.st.images.lookup_str(scope_key(account_id, aws_region, spec.image_id)) is .Some(img) {
         (img.architecture, img.root_device_name)
-    } else { (instance_type_arch(itype), "/dev/xvda") }
+    } else { (instance_type_arch(spec.itype), "/dev/xvda") }
     let launched: Vec<Ec2Instance> = []
     for idx in 0u64..count {
         let inst_id = next_ec2_id(mut s, "i", 17u64)
-        let cr_id = ""
-        if idx < matched_cr_keys.len() {
-            let ck = matched_cr_keys[idx].clone()
-            if s.st.capacity_reservations.lookup_str(ck) is .Some(cr) {
-                if cr.available_instance_count > 0u64 { cr.available_instance_count -= 1u64 }
-                cr_id = cr.reservation_id.clone()
-                let _ = s.st.capacity_reservations.put(ck, move cr)
-            }
-        }
-        let (eni_id, priv_ip, pub_ip, priv_dns, pub_dns) = ("", "", "", "", "")
-        if idx == 0u64 && !supplied_eni_id.is_empty() {
-            let nkey = scope_key(account_id, aws_region, supplied_eni_id)
-            if s.st.network_interfaces.lookup_str(nkey) is .Some(ni) {
-                ni.status = "in-use"
-                ni.attachment = .Some(EniAttachment {
-                    attachment_id: next_ec2_id(mut s, "eni-attach", 17u64), instance_id: inst_id.clone(),
-                    instance_owner_id: account_id.clone(), attach_time_ms: Ec2IsoTimeXml { ms: now_ms },
-                })
-                eni_id = ni.eni_id.clone(); priv_ip = ni.private_ip.clone(); priv_dns = ni.private_dns_name.clone()
-                if ni.association is .Some(a) { pub_ip = a.public_ip.clone(); pub_dns = a.public_dns_name.clone() }
-                let _ = s.st.network_interfaces.put(nkey, move ni)
-                sync_eni_addresses_instance(mut s, account_id, aws_region, eni_id, inst_id)
-            }
-        } else {
-            let sub = sub_opt.clone() ?? Subnet { subnet_id: subnet_id.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(), vpc_id: vpc_id.clone(), cidr_block: "172.31.0.0/20", availability_zone: az.clone(), availability_zone_id: az_id.clone() }
-            eni_id = next_ec2_id(mut s, "eni", 17u64)
-            priv_ip = allocate_subnet_private_ip(s, sub, .None)
-            priv_dns = if priv_ip.is_empty() { "" } else { private_dns_for(priv_ip, aws_region) }
-            let eni_assoc: Option<EniAssociation> = if assoc_pub ?? sub.map_public_ip_on_launch {
-                let pip = next_public_ip(mut s); let pdns = public_dns_for(pip, aws_region)
-                pub_ip = pip.clone(); pub_dns = pdns.clone()
-                .Some(EniAssociation { ip_owner_id: "amazon", public_dns_name: pdns, public_ip: pip })
-            } else { .None }
-            let init_pips: Vec<EniPrivateIp> = if !priv_ip.is_empty() { [EniPrivateIp { private_ip: priv_ip.clone(), private_dns_name: priv_dns.clone(), primary: true, association: eni_assoc.clone() }] } else { [] }
-            let _ = s.st.network_interfaces.put(scope_key(account_id, aws_region, eni_id), NetworkInterface {
-                eni_id: eni_id.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(),
-                subnet_id: subnet_id.clone(), vpc_id: vpc_id.clone(), availability_zone: az.clone(),
-                description: "Primary network interface", status: "in-use", mac_address: next_mac_address(mut s),
-                private_ip: priv_ip.clone(), private_dns_name: priv_dns.clone(), private_ips: init_pips,
-                group_ids: sg_ids.clone(), association: eni_assoc,
-                attachment: .Some(EniAttachment {
-                    attachment_id: next_ec2_id(mut s, "eni-attach", 17u64), instance_id: inst_id.clone(),
-                    instance_owner_id: account_id.clone(), attach_time_ms: Ec2IsoTimeXml { ms: now_ms }, delete_on_termination: true,
-                }),
-                tags: eni_tags.clone(),
-            })
-        }
+        let cr_id = consume_cr_for_launch(mut s, matched_cr_keys, idx)
+        let eni = attach_or_create_primary_eni(mut s, idx, q.ni_id, inst_id, account_id, aws_region, now_ms, net, assoc_pub, eni_tags)
         let inst = Ec2Instance {
             instance_id: inst_id.clone(), reservation_id: res_id.clone(), account_id: account_id.clone(), aws_region: aws_region.clone(),
-            image_id: image_id.clone(), instance_type: itype.clone(), key_name: key_name.clone(),
-            vpc_id: vpc_id.clone(), subnet_id: subnet_id.clone(), availability_zone: az.clone(), availability_zone_id: az_id.clone(),
-            tenancy: tenancy.clone(), placement_group: placement_group.clone(), private_ip: priv_ip, public_ip: pub_ip,
-            private_dns_name: priv_dns, public_dns_name: pub_dns, architecture: arch.clone(), root_device_name: root_dev.clone(),
-            ami_launch_index: idx, launch_time_ms: now_ms, security_group_ids: sg_ids.clone(), primary_eni_id: eni_id,
-            user_data: user_data.clone(), cap_res_id: cr_id, cap_res_preference: cap_pref.clone(),
-            cap_res_target_id: cap_target_id.clone(), cap_res_group_arn: cap_group_arn.clone(), tags: inst_tags.clone(),
+            image_id: spec.image_id.clone(), instance_type: spec.itype.clone(), key_name: spec.key_name.clone(),
+            vpc_id: net.vpc_id.clone(), subnet_id: net.subnet_id.clone(), availability_zone: net.az.clone(), availability_zone_id: net.az_id.clone(),
+            tenancy: tenancy.clone(), placement_group: placement_group.clone(), private_ip: eni.priv_ip, public_ip: eni.pub_ip,
+            private_dns_name: eni.priv_dns, public_dns_name: eni.pub_dns, architecture: arch.clone(), root_device_name: root_dev.clone(),
+            ami_launch_index: idx, launch_time_ms: now_ms, security_group_ids: net.sg_ids.clone(), primary_eni_id: eni.eni_id,
+            user_data: spec.user_data.clone(), cap_res_id: cr_id, cap_res_preference: spec.cap_pref.clone(),
+            cap_res_target_id: spec.cap_target_id.clone(), cap_res_group_arn: spec.cap_group_arn.clone(), tags: inst_tags.clone(),
         }
         launched.push(inst.clone())
         let _ = s.st.instances.put(scope_key(account_id, aws_region, inst_id), move inst)
@@ -418,6 +473,32 @@ priv fn tags_fingerprint(tags: Map<str, str>) -> str {
     out
 }
 
+priv fn check_cr_idempotency(s: Ec2State, account_id: str, aws_region: str, client_token: str, fp: str) -> Option<CapacityReservation> fails { floci_core.AwsError } {
+    if client_token.is_empty() { return .None }
+    for cr in scoped_values(s.st.capacity_reservations, account_id, aws_region) {
+        if cr.client_token == client_token {
+            if cr.request_fingerprint != fp { fail floci_core.AwsError.bad_request("IdempotentParameterMismatch", "Arguments on this idempotent request are inconsistent with arguments used in previous request(s).") }
+            return .Some(cr.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_future_cr_schedule(start_date_raw: str, now_ms: i64, raw_match: str, itype: str, count: u64, commit_dur: Option<i64>) -> (bool, str, str) fails { floci_core.AwsError } {
+    if start_date_raw.is_empty() { return (false, "", "") }
+    let .Some(start_ms) = floci_core.parse_iso8601_ms(start_date_raw) else { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Invalid StartDate '$start_date_raw'.") }
+    if start_ms <= now_ms { return (false, "", "") }
+    if raw_match != "targeted" { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Future Capacity Reservations require InstanceMatchCriteria to be 'targeted'.") }
+    let .Some(spec) = lookup_instance_type(itype) else { fail floci_core.AwsError.bad_request("InvalidParameterValue", "InstanceType '$itype' is not eligible for Future Capacity Reservations.") }
+    if spec.vcpus * count < 32u64 { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Future Capacity Reservations require at least 32 vCPUs.") }
+    let commit_end_iso = ""
+    if commit_dur is .Some(dur) {
+        if dur < 86400i64 { fail floci_core.AwsError.bad_request("InvalidParameterValue", "CommitmentDuration must be at least 86400 seconds.") }
+        commit_end_iso = floci_core.format_iso8601(start_ms + dur * 1000i64)
+    }
+    (true, floci_core.format_iso8601(start_ms), commit_end_iso)
+}
+
 priv fn handle_create_capacity_reservation(mut s: Ec2State, p: floci_core.QueryParams, account_id: str, aws_region: str, now_ms: i64, request_id: str) -> floci_core.AwsResponse fails { floci_core.AwsError } {
     let tag_specs = parse_tag_specifications(p, "TagSpecification")
     validate_tag_specs_ci(tag_specs)?
@@ -433,28 +514,10 @@ priv fn handle_create_capacity_reservation(mut s: Ec2State, p: floci_core.QueryP
     let tags = tags_for_resource_type(tag_specs, "capacity-reservation")
     let dur_str = if commit_dur is .Some(d) { "$d" } else { "" }
     let fp = "$itype|$platform|$az|$count|$tenancy|$ebs_opt|$eph|$end_date_type|$end_date|$raw_match|$start_date_raw|$dur_str|$delivery_pref|${tags_fingerprint(tags)}"
-    if !client_token.is_empty() {
-        for cr in scoped_values(s.st.capacity_reservations, account_id, aws_region) {
-            if cr.client_token == client_token {
-                if cr.request_fingerprint != fp { fail floci_core.AwsError.bad_request("IdempotentParameterMismatch", "Arguments on this idempotent request are inconsistent with arguments used in previous request(s).") }
-                return ec2_wrap_ok("CreateCapacityReservation", request_id, "capacityReservation", cr)
-            }
-        }
+    if check_cr_idempotency(s, account_id, aws_region, client_token, fp)? is .Some(cr) {
+        return ec2_wrap_ok("CreateCapacityReservation", request_id, "capacityReservation", cr)
     }
-    let (is_future, start_iso, commit_end_iso) = (false, "", "")
-    if !start_date_raw.is_empty() {
-        let .Some(start_ms) = floci_core.parse_iso8601_ms(start_date_raw) else { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Invalid StartDate '$start_date_raw'.") }
-        if start_ms > now_ms {
-            is_future = true; start_iso = floci_core.format_iso8601(start_ms)
-            if raw_match != "targeted" { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Future Capacity Reservations require InstanceMatchCriteria to be 'targeted'.") }
-            let .Some(spec) = lookup_instance_type(itype) else { fail floci_core.AwsError.bad_request("InvalidParameterValue", "InstanceType '$itype' is not eligible for Future Capacity Reservations.") }
-            if spec.vcpus * count < 32u64 { fail floci_core.AwsError.bad_request("InvalidParameterValue", "Future Capacity Reservations require at least 32 vCPUs.") }
-            if commit_dur is .Some(dur) {
-                if dur < 86400i64 { fail floci_core.AwsError.bad_request("InvalidParameterValue", "CommitmentDuration must be at least 86400 seconds.") }
-                commit_end_iso = floci_core.format_iso8601(start_ms + dur * 1000i64)
-            }
-        }
-    }
+    let (is_future, start_iso, commit_end_iso) = resolve_future_cr_schedule(start_date_raw, now_ms, raw_match, itype, count, commit_dur)?
     check_dry_run(p)?
     let cr_id = next_ec2_id(mut s, "cr", 17u64)
     let cr = CapacityReservation {

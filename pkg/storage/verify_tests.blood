@@ -217,3 +217,144 @@ test "verify: fail-first mutation gate catches planted model and sut bugs" {
         verify.breaks("sut_skip_clear", good_sp.try_conform(good_space, mut s4, .{ name: "mutant_sut_clear" }), .{ op: .Some("clear"), kind: .Some(.ConformDrift) }),
     ])
 }
+
+// 3. Fuzz test: random Hybrid/Wal KV + batch + flush + blob GC (including invalid hashes) on MemFs
+priv fn fuzz_blob_hash(i: u8) -> str {
+    match i {
+        0u8 => "0123456789abcdef0123456789abcdef",
+        1u8 => "deadbeef00112233deadbeef00112233",
+        2u8 => "aabbccddeeff0011aabbccddeeff0011",
+        _ => "cafebabe42424242cafebabe42424242",
+    }
+}
+priv fn fuzz_blob_data(i: u8) -> Vec<u8> {
+    match i {
+        0u8 => std.bytes.of_str("blob-zero"),
+        1u8 => [0u8, 1u8, 2u8, 255u8],
+        2u8 => std.bytes.of_str("blob-two-payload-content"),
+        _ => [],
+    }
+}
+priv fn fuzz_invalid_blob_hash(mut t: std.Tape) -> str {
+    match t.pick(5u64) {
+        0u64 => "",
+        1u64 => "../etc/passwd",
+        2u64 => "DEADBEEF01234567",
+        3u64 => "not-hex-hash!",
+        _ => {
+            let raw = t.utf8(24u64)
+            if valid_blob_hash(raw) { "!$raw" } else { raw }
+        },
+    }
+}
+priv fn run_storage_fuzz_inner(seed: u64, mut t: std.Tape) needs { std.sys.Fs } fails { StorageError } {
+    let mode: floci_core.StorageMode = if t.bool() { .Hybrid } else { .Wal }
+    let store = StateStore.open(mode, "memfs-fuzz-$seed")?
+    errdefer store.close()
+    if mode == .Hybrid { store.set_hybrid_flush_threshold(t.uint_span(1u64, 5u64)) }
+    let mem = MemoryStore.new()
+    let ref_blobs: Map<str, Vec<u8>> = Map.new()
+    let steps = t.uint_span(1u64, 24u64)
+    for _ in 0u64..steps {
+        match t.pick(10u64) {
+            0u64 => {
+                let k = diff_key(t.pick(6u64).to_u8()); let v = diff_val(t.pick(4u64).to_u8())
+                store.put(k, v)?; mem.put(k, v)
+            },
+            1u64 => {
+                let k = diff_key(t.pick(6u64).to_u8())
+                assert store.get(k)? == mem.get(k)
+            },
+            2u64 => {
+                let k = diff_key(t.pick(6u64).to_u8())
+                store.delete(k)?; let _ = mem.delete(k)
+            },
+            3u64 => {
+                let puts: Vec<StoreEntry> = []; let deletes: Vec<str> = []
+                for _ in 0u64..t.uint_span(0u64, 3u64) {
+                    puts.push(StoreEntry { key: diff_key(t.pick(6u64).to_u8()), value: diff_val(t.pick(4u64).to_u8()) })
+                }
+                for _ in 0u64..t.uint_span(0u64, 3u64) { deletes.push(diff_key(t.pick(6u64).to_u8())) }
+                store.apply_batch(puts, deletes)?
+                for i in 0u64..puts.len() { mem.put(puts[i].key, puts[i].value) }
+                for i in 0u64..deletes.len() { let _ = mem.delete(deletes[i]) }
+            },
+            4u64 => {
+                store.flush()?
+                assert store.scan_prefix("")? == mem.scan_prefix("")
+            },
+            5u64 => {
+                let idx = t.pick(4u64).to_u8(); let h = fuzz_blob_hash(idx); let data = fuzz_blob_data(idx)
+                store.put_blob(h, data)?
+                let _ = ref_blobs.put(h.clone(), data.clone())
+                assert store.get_blob(h) == .Some(data)
+            },
+            6u64 => {
+                let h = fuzz_blob_hash(t.pick(4u64).to_u8())
+                assert store.get_blob(h) == ref_blobs.lookup_str(h)
+            },
+            7u64 => {
+                let h = fuzz_blob_hash(t.pick(4u64).to_u8())
+                store.delete_blob(h); let _ = ref_blobs.remove(h)
+                assert store.get_blob(h) is .None
+            },
+            8u64 => {
+                let active: Vec<str> = []; let keep_mask: Vec<bool> = [false, false, false, false]
+                for i in 0u64..4u64 {
+                    if t.bool() { active.push(fuzz_blob_hash(i.to_u8())); keep_mask[i] = true }
+                }
+                if t.bool() { active.push(fuzz_invalid_blob_hash(mut t)) }
+                let _ = store.gc_blobs(active)
+                for i in 0u64..4u64 {
+                    let h = fuzz_blob_hash(i.to_u8())
+                    if !keep_mask[i] { let _ = ref_blobs.remove(h) }
+                    assert store.get_blob(h) == ref_blobs.lookup_str(h)
+                }
+            },
+            _ => {
+                let bad = fuzz_invalid_blob_hash(mut t)
+                let _ = try store.put_blob(bad, [1u8, 2u8, 3u8])
+                let got = store.get_blob(bad)
+                if bad.is_empty() { assert got == .Some([]) }
+                store.delete_blob(bad)
+                if !bad.is_empty() { assert store.get_blob(bad) is .None }
+            },
+        }
+    }
+    store.flush()?
+    assert store.scan_prefix("")? == mem.scan_prefix("")
+    for i in 0u8..4u8 {
+        let h = fuzz_blob_hash(i)
+        assert store.get_blob(h) == ref_blobs.lookup_str(h)
+    }
+    store.close()
+}
+
+test "storage fuzz hybrid and wal ops and blob gc never panic" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let res = try run_storage_fuzz_inner(seed, mut t)
+        assert res is .Ok(_)
+    }
+}
+
+// 4. @budget bounded-allocation contracts on hot-path storage helpers
+@budget(max_heap_allocs: 0)
+priv fn storage_budget_valid_blob_hash(hash: str) -> bool { valid_blob_hash(hash) }
+
+@budget(max_heap_allocs: 0)
+priv fn storage_budget_memory_contains(s: MemoryStore, key: str) -> bool { s.contains(key) }
+
+@budget(max_heap_allocs: 4)
+priv fn storage_budget_scoped_key(account_id: str, service: str, key: str) -> str { scoped_key(account_id, service, key) }
+
+test "storage hot-path helpers obey @budget allocation contracts" {
+    assert storage_budget_valid_blob_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !storage_budget_valid_blob_hash("../escape")
+    assert !storage_budget_valid_blob_hash("")
+    let mem = MemoryStore.new()
+    let k = storage_budget_scoped_key("000000000000", "s3", "bucket/object")
+    assert k == "000000000000/s3/bucket/object"
+    mem.put(k, std.bytes.of_str("payload"))
+    assert storage_budget_memory_contains(mem, k)
+    assert !storage_budget_memory_contains(mem, "000000000000/s3/missing")
+}

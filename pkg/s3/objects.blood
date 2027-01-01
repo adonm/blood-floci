@@ -46,54 +46,101 @@ priv fn push_events(mut dst: Vec<S3NotificationEvent>, src: Vec<S3NotificationEv
     for ev in src { dst.push(ev.clone()) }
 }
 
-priv fn store_object_version(
-    mut s: S3State, mut b: BucketData, key: str, move data: Vec<u8>, hdrs: ObjectHttpHeaders,
-    move metadata: std.SecureMap<str, str>, move tags: std.SecureMap<str, str>, precomputed_etag: Option<str>, now_ms: i64,
+priv struct ValidatedDigests { pub sha256_b64: str = "", pub crc32_b64: str = "" }
+priv struct StoreChecksums { pub etag: Option<str> = .None, pub sha256_b64: str = "", pub crc32_b64: str = "", pub eager: bool = false }
+
+priv fn effective_checksum_sha256(obj: ObjectVersion) -> str {
+    if !obj.checksum_sha256.is_empty() { obj.checksum_sha256.clone() } else { floci_core.sha256_base64(obj.data) }
+}
+
+priv fn effective_checksum_crc32(obj: ObjectVersion) -> str {
+    if !obj.checksum_crc32.is_empty() { obj.checksum_crc32.clone() } else { floci_core.crc32_base64(obj.data) }
+}
+
+priv fn store_object_version_parts(
+    mut rng: floci_core.Rng64, mut next_seq: u64, mut b: BucketData, key: str, move data: Vec<u8>, move hdrs: ObjectHttpHeaders,
+    move metadata: std.SecureMap<str, str>, move tags: std.SecureMap<str, str>, cks: StoreChecksums, now_ms: i64,
 ) -> StoredObjectSummary {
-    let etag = match precomputed_etag { .Some(et) => quote_etag(et), .None => quote_etag(floci_core.md5_hex(data)) }
-    let sha256_b64 = floci_core.sha256_base64(data); let crc32_b64 = floci_core.crc32_base64(data)
+    let etag = match cks.etag { .Some(et) => quote_etag(et), .None => "\"${floci_core.md5_hex(data)}\"" }
+    let sha256_b64 = if !cks.sha256_b64.is_empty() { cks.sha256_b64.clone() } else if cks.eager { floci_core.sha256_base64(data) } else { "" }
+    let crc32_b64 = if !cks.crc32_b64.is_empty() { cks.crc32_b64.clone() } else if cks.eager { floci_core.crc32_base64(data) } else { "" }
     let is_enabled = b.versioning_status == "Enabled"; let is_suspended = b.versioning_status == "Suspended"
-    let version_id = if is_enabled { next_version_id(mut s) } else { "null" }
+    let version_id = if is_enabled { next_version_id_parts(mut rng, mut next_seq) } else { "null" }
     let header_vid: Option<str> = if is_enabled { .Some(version_id.clone()) } else { .None }
+    if hdrs.content_type.is_empty() { hdrs.content_type = "application/octet-stream" }
     let obj = ObjectVersion {
-        key: key.clone(), version_id, is_delete_marker: false, is_latest: true, data,
-        hdrs: ObjectHttpHeaders { content_type: if hdrs.content_type.is_empty() { "application/octet-stream" } else { hdrs.content_type.clone() }, content_encoding: hdrs.content_encoding.clone(), cache_control: hdrs.cache_control.clone(), content_disposition: hdrs.content_disposition.clone() },
+        key: key.clone(), version_id, is_delete_marker: false, is_latest: true, data, hdrs,
         etag: etag.clone(), checksum_sha256: sha256_b64.clone(), checksum_crc32: crc32_b64.clone(),
         checksum_type: "FULL_OBJECT", parts: [], last_modified_ms: now_ms, metadata, tags, acl_xml: .None,
     }
-    let versions: Vec<ObjectVersion> = if is_enabled || is_suspended { filter_drop_null_and_demote(b.objects.remove(key.clone()) ?? [], is_suspended) } else { [] }
-    versions.push(move obj)
-    let _ = b.objects.put(key.clone(), move versions)
+    if !is_enabled && !is_suspended {
+        if b.objects.index_of_str_opt(key) is .Some(slot) {
+            let obj_slot: Option<ObjectVersion> = .Some(move obj)
+            b.objects.with_value_mut(slot) { mut vs =>
+                if std.mem.take(mut obj_slot) is .Some(v) {
+                    if vs.len() == 1u64 { vs[0u64] = move v } else { vs.clear(); vs.push(move v) }
+                }
+            }
+        } else {
+            let versions: Vec<ObjectVersion> = [move obj]
+            let _ = b.objects.put(key.clone(), move versions)
+        }
+    } else {
+        let versions = filter_drop_null_and_demote(b.objects.remove(key.clone()) ?? [], is_suspended)
+        versions.push(move obj)
+        let _ = b.objects.put(key.clone(), move versions)
+    }
     StoredObjectSummary { etag, version_id: header_vid, sha256_b64, crc32_b64 }
 }
 
+priv fn store_object_version(
+    mut s: S3State, mut b: BucketData, key: str, move data: Vec<u8>, move hdrs: ObjectHttpHeaders,
+    move metadata: std.SecureMap<str, str>, move tags: std.SecureMap<str, str>, cks: StoreChecksums, now_ms: i64,
+) -> StoredObjectSummary {
+    store_object_version_parts(mut s.rng, mut s.next_seq, mut b, key, move data, move hdrs, move metadata, move tags, cks, now_ms)
+}
+
 priv fn check_write_preconditions(b: BucketData, key: str, req: floci_core.AwsRequest) fails { floci_core.AwsError } {
+    if req.headers.is_empty() { return }
+    let inm_opt = req.header("if-none-match")
+    let im_opt = req.header("if-match")
+    if inm_opt is .None && im_opt is .None { return }
     let live_etag: Option<str> = match b.objects.get_view_str(key) {
         .Some(vs) => match find_latest_version_idx(vs) { .Some(i) => if vs[i].is_delete_marker { .None } else { .Some(vs[i].etag.clone()) }, .None => .None },
         .None => .None,
     }
-    if req.header("if-none-match") is .Some(inm) {
+    if inm_opt is .Some(inm) {
         if live_etag is .Some(et) { if inm.trim() == "*" || etag_header_matches(inm, et) { fail err_precond() } }
     }
-    if req.header("if-match") is .Some(im) {
+    if im_opt is .Some(im) {
         let .Some(et) = live_etag else { fail err_precond() }
         if !etag_header_matches(im, et) { fail err_precond() }
     }
 }
 
-priv fn validate_upload_digests(data: [u8], req: floci_core.AwsRequest) fails { floci_core.AwsError } {
-    let checks = [
-        ("content-md5", "The Content-MD5 you specified did not match what we received."),
-        ("x-amz-checksum-sha256", "The SHA256 checksum you specified did not match what we received."),
-        ("x-amz-checksum-crc32", "The CRC32 checksum you specified did not match what we received."),
-    ]
-    for i in 0..checks.len() {
-        let (hdr, msg) = checks[i]
-        if req.header(hdr) is .Some(exp) {
-            let actual = if i == 0u64 { floci_core.md5_base64(data) } else if i == 1u64 { floci_core.sha256_base64(data) } else { floci_core.crc32_base64(data) }
-            if exp.trim() != actual { fail floci_core.AwsError.bad_request("BadDigest", msg) }
-        }
+priv fn validate_upload_digests(data: [u8], req: floci_core.AwsRequest) -> ValidatedDigests fails { floci_core.AwsError } {
+    if req.headers.is_empty() { return ValidatedDigests {} }
+    let sha256_b64 = ""
+    let crc32_b64 = ""
+    if req.header("content-md5") is .Some(exp) {
+        if exp.trim() != floci_core.md5_base64(data) { fail floci_core.AwsError.bad_request("BadDigest", "The Content-MD5 you specified did not match what we received.") }
     }
+    if req.header("x-amz-checksum-sha256") is .Some(exp) {
+        let actual = floci_core.sha256_base64(data)
+        if exp.trim() != actual { fail floci_core.AwsError.bad_request("BadDigest", "The SHA256 checksum you specified did not match what we received.") }
+        sha256_b64 = actual
+    }
+    if req.header("x-amz-checksum-crc32") is .Some(exp) {
+        let actual = floci_core.crc32_base64(data)
+        if exp.trim() != actual { fail floci_core.AwsError.bad_request("BadDigest", "The CRC32 checksum you specified did not match what we received.") }
+        crc32_b64 = actual
+    }
+    if req.header("x-amz-sdk-checksum-algorithm") is .Some(alg_raw) {
+        let alg = alg_raw.trim()
+        if sha256_b64.is_empty() && floci_core.eq_ascii_ci(alg, "SHA256") { sha256_b64 = floci_core.sha256_base64(data) }
+        else if crc32_b64.is_empty() && floci_core.eq_ascii_ci(alg, "CRC32") { crc32_b64 = floci_core.crc32_base64(data) }
+    }
+    ValidatedDigests { sha256_b64, crc32_b64 }
 }
 
 priv fn load_copy_source(s: S3State, copy_source_raw: str) -> CopiedSource fails { floci_core.AwsError } {
@@ -109,21 +156,38 @@ priv fn load_copy_source(s: S3State, copy_source_raw: str) -> CopiedSource fails
 }
 
 priv fn handle_put_object(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
-    let body_bytes = decode_request_body(req)?
-    validate_upload_digests(body_bytes, req)?
-    let .Some(bv) = s.buckets.get_view_str(bucket_name) else { fail err_no_bucket() }
-    check_write_preconditions(bv, key, req)?
-    let .Some(b) = s.buckets.remove(bucket_name.clone()) else { fail err_no_bucket() }
-    let size = body_bytes.len(); let wh = extract_object_write_headers(req, s.hash_key)
-    let stored = store_object_version(mut s, mut b, key, move body_bytes, wh.http, move wh.metadata, move wh.tags, .None, req.caller.now_epoch_ms)
-    let events = build_notification_events(b, "s3:ObjectCreated:Put", key, size, stored.etag, stored.version_id, req.caller.now_epoch_ms)
-    let _ = s.buckets.put(bucket_name.clone(), move b)
-    let resp = with_opt_hdr(
-        s3_empty(200u16, req.caller.request_id).with_header("ETag", stored.etag)
-            .with_header("x-amz-checksum-sha256", stored.sha256_b64).with_header("x-amz-checksum-crc32", stored.crc32_b64).with_header("x-amz-checksum-type", "FULL_OBJECT"),
-        "x-amz-version-id", stored.version_id,
-    )
-    dispatch_with_events(move resp, move events)
+    let chunked_opt = decode_chunked_body_opt(req)?
+    let digests = match chunked_opt { .Some(b) => validate_upload_digests(b, req)?, .None => validate_upload_digests(req.body, req)? }
+    let hash_key = s.hash_key
+    let rng = s.rng
+    let next_seq = s.next_seq
+    let precond_err: Option<floci_core.AwsError> = .None
+    let stored_opt: Option<StoredObjectSummary> = .None
+    let events_out: Vec<S3NotificationEvent> = []
+    let found = floci_core.secure_map_modify_str(mut s.buckets, bucket_name, { mut b =>
+        let chk_res: Result<(), floci_core.AwsError> = try check_write_preconditions(b, key, req)
+        if chk_res is .Err(e) { precond_err = .Some(e); return }
+        let body_bytes = match std.mem.take(mut chunked_opt) { .Some(dec) => dec, .None => floci_core.bytes_clone(req.body) }
+        let size = body_bytes.len()
+        let wh = extract_object_write_headers(req, hash_key)
+        let stored = store_object_version_parts(
+            mut rng, mut next_seq, mut b, key, move body_bytes, move wh.http, move wh.metadata, move wh.tags,
+            StoreChecksums { sha256_b64: digests.sha256_b64.clone(), crc32_b64: digests.crc32_b64.clone() }, req.caller.now_epoch_ms,
+        )
+        events_out = build_notification_events(b, "s3:ObjectCreated:Put", key, size, stored.etag, stored.version_id, req.caller.now_epoch_ms)
+        stored_opt = .Some(move stored)
+    })
+    s.rng = rng
+    s.next_seq = next_seq
+    if !found { fail err_no_bucket() }
+    if precond_err is .Some(e) { fail e }
+    let .Some(stored) = stored_opt else { fail err_no_bucket() }
+    let resp = s3_empty(200u16, req.caller.request_id).with_header("ETag", stored.etag)
+    if !stored.sha256_b64.is_empty() { resp = resp.with_header("x-amz-checksum-sha256", stored.sha256_b64) }
+    if !stored.crc32_b64.is_empty() { resp = resp.with_header("x-amz-checksum-crc32", stored.crc32_b64) }
+    if !stored.sha256_b64.is_empty() || !stored.crc32_b64.is_empty() { resp = resp.with_header("x-amz-checksum-type", "FULL_OBJECT") }
+    resp = with_opt_hdr(move resp, "x-amz-version-id", stored.version_id)
+    dispatch_with_events(move resp, move events_out)
 }
 
 priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_source_raw: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
@@ -140,7 +204,7 @@ priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_s
         match req.header("x-amz-tagging") { .Some(raw) => parse_tagging_header(raw, s.hash_key), .None => std.SecureMap.with_key(s.hash_key) }
     } else { src.tags }
     let size = src.data.len()
-    let stored = store_object_version(mut s, mut db, dst_key, move src.data, final_hdrs, move final_meta, move final_tags, .None, req.caller.now_epoch_ms)
+    let stored = store_object_version(mut s, mut db, dst_key, move src.data, move final_hdrs, move final_meta, move final_tags, StoreChecksums { eager: true }, req.caller.now_epoch_ms)
     let events = build_notification_events(db, "s3:ObjectCreated:Copy", dst_key, size, stored.etag, stored.version_id, req.caller.now_epoch_ms)
     let _ = s.buckets.put(dst_bucket.clone(), move db)
     let resp = s3_xml_dto("CopyObjectResult", CopyObjectResultXml {
@@ -150,46 +214,67 @@ priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_s
     dispatch_with_events(with_opt_hdr(with_opt_hdr(move resp, "x-amz-version-id", stored.version_id), "x-amz-copy-source-version-id", src.actual_vid), move events)
 }
 
-priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_head: bool, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
-    let req_id = req.caller.request_id; let resource = "/$bucket_name/$key"
+priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_head: bool, qp: floci_core.QueryParams, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let req_id = req.caller.request_id
     let .Some(b) = s.buckets.get_view_str(bucket_name) else { fail err_no_bucket() }
-    let qp = req.query_params(); let req_ver = qp.get("versionId")
+    let has_qp = !qp.items.is_empty()
+    let req_ver: Option<str> = if has_qp { qp.get("versionId") } else { .None }
     let .Some(vs) = b.objects.get_view_str(key) else { fail err_no_key() }
     let obj = vs[resolve_version_idx(vs, req_ver, true)?]
     if obj.is_delete_marker {
         let e = if req_ver is .Some(_) { err_method("The specified method is not allowed against this resource.") } else { err_no_key() }
-        return dispatch_resp(with_ver_hdr(s3_err_resp(e, resource, req_id, is_head).with_header("x-amz-delete-marker", "true"), obj.version_id))
+        return dispatch_resp(with_ver_hdr(s3_err_resp(e, "/$bucket_name/$key", req_id, is_head).with_header("x-amz-delete-marker", "true"), obj.version_id))
     }
-    if req.header("if-match") is .Some(im) { if !etag_header_matches(im, obj.etag) { fail err_precond() } }
-    if req.header("if-none-match") is .Some(inm) {
-        if etag_header_matches(inm, obj.etag) {
-            return dispatch_resp(s3_empty(304u16, req_id).with_header("ETag", obj.etag).with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms)))
+    let has_hdrs = !req.headers.is_empty()
+    if has_hdrs {
+        if req.header("if-match") is .Some(im) { if !etag_header_matches(im, obj.etag) { fail err_precond() } }
+        if req.header("if-none-match") is .Some(inm) {
+            if etag_header_matches(inm, obj.etag) {
+                return dispatch_resp(s3_empty(304u16, req_id).with_header("ETag", obj.etag).with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms)))
+            }
         }
     }
     let total_len = obj.data.len(); let status: u16 = 200u16; let content_range: Option<str> = .None; let out_len = total_len; let body_out: Vec<u8> = []
-    if req.header("range") is .Some(range_hdr) {
+    if has_hdrs && req.header("range") is .Some(range_hdr) {
         match resolve_byte_range(range_hdr, total_len) {
             .NotSatisfiable => {
                 let e = floci_core.AwsError.new("InvalidRange", "The requested range is not satisfiable", 416u16)
-                return dispatch_resp(s3_err_resp(e, resource, req_id, is_head).with_header("Content-Range", "bytes */$total_len"))
+                return dispatch_resp(s3_err_resp(e, "/$bucket_name/$key", req_id, is_head).with_header("Content-Range", "bytes */$total_len"))
             },
             .Part { first, last } => { status = 206u16; out_len = last - first + 1u64; content_range = .Some("bytes $first-$last/$total_len"); if !is_head { body_out = floci_core.bytes_slice_to_vec(obj.data, first, last + 1u64) } },
             .Whole => if !is_head { body_out = floci_core.bytes_clone(obj.data) },
         }
     } else if !is_head { body_out = floci_core.bytes_clone(obj.data) }
 
-    let resp = floci_core.AwsResponse.bytes(status, qp.get("response-content-type") ?? obj.hdrs.content_type.clone(), move body_out)
-        .with_header("Content-Length", "$out_len").with_header("ETag", obj.etag).with_header("Last-Modified", floci_core.format_http_date(obj.last_modified_ms))
-        .with_header("Accept-Ranges", "bytes").with_header("x-amz-request-id", req_id).with_header("x-amz-id-2", HOST_ID)
-        .with_header("x-amz-checksum-sha256", obj.checksum_sha256).with_header("x-amz-checksum-crc32", obj.checksum_crc32)
-        .with_header("x-amz-checksum-type", if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() })
+    let ct = if has_qp { qp.get("response-content-type") ?? obj.hdrs.content_type.clone() } else { obj.hdrs.content_type.clone() }
+    let headers: Vec<floci_core.Header> = Vec.with_capacity(8u64)
+    if !ct.is_empty() { headers.push(floci_core.Header { name: "Content-Type", value: ct }) }
+    headers.push(floci_core.Header { name: "Content-Length", value: "$out_len" })
+    headers.push(floci_core.Header { name: "ETag", value: obj.etag.clone() })
+    headers.push(floci_core.Header { name: "Last-Modified", value: floci_core.format_http_date(obj.last_modified_ms) })
+    headers.push(floci_core.Header { name: "Accept-Ranges", value: "bytes" })
+    headers.push(floci_core.Header { name: "x-amz-request-id", value: req_id.clone() })
+    headers.push(floci_core.Header { name: "x-amz-id-2", value: HOST_ID })
+    let resp = floci_core.AwsResponse { status, headers, body: move body_out }
+    if has_hdrs {
+        if req.header("x-amz-checksum-mode") is .Some(cm) {
+            if floci_core.eq_ascii_ci(cm.trim(), "ENABLED") {
+                resp = resp
+                    .with_header("x-amz-checksum-sha256", effective_checksum_sha256(obj))
+                    .with_header("x-amz-checksum-crc32", effective_checksum_crc32(obj))
+                    .with_header("x-amz-checksum-type", if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() })
+            }
+        }
+    }
     resp = with_opt_hdr(move resp, "Content-Range", content_range)
-    resp = with_opt_hdr(move resp, "Content-Encoding", match qp.get("response-content-encoding") { .Some(v) => .Some(v), .None => obj.hdrs.content_encoding.clone() })
-    resp = with_opt_hdr(move resp, "Cache-Control", match qp.get("response-cache-control") { .Some(v) => .Some(v), .None => obj.hdrs.cache_control.clone() })
-    resp = with_opt_hdr(move resp, "Content-Disposition", match qp.get("response-content-disposition") { .Some(v) => .Some(v), .None => obj.hdrs.content_disposition.clone() })
+    resp = with_opt_hdr(move resp, "Content-Encoding", if has_qp { match qp.get("response-content-encoding") { .Some(v) => .Some(v), .None => obj.hdrs.content_encoding.clone() } } else { obj.hdrs.content_encoding.clone() })
+    resp = with_opt_hdr(move resp, "Cache-Control", if has_qp { match qp.get("response-cache-control") { .Some(v) => .Some(v), .None => obj.hdrs.cache_control.clone() } } else { obj.hdrs.cache_control.clone() })
+    resp = with_opt_hdr(move resp, "Content-Disposition", if has_qp { match qp.get("response-content-disposition") { .Some(v) => .Some(v), .None => obj.hdrs.content_disposition.clone() } } else { obj.hdrs.content_disposition.clone() })
     resp = with_ver_hdr(move resp, obj.version_id)
     if !obj.tags.is_empty() { resp = resp.with_header("x-amz-tagging-count", "${obj.tags.len()}") }
-    for pair in floci_core.secure_to_sorted_entries<str>(obj.metadata) { resp = resp.with_header("x-amz-meta-${pair.0}", pair.1) }
+    if !obj.metadata.is_empty() {
+        for pair in floci_core.secure_to_sorted_entries<str>(obj.metadata) { resp = resp.with_header("x-amz-meta-${pair.0}", pair.1) }
+    }
     dispatch_resp(move resp)
 }
 
@@ -211,7 +296,7 @@ priv fn handle_get_object_attributes(s: S3State, bucket_name: str, key: str, req
     for h in req.headers { if floci_core.eq_ascii_ci(h.name, "x-amz-object-attributes") { if !attr_buf.is_empty() { attr_buf.push_byte(',') }; attr_buf.push_str(h.value) } }
     let wanted = floci_core.ascii_lower(if attr_buf.is_empty() { "etag,checksum,objectparts,storageclass,objectsize" } else { attr_buf.into_str_lossy() })
     let checksum: Option<AttrChecksumXml> = if wanted.contains("checksum") {
-        .Some(AttrChecksumXml { sha256: strip_composite_suffix(obj.checksum_sha256), crc32: strip_composite_suffix(obj.checksum_crc32), checksum_type: if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() } })
+        .Some(AttrChecksumXml { sha256: strip_composite_suffix(effective_checksum_sha256(obj)), crc32: strip_composite_suffix(effective_checksum_crc32(obj)), checksum_type: if obj.checksum_type.is_empty() { "FULL_OBJECT" } else { obj.checksum_type.clone() } })
     } else { .None }
     let object_parts: Option<AttrObjectPartsXml> = if wanted.contains("objectparts") && !obj.parts.is_empty() {
         let max_p_raw = match req.header("x-amz-max-parts") { .Some(mp) => floci_core.parse_u64_opt(mp) ?? 1000u64, .None => 1000u64 }

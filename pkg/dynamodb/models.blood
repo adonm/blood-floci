@@ -353,13 +353,29 @@ priv fn validate_table_name_input(raw_name: str) -> Result<(), floci_core.AwsErr
     .Ok(())
 }
 
-priv fn lookup_table_by_name(s: DynamoDbState, raw_name: str, caller: floci_core.CallerContext) -> Result<(str, TableData), floci_core.AwsError> {
+priv struct CdcTableMeta {
+    priv name: str,
+    priv aws_region: str,
+    priv key_schema: Vec<KeySchemaElem>,
+    priv stream_enabled: bool,
+    priv latest_stream_arn: Option<str>,
+    priv kinesis_destinations: Vec<KinesisDestDef>,
+}
+
+@cold
+priv fn table_not_found_err(table_name: str) -> floci_core.AwsError {
+    floci_core.AwsError.bad_request("ResourceNotFoundException", "Requested resource not found: Table: $table_name not found")
+}
+
+priv fn resolve_table_map_key(raw_name: str, caller: floci_core.CallerContext) -> Result<(str, str), floci_core.AwsError> {
     if validate_table_name_input(raw_name) is .Err(e) { return .Err(e) }
     let (table_name, account_id, aws_region) = resolve_table_target(raw_name, caller)
-    let mk = table_map_key(account_id, aws_region, table_name)
-    let .Some(table) = s.tables.get_cloned_str(mk) else {
-        return .Err(floci_core.AwsError.bad_request("ResourceNotFoundException", "Requested resource not found: Table: $table_name not found"))
-    }
+    .Ok((table_map_key(account_id, aws_region, table_name), table_name))
+}
+
+priv fn lookup_table_by_name(s: DynamoDbState, raw_name: str, caller: floci_core.CallerContext) -> Result<(str, TableData), floci_core.AwsError> {
+    let (mk, table_name) = match resolve_table_map_key(raw_name, caller) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let .Some(table) = s.tables.get_cloned_str(mk) else { return .Err(table_not_found_err(table_name)) }
     .Ok((mk, table))
 }
 
@@ -449,12 +465,16 @@ priv fn validate_secondary_index_keys(table: TableData, item: std.SecureMap<str,
     .Ok(())
 }
 
-priv fn extract_primary_key(table: TableData, item: std.SecureMap<str, AttrValue>) -> std.SecureMap<str, AttrValue> {
+priv fn extract_primary_key_from_schema(key_schema: Vec<KeySchemaElem>, item: std.SecureMap<str, AttrValue>) -> std.SecureMap<str, AttrValue> {
     let out: std.SecureMap<str, AttrValue> = std.SecureMap.with_key(floci_core.default_sip_key())
-    for ks in table.key_schema {
+    for ks in key_schema {
         if item.get_cloned_str(ks.attribute_name) is .Some(v) { let _ = out.put(ks.attribute_name.clone(), move v) }
     }
     out
+}
+
+priv fn extract_primary_key(table: TableData, item: std.SecureMap<str, AttrValue>) -> std.SecureMap<str, AttrValue> {
+    extract_primary_key_from_schema(table.key_schema, item)
 }
 
 priv fn extract_eval_key(table: TableData, index_schema: Option<Vec<KeySchemaElem>>, item: std.SecureMap<str, AttrValue>) -> std.SecureMap<str, AttrValue> {
@@ -631,6 +651,26 @@ priv struct TableDescDto {
     priv restore_summary: Option<RestoreSummaryDto> = .None,
 }
 
+priv fn opt_ms_to_secs(ms: Option<i64>) -> Option<f64> {
+    match ms { .Some(v) => .Some(v.to_f64() / 1000.0), .None => .None }
+}
+
+priv fn on_demand_throughput_dto(max_r: Option<i64>, max_w: Option<i64>) -> Option<OnDemandThroughputDto> {
+    if max_r is .Some(_) || max_w is .Some(_) { .Some(OnDemandThroughputDto { max_read_request_units: max_r, max_write_request_units: max_w }) } else { .None }
+}
+
+priv fn sse_desc_dto(enabled: bool, sse_type: str, kms_arn: Option<str>) -> Option<SseDescDto> {
+    if enabled { .Some(SseDescDto { status: "ENABLED", sse_type: sse_type.clone(), kms_master_key_arn: kms_arn.clone() }) } else { .None }
+}
+
+priv fn stream_spec_dto(spec: StreamSpec) -> Option<StreamSpecDto> {
+    if spec.enabled { .Some(StreamSpecDto { stream_enabled: true, stream_view_type: spec.view_type.clone() }) } else { .None }
+}
+
+priv fn throughput_no_decreases_dto(tp: ThroughputSpec) -> ThroughputNoDecreasesDto {
+    ThroughputNoDecreasesDto { read_capacity_units: tp.read_capacity_units, write_capacity_units: tp.write_capacity_units }
+}
+
 priv fn wire_projection(proj: ProjectionSpec) -> ProjectionSpec {
     ProjectionSpec {
         projection_type: proj.projection_type.clone(),
@@ -676,42 +716,31 @@ priv fn write_legacy_table_description(mut w: std.json.Writer, table: TableData)
 
 priv fn table_description_dto(table: TableData, status: str) -> TableDescDto {
     let active = status != "DELETING"
-    let gsis: Vec<GsiDescDto> = []
-    let lsis: Vec<LsiDescDto> = []
-    let vecs: Vec<VectorIndexDto> = []
-    if active {
-        for gsi in table.gsis {
-            gsis.push(GsiDescDto {
-                index_name: gsi.index_name.clone(), index_arn: gsi.index_arn.clone(), index_status: "ACTIVE",
-                key_schema: gsi.key_schema.clone(), projection: wire_projection(gsi.projection),
-                provisioned_throughput: gsi.provisioned_throughput, index_size_bytes: 0u64, item_count: 0u64,
-            })
-        }
-        for lsi in table.lsis {
-            lsis.push(LsiDescDto {
-                index_name: lsi.index_name.clone(), index_arn: lsi.index_arn.clone(),
-                key_schema: lsi.key_schema.clone(), projection: wire_projection(lsi.projection),
-                index_size_bytes: 0u64, item_count: 0u64,
-            })
-        }
-        for vi in table.vector_indexes { vecs.push(vector_index_dto(vi, true)) }
-    }
-    let reps: Vec<ReplicaDescDto> = []
-    for rep in table.replicas {
-        reps.push(ReplicaDescDto {
-            region_name: rep.region_name.clone(),
-            replica_status: rep.status.clone(),
-            replica_table_class_summary: TableClassSummaryDto { table_class: rep.table_class.clone() },
-            provisioned_throughput_override: match rep.read_capacity_units {
-                .Some(rcu) => .Some(ProvisionedThroughputOverrideDto { read_capacity_units: rcu }),
-                .None => .None,
-            },
-        })
-    }
-    let wits: Vec<GlobalTableWitnessDto> = []
-    for wit in table.witnesses {
-        wits.push(GlobalTableWitnessDto { region_name: wit.region_name.clone(), witness_status: wit.status.clone() })
-    }
+    let gsis = if active {
+        floci_core.map_vec<GsiDef, GsiDescDto>(table.gsis, { gsi => GsiDescDto {
+            index_name: gsi.index_name.clone(), index_arn: gsi.index_arn.clone(), index_status: "ACTIVE",
+            key_schema: gsi.key_schema.clone(), projection: wire_projection(gsi.projection),
+            provisioned_throughput: gsi.provisioned_throughput, index_size_bytes: 0u64, item_count: 0u64,
+        } })
+    } else { [] }
+    let lsis = if active {
+        floci_core.map_vec<LsiDef, LsiDescDto>(table.lsis, { lsi => LsiDescDto {
+            index_name: lsi.index_name.clone(), index_arn: lsi.index_arn.clone(),
+            key_schema: lsi.key_schema.clone(), projection: wire_projection(lsi.projection),
+            index_size_bytes: 0u64, item_count: 0u64,
+        } })
+    } else { [] }
+    let vecs = if active { floci_core.map_vec<VectorIndexDef, VectorIndexDto>(table.vector_indexes, { vi => vector_index_dto(vi, true) }) } else { [] }
+    let reps = floci_core.map_vec<ReplicaDef, ReplicaDescDto>(table.replicas, { rep => ReplicaDescDto {
+        region_name: rep.region_name.clone(), replica_status: rep.status.clone(),
+        replica_table_class_summary: TableClassSummaryDto { table_class: rep.table_class.clone() },
+        provisioned_throughput_override: match rep.read_capacity_units {
+            .Some(rcu) => .Some(ProvisionedThroughputOverrideDto { read_capacity_units: rcu }), .None => .None,
+        },
+    } })
+    let wits = floci_core.map_vec<GlobalTableWitnessDef, GlobalTableWitnessDto>(table.witnesses, { wit => GlobalTableWitnessDto {
+        region_name: wit.region_name.clone(), witness_status: wit.status.clone(),
+    } })
     TableDescDto {
         table_name: table.name.clone(),
         table_id: table.table_id.clone(),
@@ -724,9 +753,7 @@ priv fn table_description_dto(table: TableData, status: str) -> TableDescDto {
         billing_mode_summary: if table.billing_mode == "PAY_PER_REQUEST" {
             .Some(BillingModeSummaryDto { billing_mode: "PAY_PER_REQUEST", last_update_to_pay_per_request_date_time: table.creation_epoch_ms.to_f64() / 1000.0 })
         } else { .None },
-        on_demand_throughput: if table.on_demand_max_read is .Some(_) || table.on_demand_max_write is .Some(_) {
-            .Some(OnDemandThroughputDto { max_read_request_units: table.on_demand_max_read, max_write_request_units: table.on_demand_max_write })
-        } else { .None },
+        on_demand_throughput: on_demand_throughput_dto(table.on_demand_max_read, table.on_demand_max_write),
         table_class_summary: TableClassSummaryDto { table_class: table.table_class.clone() },
         warm_throughput: if active {
             .Some(WarmThroughputDto { read_units_per_second: table.warm_read_units, write_units_per_second: table.warm_write_units, status: "ACTIVE" })
@@ -737,12 +764,8 @@ priv fn table_description_dto(table: TableData, status: str) -> TableDescDto {
         global_secondary_indexes: move gsis,
         local_secondary_indexes: move lsis,
         vector_indexes: move vecs,
-        sse_description: if table.sse_enabled {
-            .Some(SseDescDto { status: "ENABLED", sse_type: table.sse_type.clone(), kms_master_key_arn: table.sse_kms_key_arn.clone() })
-        } else { .None },
-        stream_specification: if table.stream_spec.enabled {
-            .Some(StreamSpecDto { stream_enabled: true, stream_view_type: table.stream_spec.view_type.clone() })
-        } else { .None },
+        sse_description: sse_desc_dto(table.sse_enabled, table.sse_type, table.sse_kms_key_arn),
+        stream_specification: stream_spec_dto(table.stream_spec),
         latest_stream_arn: table.latest_stream_arn.clone(),
         latest_stream_label: table.latest_stream_label.clone(),
         global_table_version: table.global_table_version.clone(),
@@ -875,9 +898,9 @@ priv fn insert_restored_stream(mut s: DynamoDbState, move st: StreamData) {
 priv fn collect_stream_policy_snaps(s: DynamoDbState) -> Vec<StreamPolicySnap> {
     let sp_entries = floci_core.secure_map_entries(s.stream_policies)
     sp_entries.sort_by({ a, b => a.0.cmp(b.0) })
-    let out: Vec<StreamPolicySnap> = []
-    for pair in sp_entries { out.push(StreamPolicySnap { arn: pair.0.clone(), policy: pair.1.policy.clone(), rev: pair.1.revision_id.clone() }) }
-    out
+    floci_core.map_vec<(str, ResourcePolicyEntry), StreamPolicySnap>(sp_entries, { pair =>
+        StreamPolicySnap { arn: pair.0.clone(), policy: pair.1.policy.clone(), rev: pair.1.revision_id.clone() }
+    })
 }
 
 priv fn apply_meta_snap(mut s: DynamoDbState, rng_state: Option<u64>, stream_gen: Option<u64>, policies: Vec<StreamPolicySnap>) {
@@ -988,10 +1011,10 @@ priv fn ddb_err(code: str, msg: str) -> floci_core.AwsError { floci_core.AwsErro
 priv fn val_err(msg: str) -> floci_core.AwsError { floci_core.AwsError.validation(msg) }
 priv fn not_found_err(msg: str) -> floci_core.AwsError { ddb_err("ResourceNotFoundException", msg) }
 
-priv fn unwrap_val<T: std.Clone>(r: Result<T, str>) -> T fails { floci_core.AwsError } {
-    match r { .Ok(v) => v.clone(), .Err(e) => fail val_err(e) }
+priv fn unwrap_val<T>(move r: Result<T, str>) -> T fails { floci_core.AwsError } {
+    match move r { .Ok(v) => v, .Err(e) => fail val_err(e) }
 }
 
-priv fn unwrap_aws<T: std.Clone>(r: Result<T, floci_core.AwsError>) -> T fails { floci_core.AwsError } {
-    match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+priv fn unwrap_aws<T>(move r: Result<T, floci_core.AwsError>) -> T fails { floci_core.AwsError } {
+    match move r { .Ok(v) => v, .Err(e) => fail e }
 }
