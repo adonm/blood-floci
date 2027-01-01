@@ -2,6 +2,21 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.5.1] - 2027-01-01
+
+### Performance
+- **SQS Hot Path (`pkg/sqs`)**: Eliminated O(M) full-queue cloning on send/receive/delete/purge via in-place `secure_map_modify_str` and a zero-allocation `sweep_expired_messages` fast path — **`bench_sqs_send_message` 24.4× faster** (`15,025 → 616.7 ns`), `bench_sqs_send_receive_delete` **1.81× faster**, `bench_sqs_receive_json` **1.38× faster**.
+- **DynamoDB Hot Path (`pkg/dynamodb`)**: Eliminated 3× O(N) full-table clones on `PutItem` and 1× on `GetItem` via `get_view_str` + in-place `secure_map_modify_str` + lightweight CDC metadata capture; added single-pass item size/depth validation, direct `.Object` JSON decoding with inline `.N` normalization, 2-key fast paths, and precomputed-CRC32 empty `{}` response — **`bench_dynamodb_put_item` 5.07× faster** (`3,043.7 → 599.8 ns`), **`bench_dynamodb_get_item` 2.70× faster** (`2,187.3 → 811.1 ns`), **`bench_dynamodb_query` 1.67× faster** (`35,470 → 21,274 ns`).
+- **S3 Hot Path (`pkg/s3`)**: Computed SHA-256 and CRC32 lazily (reusing validated upload digests when present while keeping eager MD5 `ETag`), skipped redundant body clones and precondition lookups when headers are absent, and mutated buckets/unversioned overwrites in place — **`bench_s3_put_object` 3.06× faster** (`1,254.2 → 410.5 ns`), **`bench_s3_get_object` 2.59× faster** (`337.3 → 130.1 ns`).
+- **Gateway & Core Dispatch (`pkg/gateway`, `pkg/core`)**: Eliminated duplicate `claim_protocol` calls, 3× per-request body clones (`to_emul_req` + `mux_server` move handoff), duplicate `g.config()` clones, empty-query parsing, and `g.store` mutex locks in Memory mode and on read-only DynamoDB/SQS operations.
+
+### Added
+- **100% Workspace Fuzzing (26/26 Packages)**: Added the final 2 fuzz suites in `pkg/storage/verify_tests.blood` (Hybrid/WAL/blob GC differential fuzz) and `pkg/bench/verify_tests.blood` (MQTT codec, `/proc` parser, and latency stats fuzz).
+- **Expanded `@budget` Allocation Contracts**: Added `@budget` hot-path test wrappers across 11 packages (`storage`, `bench`, `sns`, `kms`, `eventbridge`, `ssm`, `cognito`, `stepfunctions`, `s3tables`, `streaming`, `secretsmanager`), expanding the suite from **491 → 504 tests** (504/504 VM & native passing).
+
+### Changed
+- **Pass-3 Consolidation & Code Quality**: Reduced production code across `pkg/apigateway` (-423 LOC via generic v1/v2 CRUD/subresource dispatchers), `pkg/lambda` (-104 LOC), `pkg/iam` (-96 LOC), and `pkg/gateway` container/CFN helpers (`71,507 → 71,337` prod LOC); eliminated **21** pre-existing Bandage findings (down to **0.0% duplication**), split high-complexity handlers in `pkg/ec2` and `pkg/platform`, moved `pkg/s3tables` test-only helpers into tests, and cleaned `unused_needs`, `needless_clone`, `unmarked_copy`, `trivial_alias`, and `enum_none_variant` lint advice.
+
 ## [v0.5.0] - 2027-01-01
 
 ### Added
