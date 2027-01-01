@@ -77,13 +77,33 @@ priv fn FlociGateway.enforce_iam_policy(g: FlociGateway, claim: floci_core.Proto
     if !(dec is .Allowed) { .Some(iam_deny_resp(claim, req, target.action, target.resource_arn, dec is .ExplicitDeny)) } else { .None }
 }
 
+priv fn is_readonly_ddb_op(op: str) -> bool {
+    op == "GetItem" || op == "BatchGetItem" || op == "Query" || op == "Scan" || op.starts_with("Describe") || op.starts_with("List")
+}
+
+priv fn is_readonly_sqs_op(op: str) -> bool { op == "GetQueueUrl" || op == "GetQueueAttributes" || op.starts_with("List") }
+
+priv fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
+    let n = needle.len()
+    if n == 0u64 { return true }
+    if haystack.len() < n { return false }
+    let first = needle.byte(0u64)
+    for i in 0u64..(haystack.len() - n + 1u64) {
+        if haystack[i] != first { continue }
+        let ok = true
+        for j in 1u64..n { if haystack[i + j] != needle.byte(j) { ok = false; break } }
+        if ok { return true }
+    }
+    false
+}
+
 priv fn FlociGateway.dispatch_dynamodb_request(
     g: FlociGateway, claim: floci_core.ProtocolClaim, req: floci_core.AwsRequest, now_ms: i64,
 ) -> floci_core.AwsResponse needs { std.sys.Fs } {
     let r = match claim.operation {
         "ExportTableToPointInTime" => {
             let bkt = floci_core.json_str_or(floci_core.parse_json_or_empty(req.body), "S3Bucket", "")
-            let (resp_ex, writes) = g.dynamodb.with({ mut s => s.handle_export_with_s3(req, g.check_s3_bucket_exists(bkt, req.caller.clone())) })
+            let (resp_ex, writes) = g.dynamodb.with({ mut s => s.handle_export_with_s3(req, g.check_s3_bucket_exists(bkt, req.caller)) })
             g.apply_ddb_s3_writes(req.caller.account_id, writes, now_ms)
             resp_ex
         },
@@ -94,7 +114,7 @@ priv fn FlociGateway.dispatch_dynamodb_request(
                 .Some(src) => (floci_core.json_str_or(src, "S3Bucket", ""), floci_core.json_str_or(src, if is_imp { "S3KeyPrefix" } else { "S3Prefix" }, "")),
                 .None => ("", ""),
             }
-            let bkt_ok = if is_imp { g.check_s3_bucket_exists(s3_bkt, req.caller.clone()) } else { !s3_bkt.is_empty() }
+            let bkt_ok = if is_imp { g.check_s3_bucket_exists(s3_bkt, req.caller) } else { !s3_bkt.is_empty() }
             let objs: Vec<floci_dynamodb.S3ReadObject> = []
             if bkt_ok {
                 for p in g.s3.with({ mut s => s.list_objects_prefix_internal(req.caller.account_id, s3_bkt, s3_pfx) }) {
@@ -110,15 +130,17 @@ priv fn FlociGateway.dispatch_dynamodb_request(
         },
         _ => g.dynamodb.with({ mut s => s.handle(claim.operation, req) }),
     }
-    let kin_events = g.dynamodb.with({ mut s => s.drain_kinesis_events() })
-    if !kin_events.is_empty() {
-        for kev in kin_events {
-            let body = cfn_json_str_obj([("StreamARN", kev.stream_arn.clone()), ("PartitionKey", kev.partition_key.clone()), ("Data", std.enc.base64_str(std.bytes.of_str(kev.payload_json), .Standard))])
-            let _ = g.streaming.with({ mut s => s.handle_kinesis("PutRecord", make_internal_json_req(body, "application/x-amz-json-1.1", req.caller)) })
+    if !is_readonly_ddb_op(claim.operation) {
+        let kin_events = g.dynamodb.with({ mut s => s.drain_kinesis_events() })
+        if !kin_events.is_empty() {
+            for kev in kin_events {
+                let body = cfn_json_str_obj([("StreamARN", kev.stream_arn.clone()), ("PartitionKey", kev.partition_key.clone()), ("Data", std.enc.base64_str(std.bytes.of_str(kev.payload_json), .Standard))])
+                let _ = g.streaming.with({ mut s => s.handle_kinesis("PutRecord", make_internal_json_req(body, "application/x-amz-json-1.1", req.caller)) })
+            }
+            g.persist_service("streaming")
         }
-        g.persist_service("streaming")
+        g.persist_service("dynamodb")
     }
-    g.persist_service("dynamodb")
     r
 }
 
@@ -178,33 +200,36 @@ pub fn FlociGateway.handle_aws_request(
     g: FlociGateway, move raw_req: floci_core.AwsRequest, now_ms: i64,
 ) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
     let start_ns = std.sys.Clock.now()
-    let metric_svc = if floci_core.is_control_plane_path(raw_req.path) { "control_plane" }
-        else { let c = floci_core.claim_protocol(raw_req); if c.service.is_empty() { "unknown" } else { c.service } }
-    let resp = g.handle_aws_request_inner(move raw_req, now_ms)
+    let claim_opt: Option<floci_core.ProtocolClaim> = if floci_core.is_control_plane_path(raw_req.path) { .None } else { .Some(floci_core.claim_protocol(raw_req)) }
+    let metric_svc = match claim_opt {
+        .None => "control_plane",
+        .Some(c) => if c.service.is_empty() { "unknown" } else { c.service.clone() },
+    }
+    let resp = g.handle_aws_request_inner(move raw_req, claim_opt, now_ms)
     let end_ns = std.sys.Clock.now()
     g.metrics.record_request(metric_svc, resp.status, if end_ns > start_ns { (end_ns - start_ns).to_f64() / 1_000_000_000.0 } else { 0.0 })
     resp
 }
 
 priv fn FlociGateway.handle_aws_request_inner(
-    g: FlociGateway, move raw_req: floci_core.AwsRequest, now_ms: i64,
+    g: FlociGateway, move raw_req: floci_core.AwsRequest, claim_opt: Option<floci_core.ProtocolClaim>, now_ms: i64,
 ) -> floci_core.AwsResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
-    if floci_core.is_control_plane_path(raw_req.path) {
+    let cfg_snap = g.config()
+    let .Some(claim) = claim_opt else {
         let ses_json = if raw_req.path.ends_with("/ses/messages") || raw_req.path == "/_aws/ses" {
             if raw_req.method is .Delete { g.edge.with({ mut s => s.clear_sent_emails() }); "{\"messages\":[]}" }
             else { g.edge.with({ mut s => s.sent_emails_json() }) }
         } else { "{\"messages\":[]}" }
         let containers_json = if raw_req.path.ends_with("/containers") { g.build_containers_diagnostic_json() } else { "{\"containers\":[]}" }
         let metrics_prom = if raw_req.path.ends_with("/metrics") { g.metrics.export_prometheus() } else { "" }
-        let cp = handle_control_plane(raw_req, g.config(), g.ca_bundle(), ses_json, containers_json, metrics_prom)
+        let cp = handle_control_plane(raw_req, cfg_snap, g.ca_bundle(), ses_json, containers_json, metrics_prom)
         if cp.did_reset { g.reset_state(); g.metrics.record_reset() }
         return cp.response
     }
 
-    let caller = g.resolve_request_caller(raw_req, now_ms)
+    let caller = g.resolve_request_caller(raw_req, cfg_snap, now_ms)
     let req_id = caller.request_id.clone()
     let req = raw_req.with_caller(move caller)
-    let (claim, cfg_snap) = (floci_core.claim_protocol(req), g.config())
 
     if claim.service == "ecr-registry" { return g.containers.with({ mut c => c.handle_ecr_registry_v2(cfg_snap, req) }) }
     if claim.service == "opensearch-proxy" { return g.containers.with({ mut c => c.handle_opensearch_proxy(req) }) }
@@ -234,7 +259,7 @@ priv fn FlociGateway.handle_aws_request_inner(
         },
         "sqs" => {
             let r = if claim.protocol is .AwsQuery { g.sqs.with({ mut s => s.handle_query(claim.operation, req) }) } else { g.sqs.with({ mut s => s.handle_json(claim.operation, req) }) }
-            if claim.operation == "ReceiveMessage" && r.status == 200u16 && !r.body_str().contains("MessageId") {
+            if claim.operation == "ReceiveMessage" && r.status == 200u16 && !bytes_contains_ascii(r.body, "MessageId") {
                 let ws = if claim.protocol is .AwsQuery { req.form_params().get_i64("WaitTimeSeconds") ?? req.query_params().get_i64("WaitTimeSeconds") ?? 0i64 }
                     else { floci_core.json_i64(floci_core.parse_json_or_empty(req.body), "WaitTimeSeconds") ?? 0i64 }
                 if ws > 0i64 {
@@ -242,7 +267,7 @@ priv fn FlociGateway.handle_aws_request_inner(
                     r = if claim.protocol is .AwsQuery { g.sqs.with({ mut s => s.handle_query(claim.operation, req) }) } else { g.sqs.with({ mut s => s.handle_json(claim.operation, req) }) }
                 }
             }
-            g.persist_service("sqs")
+            if !is_readonly_sqs_op(claim.operation) { g.persist_service("sqs") }
             if claim.operation == "SendMessage" || claim.operation == "SendMessageBatch" { g.pump_sqs_esms(now_ms); g.pump_pipes(now_ms) }
             r
         },
@@ -651,10 +676,10 @@ pub fn extract_lambda_invoke_path_name(req: floci_core.AwsRequest) -> Option<str
 pub linear enum GatewayLambdaPrep { Immediate(floci_core.AwsResponse), Run(floci_lambda.PreparedLambdaInvoke) }
 
 pub fn FlociGateway.prepare_offloaded_lambda_invoke(g: FlociGateway, move raw_req: floci_core.AwsRequest, raw_name: str, now_ms: i64) -> GatewayLambdaPrep {
-    let caller = g.resolve_request_caller(raw_req, now_ms)
+    let cfg_snap = g.config()
+    let caller = g.resolve_request_caller(raw_req, cfg_snap, now_ms)
     let req_id = caller.request_id.clone()
     let req = raw_req.with_caller(move caller)
-    let cfg_snap = g.config()
     if !cfg_snap.is_service_enabled("lambda") {
         return .Immediate(floci_core.AwsError.new("ServiceNotEnabled", "Service 'lambda' is disabled in configuration.", 501u16).to_rest_json_response(req_id))
     }
