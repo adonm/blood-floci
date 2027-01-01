@@ -246,14 +246,24 @@ priv fn iot_principal_param(req: floci_core.AwsRequest, qp: floci_core.QueryPara
     req.header("x-amzn-principal") ?? (qp.get("principal") ?? "")
 }
 
+priv fn iot_attr_payload(body: std.json.Value) -> Map<str, str> {
+    let .Some(ap) = floci_core.json_get(body, "attributePayload") else { return Map.new() }
+    floci_core.json_str_map(ap, "attributes")
+}
+
+priv fn iot_issue_cert(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: floci_core.AwsRequest, acct: str, aws_region: str, now_secs: i64, active: bool, mode: str, template: str) -> (str, str, str) {
+    let cid = rng.next_hex(64u64); let arn = floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "cert/$cid")
+    let cert_pem = template.replace("{CID}", cid.clone())
+    store_iot_cert(mut s, acct, aws_region, cid.clone(), arn.clone(), cert_pem.clone(), if active { "ACTIVE" } else { "INACTIVE" }, mode, now_secs)
+    (cid, arn, cert_pem)
+}
+
 pub fn handle_iot(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: floci_core.AwsRequest) -> PlatformDispatchResult {
     finish_rest(try handle_iot_inner(mut s, mut rng, req), req.caller.request_id)
 }
 
 priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: floci_core.AwsRequest) -> Option<floci_core.AwsResponse> fails { floci_core.AwsError } {
-    let (raw_segs, segs, qp) = rest_req_parts(req)
-    let (acct, aws_region, req_id, pfx) = caller_scope(req)
-    let now_secs = req.caller.now_epoch_secs()
+    let (raw_segs, segs, qp) = rest_req_parts(req); let (acct, aws_region, req_id, pfx, now_secs) = caller_scope_now(req)
     if segs.is_empty() { return .None }
 
     if (segs.len() == 3u64 && segs[0] == "things" && segs[2] == "shadow") || segs[0] == "topics" || segs[0] == "retainedMessage" || (segs.len() >= 4u64 && segs[0] == "api" && segs[2] == "shadow") {
@@ -269,15 +279,13 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             return .Some(floci_core.ok_rest_wrap(200u16, "tags", kv_tags_upper_vec(tags), req_id))
         }
         if req.method is .Post {
-            let body = floci_core.parse_json_or_empty(req.body)
-            let arn = jstr(body, "resourceArn")
+            let body = floci_core.parse_json_or_empty(req.body); let arn = jstr(body, "resourceArn")
             if !iot_update_tags_by_arn(mut s, arn, parse_tags_any(body, "tags"), []) { fail floci_core.AwsError.not_found("ResourceNotFoundException", "Resource '$arn' not found.") }
             return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
         }
     }
     if segs.len() == 1u64 && segs[0] == "untag" && (req.method is .Post) {
-        let body = floci_core.parse_json_or_empty(req.body)
-        let arn = jstr(body, "resourceArn")
+        let body = floci_core.parse_json_or_empty(req.body); let arn = jstr(body, "resourceArn")
         if !iot_update_tags_by_arn(mut s, arn, Map.new(), floci_core.json_str_list(body, "tagKeys")) { fail floci_core.AwsError.not_found("ResourceNotFoundException", "Resource '$arn' not found.") }
         return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
     }
@@ -285,21 +293,14 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
     if segs[0] == "things" {
         if segs.len() == 1u64 && (req.method is .Get) {
             let page = floci_core.paginate_vec(map_prefix_values_sorted(s.iot_things, pfx), qp.get("nextToken"), qp.get_u64("maxResults") ?? 50u64, 50u64, 250u64)
-            let out: Vec<IotThingDto> = []
-            for t in page.items { out.push(to_iot_thing_dto(t, false)) }
-            return .Some(floci_core.ok_rest(200u16, IotListThingsRespDto { things: move out, next_token: page.next_token }, req_id))
+            return .Some(floci_core.ok_rest(200u16, IotListThingsRespDto { things: floci_core.map_vec(page.items, { t => to_iot_thing_dto(t, false) }), next_token: page.next_token }, req_id))
         }
         if segs.len() == 2u64 {
-            let tname = segs[1]
-            let tkey = scope_key(acct, aws_region, tname)
+            let (tname, tkey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
             if req.method is .Post {
-                let body = floci_core.parse_json_or_empty(req.body)
-                let ttype = floci_core.json_str(body, "thingTypeName")
-                let attrs = match floci_core.json_get(body, "attributePayload") { .Some(ap) => floci_core.json_str_map(ap, "attributes"), .None => Map.new() }
+                let body = floci_core.parse_json_or_empty(req.body); let (ttype, attrs) = (floci_core.json_str(body, "thingTypeName"), iot_attr_payload(body))
                 if s.iot_things.lookup_str(tkey) is .Some(ex) {
-                    if ex.thing_type_name == ttype && iot_maps_equal(ex.attributes, attrs) {
-                        return .Some(floci_core.ok_rest(200u16, IotThingIdRespDto { thing_name: ex.name, thing_arn: ex.arn, thing_id: ex.thing_id }, req_id))
-                    }
+                    if ex.thing_type_name == ttype && iot_maps_equal(ex.attributes, attrs) { return .Some(floci_core.ok_rest(200u16, IotThingIdRespDto { thing_name: ex.name, thing_arn: ex.arn, thing_id: ex.thing_id }, req_id)) }
                     fail floci_core.AwsError.conflict("ResourceAlreadyExistsException", "Thing '$tname' already exists with different properties.")
                 }
                 let (tid, arn) = (rng.next_uuid(), floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "thing/$tname"))
@@ -311,8 +312,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             if req.method is .Patch {
                 let body = floci_core.parse_json_or_empty(req.body)
                 if floci_core.json_i64(body, "expectedVersion") is .Some(ev) { if ev != t.version { fail floci_core.AwsError.conflict("VersionConflictException", "Expected version $ev does not match ${t.version}.") } }
-                if floci_core.json_bool(body, "removeThingType") ?? false { t.thing_type_name = .None }
-                else if floci_core.json_str(body, "thingTypeName") is .Some(tt) { t.thing_type_name = .Some(tt) }
+                if floci_core.json_bool(body, "removeThingType") ?? false { t.thing_type_name = .None } else if floci_core.json_str(body, "thingTypeName") is .Some(tt) { t.thing_type_name = .Some(tt) }
                 if floci_core.json_get(body, "attributePayload") is .Some(ap) {
                     let na = floci_core.json_str_map(ap, "attributes")
                     if floci_core.json_bool(ap, "merge") ?? false { floci_core.tags_apply_map(mut t.attributes, na) } else { t.attributes = na }
@@ -332,9 +332,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             let _ = map_get_or(s.iot_things, tkey, "ResourceNotFoundException", "Thing '${segs[1]}' not found.", 404u16)?
             let list = s.iot_thing_principals.lookup_str(tkey) ?? []
             if segs[2] == "principals-v2" && (req.method is .Get) {
-                let objs: Vec<IotThingPrincipalObjDto> = []
-                for p in list { objs.push(IotThingPrincipalObjDto { principal: p.clone(), thing_principal_type: "NON_EXCLUSIVE_THING" }) }
-                return .Some(floci_core.ok_rest_wrap(200u16, "thingPrincipalObjects", objs, req_id))
+                return .Some(floci_core.ok_rest_wrap(200u16, "thingPrincipalObjects", floci_core.map_vec(list, { pr => IotThingPrincipalObjDto { principal: pr.clone(), thing_principal_type: "NON_EXCLUSIVE_THING" } }), req_id))
             }
             if segs[2] == "principals" {
                 let p = iot_principal_param(req, qp)
@@ -345,40 +343,27 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
         }
         if segs.len() == 3u64 && segs[2] == "thing-groups" && (req.method is .Get) {
             let groups: Vec<IotGroupNameArnDto> = []
-            for tg in map_prefix_values_sorted(s.iot_thing_groups, pfx) {
-                if tg.members.contains(segs[1]) { groups.push(IotGroupNameArnDto { group_name: tg.name.clone(), group_arn: tg.arn.clone() }) }
-            }
+            for tg in map_prefix_values_sorted(s.iot_thing_groups, pfx) { if tg.members.contains(segs[1]) { groups.push(IotGroupNameArnDto { group_name: tg.name.clone(), group_arn: tg.arn.clone() }) } }
             return .Some(floci_core.ok_rest_wrap(200u16, "thingGroups", groups, req_id))
         }
     }
 
     if segs.len() == 2u64 && segs[0] == "principals" && (segs[1] == "things-v2" || segs[1] == "things") && (req.method is .Get) {
-        let p = iot_principal_param(req, qp)
-        let names: Vec<str> = []
-        for pair in s.iot_thing_principals.entries() {
-            if pair.0.starts_with(pfx) && pair.1.contains(p) { names.push(pair.0[pfx.len()..pair.0.len()].clone()) }
-        }
+        let p = iot_principal_param(req, qp); let names: Vec<str> = []
+        for pair in s.iot_thing_principals.entries() { if pair.0.starts_with(pfx) && pair.1.contains(p) { names.push(pair.0[pfx.len()..pair.0.len()].clone()) } }
         names.sort()
-        if segs[1] == "things-v2" {
-            let objs: Vec<IotPrincipalThingObjDto> = []
-            for n in names { objs.push(IotPrincipalThingObjDto { thing_name: n.clone(), thing_principal_type: "NON_EXCLUSIVE_THING" }) }
-            return .Some(floci_core.ok_rest_wrap(200u16, "principalThingObjects", objs, req_id))
-        }
+        if segs[1] == "things-v2" { return .Some(floci_core.ok_rest_wrap(200u16, "principalThingObjects", floci_core.map_vec(names, { n => IotPrincipalThingObjDto { thing_name: n.clone(), thing_principal_type: "NON_EXCLUSIVE_THING" } }), req_id)) }
         return .Some(floci_core.ok_rest_wrap(200u16, "things", names, req_id))
     }
 
     if segs[0] == "thing-types" {
         if segs.len() == 1u64 && (req.method is .Get) {
-            let items: Vec<IotThingTypeDto> = []
-            for tt in map_prefix_values_sorted(s.iot_thing_types, pfx) { items.push(to_iot_thing_type_dto(tt, false)) }
-            return .Some(floci_core.ok_rest_wrap(200u16, "thingTypes", items, req_id))
+            return .Some(floci_core.ok_rest_wrap(200u16, "thingTypes", prefix_mapped(s.iot_thing_types, pfx, { tt => to_iot_thing_type_dto(tt, false) }), req_id))
         }
         if segs.len() == 2u64 {
             let (name, key) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
             if req.method is .Post {
-                let body = floci_core.parse_json_or_empty(req.body)
-                let props = floci_core.json_get(body, "thingTypeProperties")
-                let (tid, arn) = (rng.next_uuid(), floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "thingtype/$name"))
+                let body = floci_core.parse_json_or_empty(req.body); let props = floci_core.json_get(body, "thingTypeProperties"); let (tid, arn) = (rng.next_uuid(), floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "thingtype/$name"))
                 let _ = s.iot_thing_types.put(key, IotThingType { account_id: acct, aws_region, name: name.clone(), type_id: tid.clone(), arn: arn.clone(), description: match props { .Some(p) => jstr(p, "thingTypeDescription"), .None => "" }, searchable_attributes: match props { .Some(p) => floci_core.json_str_list(p, "searchableAttributes"), .None => [] }, creation_date: now_secs, tags: parse_tags_any(body, "tags") })
                 return .Some(floci_core.ok_rest(200u16, IotCreateThingTypeRespDto { thing_type_name: name.clone(), thing_type_arn: arn, thing_type_id: tid }, req_id))
             }
@@ -406,32 +391,26 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
 
     if segs[0] == "thing-groups" {
         if segs.len() == 1u64 && (req.method is .Get) {
-            let groups: Vec<IotGroupNameArnDto> = []
-            for tg in map_prefix_values_sorted(s.iot_thing_groups, pfx) { groups.push(IotGroupNameArnDto { group_name: tg.name.clone(), group_arn: tg.arn.clone() }) }
-            return .Some(floci_core.ok_rest_wrap(200u16, "thingGroups", groups, req_id))
+            return .Some(floci_core.ok_rest_wrap(200u16, "thingGroups", prefix_mapped(s.iot_thing_groups, pfx, { tg => IotGroupNameArnDto { group_name: tg.name.clone(), group_arn: tg.arn.clone() } }), req_id))
         }
         if segs.len() == 2u64 && segs[1] == "addThingToThingGroup" && (req.method is .Put) {
-            let body = floci_core.parse_json_or_empty(req.body)
-            let (gname, tname) = (jstr(body, "thingGroupName"), jstr(body, "thingName"))
-            let gkey = scope_key(acct, aws_region, gname)
+            let body = floci_core.parse_json_or_empty(req.body); let (gname, tname) = (jstr(body, "thingGroupName"), jstr(body, "thingName")); let gkey = scope_key(acct, aws_region, gname)
             let tg = map_get_or(s.iot_thing_groups, gkey, "ResourceNotFoundException", "ThingGroup '$gname' not found.", 404u16)?
             if !tname.is_empty() && !tg.members.contains(tname) { tg.members.push(tname) }
             let _ = s.iot_thing_groups.put(gkey, move tg)
             return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
         }
         if segs.len() == 2u64 && segs[1] == "removeThingFromThingGroup" && (req.method is .Put) {
-            let body = floci_core.parse_json_or_empty(req.body)
-            let gkey = scope_key(acct, aws_region, jstr(body, "thingGroupName"))
+            let body = floci_core.parse_json_or_empty(req.body); let gkey = scope_key(acct, aws_region, jstr(body, "thingGroupName"))
             if s.iot_thing_groups.lookup_str(gkey) is .Some(tg) { tg.members = remove_str_from_vec(tg.members, jstr(body, "thingName")); let _ = s.iot_thing_groups.put(gkey, move tg) }
             return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
         }
         if segs.len() == 2u64 {
             let (gname, gkey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
             if req.method is .Post {
-                let body = floci_core.parse_json_or_empty(req.body)
-                let props = floci_core.json_get(body, "thingGroupProperties")
-                let (gid, arn) = (rng.next_uuid(), floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "thinggroup/$gname"))
-                let _ = s.iot_thing_groups.put(gkey, IotThingGroup { account_id: acct, aws_region, name: gname.clone(), group_id: gid.clone(), arn: arn.clone(), description: match props { .Some(p) => jstr(p, "thingGroupDescription"), .None => "" }, attributes: match props { .Some(p) => match floci_core.json_get(p, "attributePayload") { .Some(ap) => floci_core.json_str_map(ap, "attributes"), .None => Map.new() }, .None => Map.new() }, creation_date: now_secs, tags: parse_tags_any(body, "tags") })
+                let body = floci_core.parse_json_or_empty(req.body); let props = floci_core.json_get(body, "thingGroupProperties"); let (gid, arn) = (rng.next_uuid(), floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "thinggroup/$gname"))
+                let attrs = match props { .Some(p) => iot_attr_payload(p), .None => Map.new() }
+                let _ = s.iot_thing_groups.put(gkey, IotThingGroup { account_id: acct, aws_region, name: gname.clone(), group_id: gid.clone(), arn: arn.clone(), description: match props { .Some(p) => jstr(p, "thingGroupDescription"), .None => "" }, attributes: attrs, creation_date: now_secs, tags: parse_tags_any(body, "tags") })
                 return .Some(floci_core.ok_rest(200u16, IotCreateThingGroupRespDto { thing_group_name: gname.clone(), thing_group_arn: arn, thing_group_id: gid }, req_id))
             }
             if req.method is .Delete { let _ = s.iot_thing_groups.remove(gkey); return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id)) }
@@ -444,8 +423,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
                     if floci_core.json_str(p, "thingGroupDescription") is .Some(d) { tg.description = d }
                     if floci_core.json_get(p, "attributePayload") is .Some(ap) { tg.attributes = floci_core.json_str_map(ap, "attributes") }
                 }
-                tg.version += 1i64
-                let ver = tg.version
+                tg.version += 1i64; let ver = tg.version
                 let _ = s.iot_thing_groups.put(gkey, move tg)
                 return .Some(floci_core.ok_rest_wrap(200u16, "version", ver, req_id))
             }
@@ -458,12 +436,9 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
 
     if segs[0] == "domainConfigurations" {
         if segs.len() == 1u64 && (req.method is .Get) {
-            let fsvc = qp.get("serviceType") ?? ""
-            let items: Vec<IotDomainConfigSummaryDto> = []
+            let fsvc = qp.get("serviceType") ?? ""; let items: Vec<IotDomainConfigSummaryDto> = []
             if fsvc.is_empty() || fsvc == "DATA" { items.push(IotDomainConfigSummaryDto { domain_configuration_name: "iot:Data-ATS", service_type: "DATA" }) }
-            for dc in map_prefix_values_sorted(s.iot_domain_configs, pfx) {
-                if fsvc.is_empty() || dc.service_type == fsvc { items.push(IotDomainConfigSummaryDto { domain_configuration_name: dc.name.clone(), service_type: dc.service_type.clone() }) }
-            }
+            for dc in map_prefix_values_sorted(s.iot_domain_configs, pfx) { if fsvc.is_empty() || dc.service_type == fsvc { items.push(IotDomainConfigSummaryDto { domain_configuration_name: dc.name.clone(), service_type: dc.service_type.clone() }) } }
             return .Some(floci_core.ok_rest_wrap(200u16, "domainConfigurations", items, req_id))
         }
         if segs.len() == 2u64 {
@@ -481,14 +456,12 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             }
             let dc = map_get_or(s.iot_domain_configs, dkey, "ResourceNotFoundException", "Domain configuration '$dname' not found.", 404u16)?
             if req.method is .Get {
-                let certs: Vec<IotServerCertDto> = []
-                for carn in dc.server_cert_arns { certs.push(IotServerCertDto { server_certificate_arn: carn.clone(), server_certificate_status: "VALID" }) }
+                let certs = floci_core.map_vec(dc.server_cert_arns, { carn => IotServerCertDto { server_certificate_arn: carn.clone(), server_certificate_status: "VALID" } })
                 return .Some(floci_core.ok_rest(200u16, IotDescribeDomainConfigRespDto { domain_configuration_name: dc.name, domain_configuration_arn: dc.arn, domain_name: dc.domain_name, domain_configuration_status: dc.status, service_type: dc.service_type, domain_type: dc.domain_type, last_status_change_date: dc.last_status_change, server_certificates: move certs }, req_id))
             }
             if req.method is .Put {
                 if floci_core.json_str(floci_core.parse_json_or_empty(req.body), "domainConfigurationStatus") is .Some(st) { if !st.is_empty() { dc.status = st; dc.last_status_change = now_secs } }
-                let arn = dc.arn.clone()
-                let _ = s.iot_domain_configs.put(dkey, move dc)
+                let arn = dc.arn.clone(); let _ = s.iot_domain_configs.put(dkey, move dc)
                 return .Some(floci_core.ok_rest(200u16, IotDomainConfigNameArnDto { domain_configuration_name: dname.clone(), domain_configuration_arn: arn }, req_id))
             }
             if req.method is .Delete {
@@ -500,58 +473,45 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
     }
 
     if segs.len() == 2u64 && segs[0] == "certificate" && segs[1] == "register-no-ca" && (req.method is .Post) {
-        let body = floci_core.parse_json_or_empty(req.body)
-        let cert_pem = jstr(body, "certificatePem")
-        let trimmed = cert_pem.trim()
+        let body = floci_core.parse_json_or_empty(req.body); let cert_pem = jstr(body, "certificatePem"); let trimmed = cert_pem.trim()
         if !trimmed.is_empty() {
             for ex in map_prefix_values_sorted(s.iot_certs, pfx) {
-                if ex.cert_pem.trim() == trimmed {
-                    return .Some(floci_core.json_ok_rest(409u16, IotConflictResourceDto { message: "The certificate given in the request already exists.", resource_id: ex.cert_id.clone(), resource_arn: ex.arn.clone() }).with_header("x-amzn-errortype", "ResourceAlreadyExistsException").with_request_id(req_id))
-                }
+                if ex.cert_pem.trim() == trimmed { return .Some(floci_core.json_ok_rest(409u16, IotConflictResourceDto { message: "The certificate given in the request already exists.", resource_id: ex.cert_id.clone(), resource_arn: ex.arn.clone() }).with_header("x-amzn-errortype", "ResourceAlreadyExistsException").with_request_id(req_id)) }
             }
         }
-        let cid = rng.next_hex(64u64)
-        let arn = floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "cert/$cid")
-        store_iot_cert(mut s, acct, aws_region, cid, arn, cert_pem, floci_core.json_str_or(body, "status", "ACTIVE"), "SNI_ONLY", now_secs)
+        let cid = rng.next_hex(64u64); let arn = floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "cert/$cid")
+        store_iot_cert(mut s, acct, aws_region, cid.clone(), arn.clone(), cert_pem, floci_core.json_str_or(body, "status", "ACTIVE"), "SNI_ONLY", now_secs)
         return .Some(floci_core.ok_rest(200u16, IotCertCreateRespDto { certificate_arn: arn, certificate_id: cid, certificate_pem: "", key_pair: .None }, req_id))
     }
 
     if segs.len() == 1u64 && segs[0] == "keys-and-certificate" && (req.method is .Post) {
-        let cid = rng.next_hex(64u64)
-        let arn = floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "cert/$cid")
-        let cert_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA${cid}\n-----END CERTIFICATE-----\n"
+        let active = qp.get_bool("setAsActive") ?? false
+        let (cid, arn, cert_pem) = iot_issue_cert(mut s, mut rng, req, acct, aws_region, now_secs, active, "DEFAULT", "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA{CID}\n-----END CERTIFICATE-----\n")
         let pub_pem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A${cid}\n-----END PUBLIC KEY-----\n"
         let priv_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA${cid}\n-----END RSA PRIVATE KEY-----\n"
-        store_iot_cert(mut s, acct, aws_region, cid, arn, cert_pem, if qp.get_bool("setAsActive") ?? false { "ACTIVE" } else { "INACTIVE" }, "DEFAULT", now_secs)
         return .Some(floci_core.ok_rest(200u16, IotCertCreateRespDto { certificate_arn: arn, certificate_id: cid, certificate_pem: cert_pem, key_pair: .Some(IotKeyPairDto { public_key: pub_pem, private_key: priv_pem }) }, req_id))
     }
 
     if segs[0] == "certificates" {
         if segs.len() == 1u64 {
             if req.method is .Post {
-                let cid = rng.next_hex(64u64)
-                let arn = floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "cert/$cid")
-                let cert_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8ACSR${cid}\n-----END CERTIFICATE-----\n"
-                store_iot_cert(mut s, acct, aws_region, cid, arn, cert_pem, if qp.get_bool("setAsActive") ?? false { "ACTIVE" } else { "INACTIVE" }, "DEFAULT", now_secs)
+                let active = qp.get_bool("setAsActive") ?? false
+                let (cid, arn, cert_pem) = iot_issue_cert(mut s, mut rng, req, acct, aws_region, now_secs, active, "DEFAULT", "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8ACSR{CID}\n-----END CERTIFICATE-----\n")
                 return .Some(floci_core.ok_rest(200u16, IotCertCreateRespDto { certificate_arn: arn, certificate_id: cid, certificate_pem: cert_pem, key_pair: .None }, req_id))
             }
             if req.method is .Get {
-                let items: Vec<IotCertSummaryDto> = []
-                for c in map_prefix_values_sorted(s.iot_certs, pfx) { items.push(IotCertSummaryDto { certificate_arn: c.arn.clone(), certificate_id: c.cert_id.clone(), status: c.status.clone(), creation_date: c.creation_date }) }
-                return .Some(floci_core.ok_rest_wrap(200u16, "certificates", items, req_id))
+                return .Some(floci_core.ok_rest_wrap(200u16, "certificates", prefix_mapped(s.iot_certs, pfx, { c => IotCertSummaryDto { certificate_arn: c.arn.clone(), certificate_id: c.cert_id.clone(), status: c.status.clone(), creation_date: c.creation_date } }), req_id))
             }
         }
         if segs.len() == 2u64 {
-            let (cid, ckey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
-            let cert = map_get_or(s.iot_certs, ckey, "ResourceNotFoundException", "Certificate '$cid' not found.", 404u16)?
+            let (cid, ckey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1])); let cert = map_get_or(s.iot_certs, ckey, "ResourceNotFoundException", "Certificate '$cid' not found.", 404u16)?
             if req.method is .Get {
                 return .Some(floci_core.ok_rest_wrap(200u16, "certificateDescription", IotCertDescDto { certificate_arn: cert.arn, certificate_id: cert.cert_id, status: cert.status, certificate_pem: cert.cert_pem, certificate_mode: cert.certificate_mode, owned_by: acct, creation_date: cert.creation_date, last_modified_date: cert.creation_date }, req_id))
             }
             if req.method is .Put {
                 let ns = qp.get("newStatus") ?? ""
                 if ns != "ACTIVE" && ns != "INACTIVE" && ns != "REVOKED" && ns != "REGISTER_INACTIVE" { fail floci_core.AwsError.bad_request("InvalidRequestException", "Unsupported certificate status '$ns'.") }
-                cert.status = ns
-                let _ = s.iot_certs.put(ckey, move cert)
+                cert.status = ns; let _ = s.iot_certs.put(ckey, move cert)
                 return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
             }
             if req.method is .Delete {
@@ -564,9 +524,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
 
     if segs[0] == "policies" {
         if segs.len() == 1u64 && (req.method is .Get) {
-            let items: Vec<IotPolicySummaryDto> = []
-            for p in map_prefix_values_sorted(s.iot_policies, pfx) { items.push(IotPolicySummaryDto { policy_name: p.name.clone(), policy_arn: p.arn.clone() }) }
-            return .Some(floci_core.ok_rest_wrap(200u16, "policies", items, req_id))
+            return .Some(floci_core.ok_rest_wrap(200u16, "policies", prefix_mapped(s.iot_policies, pfx, { p => IotPolicySummaryDto { policy_name: p.name.clone(), policy_arn: p.arn.clone() } }), req_id))
         }
         if segs.len() == 2u64 {
             let (pname, pkey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
@@ -579,8 +537,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             }
             let pol = map_get_or(s.iot_policies, pkey, "ResourceNotFoundException", "Policy '$pname' not found.", 404u16)?
             if req.method is .Get {
-                let doc = "{}"
-                for v in pol.versions { if v.version_id == pol.default_version_id { doc = v.document.clone() } }
+                let doc = "{}"; for v in pol.versions { if v.version_id == pol.default_version_id { doc = v.document.clone() } }
                 return .Some(floci_core.ok_rest(200u16, IotPolicyRespDto { policy_name: pol.name, policy_arn: pol.arn, policy_document: doc, policy_version_id: "", default_version_id: pol.default_version_id, is_default_version: .None }, req_id))
             }
             if req.method is .Delete {
@@ -595,19 +552,14 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             if segs.len() == 3u64 {
                 if req.method is .Post {
                     let doc = floci_core.json_str_or(floci_core.parse_json_or_empty(req.body), "policyDocument", "{}")
-                    let set_def = qp.get_bool("setAsDefault") ?? false
-                    let vid = "${pol.next_version_num}"
-                    pol.next_version_num += 1u64
+                    let set_def = qp.get_bool("setAsDefault") ?? false; let vid = "${pol.next_version_num}"; pol.next_version_num += 1u64
                     if set_def { for i in 0..pol.versions.len() { pol.versions[i].is_default = false }; pol.default_version_id = vid.clone() }
                     pol.versions.push(IotPolicyVersion { version_id: vid.clone(), document: doc.clone(), is_default: set_def, create_date: now_secs })
-                    let arn = pol.arn.clone()
-                    let _ = s.iot_policies.put(pkey, move pol)
+                    let arn = pol.arn.clone(); let _ = s.iot_policies.put(pkey, move pol)
                     return .Some(floci_core.ok_rest(200u16, IotPolicyRespDto { policy_name: "", policy_arn: arn, policy_document: doc, policy_version_id: vid, default_version_id: "", is_default_version: .Some(set_def) }, req_id))
                 }
                 if req.method is .Get {
-                    let vers: Vec<IotPolicyVersionSummaryDto> = []
-                    for v in pol.versions { vers.push(IotPolicyVersionSummaryDto { version_id: v.version_id.clone(), is_default_version: v.is_default, create_date: v.create_date }) }
-                    return .Some(floci_core.ok_rest_wrap(200u16, "policyVersions", vers, req_id))
+                    return .Some(floci_core.ok_rest_wrap(200u16, "policyVersions", floci_core.map_vec(pol.versions, { v => IotPolicyVersionSummaryDto { version_id: v.version_id.clone(), is_default_version: v.is_default, create_date: v.create_date } }), req_id))
                 }
             }
             if segs.len() == 4u64 {
@@ -617,19 +569,15 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
                     fail floci_core.AwsError.not_found("ResourceNotFoundException", "Policy version '$vid' not found.")
                 }
                 if req.method is .Patch {
-                    let found = false
-                    for i in 0..pol.versions.len() { if pol.versions[i].version_id == vid { found = true } }
+                    let found = false; for i in 0..pol.versions.len() { if pol.versions[i].version_id == vid { found = true } }
                     if !found { fail floci_core.AwsError.not_found("ResourceNotFoundException", "Policy version '$vid' not found.") }
                     for i in 0..pol.versions.len() { pol.versions[i].is_default = pol.versions[i].version_id == vid }
-                    pol.default_version_id = vid.clone()
-                    let _ = s.iot_policies.put(pkey, move pol)
+                    pol.default_version_id = vid.clone(); let _ = s.iot_policies.put(pkey, move pol)
                     return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
                 }
                 if req.method is .Delete {
-                    let next_vers: Vec<IotPolicyVersion> = []
-                    for v in pol.versions { if v.version_id != vid { next_vers.push(v.clone()) } }
-                    pol.versions = next_vers
-                    let _ = s.iot_policies.put(pkey, move pol)
+                    let next_vers: Vec<IotPolicyVersion> = []; for v in pol.versions { if v.version_id != vid { next_vers.push(v.clone()) } }
+                    pol.versions = next_vers; let _ = s.iot_policies.put(pkey, move pol)
                     return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
                 }
             }
@@ -640,24 +588,13 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
         let pkey = scope_key(acct, aws_region, segs[1])
         let pol = map_get_or(s.iot_policies, pkey, "ResourceNotFoundException", "Policy '${segs[1]}' not found.", 404u16)?
         let target = floci_core.json_str(floci_core.parse_json_or_empty(req.body), "target") ?? (qp.get("target") ?? "")
-        if req.method is .Put {
-            if !target.is_empty() && !pol.targets.contains(target) { pol.targets.push(target) }
-            let _ = s.iot_policies.put(pkey, move pol)
-            return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
-        }
-        if req.method is .Post {
-            pol.targets = remove_str_from_vec(pol.targets, target)
-            let _ = s.iot_policies.put(pkey, move pol)
-            return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
-        }
+        if req.method is .Put { if !target.is_empty() && !pol.targets.contains(target) { pol.targets.push(target) }; let _ = s.iot_policies.put(pkey, move pol); return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id)) }
+        if req.method is .Post { pol.targets = remove_str_from_vec(pol.targets, target); let _ = s.iot_policies.put(pkey, move pol); return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id)) }
     }
 
     if segs.len() >= 2u64 && segs[0] == "attached-policies" && ((req.method is .Get) || (req.method is .Post)) {
-        let target = join_decoded_tail(raw_segs, 1u64)
-        let items: Vec<IotPolicySummaryDto> = []
-        for p in map_prefix_values_sorted(s.iot_policies, pfx) {
-            if p.targets.contains(target) { items.push(IotPolicySummaryDto { policy_name: p.name.clone(), policy_arn: p.arn.clone() }) }
-        }
+        let target = join_decoded_tail(raw_segs, 1u64); let items: Vec<IotPolicySummaryDto> = []
+        for p in map_prefix_values_sorted(s.iot_policies, pfx) { if p.targets.contains(target) { items.push(IotPolicySummaryDto { policy_name: p.name.clone(), policy_arn: p.arn.clone() }) } }
         return .Some(floci_core.ok_rest_wrap(200u16, "policies", items, req_id))
     }
 
@@ -668,16 +605,14 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
 
     if segs[0] == "rules" {
         if segs.len() == 1u64 && (req.method is .Get) {
-            let items: Vec<IotTopicRuleSummaryDto> = []
-            for r in map_prefix_values_sorted(s.iot_rules, pfx) { items.push(IotTopicRuleSummaryDto { rule_arn: r.arn.clone(), rule_name: r.name.clone(), topic_pattern: r.sql.clone(), created_at: r.created_at, rule_disabled: r.rule_disabled }) }
-            return .Some(floci_core.ok_rest_wrap(200u16, "rules", items, req_id))
+            return .Some(floci_core.ok_rest_wrap(200u16, "rules", prefix_mapped(s.iot_rules, pfx, { r => IotTopicRuleSummaryDto { rule_arn: r.arn.clone(), rule_name: r.name.clone(), topic_pattern: r.sql.clone(), created_at: r.created_at, rule_disabled: r.rule_disabled } }), req_id))
         }
         if segs.len() == 2u64 {
             let (rname, rkey) = (segs[1].clone(), scope_key(acct, aws_region, segs[1]))
             if req.method is .Post {
                 map_ensure_absent(s.iot_rules, rkey, "ResourceAlreadyExistsException", "TopicRule '$rname' already exists.", 409u16)?
                 let body = floci_core.parse_json_or_empty(req.body)
-                let _ = s.iot_rules.put(rkey, IotTopicRule { account_id: acct, aws_region: aws_region.clone(), name: rname.clone(), arn: floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "rule/$rname"), sql: jstr(body, "sql"), description: jstr(body, "description"), rule_disabled: floci_core.json_bool(body, "ruleDisabled") ?? false, actions_json: match floci_core.json_get(body, "actions") { .Some(v) => v.encode(), .None => "[]" }, created_at: now_secs })
+                let _ = s.iot_rules.put(rkey, IotTopicRule { account_id: acct, aws_region: aws_region.clone(), name: rname.clone(), arn: floci_core.build_arn(req.caller.partition, "iot", aws_region, acct, "rule/$rname"), sql: jstr(body, "sql"), description: jstr(body, "description"), rule_disabled: floci_core.json_bool(body, "ruleDisabled") ?? false, actions_json: jraw(body, "actions", "[]"), created_at: now_secs })
                 return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
             }
             if req.method is .Delete { let _ = s.iot_rules.remove(rkey); return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id)) }
@@ -686,8 +621,7 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
                 return .Some(floci_core.ok_rest(200u16, IotGetRuleRespDto { rule_arn: r.arn, rule: IotTopicRuleBodyDto { rule_name: r.name, sql: r.sql, description: r.description, created_at: r.created_at, actions: raw_json_val(r.actions_json, "[]"), rule_disabled: r.rule_disabled } }, req_id))
             }
             if req.method is .Patch {
-                let r = map_get_or(s.iot_rules, rkey, "ResourceNotFoundException", "Rule '$rname' not found.", 404u16)?
-                let body = floci_core.parse_json_or_empty(req.body)
+                let r = map_get_or(s.iot_rules, rkey, "ResourceNotFoundException", "Rule '$rname' not found.", 404u16)?; let body = floci_core.parse_json_or_empty(req.body)
                 if floci_core.json_str(body, "sql") is .Some(v) { r.sql = v }
                 if floci_core.json_str(body, "description") is .Some(v) { r.description = v }
                 if floci_core.json_bool(body, "ruleDisabled") is .Some(v) { r.rule_disabled = v }
@@ -697,10 +631,8 @@ priv fn handle_iot_inner(mut s: IotS3ExtState, mut rng: floci_core.Rng64, req: f
             }
         }
         if segs.len() == 3u64 && (req.method is .Post) && (segs[2] == "enable" || segs[2] == "disable") {
-            let rkey = scope_key(acct, aws_region, segs[1])
-            let r = map_get_or(s.iot_rules, rkey, "ResourceNotFoundException", "Rule not found.", 404u16)?
-            r.rule_disabled = segs[2] == "disable"
-            let _ = s.iot_rules.put(rkey, move r)
+            let rkey = scope_key(acct, aws_region, segs[1]); let r = map_get_or(s.iot_rules, rkey, "ResourceNotFoundException", "Rule not found.", 404u16)?
+            r.rule_disabled = segs[2] == "disable"; let _ = s.iot_rules.put(rkey, move r)
             return .Some(floci_core.AwsResponse.json(200u16, "{}").with_request_id(req_id))
         }
     }

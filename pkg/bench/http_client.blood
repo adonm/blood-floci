@@ -7,39 +7,11 @@ priv const SIGV4_REGION: str = "us-east-1"
 priv const SIGV4_ACCESS_KEY: str = "test"
 priv const SIGV4_SECRET_KEY: str = "test"
 
-/// Parsed HTTP/1.1 response returned by `parse_http_response` and `HttpClient`.
-@derive(Eq, Show)
-pub struct HttpResponse { pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub close_requested: bool }
-
-/// Incremental state returned while parsing a buffered HTTP/1.1 response.
-@derive(Eq, Show)
-pub enum HttpParseState { Incomplete, Complete { response: HttpResponse, consumed: u64 }, Malformed(str) }
-
 priv fn now_instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
 priv fn elapsed_ms(t0: std.time.Instant) -> f64 needs { std.sys.Clock } { std.time.since(t0, now_instant()).ns.to_f64() / 1_000_000.0 }
 
-/// Parses an HTTP/1.1 response from `buf`, supporting `Content-Length`, `Transfer-Encoding: chunked`,
-/// and close-delimited bodies when `eof` is true.
-pub fn parse_http_response_eof(buf: [u8], eof: bool) -> HttpParseState {
-    match floci_core.http1_parse_response_eof(buf, eof) {
-        .Incomplete => .Incomplete,
-        .Complete { response: r, consumed } => .Complete {
-            response: HttpResponse { status: r.status, headers: r.headers, body: r.body, close_requested: r.close_requested },
-            consumed,
-        },
-        .Malformed(msg) => .Malformed(msg),
-    }
-}
-
-/// Parses a complete HTTP/1.1 response frame from an in-progress keep-alive buffer.
-pub fn parse_http_response(buf: [u8]) -> HttpParseState { parse_http_response_eof(buf, false) }
-
 /// Structured parameters for signing an HTTP/1.1 AWS request with SigV4.
-@derive(Eq, Show)
-pub struct SigV4Request {
-    pub method: str, pub path: str, pub host_header: str, pub service: str,
-    pub amz_target: Option<str> = .None, pub content_type: Option<str> = .None, pub sign_payload: bool = true,
-}
+@derive(Eq, Show) pub struct SigV4Request { pub method: str, pub path: str, pub host_header: str, pub service: str, pub amz_target: Option<str> = .None, pub content_type: Option<str> = .None, pub sign_payload: bool = true }
 
 /// Builds a complete HTTP/1.1 keep-alive request signed with AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
 pub fn build_sigv4_request(req: SigV4Request, body: [u8]) -> Vec<u8> {
@@ -50,62 +22,44 @@ pub fn build_sigv4_request(req: SigV4Request, body: [u8]) -> Vec<u8> {
     if req.amz_target is .Some(t) { ch.push("x-amz-target:$t\n"); sh.push(";x-amz-target") }
     let canon = "${req.method}\n${req.path}\n\n$ch\n$sh\n$payload_hash"
     let scope = "$SIGV4_DATE/$SIGV4_REGION/${req.service}/aws4_request"
-    let sig = floci_core.compute_sigv4_signature(
-        SIGV4_SECRET_KEY, SIGV4_DATE, SIGV4_REGION, req.service,
-        "AWS4-HMAC-SHA256\n$SIGV4_AMZ_DATE\n$scope\n${floci_core.sha256_hex(std.bytes.of_str(canon))}",
-    )
-    let out = std.bytes.Bytes.with_capacity(512u64 + body.len())
-    out.push_str("${req.method} ${req.path} HTTP/1.1\r\nHost: ${req.host_header}\r\nConnection: keep-alive\r\nX-Amz-Date: $SIGV4_AMZ_DATE\r\n")
-    if !req.sign_payload { out.push_str("X-Amz-Content-Sha256: $payload_hash\r\n") }
-    if req.amz_target is .Some(t) { out.push_str("X-Amz-Target: $t\r\n") }
-    if req.content_type is .Some(ct) { out.push_str("Content-Type: $ct\r\n") }
-    out.push_str("Authorization: AWS4-HMAC-SHA256 Credential=$SIGV4_ACCESS_KEY/$scope, SignedHeaders=$sh, Signature=$sig\r\nContent-Length: ${body.len()}\r\n\r\n")
-    out.push_bytes(body)
-    std.bytes.Bytes.into_vec(move out)
+    let sig_str = "AWS4-HMAC-SHA256\n$SIGV4_AMZ_DATE\n$scope\n${floci_core.sha256_hex(std.bytes.of_str(canon))}"
+    let sig = floci_core.compute_sigv4_signature(SIGV4_SECRET_KEY, SIGV4_DATE, SIGV4_REGION, req.service, sig_str)
+    let headers: Vec<(str, str)> = [("Connection", "keep-alive"), ("X-Amz-Date", SIGV4_AMZ_DATE)]
+    if !req.sign_payload { headers.push(("X-Amz-Content-Sha256", payload_hash.clone())) }
+    if req.amz_target is .Some(t) { headers.push(("X-Amz-Target", t.clone())) }
+    if req.content_type is .Some(ct) { headers.push(("Content-Type", ct.clone())) }
+    headers.push(("Authorization", "AWS4-HMAC-SHA256 Credential=$SIGV4_ACCESS_KEY/$scope, SignedHeaders=$sh, Signature=$sig"))
+    headers.push(("Content-Length", "${body.len()}"))
+    floci_core.http1_build_request(req.method, req.path, req.host_header, headers, body, "")
 }
 
 /// Persistent HTTP/1.1 keep-alive client over raw loopback TCP with transparent reconnect.
 pub linear struct HttpClient { pub host_header: str, priv port: u16, priv fd: Option<std.os.Fd>, priv rx: std.bytes.Bytes }
 
 /// Creates a disconnected keep-alive HTTP client targeting `127.0.0.1:<port>`.
-pub fn HttpClient.new(port: u16) -> HttpClient {
-    HttpClient { host_header: "127.0.0.1:$port", port, fd: .None, rx: std.bytes.Bytes.with_capacity(65536u64) }
-}
+pub fn HttpClient.new(port: u16) -> HttpClient { HttpClient { host_header: "127.0.0.1:$port", port, fd: .None, rx: std.bytes.Bytes.with_capacity(65536u64) } }
 
-priv fn close_opt_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
-    if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
-}
+priv fn close_opt_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } { if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) } }
 
 /// Closes any open TCP socket held by this client.
-pub fn HttpClient.close(move c: HttpClient) needs { std.sys.Net } {
-    let HttpClient { host_header: _, port: _, fd, rx: _ } = move c
-    close_opt_fd(move fd)
-}
+pub fn HttpClient.close(move c: HttpClient) needs { std.sys.Net } { let HttpClient { host_header: _, port: _, fd, rx: _ } = move c; close_opt_fd(move fd) }
 
 priv fn HttpClient.connect_fresh(mut c: HttpClient) needs { std.sys.Net } fails { Error } {
     close_opt_fd(std.mem.replace(mut c.fd, .None)); c.rx.clear()
-    let sock = connect_loopback(c.port, 5i64, 0i64) catch { e => fail Error.Http("connect to 127.0.0.1:${c.port} failed: $e") }
-    close_opt_fd(std.mem.replace(mut c.fd, .Some(move sock)))
+    let sock = connect_loopback(c.port, 5i64, 0i64) catch { e => fail Error.Http("connect to 127.0.0.1:${c.port} failed: $e") }; close_opt_fd(std.mem.replace(mut c.fd, .Some(move sock)))
 }
 
 priv fn compact_rx(mut rx: std.bytes.Bytes, consumed: u64) {
     if consumed >= rx.len() { rx.clear(); return }
-    let next = std.bytes.Bytes.with_capacity(rx.len() - consumed)
-    let v = rx.view_of()
-    next.push_bytes(v[consumed..rx.len()])
-    rx = next
+    let next = std.bytes.Bytes.with_capacity(rx.len() - consumed); let v = rx.view_of(); next.push_bytes(v[consumed..rx.len()]); rx = next
 }
 
-priv enum ExchangeOutcome { Response(HttpResponse), RetryConnection }
+priv enum ExchangeOutcome { Response(floci_core.Http1Response), RetryConnection }
 
 priv fn finish_eof_response(mut rx: std.bytes.Bytes, reused: bool) -> ExchangeOutcome fails { Error } {
     if rx.is_empty() && reused { return .RetryConnection }
-    let parsed = parse_http_response_eof(rx.view_of(), true); rx.clear()
-    match parsed {
-        .Complete { response, consumed: _ } => .Response(response),
-        .Incomplete => fail Error.Http("unexpected EOF while reading HTTP response"),
-        .Malformed(msg) => fail Error.Http("malformed HTTP response at EOF: $msg"),
-    }
+    let parsed = floci_core.http1_parse_response_eof(rx.view_of(), true); rx.clear()
+    match parsed { .Complete { response, consumed: _ } => .Response(response), .Incomplete => fail Error.Http("unexpected EOF while reading HTTP response"), .Malformed(msg) => fail Error.Http("malformed HTTP response at EOF: $msg") }
 }
 
 priv fn HttpClient.exchange_once(mut c: HttpClient, req_bytes: [u8], reused: bool) -> ExchangeOutcome needs { std.sys.Net } fails { Error } {
@@ -116,19 +70,17 @@ priv fn HttpClient.exchange_once(mut c: HttpClient, req_bytes: [u8], reused: boo
         fail Error.Http("HTTP send failed: $e")
     }
     loop {
-        match parse_http_response(c.rx.view_of()) {
+        match floci_core.http1_parse_response(c.rx.view_of()) {
             .Complete { response, consumed } => {
                 compact_rx(mut c.rx, consumed)
-                if response.close_requested { std.sys.Net.close_quiet(move sock); c.rx.clear() }
-                else { close_opt_fd(std.mem.replace(mut c.fd, .Some(move sock))) }
+                if response.close_requested { std.sys.Net.close_quiet(move sock); c.rx.clear() } else { close_opt_fd(std.mem.replace(mut c.fd, .Some(move sock))) }
                 return .Response(response)
             },
             .Malformed(msg) => { std.sys.Net.close_quiet(move sock); c.rx.clear(); fail Error.Http("malformed HTTP response: $msg") },
             .Incomplete => {
                 let n = std.sys.Net.recv_upto(sock, mut c.rx, 65536u64) catch {
                     e => {
-                        let retry = reused && c.rx.is_empty()
-                        std.sys.Net.close_quiet(move sock); c.rx.clear()
+                        let retry = reused && c.rx.is_empty(); std.sys.Net.close_quiet(move sock); c.rx.clear()
                         if retry { return .RetryConnection }
                         fail Error.Http("HTTP recv failed: $e")
                     }
@@ -140,14 +92,13 @@ priv fn HttpClient.exchange_once(mut c: HttpClient, req_bytes: [u8], reused: boo
 }
 
 /// Sends a pre-encoded HTTP/1.1 request, automatically reconnecting once if a keep-alive socket closed.
-pub fn HttpClient.send_raw(mut c: HttpClient, req_bytes: [u8]) -> HttpResponse needs { std.sys.Net } fails { Error } {
+pub fn HttpClient.send_raw(mut c: HttpClient, req_bytes: [u8]) -> floci_core.Http1Response needs { std.sys.Net } fails { Error } {
     let reused = c.fd is .Some(_)
     if !reused { c.connect_fresh()? }
     if c.exchange_once(req_bytes, reused)? is .Response(resp) { return resp }
     c.connect_fresh()?
     match c.exchange_once(req_bytes, false)? {
-        .Response(resp) => resp,
-        .RetryConnection => fail Error.Http("HTTP reconnect failed"),
+        .Response(resp) => resp, .RetryConnection => fail Error.Http("HTTP reconnect failed"),
     }
 }
 
@@ -159,14 +110,12 @@ pub fn probe_health(port: u16) -> bool needs { std.sys.Net } {
     if (try std.sys.Net.send(sock, std.bytes.of_str(req))) is .Err(_) { return false }
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     loop {
-        match parse_http_response(rx.view_of()) {
+        match floci_core.http1_parse_response(rx.view_of()) {
             .Complete { response, consumed: _ } => return response.status == 200u16,
             .Malformed(_) => return false,
             .Incomplete => {
                 let n = std.sys.Net.recv_upto(sock, mut rx, 4096u64) catch { std.sys.IoError { .. } => return false }
-                if n == 0u64 {
-                    return parse_http_response_eof(rx.view_of(), true) is .Complete { response, consumed: _ } && response.status == 200u16
-                }
+                if n == 0u64 { return floci_core.http1_parse_response_eof(rx.view_of(), true) is .Complete { response, consumed: _ } && response.status == 200u16 }
             },
         }
     }
