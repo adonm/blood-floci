@@ -274,3 +274,142 @@ test "dynamodb attr value and snapshot json roundtrip properties" {
     verify.property(name: "dynamodb_snapshot_json_roundtrip", seed: 7075u64, trials: 25u64) { mut t => floci_core.test_json_roundtrip_eq<DynamoDbSnapshot>(std.Draw.draw<DynamoDbSnapshot>(mut t)) }
     verify.property(name: "dynamodb_entity_item_json_roundtrip", seed: 7076u64, trials: 25u64) { mut t => floci_core.test_json_roundtrip_eq<DynamoDbEntityItemSnap>(std.Draw.draw<DynamoDbEntityItemSnap>(mut t)) }
 }
+
+// 6. Stateful Model + Conformance: PutItem/UpdateItem/DeleteItem + Query/Scan/GSI Consistency
+@derive(Copy, Eq, Hash)
+priv struct DdbIdxState { pub table_exists: bool, pub s0: u8, pub s1: u8 }
+
+@derive(Copy, Eq)
+priv enum DdbIdxAct { CreateTable, Put { slot: u8, cat: u8 }, FlipCat { slot: u8 }, Delete { slot: u8 } }
+
+@derive(Copy)
+priv struct DdbIdxModel {}
+
+priv fn ddb_cat_name(cat: u8) -> str { if cat == 1u8 { "A" } else { "B" } }
+
+impl verify.Model<DdbIdxState, DdbIdxAct> for DdbIdxModel {
+    fn init(_m: Self, mut out: Vec<DdbIdxState>) { out.push(DdbIdxState { table_exists: false, s0: 0u8, s1: 0u8 }) }
+
+    fn actions(_m: Self, s: DdbIdxState, mut out: Vec<DdbIdxAct>) {
+        if !s.table_exists { out.push(.CreateTable); return }
+        for slot in 0u8..2u8 {
+            out.push(.Put { slot, cat: 1u8 }); out.push(.Put { slot, cat: 2u8 })
+            out.push(.FlipCat { slot }); out.push(.Delete { slot })
+        }
+    }
+
+    fn step(_m: Self, s: DdbIdxState, a: DdbIdxAct) -> Option<DdbIdxState> {
+        match a {
+            .CreateTable => if s.table_exists { .None } else { .Some(DdbIdxState { table_exists: true, s0: 0u8, s1: 0u8 }) },
+            .Put { slot, cat } => {
+                if !s.table_exists { return .None }
+                .Some(DdbIdxState { table_exists: true, s0: if slot == 0u8 { cat } else { s.s0 }, s1: if slot == 0u8 { s.s1 } else { cat } })
+            },
+            .FlipCat { slot } => {
+                if !s.table_exists { return .None }
+                let cur = if slot == 0u8 { s.s0 } else { s.s1 }
+                if cur == 0u8 { return .Some(s) }
+                let nxt = if cur == 1u8 { 2u8 } else { 1u8 }
+                .Some(DdbIdxState { table_exists: true, s0: if slot == 0u8 { nxt } else { s.s0 }, s1: if slot == 0u8 { s.s1 } else { nxt } })
+            },
+            .Delete { slot } => {
+                if !s.table_exists { return .None }
+                .Some(DdbIdxState { table_exists: true, s0: if slot == 0u8 { 0u8 } else { s.s0 }, s1: if slot == 0u8 { s.s1 } else { 0u8 } })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: DdbIdxState, mut broken: Vec<verify.FailureId>) {
+        if !s.table_exists && (s.s0 != 0u8 || s.s1 != 0u8) { broken.push(verify.FailureId.invariant("table", .Custom("gsi_item_without_table"))) }
+        if s.s0 > 2u8 || s.s1 > 2u8 { broken.push(verify.FailureId.invariant("gsi", .Custom("gsi_query_scan_drift"))) }
+    }
+}
+
+impl verify.Named<DdbIdxAct> for DdbIdxModel {
+    fn action_name(_m: Self, a: DdbIdxAct) -> str {
+        match a { .CreateTable => "CreateTable", .Put { .. } => "PutItem", .FlipCat { .. } => "UpdateItem", .Delete { .. } => "DeleteItem" }
+    }
+}
+
+priv struct DdbIdxSut { pub state: DynamoDbState, pub drop_delete: bool }
+
+priv fn ddb_gsi_query_count(s: DynamoDbState, cat: str) -> u64 {
+    let req = ddb_req("{\"TableName\":\"gsi_items\",\"IndexName\":\"by_cat\",\"KeyConditionExpression\":\"cat = :c\",\"ExpressionAttributeValues\":{\":c\":{\"S\":\"$cat\"}}}")
+    let resp = handle_query(s, req, floci_core.parse_json_or_empty(req.body)) catch { e => amz10_err(req, e) }
+    if resp.status != 200u16 { return 999u64 }
+    floci_core.json_list(floci_core.parse_json_or_empty(resp.body), "Items").len()
+}
+
+impl verify.Sut<DdbIdxState, DdbIdxAct> for DdbIdxSut {
+    fn reset(mut sut: Self) { sut.state = DynamoDbState.new(41u64) }
+
+    fn apply(mut sut: Self, a: DdbIdxAct) fails { verify.Refused } {
+        match a {
+            .CreateTable => {
+                let body = "{\"TableName\":\"gsi_items\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"sk\",\"KeyType\":\"RANGE\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"},{\"AttributeName\":\"sk\",\"AttributeType\":\"N\"},{\"AttributeName\":\"cat\",\"AttributeType\":\"S\"}],\"GlobalSecondaryIndexes\":[{\"IndexName\":\"by_cat\",\"KeySchema\":[{\"AttributeName\":\"cat\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"sk\",\"KeyType\":\"RANGE\"}],\"Projection\":{\"ProjectionType\":\"ALL\"}}],\"BillingMode\":\"PAY_PER_REQUEST\"}"
+                if sut.state.handle("CreateTable", ddb_req(body)).status != 200u16 { fail verify.Refused {} }
+            },
+            .Put { slot, cat } => {
+                let sk = slot.to_u64() + 1u64
+                let cname = ddb_cat_name(cat)
+                if sut.state.handle("PutItem", ddb_req("{\"TableName\":\"gsi_items\",\"Item\":{\"pk\":{\"S\":\"p\"},\"sk\":{\"N\":\"$sk\"},\"cat\":{\"S\":\"$cname\"}}}")).status != 200u16 { fail verify.Refused {} }
+            },
+            .FlipCat { slot } => {
+                let sk = slot.to_u64() + 1u64
+                let cur_req = ddb_req("{\"TableName\":\"gsi_items\",\"Key\":{\"pk\":{\"S\":\"p\"},\"sk\":{\"N\":\"$sk\"}}}")
+                let cur_resp = sut.state.handle("GetItem", cur_req)
+                let cur_cat = match floci_core.json_get(floci_core.parse_json_or_empty(cur_resp.body), "Item") {
+                    .Some(it) => match floci_core.json_get(it, "cat") { .Some(c) => floci_core.json_str_or(c, "S", ""), .None => "" },
+                    .None => "",
+                }
+                if cur_cat.is_empty() { return }
+                let next_cat = if cur_cat == "A" { "B" } else { "A" }
+                let upd = "{\"TableName\":\"gsi_items\",\"Key\":{\"pk\":{\"S\":\"p\"},\"sk\":{\"N\":\"$sk\"}},\"UpdateExpression\":\"SET cat = :c\",\"ConditionExpression\":\"attribute_exists(pk)\",\"ExpressionAttributeValues\":{\":c\":{\"S\":\"$next_cat\"}}}"
+                ddb_allow_err(sut.state.handle("UpdateItem", ddb_req(upd)), "ConditionalCheckFailedException")?
+            },
+            .Delete { slot } => {
+                if sut.drop_delete { return }
+                let sk = slot.to_u64() + 1u64
+                if sut.state.handle("DeleteItem", ddb_req("{\"TableName\":\"gsi_items\",\"Key\":{\"pk\":{\"S\":\"p\"},\"sk\":{\"N\":\"$sk\"}}}")).status != 200u16 { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DdbIdxState {
+        let dreq = ddb_req("{\"TableName\":\"gsi_items\"}")
+        let desc = handle_describe_table(sut.state, dreq, floci_core.parse_json_or_empty(dreq.body)) catch { e => amz10_err(dreq, e) }
+        if desc.status != 200u16 { return DdbIdxState { table_exists: false, s0: 0u8, s1: 0u8 } }
+        let qreq = ddb_req("{\"TableName\":\"gsi_items\",\"KeyConditionExpression\":\"pk = :p\",\"ExpressionAttributeValues\":{\":p\":{\"S\":\"p\"}}}")
+        let qresp = handle_query(sut.state, qreq, floci_core.parse_json_or_empty(qreq.body)) catch { e => amz10_err(qreq, e) }
+        let sreq = ddb_req("{\"TableName\":\"gsi_items\"}")
+        let sresp = handle_scan(sut.state, sreq, floci_core.parse_json_or_empty(sreq.body)) catch { e => amz10_err(sreq, e) }
+        if qresp.status != 200u16 || sresp.status != 200u16 { return DdbIdxState { table_exists: true, s0: 255u8, s1: 255u8 } }
+        let qitems = floci_core.json_list(floci_core.parse_json_or_empty(qresp.body), "Items")
+        let sitems = floci_core.json_list(floci_core.parse_json_or_empty(sresp.body), "Items")
+        if qitems.len() != sitems.len() { return DdbIdxState { table_exists: true, s0: 255u8, s1: 255u8 } }
+        let s0: u8 = 0u8; let s1: u8 = 0u8; let cnt_a: u64 = 0u64; let cnt_b: u64 = 0u64
+        for it in qitems {
+            let sk_s = match floci_core.json_get(it, "sk") { .Some(v) => floci_core.json_str_or(v, "N", ""), .None => "" }
+            let cat_s = match floci_core.json_get(it, "cat") { .Some(v) => floci_core.json_str_or(v, "S", ""), .None => "" }
+            let code: u8 = if cat_s == "A" { cnt_a += 1u64; 1u8 } else if cat_s == "B" { cnt_b += 1u64; 2u8 } else { 255u8 }
+            if sk_s == "1" { s0 = code } else if sk_s == "2" { s1 = code } else { return DdbIdxState { table_exists: true, s0: 255u8, s1: 255u8 } }
+        }
+        if ddb_gsi_query_count(sut.state, "A") != cnt_a || ddb_gsi_query_count(sut.state, "B") != cnt_b {
+            return DdbIdxState { table_exists: true, s0: 255u8, s1: 255u8 }
+        }
+        DdbIdxState { table_exists: true, s0, s1 }
+    }
+}
+
+test "dynamodb verify model put update delete query scan and gsi consistency" {
+    let sp = verify.spec<DdbIdxModel, DdbIdxState, DdbIdxAct>(DdbIdxModel {})
+    let explored = sp.try_explore(.{ name: "ddb_gsi_consistency" })
+    explored.verdict.assert_proved()
+    assert match explored.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == 10u64, _ => false }
+
+    let sut = DdbIdxSut { state: DynamoDbState.new(41u64), drop_delete: false }
+    sp.conform(explored.space, mut sut, .{ name: "ddb_gsi_conform" })
+
+    let m_del = DdbIdxSut { state: DynamoDbState.new(41u64), drop_delete: true }
+    verify.assert_all_break([verify.breaks("drop_delete_breaks_query_scan_gsi", sp.try_conform(explored.space, mut m_del, .{ name: "ddb_gsi_mut_del" }), .{ kind: .Some(.ConformDrift) })])
+}
