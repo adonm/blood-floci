@@ -229,20 +229,34 @@ pub fn sync_cluster_listener(s: RdsState, mut rt: RdsSqlRuntime, c: DbClusterRec
     })
 }
 
-priv fn find_cluster_key(s: RdsState, account_id: str, aws_region: str, id_or_arn: str) -> Option<str> {
+priv fn find_key_by_id_or_arn<T>(
+    table: Map<str, T>, account_id: str, aws_region: str, id_or_arn: str, get_arn: (T) -> str,
+) -> Option<str> {
     let direct = scoped_key(account_id, aws_region, id_or_arn)
-    if s.clusters.contains(direct) { return .Some(direct) }
+    if table.contains(direct) { return .Some(direct) }
     if id_or_arn.starts_with("arn:") {
-        for k in s.clusters.keys() { if s.clusters.get_view(k) is .Some(c) { if c.arn == id_or_arn { return .Some(k.clone()) } } }
+        for k in table.keys() { if table.get_view(k) is .Some(v) { if get_arn(v) == id_or_arn { return .Some(k.clone()) } } }
     }
     .None
 }
 
+priv fn lookup_by_id_or_arn<T: std.Clone>(
+    table: Map<str, T>, qctx: RdsQueryContext, param_name: str, err_code: str, label: str, get_arn: (T) -> str,
+) -> (str, T) fails { floci_core.AwsError } {
+    let raw_id = qctx.params.get(param_name) ?? ""
+    let .Some(key) = find_key_by_id_or_arn<T>(table, qctx.account_id, qctx.aws_region, raw_id, get_arn) else {
+        fail rds_not_found(err_code, "$label $raw_id not found.")
+    }
+    let .Some(val) = table.get_cloned(key) else { fail rds_not_found(err_code, "$label $raw_id not found.") }
+    (key, val)
+}
+
+priv fn find_cluster_key(s: RdsState, account_id: str, aws_region: str, id_or_arn: str) -> Option<str> {
+    find_key_by_id_or_arn<DbClusterRecord>(s.clusters, account_id, aws_region, id_or_arn, { c => c.arn.clone() })
+}
+
 priv fn lookup_cluster(s: RdsState, qctx: RdsQueryContext) -> (str, DbClusterRecord) fails { floci_core.AwsError } {
-    let raw_id = qctx.params.get("DBClusterIdentifier") ?? ""
-    let .Some(key) = find_cluster_key(s, qctx.account_id, qctx.aws_region, raw_id) else { fail rds_not_found("DBClusterNotFoundFault", "DBCluster $raw_id not found.") }
-    let .Some(c) = s.clusters.get_cloned(key) else { fail rds_not_found("DBClusterNotFoundFault", "DBCluster $raw_id not found.") }
-    (key, c)
+    lookup_by_id_or_arn<DbClusterRecord>(s.clusters, qctx, "DBClusterIdentifier", "DBClusterNotFoundFault", "DBCluster", { c => c.arn.clone() })?
 }
 
 priv fn effective_proxy_host(ctx: RdsContext) -> str { if ctx.proxy_host.is_empty() { "127.0.0.1" } else { ctx.proxy_host.clone() } }
@@ -335,33 +349,48 @@ priv fn finish_restored_cluster(
 
 // ── DB Cluster Handlers ──────────────────────────────────────────────────────
 
+@derive(floci_core.AwsQuery) @floci_core.AwsQuery(rename_all: "PascalCase")
+priv struct CreateDbClusterQuery {
+    @floci_core.AwsQuery(name: "DBClusterIdentifier") pub db_cluster_identifier: str = "",
+    pub engine: Option<str> = .None, pub engine_version: str = "", pub engine_mode: str = "provisioned",
+    pub master_username: str = "admin", pub manage_master_user_password: bool = false,
+    pub storage_encrypted: Option<bool> = .None, pub kms_key_id: str = "",
+    @floci_core.AwsQuery(name: "DBSubnetGroupName") pub db_subnet_group_name: str = "default",
+    pub port: u64 = 0u64, pub database_name: str = "", pub global_cluster_identifier: str = "",
+    @floci_core.AwsQuery(name: "EnableIAMDatabaseAuthentication") pub enable_iam_database_authentication: bool = false,
+    pub enable_http_endpoint: bool = false, pub deletion_protection: bool = false, pub copy_tags_to_snapshot: bool = false,
+    pub allocated_storage: i64 = 1i64, pub backup_retention_period: i64 = 1i64,
+    pub preferred_backup_window: str = "03:00-03:30", pub preferred_maintenance_window: str = "sun:04:00-sun:04:30",
+    @floci_core.AwsQuery(name: "DBClusterParameterGroupName") pub db_cluster_parameter_group_name: Option<str> = .None,
+}
+
 priv fn handle_create_db_cluster(
     mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, ctx: RdsContext, mut effects: Vec<RdsSideEffect>,
 ) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
-    let id = floci_core.ascii_lower(rds_req(qctx.params, "DBClusterIdentifier")?)
+    let req = floci_core.parse_aws_query<CreateDbClusterQuery>(qctx.params)?
+    let id = floci_core.ascii_lower(req.db_cluster_identifier)
+    if id.is_empty() { fail rds_bad("InvalidParameterValue", "DBClusterIdentifier is required.") }
     let key = scoped_key(qctx.account_id, qctx.aws_region, id)
     if s.clusters.contains(key) { fail rds_bad("DBClusterAlreadyExistsFault", "DB Cluster $id already exists.") }
     let def_eng = if qctx.service_kind == "docdb" { "docdb" } else if qctx.service_kind == "neptune" { "neptune" } else { "aurora-postgresql" }
-    let engine = normalize_engine(qctx.params.get("Engine") ?? def_eng)
+    let engine = normalize_engine(req.engine ?? def_eng)
     let svc_kind = if is_docdb_engine(engine) { "docdb" } else if is_neptune_engine(engine) { "neptune" } else { qctx.service_kind.clone() }
-    let engine_version = resolve_engine_version(engine, qctx.params.get("EngineVersion") ?? "")
-    let master_username = qctx.params.get("MasterUsername") ?? "admin"
+    let engine_version = resolve_engine_version(engine, req.engine_version)
+    let master_username = req.master_username
     if validate_master_username(engine, master_username) is .Err(msg) { fail rds_bad("InvalidParameterValue", msg) }
-    let manage_pwd = qctx.params.get_bool("ManageMasterUserPassword") ?? false
+    let manage_pwd = req.manage_master_user_password
     let master_password = resolve_master_password(mut s, qctx, manage_pwd)?
-    let enc_opt = qctx.params.get_bool("StorageEncrypted")
-    let raw_kms = qctx.params.get("KmsKeyId") ?? ""
-    let storage_encrypted = match enc_opt { .Some(v) => v, .None => !raw_kms.is_empty() }
-    let kms_key_id = validate_and_resolve_kms_key(ctx, raw_kms, storage_encrypted, enc_opt == .Some(false))?
+    let storage_encrypted = req.storage_encrypted ?? !req.kms_key_id.is_empty()
+    let kms_key_id = validate_and_resolve_kms_key(ctx, req.kms_key_id, storage_encrypted, req.storage_encrypted == .Some(false))?
     let azs = parse_string_list_param(qctx.params, "AvailabilityZones", "AvailabilityZone")
     if !azs.is_empty() {
         for az in azs { if !is_valid_az_for_region(qctx.aws_region, az) { fail rds_bad("InvalidVPCNetworkStateFault", "Availability Zone $az is not valid for region ${qctx.aws_region}.") } }
         if svc_kind == "docdb" { azs = default_region_azs(qctx.aws_region) }
     } else if svc_kind == "neptune" { azs = ["${qctx.aws_region}a"] } else { azs = default_region_azs(qctx.aws_region) }
     let sg_ids = resolve_vpc_security_groups(ctx, qctx)?
-    let db_subnet_group = qctx.params.get("DBSubnetGroupName") ?? "default"
+    let db_subnet_group = req.db_subnet_group_name
     let vpc_id = if s.subnet_groups.get_view(scoped_key(qctx.account_id, qctx.aws_region, db_subnet_group)) is .Some(sg) { sg.vpc_id.clone() } else { "vpc-00000000" }
-    let port = s.allocate_port(key, (qctx.params.get_u64("Port") ?? 0u64).to_u16())
+    let port = s.allocate_port(key, req.port.to_u16())
     let res_id = s.next_resource_id("cluster-")
     let arn_svc = if svc_kind == "docdb" { "docdb" } else if svc_kind == "neptune" { "neptune" } else { "rds" }
     let arn = "arn:${qctx.partition}:$arn_svc:${qctx.aws_region}:${qctx.account_id}:cluster:$id"
@@ -370,27 +399,24 @@ priv fn handle_create_db_cluster(
         .Some(emit_create_managed_secret(qctx, "rds!cluster-$res_id", "RDS managed master user secret for cluster $id", sec_kms, master_username.clone(), master_password.clone(), arn.clone(), mut effects))
     } else { .None }
     let host = effective_proxy_host(ctx)
-    let db_name = qctx.params.get("DatabaseName") ?? ""
-    let global_id = qctx.params.get("GlobalClusterIdentifier") ?? ""
+    let db_name = req.database_name
+    let global_id = req.global_cluster_identifier
     let is_nep = is_neptune_engine(engine) || qctx.service_kind == "neptune"
     let db_key = "cluster:$key"
     let rec = DbClusterRecord {
         account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), service_kind: svc_kind,
         id: id.clone(), arn: arn.clone(), resource_id: res_id, engine: engine.clone(), engine_version: engine_version.clone(),
-        engine_mode: qctx.params.get("EngineMode") ?? "provisioned",
+        engine_mode: req.engine_mode,
         status: if is_nep { "available" } else { "creating" }, status_pending: !is_nep, status_settled: "available",
         endpoint: host.clone(), reader_endpoint: host, port, hosted_zone_id: rds_hosted_zone_id(qctx.aws_region),
         database_name: db_name.clone(), master_username: master_username.clone(), master_password: master_password.clone(),
         manage_master_user_password: manage_pwd, master_user_secret: secret_rec,
-        iam_database_authentication_enabled: qctx.params.get_bool("EnableIAMDatabaseAuthentication") ?? false,
-        http_endpoint_enabled: qctx.params.get_bool("EnableHttpEndpoint") ?? false,
-        deletion_protection: qctx.params.get_bool("DeletionProtection") ?? false,
-        copy_tags_to_snapshot: qctx.params.get_bool("CopyTagsToSnapshot") ?? false,
-        storage_encrypted, kms_key_id, allocated_storage: qctx.params.get_i64("AllocatedStorage") ?? 1i64,
-        backup_retention_period: qctx.params.get_i64("BackupRetentionPeriod") ?? 1i64,
-        preferred_backup_window: qctx.params.get("PreferredBackupWindow") ?? "03:00-03:30",
-        preferred_maintenance_window: qctx.params.get("PreferredMaintenanceWindow") ?? "sun:04:00-sun:04:30",
-        db_subnet_group, db_cluster_parameter_group: qctx.params.get("DBClusterParameterGroupName") ?? default_parameter_group_name(engine, engine_version),
+        iam_database_authentication_enabled: req.enable_iam_database_authentication,
+        http_endpoint_enabled: req.enable_http_endpoint, deletion_protection: req.deletion_protection,
+        copy_tags_to_snapshot: req.copy_tags_to_snapshot, storage_encrypted, kms_key_id,
+        allocated_storage: req.allocated_storage, backup_retention_period: req.backup_retention_period,
+        preferred_backup_window: req.preferred_backup_window, preferred_maintenance_window: req.preferred_maintenance_window,
+        db_subnet_group, db_cluster_parameter_group: req.db_cluster_parameter_group_name ?? default_parameter_group_name(engine, engine_version),
         vpc_id, vpc_security_group_ids: sg_ids, availability_zones: azs, members: [],
         associated_roles: parse_initial_cluster_roles(qctx.params), serverless_v2_scaling: parse_sv2_scaling_merged(qctx.params, .None),
         global_cluster_identifier: global_id.clone(),
@@ -447,25 +473,34 @@ priv fn handle_describe_db_clusters(mut s: RdsState, qctx: RdsQueryContext) -> R
     rds_ok(qctx, w.finish())
 }
 
+@derive(floci_core.AwsQuery) @floci_core.AwsQuery(rename_all: "PascalCase")
+priv struct ModifyDbClusterQuery {
+    pub master_user_password: str = "", pub manage_master_user_password: Option<bool> = .None,
+    pub master_user_secret_kms_key_id: str = "",
+    @floci_core.AwsQuery(name: "EnableIAMDatabaseAuthentication") pub enable_iam_database_authentication: Option<bool> = .None,
+    pub enable_http_endpoint: Option<bool> = .None, pub deletion_protection: Option<bool> = .None,
+    pub copy_tags_to_snapshot: Option<bool> = .None, pub backup_retention_period: Option<i64> = .None,
+    pub preferred_backup_window: Option<str> = .None, pub preferred_maintenance_window: Option<str> = .None,
+    pub engine_version: str = "", @floci_core.AwsQuery(name: "DBClusterParameterGroupName") pub db_cluster_parameter_group_name: str = "",
+}
+
 priv fn handle_modify_db_cluster(
     mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, ctx: RdsContext, mut effects: Vec<RdsSideEffect>,
 ) -> RdsDispatchResult needs { std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
     let (key, c) = lookup_cluster(s, qctx)?
+    let req = floci_core.parse_aws_query<ModifyDbClusterQuery>(qctx.params)?
     if c.status_pending { c.status = c.status_settled.clone(); c.status_pending = false }
     let sg_ids = parse_string_list_param(qctx.params, "VpcSecurityGroupIds", "VpcSecurityGroupId")
     if !sg_ids.is_empty() { validate_security_groups(ctx, sg_ids)?; c.vpc_security_group_ids = sg_ids }
-    if qctx.params.get("MasterUserPassword") is .Some(pwd) {
-        if !pwd.is_empty() {
-            c.master_password = pwd.clone()
-            if c.master_user_secret is .Some(sec) { effects.push(.RotateManagedSecret { account_id: c.account_id.clone(), aws_region: c.aws_region.clone(), secret_arn: sec.secret_arn.clone(), new_password: pwd }) }
-        }
+    if !req.master_user_password.is_empty() {
+        c.master_password = req.master_user_password.clone()
+        if c.master_user_secret is .Some(sec) { effects.push(.RotateManagedSecret { account_id: c.account_id.clone(), aws_region: c.aws_region.clone(), secret_arn: sec.secret_arn.clone(), new_password: req.master_user_password }) }
     }
-    if qctx.params.get_bool("ManageMasterUserPassword") is .Some(manage) {
+    if req.manage_master_user_password is .Some(manage) {
         if manage && !c.manage_master_user_password {
             let new_pwd = s.generate_password()
             c.master_password = new_pwd.clone(); c.manage_master_user_password = true
-            let raw_kms = qctx.params.get("MasterUserSecretKmsKeyId") ?? ""
-            let sec_kms = if raw_kms.is_empty() { "arn:${qctx.partition}:kms:${qctx.aws_region}:${qctx.account_id}:alias/aws/secretsmanager" } else { raw_kms }
+            let sec_kms = or_default(req.master_user_secret_kms_key_id, "arn:${qctx.partition}:kms:${qctx.aws_region}:${qctx.account_id}:alias/aws/secretsmanager")
             c.master_user_secret = .Some(emit_create_managed_secret(qctx, "rds!cluster-${c.resource_id}", "RDS managed master user secret for cluster ${c.id}", sec_kms, c.master_username.clone(), new_pwd, c.arn.clone(), mut effects))
         } else if !manage && c.manage_master_user_password {
             c.manage_master_user_password = false
@@ -473,15 +508,15 @@ priv fn handle_modify_db_cluster(
             c.master_user_secret = .None
         }
     }
-    if qctx.params.get_bool("EnableIAMDatabaseAuthentication") is .Some(v) { c.iam_database_authentication_enabled = v }
-    if qctx.params.get_bool("EnableHttpEndpoint") is .Some(v) { c.http_endpoint_enabled = v }
-    if qctx.params.get_bool("DeletionProtection") is .Some(v) { c.deletion_protection = v }
-    if qctx.params.get_bool("CopyTagsToSnapshot") is .Some(v) { c.copy_tags_to_snapshot = v }
-    if qctx.params.get_i64("BackupRetentionPeriod") is .Some(v) { c.backup_retention_period = v }
-    if qctx.params.get("PreferredBackupWindow") is .Some(v) { c.preferred_backup_window = v }
-    if qctx.params.get("PreferredMaintenanceWindow") is .Some(v) { c.preferred_maintenance_window = v }
-    if qctx.params.get("EngineVersion") is .Some(ev) { if !ev.is_empty() { c.engine_version = resolve_engine_version(c.engine, ev) } }
-    if qctx.params.get("DBClusterParameterGroupName") is .Some(cpg) { if !cpg.is_empty() { c.db_cluster_parameter_group = cpg } }
+    if req.enable_iam_database_authentication is .Some(v) { c.iam_database_authentication_enabled = v }
+    if req.enable_http_endpoint is .Some(v) { c.http_endpoint_enabled = v }
+    if req.deletion_protection is .Some(v) { c.deletion_protection = v }
+    if req.copy_tags_to_snapshot is .Some(v) { c.copy_tags_to_snapshot = v }
+    if req.backup_retention_period is .Some(v) { c.backup_retention_period = v }
+    if req.preferred_backup_window is .Some(v) { c.preferred_backup_window = v }
+    if req.preferred_maintenance_window is .Some(v) { c.preferred_maintenance_window = v }
+    if !req.engine_version.is_empty() { c.engine_version = resolve_engine_version(c.engine, req.engine_version) }
+    if !req.db_cluster_parameter_group_name.is_empty() { c.db_cluster_parameter_group = req.db_cluster_parameter_group_name }
     if parse_sv2_scaling_merged(qctx.params, c.serverless_v2_scaling) is .Some(sv2) { c.serverless_v2_scaling = .Some(sv2) }
     for lg in parse_string_list_param(qctx.params, "CloudwatchLogsExportConfiguration.EnableLogTypes", "member") {
         if !c.cloudwatch_logs_exports.contains(lg) { c.cloudwatch_logs_exports.push(lg.clone()) }
@@ -514,8 +549,9 @@ priv fn handle_delete_db_cluster(
     let (key, c) = lookup_cluster(s, qctx)?
     if c.deletion_protection { fail rds_bad("InvalidDBClusterStateFault", "Cannot delete protected Cluster, please disable deletion protection and try again.") }
     if c.service_kind == "neptune" && !c.members.is_empty() { fail rds_bad("InvalidDBClusterStateFault", "Cannot delete Neptune cluster ${c.id}: it still has DB instances.") }
-    let final_snap_id = qctx.params.get("FinalDBSnapshotIdentifier") ?? ""
-    if !(qctx.params.get_bool("SkipFinalSnapshot") ?? false) && !final_snap_id.is_empty() {
+    let req = floci_core.parse_aws_query<DeleteDbInstanceQuery>(qctx.params)?
+    let final_snap_id = req.final_db_snapshot_identifier
+    if !req.skip_final_snapshot && !final_snap_id.is_empty() {
         let skey = scoped_key(qctx.account_id, qctx.aws_region, final_snap_id)
         let sql_key = "csnap:$skey"
         let _ = rt.capture_snapshot(c.db_key, sql_key)
@@ -523,7 +559,7 @@ priv fn handle_delete_db_cluster(
         if c.copy_tags_to_snapshot { s.set_tags(snap.arn, s.tags_for(c.arn)) }
         s.cluster_snapshots.insert(skey, snap)
     }
-    if c.backup_retention_period > 0i64 && !(qctx.params.get_bool("DeleteAutomatedBackups") ?? false) {
+    if c.backup_retention_period > 0i64 && !req.delete_automated_backups {
         let ab_key = scoped_key(c.account_id, c.aws_region, c.resource_id)
         let ab_sql = "cab:$ab_key"
         let _ = rt.capture_snapshot(c.db_key, ab_sql)
