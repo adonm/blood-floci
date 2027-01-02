@@ -114,6 +114,20 @@ priv fn sign_iam_token(host: str, port: u16, amz_date: str) -> str {
     sign_rds_iam_token(RdsIamTokenSpec { host: host.clone(), port, db_user: "iam_user", aws_region: "us-east-1", access_key_id: "test", secret_access_key: "test", amz_date: amz_date.clone(), expires_seconds: 900i64, unsigned_payload: false })
 }
 
+test "RDS Query error envelope uses RDS xmlns and request id" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
+        let s = RdsState.new(43u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let req = make_query_req("Action=DescribeDBInstances&DBInstanceIdentifier=missing-for-err")
+        let rid = req.caller.request_id.clone()
+        let res = s.handle(mut rt, req, ctx)
+        assert res.handled
+        let body = floci_core.test_expect_body(res.response, 404u16)
+        assert body.contains("xmlns=\"http://rds.amazonaws.com/doc/2014-10-31/\"")
+        assert body.contains("<RequestId>$rid</RequestId>")
+        assert !body.contains("<RequestId>http://")
+    }
+}
+
 // ── Test 1: Aurora Serverless v2, Cluster Members, Credentials & IAM Propagation ─
 test "aurora cluster lifecycle, serverless v2, members, managed secret, and IAM propagation" {
     provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
@@ -401,6 +415,50 @@ test "cluster snapshot and PITR IAM defaults, read replicas, and Aurora SQL intr
         let rep = q_ok(mut s, mut rt, ctx, "Action=CreateDBInstanceReadReplica&DBInstanceIdentifier=replica-1&SourceDBInstanceIdentifier=primary-1&StorageType=gp2")
         assert_tags(rep, [("StorageType", "gp2"), ("ReadReplicaSourceDBInstanceIdentifier", "primary-1")])
         std.r#test.assert_ne("promoted replica drops source", q_ok(mut s, mut rt, ctx, "Action=PromoteReadReplica&DBInstanceIdentifier=replica-1").contains("ReadReplicaSourceDBInstanceIdentifier"), true)
+    }
+}
+
+test "RDS restore and snapshot-capture failures return 500 and release allocated state" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
+        let s = RdsState.new(44u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let _ = q_ok(mut s, mut rt, ctx, q_create_instance("rest-src", "postgres", "$ADMIN_CREDS&DBName=appdb"))
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBSnapshot&DBInstanceIdentifier=rest-src&DBSnapshotIdentifier=snap-bad")
+        let sql_key = "snap:${scoped_key("000000000000", "us-east-1", "snap-bad")}"
+        let .Some(bad) = rt.snapshots.get_cloned(sql_key.clone()) else { assert false; return }
+        bad.ddl_statements = ["CREATE TABLE broken ("]; rt.snapshots.insert(sql_key, bad)
+        let ports_before = s.used_ports.len()
+        let res = q_call(mut s, mut rt, ctx, "Action=RestoreDBInstanceFromDBSnapshot&DBInstanceIdentifier=rest-bad&DBSnapshotIdentifier=snap-bad")
+        assert floci_core.test_expect_body(res.response, 500u16).contains("InternalFailure")
+        assert !s.instances.contains(scoped_key("000000000000", "us-east-1", "rest-bad")) && s.used_ports.len() == ports_before
+        assert !rt.has_db("db:${scoped_key("000000000000", "us-east-1", "rest-bad")}")
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_cluster("csnap-src", "aurora-postgresql", "$ADMIN_CREDS"))
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBClusterSnapshot&DBClusterIdentifier=csnap-src&DBClusterSnapshotIdentifier=csnap-bad")
+        let csql_key = "csnap:${scoped_key("000000000000", "us-east-1", "csnap-bad")}"
+        let .Some(cbad) = rt.snapshots.get_cloned(csql_key.clone()) else { assert false; return }
+        cbad.ddl_statements = ["CREATE TABLE broken ("]; rt.snapshots.insert(csql_key, cbad)
+        let cports_before = s.used_ports.len()
+        let cres = q_call(mut s, mut rt, ctx, "Action=RestoreDBClusterFromSnapshot&DBClusterIdentifier=crest-bad&SnapshotIdentifier=csnap-bad&Engine=aurora-postgresql")
+        assert floci_core.test_expect_body(cres.response, 500u16).contains("InternalFailure")
+        assert !s.clusters.contains(scoped_key("000000000000", "us-east-1", "crest-bad")) && s.used_ports.len() == cports_before
+        assert !rt.has_db("cluster:${scoped_key("000000000000", "us-east-1", "crest-bad")}")
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_cluster("pitr-src", "aurora-postgresql", "$ADMIN_CREDS"))
+        let .Some(psrc) = s.clusters.get_cloned(scoped_key("000000000000", "us-east-1", "pitr-src")) else { assert false; return }
+        rt.drop_db(psrc.db_key)
+        let pres = q_call(mut s, mut rt, ctx, "Action=RestoreDBClusterToPointInTime&DBClusterIdentifier=pitr-bad&SourceDBClusterIdentifier=pitr-src&UseLatestRestorableTime=true")
+        assert floci_core.test_expect_body(pres.response, 500u16).contains("InternalFailure")
+        assert !s.clusters.contains(scoped_key("000000000000", "us-east-1", "pitr-bad"))
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_instance("rr-src", "postgres", "$ADMIN_CREDS"))
+        let rsrc_key = scoped_key("000000000000", "us-east-1", "rr-src")
+        let .Some(rsrc) = s.instances.get_cloned(rsrc_key.clone()) else { assert false; return }
+        rt.drop_db(rsrc.db_key)
+        let rres = q_call(mut s, mut rt, ctx, "Action=CreateDBInstanceReadReplica&DBInstanceIdentifier=rr-bad&SourceDBInstanceIdentifier=rr-src")
+        assert floci_core.test_expect_body(rres.response, 500u16).contains("InternalFailure")
+        assert !s.instances.contains(scoped_key("000000000000", "us-east-1", "rr-bad"))
+        let .Some(rsrc_after) = s.instances.get_cloned(rsrc_key) else { assert false; return }
+        assert !rsrc_after.read_replica_ids.contains("rr-bad")
     }
 }
 

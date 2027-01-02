@@ -30,7 +30,7 @@ pub fn RdsState.handle(
         now_ms: req.caller.now_epoch_ms, now_iso: floci_core.format_iso8601(req.caller.now_epoch_ms), params,
     }
     let effects: Vec<RdsSideEffect> = []
-    rds_dispatch_action(mut s, mut rt, qctx, ctx, mut effects) catch { e => rds_err(qctx, e.http_status, e.code, e.message) }
+    rds_dispatch_action(mut s, mut rt, qctx, ctx, mut effects) catch { e => RdsDispatchResult.ok(floci_core.aws_query_error(e.http_status, e.code, e.message, RDS_XMLNS, qctx.request_id)) }
 }
 
 priv fn rds_dispatch_action(
@@ -109,7 +109,6 @@ pub fn rds_ok(qctx: RdsQueryContext, result_xml: str, move effects: Vec<RdsSideE
     RdsDispatchResult.ok(floci_core.aws_query_response(qctx.action, RDS_XMLNS, qctx.request_id, result_xml), move effects)
 }
 pub fn rds_empty_ok(qctx: RdsQueryContext, move effects: Vec<RdsSideEffect> = []) -> RdsDispatchResult { rds_ok(qctx, "", move effects) }
-pub fn rds_err(qctx: RdsQueryContext, status: u16, code: str, message: str) -> RdsDispatchResult { RdsDispatchResult.ok(floci_core.aws_query_error(status, code, message, qctx.request_id, RDS_XMLNS)) }
 
 pub fn parse_tags_param(params: floci_core.QueryParams, prefix: str) -> Map<str, str> {
     let tags: Map<str, str> = Map.new()
@@ -175,17 +174,18 @@ pub fn is_param_enabled(val: str) -> bool { val == "1" || floci_core.eq_ascii_ci
 pub fn effective_force_ssl_for_cluster(s: RdsState, qctx: RdsQueryContext, pg_name: str) -> bool { is_param_enabled(lookup_param_value(s, qctx.account_id, qctx.aws_region, true, pg_name, "rds.force_ssl") ?? "0") }
 pub fn effective_logical_repl_for_cluster(s: RdsState, qctx: RdsQueryContext, pg_name: str) -> bool { is_param_enabled(lookup_param_value(s, qctx.account_id, qctx.aws_region, true, pg_name, "rds.logical_replication") ?? "0") }
 
-pub fn sync_cluster_listener(s: RdsState, mut rt: RdsSqlRuntime, c: DbClusterRecord, qctx: RdsQueryContext, logical_repl_override: Option<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
+pub fn sync_cluster_listener(s: RdsState, mut rt: RdsSqlRuntime, c: DbClusterRecord, qctx: RdsQueryContext, logical_repl_override: Option<bool>) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
     let extra_hosts: Vec<str> = [c.endpoint.clone(), c.reader_endpoint.clone(), "${c.id}.cluster-${c.resource_id}.${c.aws_region}.rds.amazonaws.com", "${c.id}.cluster-ro-${c.resource_id}.${c.aws_region}.rds.amazonaws.com"]
     for ep in s.cluster_endpoints.values() { if ep.account_id == c.account_id && ep.aws_region == c.aws_region && floci_core.eq_ascii_ci(ep.cluster_id, c.id) { extra_hosts.push(ep.endpoint.clone()) } }
     let cur_logical = match logical_repl_override { .Some(v) => v, .None => match rt.get_listener(c.port) { .Some(e) => e.logical_replication, .None => effective_logical_repl_for_cluster(s, qctx, c.db_cluster_parameter_group) } }
-    rt.update_db_auth(c.db_key, c.master_password, cur_logical)
+    if rt.update_db_auth(c.db_key, c.master_password, cur_logical) is .Err(e) { return .Err(e) }
     rt.set_listener(PgListenerConfig {
         port: c.port, db_key: c.db_key.clone(), endpoint_host: c.endpoint.clone(), extra_hosts, engine: c.engine.clone(),
         master_user: c.master_username.clone(), master_password: c.master_password.clone(), iam_enabled: c.iam_database_authentication_enabled,
         force_ssl: effective_force_ssl_for_cluster(s, qctx, c.db_cluster_parameter_group), logical_replication: cur_logical,
         is_reader: false, aws_region: c.aws_region.clone(), account_id: c.account_id.clone(),
     })
+    .Ok(())
 }
 
 priv fn find_key_by_id_or_arn<T>(table: Map<str, T>, account_id: str, aws_region: str, id_or_arn: str, get_arn: (T) -> str) -> Option<str> {
@@ -255,10 +255,17 @@ priv fn cluster_xml_ok(s: RdsState, qctx: RdsQueryContext, c: DbClusterRecord, m
     let w = floci_core.XmlWriter.new(); write_db_cluster_xml(mut w, c, s.tags_for(c.arn)); rds_ok(qctx, w.finish(), move effects)
 }
 
-priv fn finish_restored_cluster(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, key: str, rec: DbClusterRecord, sql_snap_key: str, mut effects: Vec<RdsSideEffect>) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } {
+priv fn finish_restored_cluster(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, key: str, rec: DbClusterRecord, sql_snap_key: str, mut effects: Vec<RdsSideEffect>) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
     let logical_rep = effective_logical_repl_for_cluster(s, qctx, rec.db_cluster_parameter_group)
-    let _ = rt.restore_snapshot(sql_snap_key, DbOpenConfig { db_key: rec.db_key.clone(), engine: rec.engine.clone(), db_name: rec.database_name.clone(), master_user: rec.master_username.clone(), master_password: rec.master_password.clone(), logical_replication: logical_rep })
-    s.set_tags(rec.arn, parse_tags_param(qctx.params, "Tags")); s.clusters.insert(key.clone(), rec.clone()); sync_cluster_listener(s, mut rt, rec, qctx, .Some(logical_rep))
+    if rt.restore_snapshot(sql_snap_key, DbOpenConfig { db_key: rec.db_key.clone(), engine: rec.engine.clone(), db_name: rec.database_name.clone(), master_user: rec.master_username.clone(), master_password: rec.master_password.clone(), logical_replication: logical_rep }) is .Err(e) {
+        rt.drop_db(rec.db_key); s.release_port(rec.port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to restore RDS database from snapshot: ${e.message}")
+    }
+    if sync_cluster_listener(s, mut rt, rec, qctx, .Some(logical_rep)) is .Err(e) {
+        rt.drop_db(rec.db_key); s.release_port(rec.port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}")
+    }
+    s.set_tags(rec.arn, parse_tags_param(qctx.params, "Tags")); s.clusters.insert(key.clone(), rec.clone())
     cluster_xml_ok(s, qctx, rec, std.mem.replace(mut effects, []))
 }
 
@@ -312,13 +319,14 @@ priv fn handle_create_db_cluster(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: R
         associated_roles: parse_initial_cluster_roles(qctx.params), serverless_v2_scaling: parse_sv2_scaling_merged(qctx.params, .None), global_cluster_identifier: global_id.clone(), cloudwatch_logs_exports: parse_string_list_param(qctx.params, "EnableCloudwatchLogsExports", "member"),
         created_at: qctx.now_iso.clone(), earliest_restorable_time: qctx.now_iso.clone(), latest_restorable_time: qctx.now_iso.clone(), db_key: db_key.clone(),
     }
+    let logical_rep = effective_logical_repl_for_cluster(s, qctx, rec.db_cluster_parameter_group)
+    if rt.ensure_db(DbOpenConfig { db_key, engine, db_name, master_user: master_username, master_password, logical_replication: logical_rep }) is .Err(e) { rt.drop_db(rec.db_key); s.release_port(port, key); fail rds_fail(500u16, "InternalFailure", "Failed to start RDS database backend: ${e.message}") }
+    if sync_cluster_listener(s, mut rt, rec, qctx, .Some(logical_rep)) is .Err(e) { rt.drop_db(rec.db_key); s.release_port(port, key); fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
     if !global_id.is_empty() {
         let gkey = scoped_key(qctx.account_id, qctx.aws_region, global_id)
         if s.global_clusters.get_cloned(gkey) is .Some(gc) { let is_w = gc.members.is_empty(); gc.members.push(GlobalClusterMemberRecord { db_cluster_arn: arn.clone(), is_writer: is_w, global_write_forwarding_status: if is_w { "disabled" } else { "enabled" } }); s.global_clusters.insert(gkey, gc) }
     }
-    let logical_rep = effective_logical_repl_for_cluster(s, qctx, rec.db_cluster_parameter_group)
-    if rt.ensure_db(DbOpenConfig { db_key, engine, db_name, master_user: master_username, master_password, logical_replication: logical_rep }) is .Err(e) { s.release_port(port, key); fail rds_fail(500u16, "InternalFailure", "Failed to start RDS database backend: ${e.message}") }
-    s.set_tags(arn, parse_tags_param(qctx.params, "Tags")); s.clusters.insert(key.clone(), rec.clone()); sync_cluster_listener(s, mut rt, rec, qctx, .Some(logical_rep))
+    s.set_tags(arn, parse_tags_param(qctx.params, "Tags")); s.clusters.insert(key.clone(), rec.clone())
     s.record_event(mut effects, RdsEventInput { account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), source_type: "db-cluster", source_id: id, source_arn: arn, category: "creation", message: "DB cluster created", timestamp: qctx.now_iso.clone() })
     cluster_xml_ok(s, qctx, rec, std.mem.replace(mut effects, []))
 }
@@ -382,12 +390,15 @@ priv fn handle_modify_db_cluster(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: R
     for lg in parse_string_list_param(qctx.params, "CloudwatchLogsExportConfiguration.EnableLogTypes", "member") { if !c.cloudwatch_logs_exports.contains(lg) { c.cloudwatch_logs_exports.push(lg.clone()) } }
     let disable_logs = parse_string_list_param(qctx.params, "CloudwatchLogsExportConfiguration.DisableLogTypes", "member")
     if !disable_logs.is_empty() { let kept: Vec<str> = []; for lg in c.cloudwatch_logs_exports { if !disable_logs.contains(lg) { kept.push(lg.clone()) } }; c.cloudwatch_logs_exports = kept }
-    c.latest_restorable_time = qctx.now_iso.clone(); s.clusters.insert(key, c.clone()); sync_cluster_listener(s, mut rt, c, qctx, .None)
+    c.latest_restorable_time = qctx.now_iso.clone()
+    if sync_cluster_listener(s, mut rt, c, qctx, .None) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+    s.clusters.insert(key, c.clone())
     for ikey in s.instances.keys() {
         if s.instances.get_cloned(ikey) is .Some(inst) {
             if inst.account_id == c.account_id && inst.aws_region == c.aws_region && floci_core.eq_ascii_ci(inst.db_cluster_identifier, c.id) {
                 inst.iam_database_authentication_enabled = c.iam_database_authentication_enabled; inst.master_password = c.master_password.clone(); inst.master_username = c.master_username.clone()
-                s.instances.insert(ikey.clone(), inst.clone()); sync_instance_listener(s, mut rt, inst, qctx, .None)
+                if sync_instance_listener(s, mut rt, inst, qctx, .None) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+                s.instances.insert(ikey.clone(), inst.clone())
             }
         }
     }
@@ -422,12 +433,16 @@ priv fn handle_lifecycle_db_cluster(mut s: RdsState, qctx: RdsQueryContext, tran
 
 priv fn handle_reboot_db_cluster(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, mut effects: Vec<RdsSideEffect>) -> RdsDispatchResult needs { std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
     let (key, c) = lookup_cluster(s, qctx)?; c.status = "rebooting"; c.status_pending = true; c.status_settled = "available"
-    for i in 0u64..c.members.len() { c.members[i].db_cluster_parameter_group_status = "in-sync" }; s.clusters.insert(key, c.clone())
-    let logical = effective_logical_repl_for_cluster(s, qctx, c.db_cluster_parameter_group); sync_cluster_listener(s, mut rt, c, qctx, .Some(logical))
+    for i in 0u64..c.members.len() { c.members[i].db_cluster_parameter_group_status = "in-sync" }
+    let logical = effective_logical_repl_for_cluster(s, qctx, c.db_cluster_parameter_group)
+    if sync_cluster_listener(s, mut rt, c, qctx, .Some(logical)) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+    s.clusters.insert(key, c.clone())
     for ikey in s.instances.keys() {
         if s.instances.get_cloned(ikey) is .Some(inst) {
             if inst.account_id == c.account_id && inst.aws_region == c.aws_region && floci_core.eq_ascii_ci(inst.db_cluster_identifier, c.id) {
-                inst.parameter_apply_status = "in-sync"; s.instances.insert(ikey.clone(), inst.clone()); sync_instance_listener(s, mut rt, inst, qctx, .Some(logical))
+                inst.parameter_apply_status = "in-sync"
+                if sync_instance_listener(s, mut rt, inst, qctx, .Some(logical)) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+                s.instances.insert(ikey.clone(), inst.clone())
             }
         }
     }
@@ -477,7 +492,7 @@ priv fn handle_restore_db_cluster_from_snapshot(mut s: RdsState, mut rt: RdsSqlR
         kms_key_id: req.kms_key_id ?? snap.kms_key_id, allocated_storage: snap.allocated_storage, db_subnet_group: req.db_subnet_group_name ?? "default", db_cluster_parameter_group: req.db_cluster_parameter_group_name ?? default_parameter_group_name(engine, engine_version), vpc_id: snap.vpc_id.clone(), vpc_security_group_ids: ["sg-00000000"], availability_zones: snap.availability_zones.clone(),
         serverless_v2_scaling: parse_sv2_scaling_merged(qctx.params, .None), created_at: qctx.now_iso.clone(), earliest_restorable_time: qctx.now_iso.clone(), latest_restorable_time: qctx.now_iso.clone(), db_key: "cluster:$key",
     }
-    finish_restored_cluster(mut s, mut rt, qctx, key, rec, snap.sql_snapshot_key, mut effects)
+    finish_restored_cluster(mut s, mut rt, qctx, key, rec, snap.sql_snapshot_key, mut effects)?
 }
 
 @derive(floci_core.AwsQuery) @floci_core.AwsQuery(rename_all: "PascalCase")
@@ -497,7 +512,9 @@ priv fn handle_restore_db_cluster_pitr(mut s: RdsState, mut rt: RdsSqlRuntime, q
     if s.clusters.contains(key) { fail rds_bad("DBClusterAlreadyExistsFault", "DB Cluster $id already exists.") }
     let .Some(src_key) = find_cluster_key(s, qctx.account_id, qctx.aws_region, src_id) else { fail rds_not_found("DBClusterNotFoundFault", "Source DBCluster $src_id not found.") }
     let .Some(src) = s.clusters.get_cloned(src_key) else { fail rds_not_found("DBClusterNotFoundFault", "Source DBCluster $src_id not found.") }
-    let tmp_snap = "pitr-cluster-$key"; let _ = rt.capture_snapshot(src.db_key, tmp_snap); let port = s.allocate_port(key, req.port.to_u16()); let host = effective_proxy_host(ctx)
+    let tmp_snap = "pitr-cluster-$key"
+    if rt.capture_snapshot(src.db_key, tmp_snap) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to capture source RDS database snapshot: ${e.message}") }
+    let port = s.allocate_port(key, req.port.to_u16()); let host = effective_proxy_host(ctx)
     let rec = DbClusterRecord {
         account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), service_kind: src.service_kind.clone(), id: id.clone(), arn: "arn:${qctx.partition}:rds:${qctx.aws_region}:${qctx.account_id}:cluster:$id", resource_id: s.next_resource_id("cluster-"), engine: src.engine.clone(), engine_version: src.engine_version.clone(),
         engine_mode: src.engine_mode.clone(), status: "creating", status_pending: true, status_settled: "available", endpoint: host.clone(), reader_endpoint: host, port, hosted_zone_id: rds_hosted_zone_id(qctx.aws_region),
@@ -506,7 +523,7 @@ priv fn handle_restore_db_cluster_pitr(mut s: RdsState, mut rt: RdsSqlRuntime, q
         db_cluster_parameter_group: req.db_cluster_parameter_group_name ?? src.db_cluster_parameter_group, vpc_id: src.vpc_id.clone(), vpc_security_group_ids: src.vpc_security_group_ids.clone(), availability_zones: src.availability_zones.clone(), serverless_v2_scaling: parse_sv2_scaling_merged(qctx.params, .None), cloudwatch_logs_exports: src.cloudwatch_logs_exports.clone(),
         created_at: qctx.now_iso.clone(), earliest_restorable_time: qctx.now_iso.clone(), latest_restorable_time: qctx.now_iso.clone(), db_key: "cluster:$key",
     }
-    finish_restored_cluster(mut s, mut rt, qctx, key, rec, tmp_snap, mut effects)
+    finish_restored_cluster(mut s, mut rt, qctx, key, rec, tmp_snap, mut effects)?
 }
 
 @derive(floci_core.AwsXml)
@@ -535,7 +552,9 @@ priv fn handle_create_db_cluster_endpoint(mut s: RdsState, mut rt: RdsSqlRuntime
         account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), cluster_id: c.id.clone(), endpoint_id: ep_id.clone(), arn: "arn:${qctx.partition}:rds:${qctx.aws_region}:${qctx.account_id}:cluster-endpoint:$ep_id", resource_id: s.next_resource_id("cluster-endpoint-"), endpoint: effective_proxy_host(ctx),
         endpoint_type: "CUSTOM", custom_endpoint_type: floci_core.ascii_upper(req.endpoint_type ?? "ANY"), status: "available", static_members: parse_string_list_param(qctx.params, "StaticMembers", "member"), excluded_members: parse_string_list_param(qctx.params, "ExcludedMembers", "member"),
     }
-    s.set_tags(ep.arn, parse_tags_param(qctx.params, "Tags")); s.cluster_endpoints.insert(ekey, ep.clone()); sync_cluster_listener(s, mut rt, c, qctx, .None); rds_raw_xml_ok(qctx, ep)
+    s.set_tags(ep.arn, parse_tags_param(qctx.params, "Tags")); s.cluster_endpoints.insert(ekey.clone(), ep.clone())
+    if sync_cluster_listener(s, mut rt, c, qctx, .None) is .Err(e) { let _ = s.cluster_endpoints.remove(ekey); fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+    rds_raw_xml_ok(qctx, ep)
 }
 
 priv fn handle_describe_db_cluster_endpoints(s: RdsState, qctx: RdsQueryContext) -> RdsDispatchResult fails { floci_core.AwsError } {

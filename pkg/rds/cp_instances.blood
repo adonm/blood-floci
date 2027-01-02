@@ -14,15 +14,16 @@ priv fn effective_instance_param_enabled(s: RdsState, qctx: RdsQueryContext, ins
 pub fn effective_force_ssl_for_instance(s: RdsState, qctx: RdsQueryContext, inst: DbInstanceRecord) -> bool { effective_instance_param_enabled(s, qctx, inst, "rds.force_ssl") }
 pub fn effective_logical_repl_for_instance(s: RdsState, qctx: RdsQueryContext, inst: DbInstanceRecord) -> bool { effective_instance_param_enabled(s, qctx, inst, "rds.logical_replication") }
 
-pub fn sync_instance_listener(s: RdsState, mut rt: RdsSqlRuntime, inst: DbInstanceRecord, qctx: RdsQueryContext, logical_repl_override: Option<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
-    if is_neptune_engine(inst.engine) && !inst.db_cluster_identifier.is_empty() { return }
+pub fn sync_instance_listener(s: RdsState, mut rt: RdsSqlRuntime, inst: DbInstanceRecord, qctx: RdsQueryContext, logical_repl_override: Option<bool>) -> Result<(), SqlExecError> needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
+    if is_neptune_engine(inst.engine) && !inst.db_cluster_identifier.is_empty() { return .Ok(()) }
     let cur_logical = match logical_repl_override { .Some(v) => v, .None => match rt.get_listener(inst.port) { .Some(e) => e.logical_replication, .None => effective_logical_repl_for_instance(s, qctx, inst) } }
-    rt.update_db_auth(inst.db_key, inst.master_password, cur_logical)
+    if rt.update_db_auth(inst.db_key, inst.master_password, cur_logical) is .Err(e) { return .Err(e) }
     rt.set_listener(PgListenerConfig {
         port: inst.port, db_key: inst.db_key.clone(), endpoint_host: inst.endpoint_address.clone(), extra_hosts: [inst.endpoint_address.clone(), "${inst.id}.${inst.dbi_resource_id}.${inst.aws_region}.rds.amazonaws.com"],
         engine: inst.engine.clone(), master_user: inst.master_username.clone(), master_password: inst.master_password.clone(), iam_enabled: inst.iam_database_authentication_enabled, force_ssl: effective_force_ssl_for_instance(s, qctx, inst),
         logical_replication: cur_logical, is_reader: !inst.read_replica_source_id.is_empty(), aws_region: inst.aws_region.clone(), account_id: inst.account_id.clone(),
     })
+    .Ok(())
 }
 
 priv fn resolve_subnet_group_for_instance(s: RdsState, inst: DbInstanceRecord) -> Option<DbSubnetGroupRecord> { if inst.db_subnet_group_name.is_empty() { .None } else { s.subnet_groups.get_cloned(scoped_key(inst.account_id, inst.aws_region, inst.db_subnet_group_name)) } }
@@ -65,7 +66,7 @@ priv struct RestoreInstanceQuery {
     pub option_group_name: str = "",
 }
 
-priv fn finalize_restored_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, ctx: RdsContext, mut effects: Vec<RdsSideEffect>, id: str, key: str, src: RestoredInstanceSource) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } {
+priv fn finalize_restored_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, ctx: RdsContext, mut effects: Vec<RdsSideEffect>, id: str, key: str, src: RestoredInstanceSource) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
     let rq = floci_core.parse_aws_query<RestoreInstanceQuery>(qctx.params) catch { floci_core.AwsError { .. } => RestoreInstanceQuery {} }
     let port = s.allocate_port(key, rq.port.to_u16()); let db_key = "db:$key"
     let inst = DbInstanceRecord {
@@ -76,8 +77,15 @@ priv fn finalize_restored_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx:
         db_subnet_group_name: or_default(rq.db_subnet_group_name, "default"), db_parameter_group_name: or_default(rq.db_parameter_group_name, default_parameter_group_name(src.engine, src.engine_version)), option_group_name: or_default(rq.option_group_name, src.default_og), license_model: default_license_model(src.engine), created_at: qctx.now_iso.clone(), latest_restorable_time: qctx.now_iso.clone(), db_key: db_key.clone(),
     }
     let logical_rep = effective_logical_repl_for_instance(s, qctx, inst)
-    let _ = rt.restore_snapshot(src.sql_snapshot_key, DbOpenConfig { db_key, engine: inst.engine.clone(), db_name: inst.db_name.clone(), master_user: inst.master_username.clone(), master_password: inst.master_password.clone(), logical_replication: logical_rep })
-    s.set_tags(inst.arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key.clone(), inst.clone()); sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep))
+    if rt.restore_snapshot(src.sql_snapshot_key, DbOpenConfig { db_key, engine: inst.engine.clone(), db_name: inst.db_name.clone(), master_user: inst.master_username.clone(), master_password: inst.master_password.clone(), logical_replication: logical_rep }) is .Err(e) {
+        rt.drop_db(inst.db_key); s.release_port(port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to restore RDS database from snapshot: ${e.message}")
+    }
+    if sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep)) is .Err(e) {
+        rt.drop_db(inst.db_key); s.release_port(port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}")
+    }
+    s.set_tags(inst.arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key.clone(), inst.clone())
     instance_xml_ok(s, qctx, inst, std.mem.replace(mut effects, []))
 }
 
@@ -158,14 +166,20 @@ priv fn handle_create_db_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: 
     }
     let logical_rep = effective_logical_repl_for_instance(s, qctx, inst)
     if !is_member {
-        if rt.ensure_db(DbOpenConfig { db_key, engine, db_name, master_user: master_username, master_password, logical_replication: logical_rep }) is .Err(e) { if !shares_cluster_port { s.release_port(port, key) }; fail rds_fail(500u16, "InternalFailure", "Failed to start RDS database backend: ${e.message}") }
-    } else if parent_cluster_opt is .Some(pc) {
+        if rt.ensure_db(DbOpenConfig { db_key, engine, db_name, master_user: master_username, master_password, logical_replication: logical_rep }) is .Err(e) { if !shares_cluster_port { s.release_port(port, key) }; rt.drop_db(inst.db_key); fail rds_fail(500u16, "InternalFailure", "Failed to start RDS database backend: ${e.message}") }
+    }
+    if sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep)) is .Err(e) {
+        if !shares_cluster_port { s.release_port(port, key) }
+        if !is_member { rt.drop_db(inst.db_key) }
+        fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}")
+    }
+    if is_member && parent_cluster_opt is .Some(pc) {
         pc.members.push(DbClusterMemberRecord { db_instance_identifier: id.clone(), is_cluster_writer: pc.members.is_empty(), promotion_tier: promo_opt ?? 1i64, db_cluster_parameter_group_status: "in-sync" })
         let member_names: Vec<str> = []; let writer_name = ""
         for m in pc.members { member_names.push(m.db_instance_identifier.clone()); if m.is_cluster_writer { writer_name = m.db_instance_identifier.clone() } }
         rt.update_cluster_topology(pc.db_key, writer_name, member_names); s.clusters.insert(parent_ckey, pc)
     }
-    s.set_tags(arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key.clone(), inst.clone()); sync_instance_listener(s, mut rt, inst, qctx, .Some(logical_rep))
+    s.set_tags(arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key.clone(), inst.clone())
     s.record_event(mut effects, RdsEventInput { account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), source_type: "db-instance", source_id: id, source_arn: arn, category: "creation", message: "DB instance created", timestamp: qctx.now_iso.clone() })
     instance_xml_ok(s, qctx, inst, std.mem.replace(mut effects, []))
 }
@@ -249,7 +263,9 @@ priv fn handle_modify_db_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: 
     if req.deletion_protection is .Some(v) { inst.deletion_protection = v }; if req.copy_tags_to_snapshot is .Some(v) { inst.copy_tags_to_snapshot = v }; if req.backup_retention_period is .Some(v) { inst.backup_retention_period = v }
     if req.preferred_backup_window is .Some(v) { inst.preferred_backup_window = v }; if req.preferred_maintenance_window is .Some(v) { inst.preferred_maintenance_window = v }
     if !req.db_parameter_group_name.is_empty() && req.db_parameter_group_name != inst.db_parameter_group_name { inst.db_parameter_group_name = req.db_parameter_group_name; inst.parameter_apply_status = "pending-reboot" }
-    inst.latest_restorable_time = qctx.now_iso.clone(); s.instances.insert(key.clone(), inst.clone()); sync_instance_listener(s, mut rt, inst, qctx, .None)
+    inst.latest_restorable_time = qctx.now_iso.clone()
+    if sync_instance_listener(s, mut rt, inst, qctx, .None) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+    s.instances.insert(key.clone(), inst.clone())
     instance_xml_ok(s, qctx, inst, std.mem.replace(mut effects, []))
 }
 
@@ -292,11 +308,17 @@ priv fn handle_lifecycle_db_instance(mut s: RdsState, qctx: RdsQueryContext, tra
 }
 
 priv fn handle_reboot_db_instance(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, mut effects: Vec<RdsSideEffect>) -> RdsDispatchResult needs { std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
-    let (key, inst) = lookup_instance(s, qctx)?; inst.status = "rebooting"; inst.status_pending = true; inst.status_settled = "available"; inst.parameter_apply_status = "in-sync"; s.instances.insert(key, inst.clone())
-    let logical = effective_logical_repl_for_instance(s, qctx, inst); sync_instance_listener(s, mut rt, inst, qctx, .Some(logical))
+    let (key, inst) = lookup_instance(s, qctx)?; inst.status = "rebooting"; inst.status_pending = true; inst.status_settled = "available"; inst.parameter_apply_status = "in-sync"
+    let logical = effective_logical_repl_for_instance(s, qctx, inst)
+    if sync_instance_listener(s, mut rt, inst, qctx, .Some(logical)) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+    s.instances.insert(key, inst.clone())
     if !inst.db_cluster_identifier.is_empty() {
         let ckey = scoped_key(inst.account_id, inst.aws_region, inst.db_cluster_identifier)
-        if s.clusters.get_cloned(ckey) is .Some(c) { for i in 0u64..c.members.len() { if floci_core.eq_ascii_ci(c.members[i].db_instance_identifier, inst.id) { c.members[i].db_cluster_parameter_group_status = "in-sync" } }; s.clusters.insert(ckey, c.clone()); sync_cluster_listener(s, mut rt, c, qctx, .Some(logical)) }
+        if s.clusters.get_cloned(ckey) is .Some(c) {
+            for i in 0u64..c.members.len() { if floci_core.eq_ascii_ci(c.members[i].db_instance_identifier, inst.id) { c.members[i].db_cluster_parameter_group_status = "in-sync" } }
+            if sync_cluster_listener(s, mut rt, c, qctx, .Some(logical)) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}") }
+            s.clusters.insert(ckey, c.clone())
+        }
     }
     s.record_event(mut effects, RdsEventInput { account_id: inst.account_id.clone(), aws_region: inst.aws_region.clone(), source_type: "db-instance", source_id: inst.id.clone(), source_arn: inst.arn.clone(), category: "availability", message: "DB instance rebooted", timestamp: qctx.now_iso.clone() })
     instance_xml_ok(s, qctx, inst, std.mem.replace(mut effects, []))
@@ -325,7 +347,8 @@ priv fn handle_create_read_replica(mut s: RdsState, mut rt: RdsSqlRuntime, qctx:
     if s.instances.contains(key) { fail rds_bad("DBInstanceAlreadyExists", "DB instance $id already exists.") }
     let .Some(src_key) = find_instance_key(s, qctx.account_id, qctx.aws_region, src_id) else { fail rds_not_found("DBInstanceNotFound", "Source DBInstance $src_id not found.") }
     let .Some(src) = s.instances.get_cloned(src_key) else { fail rds_not_found("DBInstanceNotFound", "Source DBInstance $src_id not found.") }
-    let storage_type = check_instance_storage_type(req.storage_type, src.storage_type)?; let tmp_snap = "replica-$key"; let _ = rt.capture_snapshot(src.db_key, tmp_snap)
+    let storage_type = check_instance_storage_type(req.storage_type, src.storage_type)?; let tmp_snap = "replica-$key"
+    if rt.capture_snapshot(src.db_key, tmp_snap) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to capture source RDS database snapshot: ${e.message}") }
     let port = s.allocate_port(key, req.port.to_u16()); let db_key = "db:$key"
     let rep = DbInstanceRecord {
         account_id: qctx.account_id.clone(), aws_region: qctx.aws_region.clone(), service_kind: src.service_kind.clone(), id: id.clone(), arn: "arn:${qctx.partition}:rds:${qctx.aws_region}:${qctx.account_id}:db:$id",
@@ -335,9 +358,16 @@ priv fn handle_create_read_replica(mut s: RdsState, mut rt: RdsSqlRuntime, qctx:
         backup_retention_period: 0i64, preferred_backup_window: src.preferred_backup_window.clone(), preferred_maintenance_window: src.preferred_maintenance_window.clone(), db_subnet_group_name: src.db_subnet_group_name.clone(), db_parameter_group_name: req.db_parameter_group_name ?? src.db_parameter_group_name.clone(), option_group_name: req.option_group_name ?? src.option_group_name.clone(),
         ca_certificate_identifier: src.ca_certificate_identifier.clone(), license_model: src.license_model.clone(), vpc_security_group_ids: src.vpc_security_group_ids.clone(), read_replica_source_id: src.id.clone(), created_at: qctx.now_iso.clone(), latest_restorable_time: qctx.now_iso.clone(), db_key: db_key.clone(),
     }
+    if rt.restore_snapshot(tmp_snap, DbOpenConfig { db_key: db_key.clone(), engine: rep.engine.clone(), db_name: rep.db_name.clone(), master_user: rep.master_username.clone(), master_password: rep.master_password.clone(), logical_replication: false }) is .Err(e) {
+        rt.drop_db(db_key); s.release_port(port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to restore RDS database from snapshot: ${e.message}")
+    }
+    if sync_instance_listener(s, mut rt, rep, qctx, .Some(false)) is .Err(e) {
+        rt.drop_db(db_key); s.release_port(port, key)
+        fail rds_fail(500u16, "InternalFailure", "Failed to sync RDS database listener: ${e.message}")
+    }
     src.read_replica_ids.push(id); s.instances.insert(src_key, src)
-    let _ = rt.restore_snapshot(tmp_snap, DbOpenConfig { db_key, engine: rep.engine.clone(), db_name: rep.db_name.clone(), master_user: rep.master_username.clone(), master_password: rep.master_password.clone(), logical_replication: false })
-    s.set_tags(rep.arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key, rep.clone()); sync_instance_listener(s, mut rt, rep, qctx, .Some(false))
+    s.set_tags(rep.arn, parse_tags_param(qctx.params, "Tags")); s.instances.insert(key, rep.clone())
     instance_xml_ok(s, qctx, rep, std.mem.replace(mut effects, []))
 }
 
@@ -373,7 +403,7 @@ priv fn handle_restore_db_instance_from_snapshot(mut s: RdsState, mut rt: RdsSql
     finalize_restored_instance(mut s, mut rt, qctx, ctx, mut effects, id, key, RestoredInstanceSource {
         service_kind: snap.service_kind, engine: snap.engine, engine_version: snap.engine_version, default_class: "db.t3.micro", master_username: snap.master_username, master_password: snap.master_password, default_db_name: snap.db_name,
         allocated_storage: snap.allocated_storage, storage_type, storage_encrypted: snap.encrypted, kms_key_id: snap.kms_key_id, default_az: snap.availability_zone, default_og: snap.option_group_name, sql_snapshot_key: snap.sql_snapshot_key,
-    })
+    })?
 }
 
 priv fn handle_restore_db_instance_pitr(mut s: RdsState, mut rt: RdsSqlRuntime, qctx: RdsQueryContext, ctx: RdsContext, mut effects: Vec<RdsSideEffect>) -> RdsDispatchResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } fails { floci_core.AwsError } {
@@ -385,7 +415,8 @@ priv fn handle_restore_db_instance_pitr(mut s: RdsState, mut rt: RdsSqlRuntime, 
     if !src_id.is_empty() {
         if find_instance_key(s, qctx.account_id, qctx.aws_region, src_id) is .Some(sk) {
             if s.instances.get_cloned(sk) is .Some(src) {
-                let snap_k = "pitr-inst-$key"; let _ = rt.capture_snapshot(src.db_key, snap_k)
+                let snap_k = "pitr-inst-$key"
+                if rt.capture_snapshot(src.db_key, snap_k) is .Err(e) { fail rds_fail(500u16, "InternalFailure", "Failed to capture source RDS database snapshot: ${e.message}") }
                 src_opt = .Some((RestoredInstanceSource {
                     service_kind: qctx.service_kind.clone(), engine: src.engine, engine_version: src.engine_version, default_class: src.db_instance_class, master_username: src.master_username, master_password: src.master_password, default_db_name: src.db_name,
                     allocated_storage: src.allocated_storage, storage_type: src.storage_type, storage_encrypted: src.storage_encrypted, kms_key_id: src.kms_key_id, default_az: src.availability_zone, default_og: src.option_group_name, sql_snapshot_key: snap_k,
@@ -406,7 +437,7 @@ priv fn handle_restore_db_instance_pitr(mut s: RdsState, mut rt: RdsSqlRuntime, 
     let .Some(pair) = src_opt else { fail rds_not_found("DBInstanceNotFound", "Source DBInstance or AutomatedBackup not found.") }; let src = pair.0
     if !req.restore_time.is_empty() && !pair.1.is_empty() && req.restore_time < pair.1 { fail rds_bad("InvalidRestoreFault", "Cannot restore to ${req.restore_time}: before earliest restorable time ${pair.1}.") }
     src.storage_type = check_instance_storage_type(req.storage_type, src.storage_type)?
-    finalize_restored_instance(mut s, mut rt, qctx, ctx, mut effects, id, key, src)
+    finalize_restored_instance(mut s, mut rt, qctx, ctx, mut effects, id, key, src)?
 }
 
 priv fn handle_instance_role(mut s: RdsState, qctx: RdsQueryContext, add: bool) -> RdsDispatchResult fails { floci_core.AwsError } {
