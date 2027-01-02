@@ -463,3 +463,61 @@ test "s3 legacy snapshot with is_latest fields derives latest from version order
     assert lv.contains("<VersionId>$v1</VersionId><IsLatest>false</IsLatest>")
 }
 
+
+test "s3 protocol streaming checksums composite checksums aws-chunked trailers and preconditions" {
+    let data = b"123456789"
+    for algo in [ChecksumAlgorithm.Crc32, ChecksumAlgorithm.Crc32c, ChecksumAlgorithm.Crc64Nvme, ChecksumAlgorithm.Sha1, ChecksumAlgorithm.Sha256, ChecksumAlgorithm.Sha512] {
+        let h = StreamingChecksum.new(algo)
+        h.update(data[0u64..4u64])
+        h.update(data[4u64..9u64])
+        assert h.finish_base64() == compute_checksum_base64(algo, data)
+    }
+    assert ChecksumAlgorithm.from_name("crc64nvme") == .Some(.Crc64Nvme)
+    assert ChecksumAlgorithm.Crc64Nvme.as_name() == "CRC64NVME"
+    assert ChecksumAlgorithm.Crc64Nvme.header_name() == "x-amz-checksum-crc64nvme"
+    let rt = parse_s3_route("/mybucket/dir/a%20b.parquet", .None)
+    assert rt.bucket == .Some("mybucket") && rt.key == .Some("dir/a b.parquet")
+    let cs = parse_s3_copy_source("/src-bkt/path%201/k?versionId=v1")
+    assert cs is .Some(c) && c.bucket == "src-bkt" && c.key == "path 1/k" && c.version_id == .Some("v1")
+    let xml = encode_s3_xml("CopyPartResult", CopyPartResultXml { last_modified: "2027-01-01T00:00:00.000Z", etag: "\"e\"" })
+    assert xml.contains("<CopyPartResult") && xml.contains("<ETag>")
+    let p1 = compute_checksum_base64(.Crc32c, b"part1")
+    let p2 = compute_checksum_base64(.Crc32c, b"part2")
+    let comp = compute_composite_checksum(.Crc32c, [p1, p2])
+    assert comp is .Some(v) && v.ends_with("-2")
+    let m1 = floci_core.Md5.new(); m1.update(b"part1")
+    let m2 = floci_core.Md5.new(); m2.update(b"part2")
+    let b1 = m1.finish(); let b2 = m2.finish()
+    let v1: Vec<u8> = []; for i in 0u64..16u64 { v1.push(b1[i]) }
+    let v2: Vec<u8> = []; for i in 0u64..16u64 { v2.push(b2[i]) }
+    let mp_etag = compute_multipart_etag([v1, v2])
+    assert mp_etag.starts_with("\"") && mp_etag.ends_with("-2\"")
+
+    // Streaming aws-chunked with chunk signatures + checksum trailer fed 1 byte at a time.
+    let wire = b"5;chunk-signature=deadbeef\r\nhello\r\n0;chunk-signature=cafebabe\r\nx-amz-checksum-crc32c:abcd\r\n\r\n"
+    let dec = AwsChunkedDecoder.new(.Some(5u64))
+    let out = std.bytes.Bytes.new()
+    let got_trailers: Vec<(str, str)> = []
+    let got_len: u64 = 0u64
+    for i in 0u64..wire.len() {
+        match dec.feed(wire[i..i + 1u64], mut out) {
+            .NeedMore { .. } => (),
+            .Done { decoded_bytes, trailers, .. } => { got_len = decoded_bytes; got_trailers = trailers },
+            .Malformed(_) => assert false,
+        }
+    }
+    assert dec.is_done() && got_len == 5u64
+    assert std.text.from_utf8_slice(out.view_of())? == "hello"
+    assert got_trailers.len() == 1u64 && got_trailers[0u64].0 == "x-amz-checksum-crc32c" && got_trailers[0u64].1 == "abcd"
+
+    assert is_presigned_query(floci_core.QueryParams.parse("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc"))
+    assert is_presigned_query(floci_core.QueryParams.parse("AWSAccessKeyId=AKIA&Signature=sig"))
+    assert !is_presigned_query(floci_core.QueryParams.parse("list-type=2&prefix=foo"))
+    assert eval_read_preconditions(.Some("\"abc\""), .None, .None, .None, "\"abc\"", 100i64) == .Proceed
+    assert eval_read_preconditions(.Some("\"xyz\""), .None, .None, .None, "\"abc\"", 100i64) == .PreconditionFailed
+    assert eval_read_preconditions(.None, .Some("\"abc\""), .None, .None, "\"abc\"", 100i64) == .NotModified
+    assert eval_read_preconditions(.None, .None, .Some(100i64), .None, "\"abc\"", 100i64) == .NotModified
+    assert eval_read_preconditions(.None, .None, .None, .Some(99i64), "\"abc\"", 100i64) == .PreconditionFailed
+    assert eval_write_preconditions(.None, .Some("*"), .Some("\"abc\"")) == .PreconditionFailed
+    assert eval_write_preconditions(.None, .Some("*"), .None) == .Proceed
+}

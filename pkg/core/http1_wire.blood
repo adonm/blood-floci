@@ -227,3 +227,167 @@ pub fn http1_build_request(method: str, path: str, host: str, headers: Vec<(str,
     if body.len() > 0u64 { buf.push_bytes(body) }
     std.bytes.Bytes.into_vec(move buf)
 }
+/// Incremental streaming HTTP/1.1 `Transfer-Encoding: chunked` (and AWS `aws-chunked`) body decoder step.
+@derive(Eq, Show)
+pub enum Http1ChunkStep {
+    NeedMore { consumed: u64 },
+    Done { consumed: u64, decoded_bytes: u64, trailers: Vec<(str, str)> },
+    Malformed(str),
+}
+
+@derive(Copy, Eq)
+priv enum ChunkStreamPhase { SizeLine, Data, DataCr, DataLf, Trailers, Finished }
+
+/// Constant-memory streaming decoder for HTTP/1.1 `Transfer-Encoding: chunked` and `aws-chunked` payloads.
+pub struct Http1ChunkDecoder {
+    priv phase: ChunkStreamPhase = .SizeLine,
+    priv remaining: u64 = 0u64,
+    priv decoded_bytes: u64 = 0u64,
+    priv expected_decoded: Option<u64> = .None,
+    priv line_buf: Vec<u8> = [],
+    priv trailers: Vec<(str, str)> = [],
+}
+
+pub fn Http1ChunkDecoder.new(expected_decoded: Option<u64> = .None) -> Http1ChunkDecoder {
+    Http1ChunkDecoder { expected_decoded }
+}
+
+pub fn Http1ChunkDecoder.is_done(d: Http1ChunkDecoder) -> bool { d.phase is .Finished }
+
+pub fn http1_read_line_into(mut line_buf: Vec<u8>, input: [u8], pos: u64, max_line: u64) -> Option<(str, u64)> fails { std.Malformed } {
+    let i = pos
+    while i < input.len() {
+        let b = input[i]
+        i += 1u64
+        if b == '\n' {
+            let end = line_buf.len()
+            if end > 0u64 && line_buf[end - 1u64] == '\r' { end -= 1u64 }
+            let s = std.text.from_utf8_slice(line_buf[0u64..end])?
+            line_buf.clear()
+            return .Some((s, i))
+        }
+        if line_buf.len() >= max_line { fail std.Malformed { at: i } }
+        line_buf.push(b)
+    }
+    .None
+}
+
+priv enum ChunkAdvance { Continue(u64), Emit(Http1ChunkStep) }
+
+priv fn chunk_step_size_line(mut d: Http1ChunkDecoder, input: [u8], pos: u64) -> ChunkAdvance {
+    let lr = http1_read_line_into(mut d.line_buf, input, pos, 8192u64) catch {
+        std.Malformed { .. } => return .Emit(.Malformed("invalid UTF-8 or oversized chunk size line")),
+    }
+    let .Some((line, next_pos)) = lr else { return .Emit(.NeedMore { consumed: input.len() }) }
+    let .Some(sz) = http1_parse_hex_u64(line) else { return .Emit(.Malformed("invalid hex chunk length: '$line'")) }
+    if sz == 0u64 {
+        if d.expected_decoded is .Some(exp) {
+            if d.decoded_bytes != exp { return .Emit(.Malformed("decoded chunked payload length mismatch")) }
+        }
+        d.phase = .Trailers
+    } else {
+        d.remaining = sz
+        d.phase = .Data
+    }
+    .Continue(next_pos)
+}
+
+priv fn chunk_step_trailers(mut d: Http1ChunkDecoder, input: [u8], pos: u64) -> ChunkAdvance {
+    let lr = http1_read_line_into(mut d.line_buf, input, pos, 8192u64) catch {
+        std.Malformed { .. } => return .Emit(.Malformed("invalid UTF-8 or oversized trailer line")),
+    }
+    let .Some((line, next_pos)) = lr else { return .Emit(.NeedMore { consumed: input.len() }) }
+    if line.is_empty() {
+        d.phase = .Finished
+        return .Emit(.Done { consumed: next_pos, decoded_bytes: d.decoded_bytes, trailers: d.trailers.clone() })
+    }
+    if (try line.find(":")) is .Ok(colon) {
+        d.trailers.push((line[0u64..colon].trim(), line[colon + 1u64..line.len()].trim()))
+    }
+    .Continue(next_pos)
+}
+
+pub fn Http1ChunkDecoder.feed(mut d: Http1ChunkDecoder, input: [u8], mut out: std.bytes.Bytes) -> Http1ChunkStep {
+    let pos: u64 = 0u64
+    let n = input.len()
+    loop {
+        match d.phase {
+            .Finished => return .Done { consumed: pos, decoded_bytes: d.decoded_bytes, trailers: d.trailers.clone() },
+            .SizeLine => match chunk_step_size_line(mut d, input, pos) { .Continue(p) => { pos = p }, .Emit(step) => return step },
+            .Trailers => match chunk_step_trailers(mut d, input, pos) { .Continue(p) => { pos = p }, .Emit(step) => return step },
+            .Data => {
+                if pos >= n { return .NeedMore { consumed: pos } }
+                let take = std.num.min<u64>(d.remaining, n - pos)
+                out.push_bytes(input[pos..pos + take])
+                pos += take; d.remaining -= take; d.decoded_bytes += take
+                if d.remaining == 0u64 { d.phase = .DataCr }
+            },
+            .DataCr => {
+                if pos >= n { return .NeedMore { consumed: pos } }
+                let b = input[pos]; pos += 1u64
+                if b == '\r' { d.phase = .DataLf }
+                else if b == '\n' { d.phase = .SizeLine }
+                else { return .Malformed("expected CRLF after chunk payload") }
+            },
+            .DataLf => {
+                if pos >= n { return .NeedMore { consumed: pos } }
+                if input[pos] != '\n' { return .Malformed("expected LF after CR in chunk payload") }
+                pos += 1u64; d.phase = .SizeLine
+            },
+        }
+    }
+}
+
+/// Finalizes decoding at transport EOF when the peer terminated cleanly right after `0\r\n`.
+pub fn Http1ChunkDecoder.finish_eof(mut d: Http1ChunkDecoder) -> Http1ChunkStep {
+    if d.phase is .Finished { return .Done { consumed: 0u64, decoded_bytes: d.decoded_bytes, trailers: d.trailers.clone() } }
+    if d.phase is .Trailers && d.line_buf.is_empty() {
+        d.phase = .Finished
+        return .Done { consumed: 0u64, decoded_bytes: d.decoded_bytes, trailers: d.trailers.clone() }
+    }
+    .Malformed("truncated chunked stream")
+}
+
+/// HTTP/1.1 response body framing mode.
+@derive(Copy, Eq, Show)
+pub enum Http1BodyFraming {
+    ContentLength(u64),
+    Chunked,
+    NoBody,
+}
+
+/// Standard HTTP/1.1 reason phrase for common status codes.
+pub fn http1_reason_phrase(status: u16) -> str {
+    match status {
+        100u16 => "Continue", 200u16 => "OK", 201u16 => "Created", 202u16 => "Accepted",
+        204u16 => "No Content", 206u16 => "Partial Content", 301u16 => "Moved Permanently",
+        302u16 => "Found", 304u16 => "Not Modified", 307u16 => "Temporary Redirect",
+        400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found",
+        405u16 => "Method Not Allowed", 408u16 => "Request Timeout", 409u16 => "Conflict",
+        411u16 => "Length Required", 412u16 => "Precondition Failed", 413u16 => "Payload Too Large",
+        415u16 => "Unsupported Media Type", 416u16 => "Range Not Satisfiable", 429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error", 501u16 => "Not Implemented", 502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable", 504u16 => "Gateway Timeout", _ => "OK",
+    }
+}
+
+/// Encodes an HTTP/1.1 response status line and headers into `out` for streaming or buffered replies.
+pub fn http1_encode_response_head(
+    status: u16, headers: [(str, str)], framing: Http1BodyFraming, keep_alive: bool, mut out: std.bytes.Bytes,
+) {
+    out.push_str("HTTP/1.1 "); out.push_u64(status.to_u64()); out.push_str(" "); out.push_str(http1_reason_phrase(status)); out.push_str("\r\n")
+    let has_cl = false; let has_te = false; let has_conn = false
+    for h in headers {
+        if eq_ascii_ci(h.0, "content-length") { has_cl = true }
+        if eq_ascii_ci(h.0, "transfer-encoding") { has_te = true }
+        if eq_ascii_ci(h.0, "connection") { has_conn = true }
+        http1_push_hdr(mut out, h.0, h.1)
+    }
+    match framing {
+        .Chunked => { if !has_te { http1_push_hdr(mut out, "Transfer-Encoding", "chunked") } },
+        .ContentLength(cl) => { if !has_cl { out.push_str("Content-Length: "); out.push_u64(cl); out.push_str("\r\n") } },
+        .NoBody => (),
+    }
+    if !has_conn { http1_push_hdr(mut out, "Connection", if keep_alive { "keep-alive" } else { "close" }) }
+    out.push_str("\r\n")
+}

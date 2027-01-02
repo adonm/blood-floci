@@ -1,0 +1,352 @@
+/// Reusable storage-independent S3 wire protocol primitives (`caps: []`):
+/// - Full AWS S3 checksums (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512), streaming & composite
+/// - Shared XML checksum block (`S3ChecksumsXml`) flattened into S3 response DTOs
+/// - Streaming `aws-chunked` decoder delegating to `floci_core.Http1ChunkDecoder`
+/// - Route/copy-source/presign/precondition helpers and XML request parsers
+namespace floci_s3
+
+/// Supported AWS S3 object integrity checksum algorithms.
+@derive(Copy, Eq, Hash, Show)
+pub enum ChecksumAlgorithm {
+    Crc32,
+    Crc32c,
+    Crc64Nvme,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+pub fn ChecksumAlgorithm.from_name(name: str) -> Option<ChecksumAlgorithm> {
+    let t = name.trim()
+    if floci_core.eq_ascii_ci(t, "CRC32") { .Some(.Crc32) }
+    else if floci_core.eq_ascii_ci(t, "CRC32C") { .Some(.Crc32c) }
+    else if floci_core.eq_ascii_ci(t, "CRC64NVME") { .Some(.Crc64Nvme) }
+    else if floci_core.eq_ascii_ci(t, "SHA1") { .Some(.Sha1) }
+    else if floci_core.eq_ascii_ci(t, "SHA256") { .Some(.Sha256) }
+    else if floci_core.eq_ascii_ci(t, "SHA512") { .Some(.Sha512) }
+    else { .None }
+}
+
+pub fn ChecksumAlgorithm.as_name(a: ChecksumAlgorithm) -> str {
+    match a {
+        .Crc32 => "CRC32",
+        .Crc32c => "CRC32C",
+        .Crc64Nvme => "CRC64NVME",
+        .Sha1 => "SHA1",
+        .Sha256 => "SHA256",
+        .Sha512 => "SHA512",
+    }
+}
+
+pub fn ChecksumAlgorithm.header_name(a: ChecksumAlgorithm) -> str {
+    match a {
+        .Crc32 => "x-amz-checksum-crc32",
+        .Crc32c => "x-amz-checksum-crc32c",
+        .Crc64Nvme => "x-amz-checksum-crc64nvme",
+        .Sha1 => "x-amz-checksum-sha1",
+        .Sha256 => "x-amz-checksum-sha256",
+        .Sha512 => "x-amz-checksum-sha512",
+    }
+}
+
+pub fn ChecksumAlgorithm.digest_len(a: ChecksumAlgorithm) -> u64 {
+    match a {
+        .Crc32 | .Crc32c => 4u64,
+        .Crc64Nvme => 8u64,
+        .Sha1 => 20u64,
+        .Sha256 => 32u64,
+        .Sha512 => 64u64,
+    }
+}
+
+/// Shared XML checksum fields flattened into S3 CopyObject, CompleteMultipart, ListParts, and GetObjectAttributes DTOs.
+@derive(floci_core.AwsXml) @floci_core.AwsXml(rename_all: "PascalCase")
+pub struct S3ChecksumsXml {
+    @floci_core.AwsXml(tag: "ChecksumCRC32", omit_empty: true) pub crc32: str = "",
+    @floci_core.AwsXml(tag: "ChecksumCRC32C", omit_empty: true) pub crc32c: str = "",
+    @floci_core.AwsXml(tag: "ChecksumCRC64NVME", omit_empty: true) pub crc64nvme: str = "",
+    @floci_core.AwsXml(tag: "ChecksumSHA1", omit_empty: true) pub sha1: str = "",
+    @floci_core.AwsXml(tag: "ChecksumSHA256", omit_empty: true) pub sha256: str = "",
+    @floci_core.AwsXml(tag: "ChecksumSHA512", omit_empty: true) pub sha512: str = "",
+}
+
+priv enum StreamingHasherInner {
+    Crc32(u32),
+    Crc32c(u32),
+    Crc64Nvme(u64),
+    Sha1(std.crypto.Sha1),
+    Sha256(std.crypto.Sha256),
+    Sha512(std.crypto.Sha512),
+}
+
+/// Incremental streaming hasher for any S3 [[ChecksumAlgorithm]].
+pub struct StreamingChecksum {
+    pub algorithm: ChecksumAlgorithm,
+    priv inner: StreamingHasherInner,
+}
+
+pub fn StreamingChecksum.new(algo: ChecksumAlgorithm) -> StreamingChecksum {
+    let inner: StreamingHasherInner = match algo {
+        .Crc32 => .Crc32(0u32),
+        .Crc32c => .Crc32c(0u32),
+        .Crc64Nvme => .Crc64Nvme(0u64),
+        .Sha1 => .Sha1(std.crypto.Sha1.new()),
+        .Sha256 => .Sha256(std.crypto.Sha256.new()),
+        .Sha512 => .Sha512(std.crypto.Sha512.new()),
+    }
+    StreamingChecksum { algorithm: algo, inner }
+}
+
+pub fn StreamingChecksum.update(mut h: StreamingChecksum, data: [u8]) {
+    if data.is_empty() { return }
+    let next: StreamingHasherInner = match move std.mem.replace(mut h.inner, StreamingHasherInner.Crc32(0u32)) {
+        .Crc32(c) => .Crc32(std.hash.crc32_from(c, data)),
+        .Crc32c(c) => .Crc32c(std.hash.crc32c_from(c, data)),
+        .Crc64Nvme(c) => .Crc64Nvme(floci_core.crc64nvme_from(c, data)),
+        .Sha1(s) => { s.update(data); .Sha1(move s) },
+        .Sha256(s) => { s.update(data); .Sha256(move s) },
+        .Sha512(s) => { s.update(data); .Sha512(move s) },
+    }
+    h.inner = move next
+}
+
+priv fn u32_be_vec(v: u32) -> Vec<u8> {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut b, 0u64, v)
+    floci_core.bytes_clone(b)
+}
+
+priv fn u64_be_vec(v: u64) -> Vec<u8> {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut b, 0u64, v)
+    floci_core.bytes_clone(b)
+}
+
+pub fn StreamingChecksum.finish_bytes(mut h: StreamingChecksum) -> Vec<u8> {
+    match move std.mem.replace(mut h.inner, StreamingHasherInner.Crc32(0u32)) {
+        .Crc32(c) => u32_be_vec(c),
+        .Crc32c(c) => u32_be_vec(c),
+        .Crc64Nvme(c) => u64_be_vec(c),
+        .Sha1(s) => { let d = s.finish(); floci_core.bytes_clone(d) },
+        .Sha256(s) => { let d = s.finish(); floci_core.bytes_clone(d) },
+        .Sha512(s) => { let d = s.finish(); floci_core.bytes_clone(d) },
+    }
+}
+
+pub fn StreamingChecksum.finish_base64(mut h: StreamingChecksum) -> str {
+    std.enc.base64_str(h.finish_bytes(), .Standard)
+}
+
+/// Computes a one-shot Base64-encoded S3 checksum for `data`.
+pub fn compute_checksum_base64(algo: ChecksumAlgorithm, data: [u8]) -> str {
+    match algo {
+        .Crc32 => floci_core.crc32_base64(data),
+        .Crc32c => floci_core.crc32c_base64(data),
+        .Crc64Nvme => floci_core.crc64nvme_base64(data),
+        .Sha1 => floci_core.sha1_base64(data),
+        .Sha256 => floci_core.sha256_base64(data),
+        .Sha512 => floci_core.sha512_base64(data),
+    }
+}
+
+/// Computes an AWS S3 composite multipart checksum `<base64(hash(concat(part_digests)))>-N`.
+pub fn compute_composite_checksum(algo: ChecksumAlgorithm, part_digests_b64: [str]) -> Option<str> {
+    if part_digests_b64.is_empty() { return .None }
+    let expected_len = algo.digest_len()
+    let combined = std.bytes.Bytes.with_capacity(part_digests_b64.len() * expected_len)
+    for b64 in part_digests_b64 {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64.trim()), .Standard) catch {
+            std.Malformed { .. } => return .None,
+        }
+        if raw.len() != expected_len { return .None }
+        combined.push_bytes(raw)
+    }
+    let digest_b64 = compute_checksum_base64(algo, combined.view_of())
+    .Some("$digest_b64-${part_digests_b64.len()}")
+}
+
+/// Computes an AWS S3 multipart ETag `"<hex(md5(concat(part_md5s)))>-N"`.
+pub fn compute_multipart_etag(part_md5_raw: [Vec<u8>]) -> str {
+    let md5 = floci_core.Md5.new()
+    for p in part_md5_raw { md5.update(p) }
+    "\"${md5.finish_hex()}-${part_md5_raw.len()}\""
+}
+
+/// Constant-memory streaming decoder for S3 `aws-chunked` payloads (signed or unsigned, with optional trailers).
+pub struct AwsChunkedDecoder {
+    priv inner: floci_core.Http1ChunkDecoder,
+}
+
+pub fn AwsChunkedDecoder.new(expected_decoded: Option<u64> = .None) -> AwsChunkedDecoder {
+    AwsChunkedDecoder { inner: floci_core.Http1ChunkDecoder.new(expected_decoded) }
+}
+
+pub fn AwsChunkedDecoder.is_done(d: AwsChunkedDecoder) -> bool { d.inner.is_done() }
+
+pub fn AwsChunkedDecoder.feed(mut d: AwsChunkedDecoder, input: [u8], mut out: std.bytes.Bytes) -> floci_core.Http1ChunkStep {
+    d.inner.feed(input, mut out)
+}
+
+pub fn AwsChunkedDecoder.finish_eof(mut d: AwsChunkedDecoder) -> floci_core.Http1ChunkStep {
+    d.inner.finish_eof()
+}
+
+/// Parsed S3 path/virtual-host route.
+@derive(Eq, Show)
+pub struct S3Route {
+    pub bucket: Option<str>,
+    pub key: Option<str>,
+}
+
+/// Splits an S3 request path into `(bucket, key)`, honoring an optional virtual-host bucket.
+pub fn parse_s3_route(path: str, vhost_bucket: Option<str>) -> S3Route {
+    let (bucket, key) = parse_route(path, vhost_bucket)
+    S3Route { bucket, key }
+}
+
+/// Returns `true` when headers indicate an AWS S3 `aws-chunked` streaming upload.
+pub fn is_aws_chunked_headers(headers: [floci_core.Header]) -> bool {
+    for h in headers {
+        if floci_core.eq_ascii_ci(h.name, "x-amz-content-sha256") {
+            if floci_core.starts_with_ascii_ci(h.value.trim(), "STREAMING-") { return true }
+        } else if floci_core.eq_ascii_ci(h.name, "content-encoding") {
+            if floci_core.ascii_lower(h.value).contains("aws-chunked") { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` when query parameters carry AWS SigV4 or legacy SigV2 presigned URL markers.
+pub fn is_presigned_query(qp: floci_core.QueryParams) -> bool {
+    let legacy_key = false
+    let legacy_sig = false
+    for p in qp.items {
+        if floci_core.eq_ascii_ci(p.key, "X-Amz-Algorithm")
+            || floci_core.eq_ascii_ci(p.key, "X-Amz-Credential")
+            || floci_core.eq_ascii_ci(p.key, "X-Amz-Signature")
+        {
+            return true
+        }
+        if floci_core.eq_ascii_ci(p.key, "AWSAccessKeyId") { legacy_key = true }
+        if floci_core.eq_ascii_ci(p.key, "Signature") { legacy_sig = true }
+    }
+    legacy_key && legacy_sig
+}
+
+/// Parsed `x-amz-copy-source` header target.
+@derive(Eq, Show)
+pub struct CopySource {
+    pub bucket: str,
+    pub key: str,
+    pub version_id: Option<str>,
+}
+
+/// Parses an S3 `x-amz-copy-source` header (`[/]bucket/key[?versionId=...]`).
+pub fn parse_s3_copy_source(raw: str) -> Option<CopySource> {
+    let .Some((bucket, key, version_id)) = parse_copy_source(raw) else { return .None }
+    .Some(CopySource { bucket, key, version_id })
+}
+
+/// HTTP conditional-request evaluation result.
+@derive(Copy, Eq, Show)
+pub enum PreconditionVerdict {
+    Proceed,
+    NotModified,
+    PreconditionFailed,
+}
+
+/// Evaluates RFC 9110 / S3 read preconditions (`If-Match`, `If-Unmodified-Since`, `If-None-Match`, `If-Modified-Since`).
+pub fn eval_read_preconditions(
+    if_match: Option<str>,
+    if_none_match: Option<str>,
+    if_modified_since_sec: Option<i64>,
+    if_unmodified_since_sec: Option<i64>,
+    etag: str,
+    last_modified_sec: i64,
+) -> PreconditionVerdict {
+    if if_match is .Some(im) {
+        if !etag_header_matches(im, etag) { return .PreconditionFailed }
+    } else if if_unmodified_since_sec is .Some(ius) {
+        if last_modified_sec > ius { return .PreconditionFailed }
+    }
+    if if_none_match is .Some(inm) {
+        if etag_header_matches(inm, etag) { return .NotModified }
+    } else if if_modified_since_sec is .Some(ims) {
+        if last_modified_sec <= ims { return .NotModified }
+    }
+    .Proceed
+}
+
+/// Evaluates S3 conditional write preconditions (`If-Match`, `If-None-Match`).
+pub fn eval_write_preconditions(
+    if_match: Option<str>,
+    if_none_match: Option<str>,
+    existing_etag: Option<str>,
+) -> PreconditionVerdict {
+    if if_none_match is .Some(inm) {
+        if existing_etag is .Some(et) {
+            if inm.trim() == "*" || etag_header_matches(inm, et) { return .PreconditionFailed }
+        }
+    }
+    if if_match is .Some(im) {
+        let .Some(et) = existing_etag else { return .PreconditionFailed }
+        if !etag_header_matches(im, et) { return .PreconditionFailed }
+    }
+    .Proceed
+}
+
+/// One object specifier inside a `POST /{bucket}?delete` (`DeleteObjects`) XML body.
+@derive(Eq, Show)
+pub struct DeleteObjectSpec {
+    pub key: str,
+    pub version_id: Option<str> = .None,
+}
+
+/// Parsed `DeleteObjects` XML request body.
+@derive(Eq, Show)
+pub struct DeleteObjectsRequest {
+    pub quiet: bool,
+    pub objects: Vec<DeleteObjectSpec>,
+}
+
+/// Parses an S3 `DeleteObjects` XML request body.
+pub fn parse_delete_objects_xml(body: [u8]) -> DeleteObjectsRequest fails { floci_core.AwsError } {
+    let .Some(root) = floci_core.parse_xml(body) else { fail err_malformed("Invalid DeleteObjects XML.") }
+    let quiet = match root.child_text("Quiet") { .Some(q) => floci_core.eq_ascii_ci(q.trim(), "true"), .None => false }
+    let objects: Vec<DeleteObjectSpec> = []
+    for obj_node in root.children_named("Object") {
+        let k = obj_node.child_text("Key") ?? ""
+        if k.is_empty() { continue }
+        let vid_opt: Option<str> = match obj_node.child_text("VersionId") {
+            .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim()) },
+            .None => .None,
+        }
+        objects.push(DeleteObjectSpec { key: k, version_id: vid_opt })
+    }
+    DeleteObjectsRequest { quiet, objects }
+}
+
+/// Parses an S3 `CompleteMultipartUpload` XML request body into ordered part specs.
+pub fn parse_complete_multipart_xml(body: [u8]) -> Vec<CompletePartSpec> fails { floci_core.AwsError } {
+    let .Some(root) = floci_core.parse_xml(body) else { fail err_malformed("Invalid CompleteMultipartUpload XML.") }
+    let specs: Vec<CompletePartSpec> = []
+    for pn in root.children_named("Part") {
+        let .Some(num) = floci_core.parse_u64_opt(pn.child_text("PartNumber") ?? "") else {
+            fail err_malformed("Invalid PartNumber.")
+        }
+        specs.push(CompletePartSpec {
+            part_number: num,
+            etag: (pn.child_text("ETag") ?? "").trim(),
+            checksum_crc32: pn.child_text("ChecksumCRC32"),
+            checksum_crc32c: pn.child_text("ChecksumCRC32C"),
+            checksum_crc64nvme: pn.child_text("ChecksumCRC64NVME"),
+            checksum_sha1: pn.child_text("ChecksumSHA1"),
+            checksum_sha256: pn.child_text("ChecksumSHA256"),
+        })
+    }
+    if specs.is_empty() { fail err_malformed("You must specify at least one part.") }
+    specs
+}
+
+/// Serializes any `@derive(floci_core.AwsXml)` S3 response DTO with the standard S3 XML namespace.
+pub fn encode_s3_xml<T: floci_core.AwsXml>(root: str, dto: T) -> str { s3_xml_doc<T>(root, dto) }
