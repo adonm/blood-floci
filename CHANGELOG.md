@@ -2,6 +2,18 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.6.0] - 2027-01-02
+
+### Added
+- **Strict AWS SigV4 Request Verification (`pkg/core`, `pkg/iam`, `pkg/s3`, `pkg/gateway`)**:
+  - Opt-in `--sigv4-verify` (`FLOCI_SIGV4_VERIFY`) gateway gate verifying Authorization-header and presigned query signatures against IAM access keys, STS temporary session tokens, and repeatable static `--access-key AKID:SECRET` (`FLOCI_ACCESS_KEYS`) entries.
+  - Enforces presigned URL expiration (`X-Amz-Date` + `X-Amz-Expires`), `x-amz-content-sha256` payload integrity (with `UNSIGNED-PAYLOAD` / streaming pass-through), S3 bucket public policy/ACL unsigned-read evaluation, and AWS-aligned `400`/`403` error codes (`AuthorizationHeaderMalformed`, `XAmzContentSHA256Mismatch`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `AccessDenied`).
+- **16-Way Sharded S3 Store & Lock-Free Read Cache (`pkg/gateway/s3_store.blood`)**:
+  - Replaced single-mutex S3 state with 16 bucket-hashed shards and a per-shard bounded LRU read cache (invalidated on writes/deletes/resets), eliminating cross-bucket lock contention under parallel range-read workloads.
+- **Test Harness & Static HTTP Controls (`pkg/gateway`)**:
+  - Repeatable startup seeding flags: `--s3-bucket`, `--s3-versioned-bucket`, `--s3-public-bucket`, and `--s3-seed-dir BUCKET=PATH` (plus `FLOCI_S3_*` env vars).
+  - Static HTTP directory mount `--http-dir PATH` / `--http-dir-prefix PREFIX` (default `/http-dir`) with O(1) `stat` + ranged `read_exact_at` `GET`/`HEAD`/suffix/`416` responses, traversal rejection, and `text/html` `404` headers.
+  - Traffic shaping (`--ttfb-ms`, `--bandwidth-mbps`) and lock-free request/cache telemetry at `GET /_floci/stats` and `POST /_floci/stats/reset`.
 ## [v0.5.2] - 2027-01-02
 
 ### Fixed
