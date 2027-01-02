@@ -229,6 +229,222 @@ test "rest router prioritizes query literals, exact literals, params, and greedy
     assert m_obj.op.name == "GetObject" && (m_obj.uri_params.get_cloned_str("Key") ?? "") == "dir/sub/file.txt"
 }
 
+priv fn legacy_is_param_seg(seg: str) -> bool { seg.len() >= 3u64 && seg.starts_with("{") && seg.ends_with("}") }
+priv fn legacy_is_greedy_seg(seg: str) -> bool { seg.len() >= 4u64 && seg.starts_with("{") && seg.ends_with("+}") }
+priv fn legacy_extract_param_name(seg: str) -> str { if legacy_is_greedy_seg(seg) { seg[1u64..seg.len() - 2u64].clone() } else if legacy_is_param_seg(seg) { seg[1u64..seg.len() - 1u64].clone() } else { seg.clone() } }
+
+priv fn legacy_match_query_literals(uri_query: str, qp: floci_core.QueryParams) -> (bool, u64) {
+    if uri_query.is_empty() { return (true, 0u64) }
+    let count: u64 = 0u64
+    for part in uri_query.split("&") {
+        if part.is_empty() { continue }
+        let eq_opt: Option<u64> = try part.find("=")
+        if eq_opt is .Some(eq) {
+            let .Some(actual) = qp.get(part[0u64..eq].clone()) else { return (false, 0u64) }
+            if actual != part[eq + 1u64..part.len()] { return (false, 0u64) }
+        } else if !qp.has(part) { return (false, 0u64) }
+        count += 1u64
+    }
+    (true, count)
+}
+
+priv fn legacy_match_uri_template(template: str, req_segs: [str], qp: floci_core.QueryParams) -> Option<(u64, std.SecureMap<str, str>)> {
+    let qpos: Option<u64> = try template.find("?")
+    let tpl_path = if qpos is .Some(i) { template[0u64..i].clone() } else { template.clone() }
+    let tpl_query = if qpos is .Some(i) { template[i + 1u64..template.len()].clone() } else { "" }
+    let (q_ok, q_count) = legacy_match_query_literals(tpl_query, qp)
+    if !q_ok { return .None }
+    let tpl_segs = floci_core.split_path_segments(tpl_path)
+    let params = floci_core.secure_map_default<str, str>()
+    let score: u64 = q_count * 500u64
+    let ti: u64 = 0u64
+    let ri: u64 = 0u64
+    while ti < tpl_segs.len() {
+        if ri >= req_segs.len() { return .None }
+        let ts = tpl_segs[ti]
+        if legacy_is_greedy_seg(ts) {
+            let rem = tpl_segs.len() - ti - 1u64
+            if req_segs.len() < ri + 1u64 + rem { return .None }
+            let stop_r = req_segs.len() - rem
+            let joined = ""
+            for k in ri..stop_r { if k > ri { joined.push("/") }; joined.push(req_segs[k]) }
+            let _ = params.put(legacy_extract_param_name(ts), move joined)
+            score += 1u64; ti += 1u64; ri = stop_r
+        } else if legacy_is_param_seg(ts) {
+            let _ = params.put(legacy_extract_param_name(ts), req_segs[ri].clone())
+            score += 10u64; ti += 1u64; ri += 1u64
+        } else {
+            let bo_opt: Option<u64> = try ts.find("{")
+            let bc_opt: Option<u64> = try ts.find("}")
+            if bo_opt is .Some(bo) && bc_opt is .Some(bc) && bc > bo {
+                let pfx = ts[0u64..bo].clone()
+                let sfx = ts[bc + 1u64..ts.len()].clone()
+                let seg = req_segs[ri]
+                if seg.starts_with(pfx) && seg.ends_with(sfx) && seg.len() > pfx.len() + sfx.len() {
+                    let _ = params.put(ts[bo + 1u64..bc].clone(), seg[pfx.len()..seg.len() - sfx.len()].clone())
+                    score += 30u64; ti += 1u64; ri += 1u64; continue
+                }
+                return .None
+            }
+            if req_segs[ri] != ts { return .None }
+            score += 100u64; ti += 1u64; ri += 1u64
+        }
+    }
+    if ri != req_segs.len() { return .None }
+    if tpl_segs.is_empty() && req_segs.is_empty() { score += 50u64 }
+    .Some((score, move params))
+}
+
+priv fn legacy_match_rest_op(spec: ServiceSpec, req: floci_core.AwsRequest) -> Option<(str, std.SecureMap<str, str>)> {
+    let method_str = req.method.as_str()
+    let req_segs = floci_core.split_path_segments(req.path)
+    let qp = req.query_params()
+    let best_score: u64 = 0u64
+    let best_idx: Option<u64> = .None
+    let best_params = floci_core.secure_map_default<str, str>()
+    for i in 0..spec.ops.len() {
+        let op = spec.ops[i]
+        if op.method != method_str { continue }
+        if legacy_match_uri_template(op.uri, req_segs, qp) is .Some((sc, params)) {
+            if best_idx is .None || sc > best_score { best_score = sc; best_idx = .Some(i); best_params = move params }
+        }
+    }
+    if best_idx is .Some(idx) { return .Some((spec.ops[idx].name.clone(), move best_params)) }
+    .None
+}
+
+priv fn assert_rest_parity(spec: ServiceSpec, req: floci_core.AwsRequest) {
+    let old = legacy_match_rest_op(spec, req)
+    let new = match_rest_op(spec, req)
+    if old is .Some(o) {
+        let .Some(n) = new else { assert false; return }
+        assert o.0 == n.op.name && floci_core.secure_map_str_eq(o.1, n.uri_params)
+    } else {
+        assert new is .None
+    }
+}
+
+priv fn sample_req_for_uri(method: str, uri: str) -> floci_core.AwsRequest {
+    let qpos: Option<u64> = try uri.find("?")
+    let path_tpl = if qpos is .Some(i) { uri[0u64..i].clone() } else { uri.clone() }
+    let query_tpl = if qpos is .Some(i) { uri[i + 1u64..uri.len()].clone() } else { "" }
+    let path = ""
+    for seg in path_tpl.split("/") {
+        if seg.is_empty() { continue }
+        path.push("/")
+        if legacy_is_greedy_seg(seg) {
+            path.push("alpha/beta")
+        } else if legacy_is_param_seg(seg) {
+            path.push("sample")
+        } else {
+            let bo_opt: Option<u64> = try seg.find("{")
+            let bc_opt: Option<u64> = try seg.find("}")
+            if bo_opt is .Some(bo) && bc_opt is .Some(bc) && bc > bo {
+                path.push(seg[0u64..bo].clone()); path.push("mid"); path.push(seg[bc + 1u64..seg.len()].clone())
+            } else { path.push(seg) }
+        }
+    }
+    if path.is_empty() { path.push("/") }
+    let m = floci_core.AwsMethod.from_str(method) ?? floci_core.AwsMethod.Post
+    let req = floci_core.AwsRequest.new(m, path)
+    if !query_tpl.is_empty() {
+        let q = ""
+        for part in query_tpl.split("&") {
+            if part.is_empty() { continue }
+            if !q.is_empty() { q.push("&") }
+            q.push(part)
+            if !part.contains("=") { q.push("=") }
+        }
+        req = req.with_query(q)
+    }
+    req
+}
+
+test "rest router compiled matcher matches legacy scoring across tricky routes and all ops" {
+    let cat = UniversalCatalog.load()
+    let cases = [
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket/dir/sub/file.txt", ""),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket/dir/sub/file.txt", "tagging="),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket/dir/sub/file.txt", "acl"),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket/dir/sub/file.txt", "select&select-type=2"),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket", "list-type=2"),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket", "list-type=3"),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket", "uploads"),
+        ("s3", floci_core.AwsMethod.Get, "/my-bucket", "tagging=&tagging=1"),
+        ("s3", floci_core.AwsMethod.Get, "/", ""),
+        ("s3", floci_core.AwsMethod.Post, "/my-bucket/dir/key", "uploads"),
+        ("s3", floci_core.AwsMethod.Put, "/my-bucket/a%20b/c%2Fd", ""),
+        ("s3", floci_core.AwsMethod.Delete, "/my-bucket/a/b/c", "tagging="),
+        ("bedrock", floci_core.AwsMethod.Get, "/foundation-models/anthropic.claude-v2", ""),
+        ("bedrock", floci_core.AwsMethod.Get, "/foundation-models", ""),
+        ("apigateway", floci_core.AwsMethod.Get, "/restapis", ""),
+        ("apigateway", floci_core.AwsMethod.Post, "/restapis", ""),
+        ("apigateway", floci_core.AwsMethod.Post, "/restapis", "mode=import"),
+        ("apigateway", floci_core.AwsMethod.Post, "/restapis", "mode=other"),
+        ("apigateway", floci_core.AwsMethod.Get, "/restapis/abc/resources/xyz", ""),
+        ("route53", floci_core.AwsMethod.Get, "/2013-04-01/hostedzone", ""),
+        ("route53", floci_core.AwsMethod.Post, "/2013-04-01/hostedzone", ""),
+        ("route53", floci_core.AwsMethod.Get, "/2013-04-01/hostedzone/Z123", ""),
+        ("route53", floci_core.AwsMethod.Delete, "/2013-04-01/hostedzone/Z123", ""),
+        ("route53", floci_core.AwsMethod.Post, "/2013-04-01/tags/hostedzone/Z123", ""),
+        ("cloudfront", floci_core.AwsMethod.Post, "/2020-05-31/distribution", "WithTags"),
+        ("cloudfront", floci_core.AwsMethod.Get, "/2020-05-31/distribution/E123", ""),
+        ("cloudfront", floci_core.AwsMethod.Post, "/2020-05-31/tagging", "Operation=Tag"),
+        ("cloudfront", floci_core.AwsMethod.Post, "/2020-05-31/tagging", "Operation=Untag"),
+        ("iot", floci_core.AwsMethod.Get, "/destinations/arn%3Aaws%3Aiot%3Aus-east-1%3A1%3Atopicrule%2Fx", ""),
+        ("iot", floci_core.AwsMethod.Get, "/confirmdestination/token%2Babc", ""),
+        ("lambda", floci_core.AwsMethod.Get, "/2018-10-31/layers", "find=LayerVersion"),
+        ("lambda", floci_core.AwsMethod.Get, "/2019-09-30/functions/foo/provisioned-concurrency", "List=ALL"),
+        ("eks", floci_core.AwsMethod.Get, "/clusters", ""),
+        ("eks", floci_core.AwsMethod.Post, "/clusters", ""),
+        ("eks", floci_core.AwsMethod.Get, "/clusters/prod", ""),
+        ("eventsv2", floci_core.AwsMethod.Post, "/event-buses", ""),
+        ("eventsv2", floci_core.AwsMethod.Get, "/event-buses/orders", ""),
+    ]
+    for c in cases {
+        let .Some(spec) = cat.get_or_parse(c.0) else { assert false; return }
+        assert_rest_parity(spec, floci_core.AwsRequest.new(c.1, c.2).with_query(c.3))
+    }
+    for svc in ["s3", "bedrock", "apigateway", "route53", "cloudfront", "eks", "lambda", "eventsv2"] {
+        let .Some(spec) = cat.get_or_parse(svc) else { assert false; return }
+        let step = if spec.ops.len() > 16u64 { spec.ops.len() / 16u64 } else { 1u64 }
+        let idx = 0u64
+        while idx < spec.ops.len() {
+            let op = spec.ops[idx]
+            assert_rest_parity(spec, sample_req_for_uri(op.method, op.uri))
+            idx += step
+        }
+    }
+}
+
+test "per-service catalog lazily decodes only requested service blob" {
+    let cat = UniversalCatalog.load()
+    assert cat.specs.len() == 0u64
+    let .Some(spec) = cat.get_or_parse("s3") else { assert false; return }
+    assert cat.specs.len() == 1u64 && spec.key == "s3" && !spec.ops.is_empty()
+    let .Some(spec2) = cat.get_or_parse("s3") else { assert false; return }
+    assert cat.specs.len() == 1u64 && spec2.ops.len() == spec.ops.len()
+    assert cat.get_or_parse("does-not-exist") is .None && cat.specs.len() == 1u64
+}
+
+test "streaming CBOR encoder matches cbor.Value encoding byte-for-byte" {
+    let fields = [
+        FieldSpec { name: "CreatedAt", xml_name: "", kind: .CreatedAt, default_val: "", elem_tag: "", lower_kv: false, flattened: false },
+        FieldSpec { name: "updatedAt", xml_name: "", kind: .UpdatedAt, default_val: "", elem_tag: "", lower_kv: false, flattened: false },
+    ]
+    let cases = [
+        r#"{"Name":"bus","CreatedAt":1767052800,"updatedAt":1767052800.5,"Tags":["a","b"],"Enabled":true,"Nil":null,"Count":-3,"Big":18446744073709551615}"#,
+        r#"{"Nested":{"CreatedAt":42,"updatedat":7},"List":[{"CreatedAt":"not-a-number"},{"updatedAt":null}],"Ratio":1.5,"Neg":-9223372036854775808}"#,
+        r#"{}"#, r#"[]"#, r#""scalar""#, r#"1234567890123456789"#,
+    ]
+    for raw in cases {
+        let obj = floci_core.parse_json_str(raw) ?? { assert false; return }
+        let got = encode_json_to_cbor_fields(obj, fields)
+        let want = cbor.encode(json_to_cbor(obj, fields)) catch { cbor.Error { .. } => { assert false; return } }
+        assert got == want
+    }
+}
+
 test "start and stop lifecycle, region isolation, and unknown service/operation errors" {
     let st = UniversalState.new(800u64)
     let qid = u_jstr(u_j11_json(mut st, "athena", "StartQueryExecution", r#"{"QueryString":"SELECT 1"}"#), "QueryExecutionId")
@@ -243,22 +459,55 @@ test "start and stop lifecycle, region isolation, and unknown service/operation 
 }
 
 test "all 153 catalog services and 10000+ operations decode cleanly" {
-    let cat = UniversalCatalog.load()
-    assert cat.raw_services.keys().len() == floci_core.SERVICE_CATALOG_COUNT
+    let keys = catalog_service_keys()
+    assert keys.len() == floci_core.SERVICE_CATALOG_COUNT
     let total_ops: u64 = 0u64
-    for k in cat.raw_services.keys() {
-        let .Some(spec) = cat.get_or_parse(k) else { assert false; return }
-        std.r#test.assert_ne("service has operations", spec.ops.is_empty(), true)
-        total_ops += spec.ops.len()
+    for k in keys {
+        let .Some((raw_len, b64)) = catalog_service_blob(k) else { assert false; return }
+        let gz = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { std.Malformed { .. } => { assert false; return } }
+        let jb = std.compress.gzip.decompress(gz, raw_len + 65536u64) ?? { assert false; return }
+        let raw = std.json.Value.parse_bytes(jb) ?? { assert false; return }
+        let .Some(opsv) = floci_core.json_get(raw, "ops") else { assert false; return }
+        if opsv is .Object { keys: ok, values: _ } {
+            std.r#test.assert_ne("service has operations", ok.len() == 0u64, true)
+            total_ops += ok.len()
+        } else { assert false; return }
     }
     assert total_ops == CATALOG_OP_COUNT && total_ops >= 10000u64
+}
+
+priv fn decode_spec_range(start: u64, end: u64) -> u64 needs { std.test.Asserts } {
+    let keys = catalog_service_keys()
+    let cat = UniversalCatalog.load()
+    let total_ops: u64 = 0u64
+    for i in start..end {
+        let .Some(idx) = cat.ensure_service_idx(keys[i]) else { assert false; return 0u64 }
+        let .Some(spec) = cat.specs.get_view(idx) else { assert false; return 0u64 }
+        std.r#test.assert_ne("service spec has operations", spec.ops.is_empty(), true)
+        total_ops += spec.ops.len()
+    }
+    total_ops
+}
+
+test "all catalog service specs decode cleanly (chunk 1)" {
+    assert decode_spec_range(0u64, catalog_service_keys().len() / 3u64) > 0u64
+}
+
+test "all catalog service specs decode cleanly (chunk 2)" {
+    let n = catalog_service_keys().len()
+    assert decode_spec_range(n / 3u64, (n / 3u64) * 2u64) > 0u64
+}
+
+test "all catalog service specs decode cleanly (chunk 3)" {
+    let n = catalog_service_keys().len()
+    assert decode_spec_range((n / 3u64) * 2u64, n) > 0u64
 }
 
 test "universal package ready" { assert package_ready() }
 
 @budget(max_heap_allocs: 4)
 priv fn budget_universal_normalize_service_key(name: str) -> u64 { normalize_service_key(name).len() }
-@budget(max_heap_allocs: 768)
+@budget(max_heap_allocs: 8)
 priv fn budget_universal_match_rest_op(spec: ServiceSpec, req: floci_core.AwsRequest) -> bool { match_rest_op(spec, req) is .Some(_) }
 @budget(max_heap_allocs: 32)
 priv fn budget_universal_cbor_roundtrip(obj: std.json.Value) -> bool { cbor_to_json(json_to_cbor(obj, [])).is_object() }
@@ -276,5 +525,7 @@ test "single source of truth: universal catalog matches floci_core.all_services_
     assert core_list.len() == floci_core.SERVICE_CATALOG_COUNT && CATALOG_SERVICE_COUNT == floci_core.SERVICE_CATALOG_COUNT
     let cat = UniversalCatalog.load()
     assert cat.service_count() == floci_core.SERVICE_CATALOG_COUNT
-    for meta in core_list { assert cat.raw_services.contains(meta.key) }
+    for meta in core_list { assert cat.supports_service(meta.key) }
+    let keys = catalog_service_keys()
+    for meta in core_list { assert keys.contains(meta.key) }
 }

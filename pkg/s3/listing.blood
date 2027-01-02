@@ -11,12 +11,17 @@ priv fn decode_continuation_token(token: str) -> str {
 }
 priv fn encode_continuation_token(key: str) -> str { std.enc.base64_str(std.bytes.of_str(key), .Standard) }
 
-/// Computes the common prefix for `key` under `prefix` and `delimiter`, or `.None` if no delimiter occurs after `prefix`.
-priv fn compute_common_prefix(key: str, prefix: str, delimiter: str) -> Option<str> {
+/// Computes the common-prefix slice end index for `key` under `prefix` and `delimiter` without allocating.
+priv fn compute_common_prefix_len(key: str, prefix: str, delimiter: str) -> Option<u64> {
     if delimiter.is_empty() || key.len() <= prefix.len() { return .None }
     let rest = key[prefix.len()..key.len()]
     let idx = rest.find(delimiter) catch { NotFound { .. } => return .None }
-    .Some(key[0u64..prefix.len() + idx + delimiter.len()].clone())
+    .Some(prefix.len() + idx + delimiter.len())
+}
+
+/// Computes the common prefix for `key` under `prefix` and `delimiter`, or `.None` if no delimiter occurs after `prefix`.
+priv fn compute_common_prefix(key: str, prefix: str, delimiter: str) -> Option<str> {
+    match compute_common_prefix_len(key, prefix, delimiter) { .Some(end) => .Some(key[0u64..end].clone()), .None => .None }
 }
 
 priv fn parse_common_list_query(qp: floci_core.QueryParams, max_param: str) -> CommonListQuery {
@@ -68,28 +73,36 @@ priv fn handle_list_objects(s: S3State, bucket_name: str, is_v2: bool, req: floc
         match continuation_token { .Some(tok) => .Some(decode_continuation_token(tok)), .None => start_after.clone() }
     } else { marker.clone() }
     let keys = b.objects.keys(); keys.sort()
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(s.hash_key); let all_entries: Vec<ListEntry> = []
-    for k in keys {
-        if !k.starts_with(clq.prefix) { continue }
-        let .Some(vs) = b.objects.get_view_str(k) else { continue }
-        let .Some(idx) = find_latest_version_idx(vs) else { continue }
-        let latest = vs[idx]
-        if latest.is_delete_marker { continue }
-        if compute_common_prefix(k, clq.prefix, clq.delimiter) is .Some(cp) {
-            if !seen.contains_str(cp) { let _ = seen.put(cp.clone(), true); all_entries.push(ListEntry { sort_key: cp, is_prefix: true, etag: "", size: 0u64, last_modified_ms: 0i64 }) }
-        } else {
-            all_entries.push(ListEntry { sort_key: k.clone(), is_prefix: false, etag: latest.etag.clone(), size: latest.data.len(), last_modified_ms: latest.last_modified_ms })
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(s.hash_key); let entries: Vec<ListEntry> = []
+    let truncated = false
+    if clq.max_items > 0u64 {
+        for k in move keys {
+            if !k.starts_with(clq.prefix) { continue }
+            let .Some(vs) = b.objects.get_view_str(k) else { continue }
+            let .Some(idx) = find_latest_version_idx(vs) else { continue }
+            let latest = vs[idx]
+            if latest.is_delete_marker { continue }
+            if compute_common_prefix_len(k, clq.prefix, clq.delimiter) is .Some(cp_len) {
+                let cp_slice = k[0u64..cp_len]
+                if cursor is .Some(cur) { if cp_slice <= cur { continue } }
+                if seen.contains_str(cp_slice) { continue }
+                if entries.len() >= clq.max_items { truncated = true; break }
+                let cp = cp_slice.clone()
+                let _ = seen.put(cp.clone(), true)
+                entries.push(ListEntry { sort_key: cp, is_prefix: true, etag: "", size: 0u64, last_modified_ms: 0i64 })
+            } else {
+                if cursor is .Some(cur) { if k <= cur { continue } }
+                if entries.len() >= clq.max_items { truncated = true; break }
+                entries.push(ListEntry { sort_key: move k, is_prefix: false, etag: latest.etag.clone(), size: latest.data.len(), last_modified_ms: latest.last_modified_ms })
+            }
         }
     }
-    all_entries.sort_by({ a, b_ent => a.sort_key.cmp(b_ent.sort_key) })
-    let filtered: Vec<ListEntry> = []
-    for ent in all_entries { if cursor is .Some(cur) { if ent.sort_key <= cur { continue } }; filtered.push(ent.clone()) }
-    let is_truncated = clq.max_items > 0u64 && filtered.len() > clq.max_items
-    let take_n = if filtered.len() < clq.max_items { filtered.len() } else { clq.max_items }
+    let is_truncated = truncated
+    let take_n = entries.len()
     let include_owner = !is_v2 || qp.get("fetch-owner") == .Some("true"); let owner = s3_owner(b.account_id)
     let contents: Vec<ContentsXml> = []; let common_prefixes: Vec<S3CommonPrefixXml> = []; let last_key = ""
     for i in 0..take_n {
-        let e = filtered[i]; last_key = e.sort_key.clone()
+        let e = entries[i]; last_key = e.sort_key.clone()
         if e.is_prefix { common_prefixes.push(S3CommonPrefixXml { prefix: maybe_encode_key(e.sort_key, clq.encoding_type) }) }
         else { contents.push(ContentsXml { key: maybe_encode_key(e.sort_key, clq.encoding_type), last_modified: floci_core.format_iso8601_millis(e.last_modified_ms), etag: e.etag.clone(), size: e.size, storage_class: "STANDARD", owner: if include_owner { .Some(owner.clone()) } else { .None } }) }
     }
@@ -116,36 +129,43 @@ priv fn handle_list_object_versions(s: S3State, bucket_name: str, req: floci_cor
         if !k.starts_with(clq.prefix) { continue }
         let .Some(vs) = b.objects.get_view_str(k) else { continue }
         if vs.is_empty() { continue }
-        if compute_common_prefix(k, clq.prefix, clq.delimiter) is .Some(cp) {
-            if !seen.contains_str(cp) { let _ = seen.put(cp.clone(), true); entries.push(VersionListEntry { key: cp, version_id: "", is_prefix: true, is_delete_marker: false, is_latest: false, etag: "", size: 0u64, last_modified_ms: 0i64 }) }
+        if compute_common_prefix_len(k, clq.prefix, clq.delimiter) is .Some(cp_len) {
+            let cp_slice = k[0u64..cp_len]
+            if seen.contains_str(cp_slice) { continue }
+            let cp = cp_slice.clone()
+            let _ = seen.put(cp.clone(), true)
+            entries.push(VersionListEntry { key: cp, version_id: "", is_prefix: true, is_delete_marker: false, is_latest: false, etag: "", size: 0u64, last_modified_ms: 0i64 })
             continue
         }
         let i = vs.len()
         while i > 0u64 {
             i -= 1u64; let v = vs[i]
-            entries.push(VersionListEntry { key: v.key.clone(), version_id: v.version_id.clone(), is_prefix: false, is_delete_marker: v.is_delete_marker, is_latest: v.is_latest, etag: v.etag.clone(), size: v.data.len(), last_modified_ms: v.last_modified_ms })
+            entries.push(VersionListEntry { key: v.key.clone(), version_id: v.version_id.clone(), is_prefix: false, is_delete_marker: v.is_delete_marker, is_latest: i == vs.len() - 1u64, etag: v.etag.clone(), size: v.data.len(), last_modified_ms: v.last_modified_ms })
         }
     }
-    let filtered: Vec<VersionListEntry> = []; let past = key_marker.is_empty()
-    for ent in entries {
-        if !past {
-            if ent.key < key_marker { continue }
-            if ent.key == key_marker { if version_id_marker.is_empty() { continue }; if ent.version_id == version_id_marker { past = true }; continue }
-            past = true
-        }
-        filtered.push(ent.clone())
-    }
-    let is_truncated = clq.max_items > 0u64 && filtered.len() > clq.max_items
-    let take_n = if filtered.len() < clq.max_items { filtered.len() } else { clq.max_items }
     let owner = s3_owner(b.account_id); let items: Vec<VersionItemXml> = []; let common_prefixes: Vec<S3CommonPrefixXml> = []
-    let next_km = ""; let next_vm = ""
-    for i in 0..take_n {
-        let e = filtered[i]; next_km = e.key.clone(); next_vm = e.version_id.clone()
-        let ek = maybe_encode_key(e.key, clq.encoding_type); let lm = floci_core.format_iso8601_millis(e.last_modified_ms)
-        if e.is_prefix { common_prefixes.push(S3CommonPrefixXml { prefix: ek }) }
-        else if e.is_delete_marker { items.push(.Dm(DeleteMarkerXml { key: ek, version_id: e.version_id.clone(), is_latest: e.is_latest, last_modified: lm, owner: owner.clone() })) }
-        else { items.push(.Ver(VersionXml { key: ek, version_id: e.version_id.clone(), is_latest: e.is_latest, last_modified: lm, etag: e.etag.clone(), size: e.size, storage_class: "STANDARD", owner: owner.clone() })) }
+    let next_km = ""; let next_vm = ""; let emitted: u64 = 0u64; let truncated = false
+    let past = key_marker.is_empty()
+    if clq.max_items > 0u64 {
+        for e in entries {
+            if !past {
+                if e.key < key_marker { continue }
+                if e.key == key_marker { if version_id_marker.is_empty() { continue }; if e.version_id == version_id_marker { past = true }; continue }
+                past = true
+            }
+            if emitted >= clq.max_items { truncated = true; break }
+            if e.is_prefix {
+                common_prefixes.push(S3CommonPrefixXml { prefix: maybe_encode_key(e.key, clq.encoding_type) })
+            } else {
+                let lm = floci_core.format_iso8601_millis(e.last_modified_ms)
+                if e.is_delete_marker { items.push(.Dm(DeleteMarkerXml { key: maybe_encode_key(e.key, clq.encoding_type), version_id: e.version_id.clone(), is_latest: e.is_latest, last_modified: lm, owner: owner.clone() })) }
+                else { items.push(.Ver(VersionXml { key: maybe_encode_key(e.key, clq.encoding_type), version_id: e.version_id.clone(), is_latest: e.is_latest, last_modified: lm, etag: e.etag.clone(), size: e.size, storage_class: "STANDARD", owner: owner.clone() })) }
+            }
+            emitted += 1u64
+            next_km = e.key.clone(); next_vm = e.version_id.clone()
+        }
     }
+    let is_truncated = truncated
     dispatch_resp(s3_xml_dto("ListVersionsResult", ListVersionsResultXml {
         name: b.name.clone(), prefix: maybe_encode_key(clq.prefix, clq.encoding_type),
         key_marker: maybe_encode_key(key_marker, clq.encoding_type), version_id_marker,

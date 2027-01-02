@@ -48,13 +48,7 @@ priv fn da_begin_tx(mut s: RdsState, mut rt: RdsSqlRuntime, ctx: RdsContext, bas
     floci_core.json_str(bg, "transactionId") ?? ""
 }
 
-priv fn xml_tag_value(xml: str, tag: str) -> str {
-    let open = "<$tag>"
-    let start = xml.find(open) catch { std.NotFound { .. } => return "" }
-    let rest = xml[(start + open.len())..xml.len()]
-    let end = rest.find("</$tag>") catch { std.NotFound { .. } => return "" }
-    rest[0u64..end].clone()
-}
+priv fn xml_tag_value(xml: str, tag: str) -> str { floci_core.xml_find_text(xml, tag) ?? "" }
 priv fn assert_tag(xml: str, tag: str, want: str) needs { std.test.Asserts } { std.r#test.assert_eq("xml <$tag>", xml_tag_value(xml, tag), want) }
 priv fn assert_tags(xml: str, want: Vec<(str, str)>) needs { std.test.Asserts } { for (tag, val) in want { assert_tag(xml, tag, val) } }
 priv fn assert_tags_contain(xml: str, tag: str, values: Vec<str>) needs { std.test.Asserts } { for v in values { std.r#test.assert_contains("xml <$tag>", xml, "<$tag>$v</$tag>") } }
@@ -112,6 +106,20 @@ priv fn pg_try_login(listener: PgListenerConfig, mut rt: RdsSqlRuntime, creds: M
 }
 priv fn sign_iam_token(host: str, port: u16, amz_date: str) -> str {
     sign_rds_iam_token(RdsIamTokenSpec { host: host.clone(), port, db_user: "iam_user", aws_region: "us-east-1", access_key_id: "test", secret_access_key: "test", amz_date: amz_date.clone(), expires_seconds: 900i64, unsigned_payload: false })
+}
+
+test "RDS Query error envelope uses RDS xmlns and request id" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
+        let s = RdsState.new(43u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let req = make_query_req("Action=DescribeDBInstances&DBInstanceIdentifier=missing-for-err")
+        let rid = req.caller.request_id.clone()
+        let res = s.handle(mut rt, req, ctx)
+        assert res.handled
+        let body = floci_core.test_expect_body(res.response, 404u16)
+        assert body.contains("xmlns=\"http://rds.amazonaws.com/doc/2014-10-31/\"")
+        assert body.contains("<RequestId>$rid</RequestId>")
+        assert !body.contains("<RequestId>http://")
+    }
 }
 
 // ── Test 1: Aurora Serverless v2, Cluster Members, Credentials & IAM Propagation ─
@@ -368,6 +376,9 @@ test "global clusters, blue/green, events, logs, exports, IAM roles, tagging, an
         assert_tag(q_ok(mut s, mut rt, ctx, "Action=CancelExportTask&ExportTaskIdentifier=exp-1"), "Status", "CANCELED")
         let _ = q_ok(mut s, mut rt, ctx, "Action=AddTagsToResource&ResourceName=$inst_arn&Tags.Tag.1.Key=cost&Tags.Tag.1.Value=eng")
         std.r#test.assert_contains("added tag", q_ok(mut s, mut rt, ctx, "Action=ListTagsForResource&ResourceName=$inst_arn"), "<Key>cost</Key><Value>eng</Value>")
+        let tagged_found = false
+        for entry in s.tagged_resources() { if entry.0 == inst_arn && entry.1.get_cloned_str("cost") == .Some("eng") { tagged_found = true } }
+        assert tagged_found
         let _ = q_ok(mut s, mut rt, ctx, "Action=RemoveTagsFromResource&ResourceName=$inst_arn&TagKeys.member.1=cost")
         std.r#test.assert_ne("tag removed", q_ok(mut s, mut rt, ctx, "Action=ListTagsForResource&ResourceName=$inst_arn").contains("<Key>cost</Key>"), true)
         q_err(mut s, mut rt, ctx, "Action=AddTagsToResource&ResourceName=arn:aws:rds:us-east-1:000000000000:og:default:postgres-16&Tags.Tag.1.Key=a&Tags.Tag.1.Value=b", "InvalidOptionGroupStateFault")
@@ -404,14 +415,60 @@ test "cluster snapshot and PITR IAM defaults, read replicas, and Aurora SQL intr
     }
 }
 
+test "RDS restore and snapshot-capture failures return 500 and release allocated state" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed } {
+        let s = RdsState.new(44u64); let rt = RdsSqlRuntime.new(); defer rt.close(); let ctx = RdsContext.default()
+        let _ = q_ok(mut s, mut rt, ctx, q_create_instance("rest-src", "postgres", "$ADMIN_CREDS&DBName=appdb"))
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBSnapshot&DBInstanceIdentifier=rest-src&DBSnapshotIdentifier=snap-bad")
+        let sql_key = "snap:${scoped_key("000000000000", "us-east-1", "snap-bad")}"
+        let .Some(bad) = rt.snapshots.get_cloned(sql_key.clone()) else { assert false; return }
+        bad.ddl_statements = ["CREATE TABLE broken ("]; rt.snapshots.insert(sql_key, bad)
+        let ports_before = s.used_ports.len()
+        let res = q_call(mut s, mut rt, ctx, "Action=RestoreDBInstanceFromDBSnapshot&DBInstanceIdentifier=rest-bad&DBSnapshotIdentifier=snap-bad")
+        assert floci_core.test_expect_body(res.response, 500u16).contains("InternalFailure")
+        assert !s.instances.contains(scoped_key("000000000000", "us-east-1", "rest-bad")) && s.used_ports.len() == ports_before
+        assert !rt.has_db("db:${scoped_key("000000000000", "us-east-1", "rest-bad")}")
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_cluster("csnap-src", "aurora-postgresql", "$ADMIN_CREDS"))
+        let _ = q_ok(mut s, mut rt, ctx, "Action=CreateDBClusterSnapshot&DBClusterIdentifier=csnap-src&DBClusterSnapshotIdentifier=csnap-bad")
+        let csql_key = "csnap:${scoped_key("000000000000", "us-east-1", "csnap-bad")}"
+        let .Some(cbad) = rt.snapshots.get_cloned(csql_key.clone()) else { assert false; return }
+        cbad.ddl_statements = ["CREATE TABLE broken ("]; rt.snapshots.insert(csql_key, cbad)
+        let cports_before = s.used_ports.len()
+        let cres = q_call(mut s, mut rt, ctx, "Action=RestoreDBClusterFromSnapshot&DBClusterIdentifier=crest-bad&SnapshotIdentifier=csnap-bad&Engine=aurora-postgresql")
+        assert floci_core.test_expect_body(cres.response, 500u16).contains("InternalFailure")
+        assert !s.clusters.contains(scoped_key("000000000000", "us-east-1", "crest-bad")) && s.used_ports.len() == cports_before
+        assert !rt.has_db("cluster:${scoped_key("000000000000", "us-east-1", "crest-bad")}")
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_cluster("pitr-src", "aurora-postgresql", "$ADMIN_CREDS"))
+        let .Some(psrc) = s.clusters.get_cloned(scoped_key("000000000000", "us-east-1", "pitr-src")) else { assert false; return }
+        rt.drop_db(psrc.db_key)
+        let pres = q_call(mut s, mut rt, ctx, "Action=RestoreDBClusterToPointInTime&DBClusterIdentifier=pitr-bad&SourceDBClusterIdentifier=pitr-src&UseLatestRestorableTime=true")
+        assert floci_core.test_expect_body(pres.response, 500u16).contains("InternalFailure")
+        assert !s.clusters.contains(scoped_key("000000000000", "us-east-1", "pitr-bad"))
+
+        let _ = q_ok(mut s, mut rt, ctx, q_create_instance("rr-src", "postgres", "$ADMIN_CREDS"))
+        let rsrc_key = scoped_key("000000000000", "us-east-1", "rr-src")
+        let .Some(rsrc) = s.instances.get_cloned(rsrc_key.clone()) else { assert false; return }
+        rt.drop_db(rsrc.db_key)
+        let rres = q_call(mut s, mut rt, ctx, "Action=CreateDBInstanceReadReplica&DBInstanceIdentifier=rr-bad&SourceDBInstanceIdentifier=rr-src")
+        assert floci_core.test_expect_body(rres.response, 500u16).contains("InternalFailure")
+        assert !s.instances.contains(scoped_key("000000000000", "us-east-1", "rr-bad"))
+        let .Some(rsrc_after) = s.instances.get_cloned(rsrc_key) else { assert false; return }
+        assert !rsrc_after.read_replica_ids.contains("rr-bad")
+    }
+}
+
 // @budget bounded-allocation contracts (Track B3)
 @budget(max_heap_allocs: 0)
 priv fn budget_rds_col_type_oid(decl: str) -> u32 { SqlColumnType.from_decl(decl).pg_oid() }
 
-@budget(max_heap_allocs: 24)
+@budget(max_heap_allocs: 4)
 priv fn budget_rds_parse_named_sql(sql: str) -> u64 { parse_named_sql_params(sql).parameter_order.len() }
 
 test "budget: RDS SQL column type resolution and named param parsing stay within bounds" {
-    assert budget_rds_col_type_oid("BIGINT") > 0u32 && budget_rds_col_type_oid("BOOLEAN") > 0u32
+    assert budget_rds_col_type_oid("BIGINT") > 0u32 && budget_rds_col_type_oid("BOOLEAN") > 0u32 && budget_rds_col_type_oid("TIMESTAMPTZ") > 0u32
+    assert budget_rds_parse_named_sql("SELECT 1") == 0u64
     assert budget_rds_parse_named_sql("SELECT * FROM t WHERE a = :a AND b = :b") == 2u64
+    assert budget_rds_parse_named_sql("SELECT * FROM t WHERE a = :a AND b = :b AND c = :c AND d = :d") == 4u64
 }

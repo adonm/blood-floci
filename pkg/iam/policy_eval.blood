@@ -14,6 +14,8 @@ pub fn EvalDecision.as_aws_str(d: EvalDecision) -> str {
 @derive(Eq, Show)
 pub struct EvalContext { pub action: str, pub resource: str, pub principal_arn: str, pub account_id: str, pub conditions: Map<str, str> }
 
+pub const ROOT_ALLOW_ALL_DOC: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}"
+
 priv struct NamedPolicyDoc { pub source_id: str, pub source_type: str, pub document: str }
 priv struct MatchedStatement { pub source_policy_id: str, pub source_policy_type: str }
 
@@ -31,8 +33,33 @@ priv fn DocEvalResult.empty() -> DocEvalResult {
     DocEvalResult { explicit_deny: false, allowed: false, allow_matches: [], deny_matches: [], missing_keys: [] }
 }
 
-priv fn wrap_opt_doc(doc: Option<str>, id: str, ty: str) -> Option<NamedPolicyDoc> {
-    match doc { .Some(d) => .Some(NamedPolicyDoc { source_id: id.clone(), source_type: ty.clone(), document: d.clone() }), .None => .None }
+/// Caches a parsed policy document under its exact JSON text. Content-keyed, so updates never go stale.
+priv fn cache_policy_doc(mut s: IamState, doc: str) {
+    if s.policy_doc_cache.contains_str(doc) { return }
+    let .Some(root) = floci_core.parse_json_str(doc) else { return }
+    let vars_en = policy_vars_enabled(root)
+    let _ = s.policy_doc_cache.put(doc.clone(), ParsedPolicyDoc { root: move root, vars_en })
+}
+
+/// Rebuilds the transient parsed-policy cache after state import/clear.
+priv fn init_iam_policy_cache(mut s: IamState) {
+    s.policy_doc_cache.clear()
+    cache_policy_doc(mut s, ROOT_ALLOW_ALL_DOC)
+    for p in floci_core.sorted_map_values(s.policies) {
+        for v in p.versions { cache_policy_doc(mut s, v.document) }
+    }
+    for u in floci_core.sorted_map_values(s.users) {
+        for e in u.inline_policies.entries() { cache_policy_doc(mut s, e.1) }
+    }
+    for g in floci_core.sorted_map_values(s.groups) {
+        for e in g.inline_policies.entries() { cache_policy_doc(mut s, e.1) }
+    }
+    for r in floci_core.sorted_map_values(s.roles) {
+        for e in r.inline_policies.entries() { cache_policy_doc(mut s, e.1) }
+    }
+    for sess in floci_core.sorted_map_values(s.sessions_by_token) {
+        if sess.inline_policy is .Some(doc) { cache_policy_doc(mut s, doc) }
+    }
 }
 
 /// Evaluates identity, boundary, session, and resource policies with optional multi-value condition keys.
@@ -40,13 +67,31 @@ pub fn evaluate_policies_multi(
     identity_docs: Vec<str>, boundary_doc: Option<str>, session_doc: Option<str>,
     resource_doc: Option<str>, ctx: EvalContext, multi_conditions: Map<str, Vec<str>>,
 ) -> EvalDecision {
-    let named_id: Vec<NamedPolicyDoc> = []
-    for i in 0..identity_docs.len() { named_id.push(NamedPolicyDoc { source_id: "PolicyInputList.${i + 1u64}", source_type: "policy", document: identity_docs[i].clone() }) }
-    evaluate_policies_detailed(
-        named_id, wrap_opt_doc(boundary_doc, "PermissionsBoundary", "policy"),
-        wrap_opt_doc(session_doc, "SessionPolicy", "policy"), wrap_opt_doc(resource_doc, "ResourcePolicy", "resource"),
-        ctx, multi_conditions,
-    ).decision
+    let cm = build_condition_map(ctx, multi_conditions)
+    let id_res = DocEvalResult.empty()
+    for i in 0..identity_docs.len() {
+        eval_doc_raw(identity_docs[i], "PolicyInputList.${i + 1u64}", "policy", ctx, cm, false, mut id_res)
+    }
+    let (has_bnd, bnd_res) = eval_opt_doc_raw(boundary_doc, "PermissionsBoundary", "policy", ctx, cm, false)
+    let (has_sess, sess_res) = eval_opt_doc_raw(session_doc, "SessionPolicy", "policy", ctx, cm, false)
+    let (has_res, res_res) = eval_opt_doc_raw(resource_doc, "ResourcePolicy", "resource", ctx, cm, true)
+    finalize_eval(move id_res, has_bnd, move bnd_res, has_sess, move sess_res, has_res, move res_res, ctx).decision
+}
+
+/// Cached variant used by production authorization; reads parsed documents from \`IamState\`.
+pub fn evaluate_policies_multi_cached(
+    s: IamState, identity_docs: Vec<str>, boundary_doc: Option<str>, session_doc: Option<str>,
+    resource_doc: Option<str>, ctx: EvalContext, multi_conditions: Map<str, Vec<str>>,
+) -> EvalDecision {
+    let cm = build_condition_map(ctx, multi_conditions)
+    let id_res = DocEvalResult.empty()
+    for i in 0..identity_docs.len() {
+        eval_doc_cached(s, identity_docs[i], "PolicyInputList.${i + 1u64}", "policy", ctx, cm, false, mut id_res)
+    }
+    let (has_bnd, bnd_res) = eval_opt_doc_cached(s, boundary_doc, "PermissionsBoundary", "policy", ctx, cm, false)
+    let (has_sess, sess_res) = eval_opt_doc_cached(s, session_doc, "SessionPolicy", "policy", ctx, cm, false)
+    let (has_res, res_res) = eval_opt_doc_cached(s, resource_doc, "ResourcePolicy", "resource", ctx, cm, true)
+    finalize_eval(move id_res, has_bnd, move bnd_res, has_sess, move sess_res, has_res, move res_res, ctx).decision
 }
 
 /// Evaluates identity policies, optional permissions boundary, session policy, and resource policy.
@@ -56,22 +101,32 @@ pub fn evaluate_policies(
     evaluate_policies_multi(identity_docs, boundary_doc, session_doc, resource_doc, ctx, Map.new())
 }
 
-priv fn eval_opt_doc(doc_opt: Option<NamedPolicyDoc>, ctx: EvalContext, cm: Map<str, Vec<str>>, check_p: bool) -> (bool, DocEvalResult) {
+priv fn eval_opt_doc_raw(
+    doc_opt: Option<str>, id: str, ty: str, ctx: EvalContext, cm: Map<str, Vec<str>>, check_p: bool,
+) -> (bool, DocEvalResult) {
     let res = DocEvalResult.empty()
-    if doc_opt is .Some(d) { eval_single_doc(d, ctx, cm, check_p, mut res); (true, res) } else { (false, res) }
+    if doc_opt is .Some(doc) { eval_doc_raw(doc, id, ty, ctx, cm, check_p, mut res); (true, res) } else { (false, res) }
 }
 
-priv fn evaluate_policies_detailed(
-    identity_docs: Vec<NamedPolicyDoc>, boundary_doc: Option<NamedPolicyDoc>, session_doc: Option<NamedPolicyDoc>,
-    resource_doc: Option<NamedPolicyDoc>, ctx: EvalContext, multi_conditions: Map<str, Vec<str>>,
-) -> SimEvalOutcome {
-    let cm = build_condition_map(ctx, multi_conditions)
-    let id_res = DocEvalResult.empty()
-    for doc in identity_docs { eval_single_doc(doc, ctx, cm, false, mut id_res) }
-    let (has_bnd, bnd_res) = eval_opt_doc(boundary_doc, ctx, cm, false)
-    let (has_sess, sess_res) = eval_opt_doc(session_doc, ctx, cm, false)
-    let (has_res, res_res) = eval_opt_doc(resource_doc, ctx, cm, true)
+priv fn eval_opt_doc_cached(
+    s: IamState, doc_opt: Option<str>, id: str, ty: str, ctx: EvalContext, cm: Map<str, Vec<str>>, check_p: bool,
+) -> (bool, DocEvalResult) {
+    let res = DocEvalResult.empty()
+    if doc_opt is .Some(doc) { eval_doc_cached(s, doc, id, ty, ctx, cm, check_p, mut res); (true, res) } else { (false, res) }
+}
 
+priv fn eval_opt_doc(doc_opt: Option<NamedPolicyDoc>, ctx: EvalContext, cm: Map<str, Vec<str>>, check_p: bool) -> (bool, DocEvalResult) {
+    let res = DocEvalResult.empty()
+    if doc_opt is .Some(d) {
+        eval_doc_raw(d.document, d.source_id, d.source_type, ctx, cm, check_p, mut res)
+        (true, res)
+    } else { (false, res) }
+}
+
+priv fn finalize_eval(
+    move id_res: DocEvalResult, has_bnd: bool, move bnd_res: DocEvalResult, has_sess: bool,
+    move sess_res: DocEvalResult, has_res: bool, move res_res: DocEvalResult, ctx: EvalContext,
+) -> SimEvalOutcome {
     let missing = collect_missing([id_res.missing_keys, bnd_res.missing_keys, sess_res.missing_keys, res_res.missing_keys])
     let allowed_by_boundary: Option<bool> = if has_bnd { .Some(bnd_res.allowed && !bnd_res.explicit_deny) } else { .None }
     if id_res.explicit_deny || bnd_res.explicit_deny || sess_res.explicit_deny || res_res.explicit_deny {
@@ -90,6 +145,30 @@ priv fn evaluate_policies_detailed(
     SimEvalOutcome { decision: .Allowed, matched_statements: allows, missing_context_values: missing, allowed_by_boundary }
 }
 
+priv fn evaluate_policies_detailed(
+    identity_docs: Vec<NamedPolicyDoc>, boundary_doc: Option<NamedPolicyDoc>, session_doc: Option<NamedPolicyDoc>,
+    resource_doc: Option<NamedPolicyDoc>, ctx: EvalContext, multi_conditions: Map<str, Vec<str>>,
+) -> SimEvalOutcome {
+    let cm = build_condition_map(ctx, multi_conditions)
+    let id_res = DocEvalResult.empty()
+    for doc in identity_docs { eval_doc_raw(doc.document, doc.source_id, doc.source_type, ctx, cm, false, mut id_res) }
+    let (has_bnd, bnd_res) = eval_opt_doc(boundary_doc, ctx, cm, false)
+    let (has_sess, sess_res) = eval_opt_doc(session_doc, ctx, cm, false)
+    let (has_res, res_res) = eval_opt_doc(resource_doc, ctx, cm, true)
+    finalize_eval(move id_res, has_bnd, move bnd_res, has_sess, move sess_res, has_res, move res_res, ctx)
+}
+
+priv fn trust_stmt_decision(
+    stmt: view std.json.Value, action: str, caller_arn: str, caller_role_arn: Option<str>, caller_account_id: str,
+    cm: Map<str, Vec<str>>, vars_en: bool, mut missing: Vec<str>,
+) -> u8 {
+    let eff = statement_effect(stmt)
+    if eff == 0u8 || !statement_matches_action(stmt, action) { return 0u8 }
+    if !statement_matches_principal(stmt, caller_arn, caller_role_arn, caller_account_id, true) { return 0u8 }
+    if !statement_matches_conditions(stmt, cm, vars_en, mut missing) { return 0u8 }
+    eff
+}
+
 priv fn evaluate_trust_policy(
     trust_doc: str, action: str, caller_arn: str, caller_role_arn: Option<str>, caller_account_id: str, conditions: Map<str, str>,
 ) -> EvalDecision {
@@ -97,13 +176,20 @@ priv fn evaluate_trust_policy(
     let ctx = EvalContext { action: action.clone(), resource: "*", principal_arn: caller_arn.clone(), account_id: caller_account_id.clone(), conditions: conditions.clone() }
     let cm = build_condition_map(ctx, Map.new()); let vars_en = policy_vars_enabled(root)
     let has_allow = false; let dummy: Vec<str> = []
-    for stmt in extract_statements(root) {
-        let eff = floci_core.json_str_or(stmt, "Effect", "")
-        if (eff != "Allow" && eff != "Deny") || !statement_matches_action(stmt, action) { continue }
-        if !statement_matches_principal(stmt, caller_arn, caller_role_arn, caller_account_id, true) { continue }
-        if !statement_matches_conditions(stmt, cm, vars_en, mut dummy) { continue }
-        if eff == "Deny" { return .ExplicitDeny }
-        has_allow = true
+    if root.get_view("Statement") is .Some(st) {
+        if st.is_array() {
+            for i in 0..st.len() {
+                if st.at_view(i) is .Some(stmt) {
+                    let dec = trust_stmt_decision(stmt, action, caller_arn, caller_role_arn, caller_account_id, cm, vars_en, mut dummy)
+                    if dec == 2u8 { return .ExplicitDeny }
+                    if dec == 1u8 { has_allow = true }
+                }
+            }
+        } else if st.is_object() {
+            let dec = trust_stmt_decision(st, action, caller_arn, caller_role_arn, caller_account_id, cm, vars_en, mut dummy)
+            if dec == 2u8 { return .ExplicitDeny }
+            if dec == 1u8 { has_allow = true }
+        }
     }
     if has_allow { .Allowed } else { .ImplicitDeny }
 }
@@ -145,34 +231,108 @@ priv fn build_condition_map(ctx: EvalContext, multi: Map<str, Vec<str>>) -> Map<
         else if role_name_from_assumed_arn(ctx.principal_arn) is .Some(_) { let _ = out.put("aws:principaltype", ["AssumedRole"]) }
         else if ctx.principal_arn.contains(":federated-user/") { let _ = out.put("aws:principaltype", ["FederatedUser"]) }
     }
-    for e in ctx.conditions.entries() { let _ = out.put(floci_core.ascii_lower(e.0), [e.1.clone()]) }
-    for e in multi.entries() { let _ = out.put(floci_core.ascii_lower(e.0), e.1.clone()) }
+    let cks = ctx.conditions.keys_view(); let cvs = ctx.conditions.values_view()
+    for i in 0..cks.len() { let _ = out.put(floci_core.ascii_lower(cks[i]), [cvs[i].clone()]) }
+    let mks = multi.keys_view(); let mvs = multi.values_view()
+    for i in 0..mks.len() { let _ = out.put(floci_core.ascii_lower(mks[i]), mvs[i].clone()) }
     out
 }
 
-priv fn policy_vars_enabled(root: std.json.Value) -> bool { floci_core.json_str_or(root, "Version", "2012-10-17") != "2008-10-17" }
+priv fn policy_vars_enabled(root: view std.json.Value) -> bool {
+    if root.get_view("Version") is .Some(v) {
+        if v.as_str_view() is .Some(s) { return s != "2008-10-17" }
+    }
+    true
+}
 
-priv fn extract_statements(root: std.json.Value) -> Vec<std.json.Value> {
-    let .Some(st) = floci_core.json_get(root, "Statement") else { return [] }
-    match st {
-        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(items[i].clone()) }; out },
-        .Object { .. } => [move st],
-        _ => [],
+priv fn scalar_json_view_str(v: view std.json.Value) -> Option<view str> {
+    if v.is_str() { return v.as_str_view() }
+    if v.is_bool() {
+        if v.as_bool() ?? false { return .Some("true") }
+        return .Some("false")
+    }
+    if v.is_number() {
+        match v {
+            .Number { value } => return .Some(value.text),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn json_scalar_count(v: view std.json.Value) -> u64 {
+    if v.is_array() { return v.len() }
+    if scalar_json_view_str(v) is .Some(_) { 1u64 } else { 0u64 }
+}
+
+priv fn json_scalar_at(v: view std.json.Value, idx: u64) -> Option<view str> {
+    if v.is_array() {
+        if v.at_view(idx) is .Some(item) { return scalar_json_view_str(item) }
+        return .None
+    }
+    if idx == 0u64 { return scalar_json_view_str(v) }
+    .None
+}
+
+priv fn json_field_str(v: view std.json.Value, key: str) -> Option<view str> {
+    if v.get_view(key) is .Some(child) { return scalar_json_view_str(child) }
+    .None
+}
+
+priv fn statement_effect(stmt: view std.json.Value) -> u8 {
+    if json_field_str(stmt, "Effect") is .Some(eff) {
+        if eff == "Allow" { return 1u8 }
+        if eff == "Deny" { return 2u8 }
+    }
+    0u8
+}
+
+priv fn eval_doc_raw(
+    document: str, source_id: str, source_type: str, ctx: EvalContext, cm: Map<str, Vec<str>>,
+    check_p: bool, mut acc: DocEvalResult,
+) {
+    let .Some(root) = floci_core.parse_json_str(document) else { return }
+    let vars_en = policy_vars_enabled(root)
+    eval_doc_root(root, vars_en, source_id, source_type, ctx, cm, check_p, mut acc)
+}
+
+priv fn eval_doc_cached(
+    s: IamState, document: str, source_id: str, source_type: str, ctx: EvalContext, cm: Map<str, Vec<str>>,
+    check_p: bool, mut acc: DocEvalResult,
+) {
+    if s.policy_doc_cache.get_view_str(document) is .Some(cached) {
+        eval_doc_root(cached.root, cached.vars_en, source_id, source_type, ctx, cm, check_p, mut acc)
+        return
+    }
+    eval_doc_raw(document, source_id, source_type, ctx, cm, check_p, mut acc)
+}
+
+priv fn eval_doc_root(
+    root: view std.json.Value, vars_en: bool, source_id: str, source_type: str, ctx: EvalContext,
+    cm: Map<str, Vec<str>>, check_p: bool, mut acc: DocEvalResult,
+) {
+    if root.get_view("Statement") is .Some(st) {
+        if st.is_array() {
+            for i in 0..st.len() {
+                if st.at_view(i) is .Some(stmt) { eval_single_stmt(stmt, vars_en, source_id, source_type, ctx, cm, check_p, mut acc) }
+            }
+        } else if st.is_object() {
+            eval_single_stmt(st, vars_en, source_id, source_type, ctx, cm, check_p, mut acc)
+        }
     }
 }
 
-priv fn eval_single_doc(named: NamedPolicyDoc, ctx: EvalContext, cm: Map<str, Vec<str>>, check_p: bool, mut acc: DocEvalResult) {
-    let .Some(root) = floci_core.parse_json_str(named.document) else { return }
-    let vars_en = policy_vars_enabled(root)
-    for stmt in extract_statements(root) {
-        let eff = floci_core.json_str_or(stmt, "Effect", "")
-        if eff != "Allow" && eff != "Deny" { continue }
-        if check_p && !statement_matches_principal(stmt, ctx.principal_arn, .None, ctx.account_id, false) { continue }
-        if !statement_matches_action(stmt, ctx.action) || !statement_matches_resource(stmt, ctx.resource, cm, vars_en) { continue }
-        if !statement_matches_conditions(stmt, cm, vars_en, mut acc.missing_keys) { continue }
-        let m = MatchedStatement { source_policy_id: named.source_id.clone(), source_policy_type: named.source_type.clone() }
-        if eff == "Deny" { acc.explicit_deny = true; acc.deny_matches.push(move m) } else { acc.allowed = true; acc.allow_matches.push(move m) }
-    }
+priv fn eval_single_stmt(
+    stmt: view std.json.Value, vars_en: bool, source_id: str, source_type: str, ctx: EvalContext,
+    cm: Map<str, Vec<str>>, check_p: bool, mut acc: DocEvalResult,
+) {
+    let eff = statement_effect(stmt)
+    if eff == 0u8 { return }
+    if check_p && !statement_matches_principal(stmt, ctx.principal_arn, .None, ctx.account_id, false) { return }
+    if !statement_matches_action(stmt, ctx.action) || !statement_matches_resource(stmt, ctx.resource, cm, vars_en) { return }
+    if !statement_matches_conditions(stmt, cm, vars_en, mut acc.missing_keys) { return }
+    let m = MatchedStatement { source_policy_id: source_id.clone(), source_policy_type: source_type.clone() }
+    if eff == 2u8 { acc.explicit_deny = true; acc.deny_matches.push(move m) } else { acc.allowed = true; acc.allow_matches.push(move m) }
 }
 
 priv fn scalar_json_to_str(v: std.json.Value) -> Option<str> {
@@ -186,51 +346,69 @@ priv fn json_string_or_list(v: std.json.Value) -> Vec<str> {
     }
 }
 
-priv fn any_action_matches(v: std.json.Value, action: str) -> bool {
-    for pat in json_string_or_list(v) { if floci_core.wildcard_match(pat, action, true) { return true } }
+priv fn any_action_matches(v: view std.json.Value, action: str) -> bool {
+    let n = json_scalar_count(v)
+    for i in 0..n {
+        if json_scalar_at(v, i) is .Some(pat) {
+            if floci_core.wildcard_match(pat, action, true) { return true }
+        }
+    }
     false
 }
 
-priv fn statement_matches_action(stmt: std.json.Value, action: str) -> bool {
-    if floci_core.json_get(stmt, "Action") is .Some(v) { return any_action_matches(v, action) }
-    if floci_core.json_get(stmt, "NotAction") is .Some(v) { return !any_action_matches(v, action) }
+priv fn statement_matches_action(stmt: view std.json.Value, action: str) -> bool {
+    if stmt.get_view("Action") is .Some(v) { return any_action_matches(v, action) }
+    if stmt.get_view("NotAction") is .Some(v) { return !any_action_matches(v, action) }
     false
 }
 
-priv fn any_resource_matches(val: std.json.Value, res: str, cm: Map<str, Vec<str>>, vars_en: bool) -> bool {
-    for pat in json_string_or_list(val) { if resolve_policy_vars(pat, cm, vars_en) is .Some(p) { if glob_match_escaped(p, res, false) { return true } } }
+priv fn any_resource_matches(val: view std.json.Value, res: str, cm: Map<str, Vec<str>>, vars_en: bool) -> bool {
+    let n = json_scalar_count(val)
+    for i in 0..n {
+        if json_scalar_at(val, i) is .Some(pat) {
+            if !vars_en || !pat.contains(r"${") {
+                if glob_match_escaped(pat, res, false) { return true }
+            } else if resolve_policy_vars(pat.to_owned(), cm, true) is .Some(p) {
+                if glob_match_escaped(p, res, false) { return true }
+            }
+        }
+    }
     false
 }
 
-priv fn statement_matches_resource(stmt: std.json.Value, res: str, cm: Map<str, Vec<str>>, vars_en: bool) -> bool {
-    if floci_core.json_get(stmt, "Resource") is .Some(v) { return any_resource_matches(v, res, cm, vars_en) }
-    if floci_core.json_get(stmt, "NotResource") is .Some(v) { return !any_resource_matches(v, res, cm, vars_en) }
+priv fn statement_matches_resource(stmt: view std.json.Value, res: str, cm: Map<str, Vec<str>>, vars_en: bool) -> bool {
+    if stmt.get_view("Resource") is .Some(v) { return any_resource_matches(v, res, cm, vars_en) }
+    if stmt.get_view("NotResource") is .Some(v) { return !any_resource_matches(v, res, cm, vars_en) }
     false
 }
 
-priv fn statement_matches_principal(stmt: std.json.Value, arn: str, role_arn: Option<str>, acct: str, req_p: bool) -> bool {
-    if floci_core.json_get(stmt, "Principal") is .Some(v) { return principal_block_matches(v, arn, role_arn, acct) }
-    if floci_core.json_get(stmt, "NotPrincipal") is .Some(v) { return !principal_block_matches(v, arn, role_arn, acct) }
+priv fn statement_matches_principal(stmt: view std.json.Value, arn: str, role_arn: Option<str>, acct: str, req_p: bool) -> bool {
+    if stmt.get_view("Principal") is .Some(v) { return principal_block_matches(v, arn, role_arn, acct) }
+    if stmt.get_view("NotPrincipal") is .Some(v) { return !principal_block_matches(v, arn, role_arn, acct) }
     !req_p
 }
 
-priv fn principal_list_exact_match(pval: std.json.Value, field: str, caller_arn: str) -> bool {
-    let .Some(v) = floci_core.json_get(pval, field) else { return false }
-    for p in json_string_or_list(v) { if p == "*" || p == caller_arn { return true } }
+priv fn principal_list_exact_match(pval: view std.json.Value, field: str, caller_arn: str) -> bool {
+    let .Some(v) = pval.get_view(field) else { return false }
+    let n = json_scalar_count(v)
+    for i in 0..n {
+        if json_scalar_at(v, i) is .Some(p) { if p == "*" || p == caller_arn { return true } }
+    }
     false
 }
 
-priv fn principal_block_matches(pval: std.json.Value, arn: str, role_arn: Option<str>, acct: str) -> bool {
-    match pval {
-        .Str { value } => value == "*",
-        .Object { .. } => {
-            if floci_core.json_get(pval, "AWS") is .Some(aws_p) {
-                for p in json_string_or_list(aws_p) { if aws_principal_matches(p, arn, role_arn, acct) { return true } }
+priv fn principal_block_matches(pval: view std.json.Value, arn: str, role_arn: Option<str>, acct: str) -> bool {
+    if pval.is_str() { return (pval.as_str_view() ?? "") == "*" }
+    if pval.is_object() {
+        if pval.get_view("AWS") is .Some(aws_p) {
+            let n = json_scalar_count(aws_p)
+            for i in 0..n {
+                if json_scalar_at(aws_p, i) is .Some(p) { if aws_principal_matches(p, arn, role_arn, acct) { return true } }
             }
-            principal_list_exact_match(pval, "Service", arn) || principal_list_exact_match(pval, "Federated", arn)
-        },
-        _ => false,
+        }
+        return principal_list_exact_match(pval, "Service", arn) || principal_list_exact_match(pval, "Federated", arn)
     }
+    false
 }
 
 priv fn aws_principal_matches(pat: str, caller_arn: str, caller_role_arn: Option<str>, caller_acct: str) -> bool {
@@ -252,17 +430,17 @@ priv const ESC_MARKER: u8 = 1u8
 
 priv fn resolve_policy_vars(text: str, cm: Map<str, Vec<str>>, vars_en: bool) -> Option<str> {
     if !vars_en || !text.contains(r"${") { return .Some(text.clone()) }
-    let raw = std.bytes.of_str(text); let n = raw.len(); let out = std.bytes.Bytes.with_capacity(n + 16u64); let i: u64 = 0u64
+    let n = text.len(); let out = std.bytes.Bytes.with_capacity(n + 16u64); let i: u64 = 0u64
     while i < n {
-        if raw[i] == '$' && i + 1u64 < n && raw[i + 1u64] == '{' {
+        if text.byte(i) == '$' && i + 1u64 < n && text.byte(i + 1u64) == '{' {
             let j = i + 2u64; let end_opt: Option<u64> = .None
-            while j < n { if raw[j] == '}' { end_opt = .Some(j); break }; j += 1u64 }
+            while j < n { if text.byte(j) == '}' { end_opt = .Some(j); break }; j += 1u64 }
             if end_opt is .Some(ei) {
                 let .Some(val) = lookup_policy_var(text[i + 2u64..ei].trim(), cm) else { return .None }
                 out.push_str(val); i = ei + 1u64; continue
             }
         }
-        out.push_byte(raw[i]); i += 1u64
+        out.push_byte(text.byte(i)); i += 1u64
     }
     let s = out.to_str() catch { std.Malformed => return .None }
     .Some(s)
@@ -285,46 +463,42 @@ priv fn lookup_policy_var(inner: str, cm: Map<str, Vec<str>>) -> Option<str> {
         let q = dr.len() >= 2u64 && ((dr.starts_with("'") && dr.ends_with("'")) || (dr.starts_with("\"") && dr.ends_with("\"")))
         def_val = .Some(if q { dr[1u64..dr.len() - 1u64].clone() } else { dr })
     }
-    if cm.lookup_str(floci_core.ascii_lower(key_part)) is .Some(vs) {
-        if vs.len() == 1u64 { return .Some(vs[0].clone()) }
+    if cm.get_view_str(floci_core.ascii_lower(key_part)) is .Some(vs) {
+        if vs.len() == 1u64 { return .Some(vs[0u64].clone()) }
         if vs.len() > 1u64 { return .None }
     }
     def_val
 }
 
-priv fn bytes_has_esc(raw: [u8]) -> bool {
-    for i in 0..raw.len() { if raw[i] == ESC_MARKER { return true } }; false
+priv fn has_escape_marker(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) == ESC_MARKER { return true } }; false
 }
 
 priv fn strip_escape_markers(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    if !bytes_has_esc(raw) { return s.clone() }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() { if raw[i] != ESC_MARKER { out.push_byte(raw[i]) } }
+    if !has_escape_marker(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); if b != ESC_MARKER { out.push_byte(b) } }
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
 priv fn glob_match_escaped(pattern: str, text: str, ci: bool) -> bool {
-    let p = std.bytes.of_str(pattern)
-    if !bytes_has_esc(p) { return floci_core.wildcard_match(pattern, text, ci) }
-    let tk: Vec<u8> = []; let tb: Vec<u8> = []; let idx: u64 = 0u64
-    while idx < p.len() {
-        if p[idx] == ESC_MARKER && idx + 1u64 < p.len() { tk.push(0u8); tb.push(p[idx + 1u64]); idx += 2u64 }
-        else if p[idx] == '*' { tk.push(1u8); tb.push('*'); idx += 1u64 }
-        else if p[idx] == '?' { tk.push(2u8); tb.push('?'); idx += 1u64 }
-        else { tk.push(0u8); tb.push(p[idx]); idx += 1u64 }
-    }
-    let t = std.bytes.of_str(text); let pi: u64 = 0u64; let ti: u64 = 0u64
+    if !has_escape_marker(pattern) { return floci_core.wildcard_match(pattern, text, ci) }
+    let pn = pattern.len(); let tn = text.len()
+    let pi: u64 = 0u64; let ti: u64 = 0u64
     let star_pi: Option<u64> = .None; let star_ti: u64 = 0u64
-    while ti < t.len() {
-        let tok = if pi < tk.len() { tk[pi] } else { 9u8 }
-        if tok == 1u8 { star_pi = .Some(pi); star_ti = ti; pi += 1u64 }
-        else if tok == 2u8 || (tok == 0u8 && ascii_byte_eq(tb[pi], t[ti], ci)) { pi += 1u64; ti += 1u64 }
-        else if star_pi is .Some(sp) { pi = sp + 1u64; star_ti += 1u64; ti = star_ti }
-        else { return false }
+    while ti < tn {
+        if pi < pn {
+            let b = pattern.byte(pi)
+            if b == '*' { star_pi = .Some(pi); star_ti = ti; pi += 1u64; continue }
+            if b == '?' { pi += 1u64; ti += 1u64; continue }
+            if b == ESC_MARKER && pi + 1u64 < pn {
+                if ascii_byte_eq(pattern.byte(pi + 1u64), text.byte(ti), ci) { pi += 2u64; ti += 1u64; continue }
+            } else if ascii_byte_eq(b, text.byte(ti), ci) { pi += 1u64; ti += 1u64; continue }
+        }
+        if star_pi is .Some(sp) { pi = sp + 1u64; star_ti += 1u64; ti = star_ti } else { return false }
     }
-    while pi < tk.len() && tk[pi] == 1u8 { pi += 1u64 }
-    pi == tk.len()
+    while pi < pn && pattern.byte(pi) == '*' { pi += 1u64 }
+    pi == pn
 }
 
 priv fn ascii_byte_eq(a: u8, b: u8, ci: bool) -> bool {
@@ -335,12 +509,28 @@ priv fn ascii_byte_eq(a: u8, b: u8, ci: bool) -> bool {
 
 @derive(Copy, Eq, Show) priv enum SetQualifier { Absent, ForAnyValue, ForAllValues }
 
-priv fn statement_matches_conditions(stmt: std.json.Value, cm: Map<str, Vec<str>>, vars_en: bool, mut missing: Vec<str>) -> bool {
-    let .Some(co) = floci_core.json_get(stmt, "Condition") else { return true }
-    for oe in floci_core.json_entries(co) {
-        for ke in floci_core.json_entries(oe.1) {
-            if !eval_condition_clause(oe.0, ke.0, json_string_or_list(ke.1), cm, vars_en, mut missing) { return false }
-        }
+priv fn statement_matches_conditions(stmt: view std.json.Value, cm: Map<str, Vec<str>>, vars_en: bool, mut missing: Vec<str>) -> bool {
+    let .Some(co) = stmt.get_view("Condition") else { return true }
+    if !co.is_object() { return true }
+    match co {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let cond_obj = values[i]
+                if cond_obj.is_object() {
+                    match cond_obj {
+                        .Object { keys: ckeys, values: cvals } => {
+                            let m = if ckeys.len() < cvals.len() { ckeys.len() } else { cvals.len() }
+                            for j in 0..m {
+                                if !eval_condition_clause(keys[i], ckeys[j], cvals[j], cm, vars_en, mut missing) { return false }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        _ => {},
     }
     true
 }
@@ -353,65 +543,112 @@ priv fn is_negated_operator(op: str) -> bool {
     }
 }
 
-priv fn eval_condition_clause(raw_op: str, cond_key: str, expected_raw: Vec<str>, cm: Map<str, Vec<str>>, vars_en: bool, mut missing: Vec<str>) -> bool {
-    let (qual, op0) = if raw_op.starts_with("ForAnyValue:") { (SetQualifier.ForAnyValue, raw_op[12u64..raw_op.len()].clone()) }
-        else if raw_op.starts_with("ForAllValues:") { (SetQualifier.ForAllValues, raw_op[13u64..raw_op.len()].clone()) }
-        else { (SetQualifier.Absent, raw_op.clone()) }
+priv fn eval_condition_clause(
+    raw_op: str, cond_key: str, expected_node: view std.json.Value, cm: Map<str, Vec<str>>, vars_en: bool, mut missing: Vec<str>,
+) -> bool {
+    let for_any = raw_op.starts_with("ForAnyValue:")
+    let for_all = raw_op.starts_with("ForAllValues:")
+    let qual: SetQualifier = if for_any { .ForAnyValue } else if for_all { .ForAllValues } else { .Absent }
+    let op_start: u64 = if for_any { 12u64 } else if for_all { 13u64 } else { 0u64 }
+    let op0: view str = raw_op[op_start..raw_op.len()]
     let if_exists = op0 != "Null" && op0.ends_with("IfExists")
-    let op = if if_exists { op0[0..op0.len() - 8u64].clone() } else { op0 }
-    let ctx_opt = cm.lookup_str(floci_core.ascii_lower(cond_key))
+    let op: view str = if if_exists { op0[0u64..(op0.len() - 8u64)] } else { op0 }
+    let ctx_opt = cm.get_view_str(floci_core.ascii_lower(cond_key))
     if op == "Null" {
-        let is_null = match ctx_opt { .None => true, .Some(vs) => vs.is_empty() }
-        for exp in expected_raw { if is_null == floci_core.eq_ascii_ci(exp.trim(), "true") { return true } }
+        let is_null = match ctx_opt { .None => true, .Some(vs) => vs.len() == 0u64 }
+        let n = json_scalar_count(expected_node)
+        for i in 0..n {
+            if json_scalar_at(expected_node, i) is .Some(exp) {
+                if is_null == floci_core.eq_ascii_ci(exp.trim_view(), "true") { return true }
+            }
+        }
         return false
     }
-    let ctx_vals: Vec<str> = match ctx_opt { .Some(vs) => expand_set_values(vs, qual), .None => [] }
-    if ctx_vals.is_empty() { push_unique_ci(mut missing, cond_key); return qual == .ForAllValues || if_exists }
-    let resolved: Vec<str> = []
-    for re in expected_raw { if resolve_policy_vars(re, cm, vars_en) is .Some(r) { resolved.push(r) } }
-    if resolved.is_empty() { return false }
+    let ctx_len = match ctx_opt { .Some(vs) => vs.len(), .None => 0u64 }
+    if ctx_len == 0u64 { push_unique_ci(mut missing, cond_key); return qual == .ForAllValues || if_exists }
+    let .Some(ctx_vals_view) = ctx_opt else { return false }
+    if qual == .Absent {
+        for i in 0..ctx_vals_view.len() {
+            if !context_value_matches_expected(op, ctx_vals_view[i], expected_node, cm, vars_en) { return false }
+        }
+        return true
+    }
+    let ctx_vals = expand_set_values(ctx_vals_view, qual)
+    if ctx_vals.is_empty() {
+        push_unique_ci(mut missing, cond_key)
+        return qual == .ForAllValues || if_exists
+    }
     if qual == .ForAnyValue {
-        for cv in ctx_vals { if match_value_against_expected(op, cv, resolved) { return true } }; false
+        for cv in ctx_vals { if context_value_matches_expected(op, cv, expected_node, cm, vars_en) { return true } }
+        false
     } else {
-        for cv in ctx_vals { if !match_value_against_expected(op, cv, resolved) { return false } }; true
+        for cv in ctx_vals { if !context_value_matches_expected(op, cv, expected_node, cm, vars_en) { return false } }
+        true
     }
 }
 
-priv fn expand_set_values(vals: Vec<str>, qual: SetQualifier) -> Vec<str> {
-    if qual == .Absent { return vals.clone() }
+priv fn context_value_matches_expected(
+    op: view str, cv: str, expected_node: view std.json.Value, cm: Map<str, Vec<str>>, vars_en: bool,
+) -> bool {
+    let neg = is_negated_operator(op)
+    let n = json_scalar_count(expected_node)
+    let any_resolved = false
+    for i in 0..n {
+        if json_scalar_at(expected_node, i) is .Some(raw_pat) {
+            if !vars_en || !raw_pat.contains(r"${") {
+                any_resolved = true
+                let ok = eval_atomic_op(op, cv, raw_pat)
+                if neg && !ok { return false }
+                if !neg && ok { return true }
+            } else if resolve_policy_vars(raw_pat.to_owned(), cm, true) is .Some(resolved) {
+                any_resolved = true
+                let ok = eval_atomic_op(op, cv, resolved)
+                if neg && !ok { return false }
+                if !neg && ok { return true }
+            }
+        }
+    }
+    if neg { any_resolved } else { false }
+}
+
+priv fn expand_set_values(vals: view Vec<str>, qual: SetQualifier) -> Vec<str> {
     let out: Vec<str> = []
-    for v in vals {
+    let n = vals.len()
+    for i in 0..n {
+        let v = vals[i]
         if v.is_empty() { continue }
-        if v.contains(",") { for p in v.split(",") { let t = p.trim(); if !t.is_empty() { out.push(t) } } } else { out.push(v.clone()) }
+        if v.contains(",") { for p in v.split(",") { let t = p.trim(); if !t.is_empty() { out.push(t.clone()) } } }
+        else { out.push(v.clone()) }
     }
     out
 }
 
-priv fn match_value_against_expected(op: str, cv: str, expected: Vec<str>) -> bool {
-    let neg = is_negated_operator(op)
-    for exp in expected {
-        let ok = eval_atomic_op(op, cv, exp)
-        if neg && !ok { return false }
-        if !neg && ok { return true }
+priv fn eval_atomic_op(op: str, cv: str, exp: str) -> bool {
+    match op {
+        "StringLike" => return glob_match_escaped(exp, cv, false),
+        "StringNotLike" => return !glob_match_escaped(exp, cv, false),
+        "ArnEquals" | "ArnLike" => return arn_condition_matches(exp, cv),
+        "ArnNotEquals" | "ArnNotLike" => return !arn_condition_matches(exp, cv),
+        _ => {},
     }
-    neg
+    if has_escape_marker(exp) {
+        let plain = strip_escape_markers(exp)
+        return eval_atomic_op_plain(op, cv, plain)
+    }
+    eval_atomic_op_plain(op, cv, exp)
 }
 
-priv fn eval_atomic_op(op: str, cv: str, exp: str) -> bool {
-    let plain = strip_escape_markers(exp)
+priv fn eval_atomic_op_plain(op: str, cv: str, exp: str) -> bool {
     match op {
-        "StringEquals" => cv == plain, "StringNotEquals" => cv != plain,
-        "StringEqualsIgnoreCase" => floci_core.eq_ascii_ci(cv, plain), "StringNotEqualsIgnoreCase" => !floci_core.eq_ascii_ci(cv, plain),
-        "StringLike" => glob_match_escaped(exp, cv, false), "StringNotLike" => !glob_match_escaped(exp, cv, false),
-        "Bool" => match (parse_strict_bool(cv), parse_strict_bool(plain)) { (.Some(a), .Some(b)) => a == b, _ => false },
-        "NumericEquals" => cmp_num(cv, plain, 0i8), "NumericNotEquals" => cmp_num(cv, plain, 1i8),
-        "NumericLessThan" => cmp_num(cv, plain, 2i8), "NumericLessThanEquals" => cmp_num(cv, plain, 3i8),
-        "NumericGreaterThan" => cmp_num(cv, plain, 4i8), "NumericGreaterThanEquals" => cmp_num(cv, plain, 5i8),
-        "ArnEquals" | "ArnLike" => arn_condition_matches(exp, cv),
-        "ArnNotEquals" | "ArnNotLike" => !arn_condition_matches(exp, cv),
-        "DateEquals" => cmp_date(cv, plain, 0i8), "DateNotEquals" => cmp_date(cv, plain, 1i8),
-        "DateLessThan" => cmp_date(cv, plain, 2i8), "DateLessThanEquals" => cmp_date(cv, plain, 3i8),
-        "DateGreaterThan" => cmp_date(cv, plain, 4i8), "DateGreaterThanEquals" => cmp_date(cv, plain, 5i8),
+        "StringEquals" => cv == exp, "StringNotEquals" => cv != exp,
+        "StringEqualsIgnoreCase" => floci_core.eq_ascii_ci(cv, exp), "StringNotEqualsIgnoreCase" => !floci_core.eq_ascii_ci(cv, exp),
+        "Bool" => match (parse_strict_bool(cv), parse_strict_bool(exp)) { (.Some(a), .Some(b)) => a == b, _ => false },
+        "NumericEquals" => cmp_num(cv, exp, 0i8), "NumericNotEquals" => cmp_num(cv, exp, 1i8),
+        "NumericLessThan" => cmp_num(cv, exp, 2i8), "NumericLessThanEquals" => cmp_num(cv, exp, 3i8),
+        "NumericGreaterThan" => cmp_num(cv, exp, 4i8), "NumericGreaterThanEquals" => cmp_num(cv, exp, 5i8),
+        "DateEquals" => cmp_date(cv, exp, 0i8), "DateNotEquals" => cmp_date(cv, exp, 1i8),
+        "DateLessThan" => cmp_date(cv, exp, 2i8), "DateLessThanEquals" => cmp_date(cv, exp, 3i8),
+        "DateGreaterThan" => cmp_date(cv, exp, 4i8), "DateGreaterThanEquals" => cmp_date(cv, exp, 5i8),
         _ => false,
     }
 }

@@ -7,6 +7,10 @@ priv struct EvaluatedPlan {
     priv outputs: Vec<StackOutput>, priv imported_exports: Vec<str>, priv actions: Vec<ProvisionAction>,
 }
 
+@derive(Copy, Eq, Show)
+priv enum ResourceChangeKind { Create, Update, Replace, NoChange }
+priv enum CommitEventStyle { CreateAllWithInProgress, ActionsOnly }
+
 priv fn put_stack(mut s: CloudFormationState, move stack: StackRecord) -> str { let sid = stack.stack_id.clone(); let _ = s.stacks.put(sid.clone(), move stack); sid }
 
 priv fn append_event(mut s: CloudFormationState, mut stack: StackRecord, logical_id: str, physical_id: str, resource_type: str, status: str, status_reason: Option<str>, token: Option<str>, now_ms: i64) {
@@ -98,6 +102,36 @@ priv fn build_eval_context(s: CloudFormationState, template: std.json.Value, sta
     EvalContext { account_id: account_id.clone(), aws_region: aws_region.clone(), partition: partition.clone(), url_suffix: url_suffix_for_partition(partition), stack_name: stack_name.clone(), stack_id: stack_id.clone(), notification_arns: notification_arns.clone(), parameters: resolved_params.clone(), parameter_types: param_types.clone(), mappings: floci_core.json_get(template, "Mappings") ?? std.json.object().finish(), conditions: Map.new(), physical_ids: Map.new(), resource_attrs: Map.new(), exports: scoped_exports_map(s, account_id, aws_region), used_exports: [] }
 }
 
+priv fn prepare_eval_context(
+    s: CloudFormationState, template: std.json.Value, stack_id: str, stack_name: str,
+    account_id: str, aws_region: str, partition: str, notification_arns: Vec<str>,
+    supplied_params: Map<str, str>, fallback_params: Option<Map<str, str>>,
+) -> (EvalContext, Map<str, str>) fails { floci_core.AwsError } {
+    let (resolved_params, param_types): (Map<str, str>, Map<str, str>) = if fallback_params is .Some(fb) {
+        resolve_template_parameters(template, supplied_params) catch { floci_core.AwsError { .. } => (fb.clone(), Map.new<str, str>()) }
+    } else { resolve_template_parameters(template, supplied_params)? }
+    let ctx = build_eval_context(s, template, stack_id, stack_name, account_id, aws_region, partition, notification_arns, resolved_params.clone(), param_types)
+    evaluate_conditions(template, mut ctx)?
+    (ctx, resolved_params)
+}
+
+priv fn classify_resource_change(prev: Option<StackResourceRecord>, resource_type: str, properties_json: str) -> ResourceChangeKind {
+    let .Some(old_r) = prev else { return .Create }
+    if old_r.resource_type != resource_type { return .Replace }
+    if old_r.properties_json != properties_json { .Update } else { .NoChange }
+}
+
+priv fn resource_plan_change(prev: Option<StackResourceRecord>, resource_type: str, properties_json: str) -> (Option<str>, Option<ProvisionOpKind>, Option<StackResourceRecord>) {
+    let kind = classify_resource_change(prev.clone(), resource_type, properties_json)
+    let old_phys: Option<str> = if prev is .Some(old_r) { .Some(old_r.physical_id.clone()) } else { .None }
+    match kind {
+        .Create => (.None, .Some(.Create), .None),
+        .Update => (old_phys, .Some(.Update), .None),
+        .Replace => (.None, .Some(.Create), prev.clone()),
+        .NoChange => (old_phys, .None, .None),
+    }
+}
+
 priv fn evaluate_outputs(template: std.json.Value, mut ctx: EvalContext) -> Vec<StackOutput> fails { floci_core.AwsError } {
     let out: Vec<StackOutput> = []; let .Some(onode) = floci_core.json_get(template, "Outputs") else { return out }
     for pair in floci_core.json_entries(onode) {
@@ -114,9 +148,8 @@ priv fn put_export(mut s: CloudFormationState, stack_id: str, account_id: str, a
 }
 priv fn refresh_stack_outputs_and_exports(mut s: CloudFormationState, mut stack: StackRecord) {
     let template = parse_template(stack.template_body) catch { floci_core.AwsError { .. } => return }
-    let (resolved_params, param_types) = resolve_template_parameters(template, stack.parameters) catch { floci_core.AwsError { .. } => (stack.resolved_parameters.clone(), Map.new<str, str>()) }
-    let ctx = build_eval_context(s, template, stack.stack_id, stack.stack_name, stack.account_id, stack.aws_region, stack.partition, stack.notification_arns, resolved_params, param_types)
-    evaluate_conditions(template, mut ctx) catch { floci_core.AwsError { .. } => return }; populate_ctx_resources(mut ctx, stack.resources)
+    let (ctx, _) = prepare_eval_context(s, template, stack.stack_id, stack.stack_name, stack.account_id, stack.aws_region, stack.partition, stack.notification_arns, stack.parameters, .Some(stack.resolved_parameters.clone())) catch { floci_core.AwsError { .. } => return }
+    populate_ctx_resources(mut ctx, stack.resources)
     let new_outputs = evaluate_outputs(template, mut ctx) catch { floci_core.AwsError { .. } => return }
     for o in new_outputs { if o.export_name is .Some(en) { put_export(mut s, stack.stack_id, stack.account_id, stack.aws_region, en, o.value) } }; stack.outputs = move new_outputs
 }
@@ -149,9 +182,7 @@ priv fn validate_and_apply_exports(
 }
 
 priv fn evaluate_stack_plan(mut s: CloudFormationState, template: std.json.Value, stack_id: str, stack_name: str, supplied_params: Map<str, str>, prev_resources: Map<str, StackResourceRecord>, prev_order: Vec<str>, notification_arns: Vec<str>, caller: floci_core.CallerContext) -> EvaluatedPlan fails { floci_core.AwsError } {
-    let (resolved_params, param_types) = resolve_template_parameters(template, supplied_params)?
-    let ctx = build_eval_context(s, template, stack_id, stack_name, caller.account_id, caller.aws_region, caller.partition, notification_arns, resolved_params, param_types)
-    evaluate_conditions(template, mut ctx)?
+    let (ctx, resolved_params) = prepare_eval_context(s, template, stack_id, stack_name, caller.account_id, caller.aws_region, caller.partition, notification_arns, supplied_params, .None)?
     let active_ids: Vec<str> = []; let active_map: Map<str, std.json.Value> = Map.new(); let known_map: Map<str, bool> = Map.new()
     for pair in floci_core.json_entries(floci_core.json_get(template, "Resources") ?? std.json.object().finish()) { if !cond_active(pair.1, ctx) { continue }; active_ids.push(pair.0.clone()); let _ = active_map.put(pair.0.clone(), pair.1.clone()); let _ = known_map.put(pair.0.clone(), true) }
     let dep_map: Map<str, Vec<str>> = Map.new()
@@ -162,10 +193,7 @@ priv fn evaluate_stack_plan(mut s: CloudFormationState, template: std.json.Value
         if rtype.is_empty() { fail val_err("Resource '$lid' is missing required field 'Type'.") }
         let eval_props = match eval_value(floci_core.json_get(rdef, "Properties") ?? std.json.object().finish(), mut ctx, 0u64)? { .Val { v } => v, .NoValue => std.json.object().finish() }
         let props_json = eval_props.encode(); let prev_opt = prev_resources.get_cloned(lid)
-        let (existing_phys, op_kind, replace_old): (Option<str>, Option<ProvisionOpKind>, Option<StackResourceRecord>) =
-            if prev_opt is .Some(old_r) {
-                if old_r.resource_type == rtype { (.Some(old_r.physical_id.clone()), if old_r.properties_json != props_json { .Some(.Update) } else { .None }, .None) } else { (.None, .Some(.Create), .Some(old_r.clone())) }
-            } else { (.None, .Some(.Create), .None) }
+        let (existing_phys, op_kind, replace_old): (Option<str>, Option<ProvisionOpKind>, Option<StackResourceRecord>) = resource_plan_change(prev_opt.clone(), rtype, props_json)
         let ident = compute_resource_identity(mut s.rng, rtype, stack_name, lid, eval_props, existing_phys, caller.account_id, caller.aws_region, caller.partition, caller.base_url)
         let merged_attrs = ident.attrs.clone()
         if prev_opt is .Some(old_r) { if old_r.resource_type == rtype && old_r.physical_id == ident.physical_id { for ap in old_r.attrs.entries() { if !merged_attrs.contains(ap.0) { let _ = merged_attrs.put(ap.0.clone(), ap.1.clone()) } } } }
@@ -180,8 +208,23 @@ priv fn evaluate_stack_plan(mut s: CloudFormationState, template: std.json.Value
     EvaluatedPlan { description: floci_core.json_str(template, "Description"), resolved_params, resources: new_resources, resource_order: ordered, outputs, imported_exports: ctx.used_exports, actions }
 }
 
-priv fn commit_action_plan(mut s: CloudFormationState, mut stack: StackRecord, move plan: EvaluatedPlan, start_st: str, end_st: str, tpl: str, params: Map<str, str>, caps: Vec<str>, tags_opt: Option<Map<str, str>>, token: Option<str>, now_ms: i64, set_updated: bool) -> Vec<ProvisionAction> {
-    let actions = plan.actions.clone(); append_stack_event(mut s, mut stack, start_st, .Some("User Initiated"), token, now_ms); append_action_events(mut s, mut stack, actions, token, now_ms); append_stack_event(mut s, mut stack, end_st, .None, token, now_ms)
+priv fn commit_evaluated_plan(
+    mut s: CloudFormationState, mut stack: StackRecord, move plan: EvaluatedPlan, style: CommitEventStyle,
+    start_st: str, end_st: str, tpl: str, params: Map<str, str>, caps: Vec<str>, tags_opt: Option<Map<str, str>>,
+    token: Option<str>, now_ms: i64, set_updated: bool,
+) -> Vec<ProvisionAction> fails { floci_core.AwsError } {
+    validate_and_apply_exports(mut s, stack.stack_id, stack.account_id, stack.aws_region, stack.outputs, plan.outputs)?
+    let actions = plan.actions.clone(); append_stack_event(mut s, mut stack, start_st, .Some("User Initiated"), token, now_ms)
+    match style {
+        .CreateAllWithInProgress => {
+            for lid in plan.resource_order.clone() { if plan.resources.get_cloned(lid) is .Some(r) {
+                append_event(mut s, mut stack, r.logical_id, r.physical_id, r.resource_type, "CREATE_IN_PROGRESS", .None, token, now_ms)
+                append_event(mut s, mut stack, r.logical_id, r.physical_id, r.resource_type, "CREATE_COMPLETE", .None, token, now_ms)
+            } }
+        },
+        .ActionsOnly => append_action_events(mut s, mut stack, actions, token, now_ms),
+    }
+    append_stack_event(mut s, mut stack, end_st, .None, token, now_ms)
     apply_plan_fields(mut stack, move plan, end_st, tpl, params); if !caps.is_empty() { stack.capabilities = caps.clone() }; if tags_opt is .Some(t) { stack.tags = t.clone() }; if set_updated { stack.last_updated_ms = .Some(now_ms) }; actions
 }
 priv fn apply_plan_fields(mut stack: StackRecord, move plan: EvaluatedPlan, status: str, template_body: str, parameters: Map<str, str>) {
@@ -195,16 +238,9 @@ priv fn create_stack_op(mut s: CloudFormationState, q: CfnCreateStackReq, parame
     if find_stack_id(s, q.stack_name, caller) is .Some(_) { fail floci_core.AwsError.bad_request("AlreadyExistsException", "Stack [${q.stack_name}] already exists") }
     let template = parse_template(q.template_body)?; let stack_id = "${stack_arn(caller, q.stack_name, "stack")}/${s.rng.next_uuid()}"
     let plan = evaluate_stack_plan(mut s, template, stack_id, q.stack_name, parameters, Map.new(), [], notification_arns, caller)?
-    validate_and_apply_exports(mut s, stack_id, caller.account_id, caller.aws_region, [], plan.outputs)?
-    let actions = plan.actions.clone()
     let stack = StackRecord { stack_id: stack_id.clone(), stack_name: q.stack_name.clone(), account_id: caller.account_id.clone(), aws_region: caller.aws_region.clone(), partition: caller.partition.clone(), capabilities: capabilities.clone(), tags: tags.clone(), creation_ms: caller.now_epoch_ms, termination_protection: q.enable_termination_protection, disable_rollback: q.disable_rollback, on_failure: q.on_failure.clone(), role_arn: q.role_arn.clone(), stack_policy: q.stack_policy_body.clone(), notification_arns: notification_arns.clone() }
-    apply_plan_fields(mut stack, move plan, "CREATE_COMPLETE", q.template_body, parameters)
-    append_stack_event(mut s, mut stack, "CREATE_IN_PROGRESS", .Some("User Initiated"), q.client_request_token, caller.now_epoch_ms)
-    for lid in stack.resource_order.clone() { if stack.resources.get_cloned(lid) is .Some(r) {
-        append_event(mut s, mut stack, r.logical_id, r.physical_id, r.resource_type, "CREATE_IN_PROGRESS", .None, q.client_request_token, caller.now_epoch_ms)
-        append_event(mut s, mut stack, r.logical_id, r.physical_id, r.resource_type, "CREATE_COMPLETE", .None, q.client_request_token, caller.now_epoch_ms)
-    } }
-    append_stack_event(mut s, mut stack, "CREATE_COMPLETE", .None, q.client_request_token, caller.now_epoch_ms); (put_stack(mut s, move stack), actions)
+    let actions = commit_evaluated_plan(mut s, mut stack, move plan, .CreateAllWithInProgress, "CREATE_IN_PROGRESS", "CREATE_COMPLETE", q.template_body, parameters, capabilities, .None, q.client_request_token, caller.now_epoch_ms, false)?
+    (put_stack(mut s, move stack), actions)
 }
 
 priv fn resolve_eff_template(stack: StackRecord, tpl_opt: Option<str>, use_prev: bool, check_empty: bool) -> str fails { floci_core.AwsError } {
@@ -218,8 +254,7 @@ priv fn update_stack_op(mut s: CloudFormationState, q: CfnUpdateStackReq, parame
     let eff_template_body = resolve_eff_template(stack, q.template_body, q.use_previous_template, true)?; let eff_notifs = notification_arns.clone() ?? stack.notification_arns.clone()
     let plan = evaluate_stack_plan(mut s, parse_template(eff_template_body)?, stack.stack_id, stack.stack_name, parameters, stack.resources, stack.resource_order, eff_notifs, caller)?
     if !q.use_previous_template && plan.actions.is_empty() && eff_template_body == stack.template_body && parameters == stack.parameters && plan.outputs == stack.outputs { fail val_err("No updates are to be performed.") }
-    validate_and_apply_exports(mut s, stack.stack_id, stack.account_id, stack.aws_region, stack.outputs, plan.outputs)?
-    let actions = commit_action_plan(mut s, mut stack, move plan, "UPDATE_IN_PROGRESS", "UPDATE_COMPLETE", eff_template_body, parameters, capabilities, tags, q.client_request_token, caller.now_epoch_ms, true)
+    let actions = commit_evaluated_plan(mut s, mut stack, move plan, .ActionsOnly, "UPDATE_IN_PROGRESS", "UPDATE_COMPLETE", eff_template_body, parameters, capabilities, tags, q.client_request_token, caller.now_epoch_ms, true)?
     if q.role_arn is .Some(r) { stack.role_arn = .Some(r.clone()) }; if q.stack_policy_body is .Some(p) { stack.stack_policy = .Some(p.clone()) }; stack.notification_arns = eff_notifs; (put_stack(mut s, move stack), actions)
 }
 
@@ -245,18 +280,22 @@ priv fn delete_stack_op(mut s: CloudFormationState, stack_name: str, retain_reso
 // ── ChangeSets ────────────────────────────────────────────────────────────────
 
 priv fn compute_change_set_diff(template: std.json.Value, prev_resources: Map<str, StackResourceRecord>, s: CloudFormationState, stack_id: str, stack_name: str, supplied_params: Map<str, str>, caller: floci_core.CallerContext) -> Vec<ResourceChangeRecord> fails { floci_core.AwsError } {
-    let (resolved_params, param_types) = resolve_template_parameters(template, supplied_params)?
-    let ctx = build_eval_context(s, template, stack_id, stack_name, caller.account_id, caller.aws_region, caller.partition, [], resolved_params, param_types)
-    evaluate_conditions(template, mut ctx)?; populate_ctx_resources(mut ctx, prev_resources); let changes: Vec<ResourceChangeRecord> = []; let seen: Map<str, bool> = Map.new()
+    let (ctx, _) = prepare_eval_context(s, template, stack_id, stack_name, caller.account_id, caller.aws_region, caller.partition, [], supplied_params, .None)?
+    populate_ctx_resources(mut ctx, prev_resources); let changes: Vec<ResourceChangeRecord> = []; let seen: Map<str, bool> = Map.new()
     if floci_core.json_get(template, "Resources") is .Some(rnode) {
         let entries = floci_core.json_entries(rnode); entries.sort_by({ a, b => a.0.cmp(b.0) })
         for pair in entries {
             let lid = pair.0.clone(); let rdef = pair.1; if !cond_active(rdef, ctx) { continue }; let rtype = floci_core.json_str_or(rdef, "Type", ""); let _ = seen.put(lid.clone(), true)
             let raw_props = floci_core.json_get(rdef, "Properties") ?? std.json.object().finish()
             let eval_props_json = try { match eval_value(raw_props, mut ctx, 0u64)? { .Val { v } => v.encode(), .NoValue => "{}" } } catch { floci_core.AwsError { .. } => raw_props.encode() }
-            if prev_resources.get_cloned(lid) is .Some(old_r) {
-                if old_r.resource_type != rtype || old_r.properties_json != eval_props_json { let rep = if old_r.resource_type != rtype { "True" } else { "False" }; changes.push(ResourceChangeRecord { action: "Modify", logical_id: lid, physical_id: .Some(old_r.physical_id), resource_type: rtype, replacement: .Some(rep), scope: ["Properties"] }) }
-            } else { changes.push(ResourceChangeRecord { action: "Add", logical_id: lid, resource_type: rtype }) }
+            let prev_opt = prev_resources.get_cloned(lid.clone())
+            let old_phys: Option<str> = if prev_opt is .Some(old_r) { .Some(old_r.physical_id.clone()) } else { .None }
+            let change_kind = classify_resource_change(prev_opt, rtype.clone(), eval_props_json)
+            if change_kind == .Create { changes.push(ResourceChangeRecord { action: "Add", logical_id: lid, resource_type: rtype }) }
+            else if change_kind == .Update || change_kind == .Replace {
+                let rep = if change_kind == .Replace { "True" } else { "False" }
+                changes.push(ResourceChangeRecord { action: "Modify", logical_id: lid, physical_id: old_phys, resource_type: rtype, replacement: .Some(rep), scope: ["Properties"] })
+            }
         }
     }
     for old_r in floci_core.sorted_map_values<StackResourceRecord>(prev_resources) { if !seen.contains(old_r.logical_id) { changes.push(ResourceChangeRecord { action: "Remove", logical_id: old_r.logical_id.clone(), physical_id: .Some(old_r.physical_id.clone()), resource_type: old_r.resource_type.clone() }) } }
@@ -295,9 +334,8 @@ priv fn execute_change_set_op(mut s: CloudFormationState, stack_name_opt: Option
     let .Some(stack) = s.stacks.get_cloned(sid) else { fail val_err("Stack does not exist.") }
     let is_create = cs.change_set_type == "CREATE" || stack.status == "REVIEW_IN_PROGRESS"
     let plan = evaluate_stack_plan(mut s, parse_template(cs.template_body)?, stack.stack_id, stack.stack_name, cs.parameters, stack.resources, stack.resource_order, stack.notification_arns, caller)?
-    validate_and_apply_exports(mut s, stack.stack_id, stack.account_id, stack.aws_region, stack.outputs, plan.outputs)?
     let (start_st, end_st) = if is_create { ("CREATE_IN_PROGRESS", "CREATE_COMPLETE") } else { ("UPDATE_IN_PROGRESS", "UPDATE_COMPLETE") }
-    let actions = commit_action_plan(mut s, mut stack, move plan, start_st, end_st, cs.template_body, cs.parameters, cs.capabilities, if cs.tags.is_empty() { .None } else { .Some(cs.tags.clone()) }, client_request_token, caller.now_epoch_ms, !is_create)
+    let actions = commit_evaluated_plan(mut s, mut stack, move plan, .ActionsOnly, start_st, end_st, cs.template_body, cs.parameters, cs.capabilities, if cs.tags.is_empty() { .None } else { .Some(cs.tags.clone()) }, client_request_token, caller.now_epoch_ms, !is_create)?
     cs.executed = true; cs.execution_status = "EXECUTE_COMPLETE"; let _ = stack.change_sets.put(cs.change_set_name.clone(), move cs); let _ = put_stack(mut s, move stack); actions
 }
 priv fn delete_change_set_op(mut s: CloudFormationState, stack_name_opt: Option<str>, change_set_ref: str, caller: floci_core.CallerContext) fails { floci_core.AwsError } {

@@ -227,44 +227,25 @@ fn FlociGateway.complete_apigw_result(
                 method, path: if path.starts_with("/") { path.clone() } else { "/$path" }, raw_query: "",
                 headers: hdr_vec, body: std.bytes.of_str(body), host: req.host.clone(), caller,
             }
+            let is_query = sub_req.content_type_base() == "application/x-www-form-urlencoded"
             let downstream = match svc {
-                "sqs" => {
-                    let r = if sub_req.content_type_base() == "application/x-www-form-urlencoded" { g.sqs.with({ mut s => s.handle_query(action, sub_req) }) }
-                        else { g.sqs.with({ mut s => s.handle_json(action, sub_req) }) }
-                    g.persist_service("sqs"); g.pump_sqs_esms(now_ms); r
-                },
-                "sns" => {
-                    let sr = g.sns.with({ mut s => s.handle(sub_req) })
-                    g.persist_service("sns")
-                    if !sr.deliveries.is_empty() { g.dispatch_sns_deliveries(req.caller.account_id, req.caller.aws_region, sr.deliveries, now_ms) }
-                    sr.response
-                },
-                "dynamodb" => { let r = g.dynamodb.with({ mut s => s.handle(action, sub_req) }); g.persist_service("dynamodb"); r },
-                "s3" => { let sr = g.s3.with({ mut s => s.handle(sub_req, .None) }); g.persist_service("s3"); sr.response },
-                "states" => {
-                    let sr = g.stepfunctions.with({ mut s => s.handle(action, sub_req) })
-                    g.persist_service("states")
-                    if !sr.pending_tasks.is_empty() { g.drain_sfn_tasks(req.caller.account_id, req.caller.aws_region, sr.pending_tasks, now_ms) }
-                    sr.response
-                },
-                "events" => {
-                    let sr = g.eventbridge.with({ mut s => s.handle(action, sub_req) })
-                    g.persist_service("events")
-                    if !sr.deliveries.is_empty() { g.dispatch_eb_deliveries(req.caller.account_id, req.caller.aws_region, sr.deliveries, now_ms) }
-                    sr.response
-                },
-                "kinesis" => { let sr = g.streaming.with({ mut s => s.handle_kinesis(action, sub_req) }); g.persist_service("streaming"); sr.response },
-                "firehose" => {
-                    let sr = g.streaming.with({ mut s => s.handle_firehose(action, sub_req) })
-                    g.persist_service("streaming")
-                    if !sr.s3_deliveries.is_empty() { g.dispatch_firehose_s3_deliveries(sr.s3_deliveries, now_ms) }
-                    sr.response
-                },
+                "sqs" => g.dispatch_sqs_service(action, is_query, sub_req, now_ms),
+                "sns" => g.dispatch_sns_service(sub_req, now_ms),
+                "dynamodb" => g.dispatch_dynamodb_request(action, sub_req, now_ms),
+                "s3" => g.dispatch_s3_service(sub_req, .None, now_ms),
+                "states" | "stepfunctions" => g.dispatch_states_service(action, sub_req, now_ms).response,
+                "events" => g.dispatch_events_service(action, sub_req, now_ms),
+                "kinesis" => g.dispatch_kinesis_service(action, sub_req).response,
+                "firehose" => g.dispatch_firehose_service(action, sub_req, now_ms).response,
+                "ssm" => g.dispatch_ssm_service(action, sub_req),
+                "secretsmanager" => g.dispatch_secrets_service(action, sub_req),
+                "kms" => g.dispatch_kms_service(action, sub_req),
+                "logs" | "cloudwatch" => g.dispatch_logs_service(action, sub_req, now_ms),
                 "lambda" => {
                     let out = g.invoke_lambda_and_side_effects(req.caller.account_id, req.caller.aws_region, action, body, "RequestResponse", now_ms)
                     floci_core.AwsResponse.bytes(out.status_code, "application/json", out.payload)
                 },
-                _ => floci_core.AwsResponse.json(502u16, "{\"message\":\"Downstream target '$target_service' is not reachable in local mode\"}"),
+                _ => floci_core.AwsResponse.json(502u16, "{\"message\":\"Downstream target '${target_service}' is not reachable in local mode\"}"),
             }
             g.apigateway.with({ mut s => s.complete_downstream(api_id, "AWS", downstream, req_id) })
         },
@@ -299,23 +280,20 @@ priv struct TagMappingDto { @std.Json(rename: "ResourceARN") pub resource_arn: s
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 priv struct TagGetResourcesDto { pub resource_tag_mapping_list: Vec<TagMappingDto> }
 
-priv fn collect_matching_tags(tm: Map<str, Map<str, str>>, arn_filter: Vec<str>, type_filters: Vec<str>, mut matched: Vec<(str, Map<str, str>)>) {
-    for pair in tm.entries() {
-        let arn = pair.0
-        if pair.1.is_empty() { continue }
-        if !arn_filter.is_empty() && !arn_filter.contains(arn) { continue }
-        if !type_filters.is_empty() {
-            let hit = for tf in type_filters {
-                let ok = match try tf.find(":") {
-                    .Ok(ci) => arn.contains(":${tf[0u64..ci]}:") && arn.contains(":${tf[(ci + 1u64)..tf.len()]}"),
-                    .Err(_) => arn.contains(":$tf:"),
-                }
-                if ok { break true }
-            } else { false }
-            if !hit { continue }
-        }
-        matched.push((arn.clone(), floci_core.clone_str_map(pair.1)))
+priv fn tag_resource_matches(arn: str, tags: Map<str, str>, arn_filter: Vec<str>, type_filters: Vec<str>) -> bool {
+    if tags.is_empty() { return false }
+    if !arn_filter.is_empty() && !arn_filter.contains(arn) { return false }
+    if !type_filters.is_empty() {
+        let hit = for tf in type_filters {
+            let ok = match try tf.find(":") {
+                .Ok(ci) => arn.contains(":${tf[0u64..ci]}:") && arn.contains(":${tf[(ci + 1u64)..tf.len()]}"),
+                .Err(_) => arn.contains(":$tf:"),
+            }
+            if ok { break true }
+        } else { false }
+        if !hit { return false }
     }
+    true
 }
 
 fn FlociGateway.handle_tagging_get_resources(g: FlociGateway, req: floci_core.AwsRequest) -> Option<floci_core.AwsResponse> {
@@ -323,23 +301,15 @@ fn FlociGateway.handle_tagging_get_resources(g: FlociGateway, req: floci_core.Aw
     let (arn_f, type_f) = (floci_core.json_str_list(body, "ResourceARNList"), floci_core.json_str_list(body, "ResourceTypeFilters"))
     let matched: Vec<(str, Map<str, str>)> = []
 
-    g.platform.with({ p =>
-        collect_matching_tags(p.catalog.glue_tags, arn_f, type_f, mut matched)
-        collect_matching_tags(p.catalog.cfg_tags, arn_f, type_f, mut matched)
-        collect_matching_tags(p.catalog.sm_tags, arn_f, type_f, mut matched)
-        collect_matching_tags(p.appconfig.resource_tags, arn_f, type_f, mut matched)
-    })
+    for entry in g.platform.with({ p => p.tagged_resources() }) {
+        if tag_resource_matches(entry.0, entry.1, arn_f, type_f) { matched.push((entry.0.clone(), entry.1.clone())) }
+    }
     let extra: Map<str, Map<str, str>> = Map.new()
-    g.s3tables.with({ s3t =>
-        for p in s3t.buckets.entries() { if !p.1.tags.is_empty() { let _ = extra.put(p.1.arn.clone(), floci_core.clone_str_map(p.1.tags)) } }
-        for p in s3t.tables.entries() { if !p.1.tags.is_empty() { let _ = extra.put(p.1.table_arn.clone(), floci_core.clone_str_map(p.1.tags)) } }
-    })
-    g.rds.with({ rds =>
-        for p in rds.clusters.entries() { if !p.1.tags.is_empty() { let _ = extra.put(p.1.arn.clone(), floci_core.clone_str_map(p.1.tags)) } }
-        for p in rds.instances.entries() { if !p.1.tags.is_empty() { let _ = extra.put(p.1.arn.clone(), floci_core.clone_str_map(p.1.tags)) } }
-        for p in rds.extra_tags.entries() { if !p.1.is_empty() { let _ = extra.put(p.0.clone(), floci_core.clone_str_map(p.1)) } }
-    })
-    collect_matching_tags(extra, arn_f, type_f, mut matched)
+    g.s3tables.with({ s3t => for entry in s3t.tagged_resources() { let _ = extra.put(entry.0.clone(), entry.1.clone()) } })
+    g.rds.with({ rds => for entry in rds.tagged_resources() { let _ = extra.put(entry.0.clone(), entry.1.clone()) } })
+    for pair in extra.entries() {
+        if tag_resource_matches(pair.0, pair.1, arn_f, type_f) { matched.push((pair.0.clone(), floci_core.clone_str_map(pair.1))) }
+    }
     if matched.is_empty() { return .None }
     matched.sort_by({ a, b => a.0.cmp(b.0) })
     let list: Vec<TagMappingDto> = []
@@ -394,6 +364,7 @@ priv fn pipe_batch_size(source_params_json: Option<str>) -> u64 {
 }
 
 fn FlociGateway.pump_pipes(g: FlociGateway, now_ms: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    if !g.has_pipes() { return }
     let touched_sqs = false
     for p in g.streaming.with({ mut s => s.list_running_pipes() }) {
         if !p.source.contains(":sqs:") { continue }
@@ -486,39 +457,42 @@ fn FlociGateway.handle_cloudcontrol_slr(g: FlociGateway, operation: str, req: fl
 
     if operation == "CreateResource" && is_slr {
         let desired = floci_core.parse_json_or_empty(std.bytes.of_str(floci_core.json_str(body, "DesiredState") ?? "{}"))
-        let params: Vec<(str, str)> = [("Action", "CreateServiceLinkedRole"), ("AWSServiceName", floci_core.json_str(desired, "AWSServiceName") ?? "")]
-        if floci_core.json_str(desired, "CustomSuffix") is .Some(cs) { params.push(("CustomSuffix", cs)) }
+        let svc = floci_core.json_str(desired, "AWSServiceName") ?? ""
+        let suffix = floci_core.json_str(desired, "CustomSuffix")
         let desc_opt = floci_core.json_str(desired, "Description")
-        if desc_opt is .Some(d) { params.push(("Description", d.clone())) }
-        let iam_resp = g.iam.with({ mut s => s.handle_iam(make_internal_query_req(params, caller)) })
+        let created = g.iam.with({ mut s => s.create_service_linked_role_internal(caller, svc, suffix, desc_opt) })
         g.persist_service("iam")
-        if iam_resp.status >= 400u16 {
-            return .Some(floci_core.AwsError.bad_request("GeneralServiceException", iam_resp.body_str()).to_json_response("application/x-amz-json-1.0", req.caller.request_id))
+        let outcome = match created {
+            .Ok(r) => r,
+            .Err(e) => {
+                let iam_body = floci_core.AwsError.to_query_xml_response(e, floci_iam.IAM_XMLNS, caller.request_id).body_str()
+                return .Some(floci_core.AwsError.bad_request("GeneralServiceException", iam_body).to_json_response("application/x-amz-json-1.0", req.caller.request_id))
+            },
         }
-        let rname = extract_xml_tag_value(iam_resp.body_str(), "RoleName") ?? ""
+        let rname = outcome.role_name
         return cc_slr_progress(type_name, rname, "cc-slr::$rname", "CREATE", .Some(cc_slr_model(rname, desc_opt)))
     }
     if operation == "GetResourceRequestStatus" {
         let tok = floci_core.json_str(body, "RequestToken") ?? ""
         if tok.starts_with("cc-slr::") {
             let rname = tok[8u64..tok.len()].clone()
-            let get_resp = g.iam.with({ mut s => s.handle_iam(make_internal_query_req([("Action", "GetRole"), ("RoleName", rname.clone())], caller)) })
-            return cc_slr_progress("AWS::IAM::ServiceLinkedRole", rname, tok, "CREATE", .Some(cc_slr_model(rname, extract_xml_tag_value(get_resp.body_str(), "Description"))))
+            let desc: Option<str> = match g.iam.with({ s => s.get_role_internal(rname) }) { .Ok(r) => r.description, .Err(_) => .None }
+            return cc_slr_progress("AWS::IAM::ServiceLinkedRole", rname, tok, "CREATE", .Some(cc_slr_model(rname, desc)))
         }
     }
     if operation == "GetResource" && is_slr {
         let ident = floci_core.json_str(body, "Identifier") ?? ""
-        let get_resp = g.iam.with({ mut s => s.handle_iam(make_internal_query_req([("Action", "GetRole"), ("RoleName", ident.clone())], caller)) })
-        if get_resp.status >= 400u16 {
-            return .Some(floci_core.AwsError.not_found("ResourceNotFoundException", "Role $ident not found.").to_json_response("application/x-amz-json-1.0", req.caller.request_id))
+        let outcome = match g.iam.with({ s => s.get_role_internal(ident) }) {
+            .Ok(r) => r,
+            .Err(_) => return .Some(floci_core.AwsError.not_found("ResourceNotFoundException", "Role $ident not found.").to_json_response("application/x-amz-json-1.0", req.caller.request_id)),
         }
         return .Some(floci_core.json_ok_amz10(CcGetResRespDto {
-            type_name, resource_description: CcResDescDto { identifier: ident.clone(), properties: cc_slr_model(ident, extract_xml_tag_value(get_resp.body_str(), "Description")) },
+            type_name, resource_description: CcResDescDto { identifier: ident.clone(), properties: cc_slr_model(ident, outcome.description) },
         }))
     }
     if operation == "DeleteResource" && is_slr {
         let ident = floci_core.json_str(body, "Identifier") ?? ""
-        let _ = g.iam.with({ mut s => s.handle_iam(make_internal_query_req([("Action", "DeleteServiceLinkedRole"), ("RoleName", ident.clone())], caller)) })
+        let _ = g.iam.with({ mut s => s.delete_service_linked_role_internal(ident) })
         g.persist_service("iam")
         return cc_slr_progress(type_name, ident, "cc-slr-del::$ident", "DELETE", .None)
     }
@@ -629,7 +603,7 @@ fn FlociGateway.dispatch_iot_mqtt_side_effects(g: FlociGateway, req: floci_core.
             b.pending_cmds.push(MqttBridgeCmd.Publish { topic: topic.clone(), payload: payload.clone(), retain, qos })
         })
     } else if first == "things" && segs.len() >= 3u64 {
-        let shadows_copy = g.platform.with({ p => p.iot_s3.iot_shadows.clone() })
+        let shadows_copy = g.platform.with({ p => p.iot_shadow_snapshot() })
         std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b => b.shadows = shadows_copy.clone() })
     }
 }

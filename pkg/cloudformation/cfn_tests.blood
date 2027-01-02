@@ -25,13 +25,7 @@ priv fn assert_has(haystack: str, needles: Vec<str>) needs { std.test.Asserts } 
     for n in needles { std.r#test.assert_contains("expected template output", haystack, n) }
 }
 
-priv fn xml_tag_value(xml: str, tag: str) -> Option<str> {
-    let open = "<$tag>"
-    let start = xml.find(open) catch { std.NotFound { .. } => return .None }
-    let after = start + open.len()
-    let end = xml.find_from("</$tag>", after) catch { std.NotFound { .. } => return .None }
-    .Some(xml[after..end].clone())
-}
+priv fn xml_tag_value(xml: str, tag: str) -> Option<str> { floci_core.xml_find_text(xml, tag) }
 
 test "yaml template all intrinsics and conditions" {
     let (s, caller) = (CloudFormationState.new(42u64), test_caller())
@@ -347,4 +341,88 @@ Outputs:
 
     s.clear()
     assert !cfn_ok(mut s, "DescribeStacks", [], caller).contains("anchor-stack")
+}
+
+test "create stack emits ordered resource lifecycle events" {
+    let (s, caller) = (CloudFormationState.new(31u64), test_caller())
+    let tpl = "Resources:\n  FirstQueue: { Type: AWS::SQS::Queue, Properties: { QueueName: ev-queue } }\n  SecondTopic: { Type: AWS::SNS::Topic, DependsOn: FirstQueue, Properties: { TopicName: ev-topic } }"
+    let body = cfn_ok(mut s, "CreateStack", [("StackName", "ev-stack"), ("TemplateBody", tpl)], caller)
+    let .Some(stack_id) = xml_tag_value(body, "StackId") else { assert false; return }
+    let .Some(st) = s.stacks.get_cloned(stack_id) else { assert false; return }
+    assert st.events.len() == 6u64
+    let expected: Vec<(str, str, str)> = [
+        ("ev-stack", "CREATE_IN_PROGRESS", "AWS::CloudFormation::Stack"),
+        ("FirstQueue", "CREATE_IN_PROGRESS", "AWS::SQS::Queue"),
+        ("FirstQueue", "CREATE_COMPLETE", "AWS::SQS::Queue"),
+        ("SecondTopic", "CREATE_IN_PROGRESS", "AWS::SNS::Topic"),
+        ("SecondTopic", "CREATE_COMPLETE", "AWS::SNS::Topic"),
+        ("ev-stack", "CREATE_COMPLETE", "AWS::CloudFormation::Stack"),
+    ]
+    for i in 0..expected.len() {
+        assert st.events[i].logical_id == expected[i].0
+        assert st.events[i].status == expected[i].1
+        assert st.events[i].resource_type == expected[i].2
+    }
+    assert st.status == "CREATE_COMPLETE"
+}
+
+test "changeset diff and update stack share resource change classification" {
+    let (s, caller) = (CloudFormationState.new(64u64), test_caller())
+    let v1 = "Resources:\n  KeepBucket: { Type: AWS::S3::Bucket, Properties: { BucketName: keep-bucket } }\n  ModifyQueue: { Type: AWS::SQS::Queue, Properties: { QueueName: mod-queue } }\n  SwapType: { Type: AWS::SNS::Topic, Properties: { TopicName: swap-topic } }\n  RemoveBucket: { Type: AWS::S3::Bucket, Properties: { BucketName: remove-bucket } }"
+    let v2 = "Resources:\n  KeepBucket: { Type: AWS::S3::Bucket, Properties: { BucketName: keep-bucket } }\n  ModifyQueue: { Type: AWS::SQS::Queue, Properties: { QueueName: mod-queue, VisibilityTimeout: 60 } }\n  SwapType: { Type: AWS::SQS::Queue, Properties: { QueueName: swap-queue } }\n  AddParam: { Type: AWS::SSM::Parameter, Properties: { Name: /diff/add, Type: String, Value: v2 } }"
+    let _ = cfn_ok(mut s, "CreateStack", [("StackName", "diff-stack"), ("TemplateBody", v1)], caller)
+
+    let cs_res = cfn_call(mut s, "CreateChangeSet", [("StackName", "diff-stack"), ("ChangeSetName", "cs-diff"), ("ChangeSetType", "UPDATE"), ("TemplateBody", v2.clone())], caller)
+    assert cs_res.response.status == 200u16
+    let sid = find_stack_id(s, "diff-stack", caller) ?? ""
+    let .Some(pre_st) = s.stacks.get_cloned(sid) else { assert false; return }
+    let .Some(cs) = pre_st.change_sets.get_cloned("cs-diff") else { assert false; return }
+    assert cs.changes.len() == 4u64
+    let props: Map<str, str> = Map.new()
+    for c in cs.changes {
+        let _ = props.put("${c.logical_id}:action", c.action.clone())
+        let _ = props.put("${c.logical_id}:replacement", c.replacement.clone() ?? "")
+        let _ = props.put("${c.logical_id}:scope", if c.scope.len() == 1u64 { c.scope[0u64].clone() } else { "" })
+    }
+    assert !props.contains("KeepBucket:action")
+    assert (props.get_cloned("AddParam:action") ?? "") == "Add"
+    assert (props.get_cloned("ModifyQueue:action") ?? "") == "Modify"
+    assert (props.get_cloned("ModifyQueue:replacement") ?? "") == "False"
+    assert (props.get_cloned("ModifyQueue:scope") ?? "") == "Properties"
+    assert (props.get_cloned("SwapType:action") ?? "") == "Modify"
+    assert (props.get_cloned("SwapType:replacement") ?? "") == "True"
+    assert (props.get_cloned("SwapType:scope") ?? "") == "Properties"
+    assert (props.get_cloned("RemoveBucket:action") ?? "") == "Remove"
+
+    let upd = cfn_call(mut s, "UpdateStack", [("StackName", "diff-stack"), ("TemplateBody", v2)], caller)
+    assert upd.response.status == 200u16 && upd.actions.len() == 5u64
+    let counts: Map<str, u64> = Map.new()
+    for a in upd.actions {
+        let k = match a.kind { .Create => "Create", .Update => "Update", .Delete => "Delete" }
+        let key = "${a.logical_id}:$k"
+        let _ = counts.put(key.clone(), (counts.get_cloned(key) ?? 0u64) + 1u64)
+    }
+    assert (counts.get_cloned("ModifyQueue:Update") ?? 0u64) == 1u64
+    assert (counts.get_cloned("SwapType:Create") ?? 0u64) == 1u64
+    assert (counts.get_cloned("SwapType:Delete") ?? 0u64) == 1u64
+    assert (counts.get_cloned("AddParam:Create") ?? 0u64) == 1u64
+    assert (counts.get_cloned("RemoveBucket:Delete") ?? 0u64) == 1u64
+    assert !counts.contains("KeepBucket:Create") && !counts.contains("KeepBucket:Update") && !counts.contains("KeepBucket:Delete")
+}
+
+test "changeset tolerates unresolved intrinsics while stack ops reject them" {
+    let (s, caller) = (CloudFormationState.new(65u64), test_caller())
+    let bad_tpl = "Resources:\n  Bad: { Type: AWS::SSM::Parameter, Properties: { Name: /bad, Type: String, Value: { Ref: MissingResource } } }"
+    let cs = cfn_call(mut s, "CreateChangeSet", [("StackName", "bad-diff"), ("ChangeSetName", "cs-bad"), ("ChangeSetType", "CREATE"), ("TemplateBody", bad_tpl.clone())], caller)
+    assert cs.response.status == 200u16
+    assert_has(cfn_ok(mut s, "DescribeChangeSet", [("StackName", "bad-diff"), ("ChangeSetName", "cs-bad")], caller), ["<Status>CREATE_COMPLETE</Status>", "<Action>Add</Action>"])
+    cfn_err(mut s, "CreateStack", [("StackName", "bad-create"), ("TemplateBody", bad_tpl.clone())], caller, 400u16, "unresolved resource or parameter Ref")
+
+    let good_tpl = "Resources:\n  Good: { Type: AWS::SQS::Queue, Properties: { QueueName: good-q } }"
+    let _ = cfn_ok(mut s, "CreateStack", [("StackName", "good-stack"), ("TemplateBody", good_tpl)], caller)
+    let cs_upd = cfn_call(mut s, "CreateChangeSet", [("StackName", "good-stack"), ("ChangeSetName", "cs-bad-upd"), ("ChangeSetType", "UPDATE"), ("TemplateBody", bad_tpl.clone())], caller)
+    assert cs_upd.response.status == 200u16
+    std.r#test.assert_contains("update changeset tolerates unresolved", cfn_ok(mut s, "DescribeChangeSet", [("StackName", "good-stack"), ("ChangeSetName", "cs-bad-upd")], caller), "<Status>CREATE_COMPLETE</Status>")
+    cfn_err(mut s, "UpdateStack", [("StackName", "good-stack"), ("TemplateBody", bad_tpl)], caller, 400u16, "unresolved resource or parameter Ref")
+    std.r#test.assert_contains("failed update leaves stack intact", cfn_ok(mut s, "GetTemplate", [("StackName", "good-stack")], caller), "good-q")
 }

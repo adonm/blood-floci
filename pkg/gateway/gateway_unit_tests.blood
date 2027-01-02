@@ -58,10 +58,21 @@ test "cli help text and http response bridge coverage" {
 test "CLI and env parsing for RDS docker backend and Postgres image" {
     let env_map = gu_env([("FLOCI_RDS_BACKEND", "podman"), ("FLOCI_RDS_POSTGRES_IMAGE", "postgis/postgis:17-3.5"), ("XDG_RUNTIME_DIR", "/run/user/1000")])
     let config = gu_run_config([], env_map)
-    assert config.rds_backend_mode == .Docker && config.rds_postgres_image == "postgis/postgis:17-3.5" && config.xdg_runtime_dir == "/run/user/1000" && startup_banner(config).contains("docker (postgis/postgis:17-3.5)")
+    assert config.rds_backend == .Some(.Docker) && config.rds_postgres_image == "postgis/postgis:17-3.5" && config.xdg_runtime_dir == "/run/user/1000" && startup_banner(config).contains("docker (postgis/postgis:17-3.5)")
     let config2 = gu_run_config(["--rds-backend", "auto", "--rds-postgres-image", "postgres:18", "--docker-socket", "/tmp/alt.sock"], env_map)
-    assert config2.rds_backend_mode == .Auto && config2.rds_postgres_image == "postgres:18" && config2.docker_socket == "/tmp/alt.sock"
+    assert config2.rds_backend == .Some(.Auto) && config2.rds_postgres_image == "postgres:18" && config2.docker_socket == "/tmp/alt.sock"
     for p in [("bsqlite", "bsqlite"), ("container", "docker"), ("auto", "auto")] { assert floci_core.RdsBackendMode.parse(p.0).as_str() == p.1 }
+}
+
+test "RDS backend precedence: explicit env/CLI overrides docker_backends fallback" {
+    let unset = gu_run_config([], Map.new())
+    assert unset.rds_backend is .None && unset.effective_rds_backend() == .Bsqlite
+    let fallback = gu_run_config([], gu_env([("FLOCI_DOCKER_BACKENDS", "docker")]))
+    assert fallback.rds_backend is .None && fallback.effective_rds_backend() == .Docker && startup_banner(fallback).contains("RDS:       docker (postgres:17)")
+    let env_override = gu_run_config([], gu_env([("FLOCI_RDS_BACKEND", "bsqlite"), ("FLOCI_DOCKER_BACKENDS", "docker")]))
+    assert env_override.rds_backend == .Some(.Bsqlite) && env_override.effective_rds_backend() == .Bsqlite && startup_banner(env_override).contains("RDS:       bsqlite (embedded)")
+    let cli_override = gu_run_config(["--rds-backend", "bsqlite"], gu_env([("FLOCI_DOCKER_BACKENDS", "docker"), ("FLOCI_RDS_BACKEND", "auto")]))
+    assert cli_override.rds_backend == .Some(.Bsqlite) && cli_override.effective_rds_backend() == .Bsqlite
 }
 
 test "CLI and env parsing for global and per-service container backends" {
@@ -553,4 +564,224 @@ test "WsHub register, get, post 128KB limit, delete server-closed, and mux proto
     let ca = generate_local_ca(99u64, TEST_NOW_MS) catch { _ => { assert false; return } }
     let ts = build_mux_tls_server(ca) catch { _ => { assert false; return } }
     ts.close()
+}
+
+test "ECS RunTask launch failure reports failure removes platform task and returns no tasks" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.set_service_backend("ecs", .Some(.Docker))
+        let gw = FlociGateway.open(cfg.clone(), TEST_NOW_MS) catch { _ => { assert false; return } }
+        defer gw.close()
+        let caller = floci_core.CallerContext.default()
+        let run_resp = gw.platform.with({ mut p =>
+            assert p.handle("ecs", "CreateCluster", floci_core.test_req_amz11("AmazonEC2ContainerServiceV20141113.CreateCluster", "{\"clusterName\":\"ecs-fail\"}").with_caller(caller.clone())).response.status == 200u16
+            assert p.handle("ecs", "RegisterTaskDefinition", floci_core.test_req_amz11("AmazonEC2ContainerServiceV20141113.RegisterTaskDefinition", "{\"family\":\"ecs-fail-td\",\"containerDefinitions\":[{\"name\":\"one\",\"image\":\"img1\"},{\"name\":\"two\",\"image\":\"img2\"}]}").with_caller(caller.clone())).response.status == 200u16
+            p.handle("ecs", "RunTask", floci_core.test_req_amz11("AmazonEC2ContainerServiceV20141113.RunTask", "{\"cluster\":\"ecs-fail\",\"taskDefinition\":\"ecs-fail-td\"}").with_caller(caller.clone())).response
+        })
+        assert run_resp.status == 200u16
+        gw.containers.with({ mut mgr =>
+            mgr.client_cache = .Some(docker.DockerClient.new("/nonexistent/ecs-fail.sock"))
+            mgr.client_checked = true
+        })
+        let out = gw.apply_ecs_run_task_hook(cfg, run_resp, "req-ecs-fail")
+        assert out.status == 200u16
+        let root = floci_core.parse_json_or_empty(out.body)
+        assert floci_core.json_list(root, "tasks").is_empty()
+        let fails_l = floci_core.json_list(root, "failures")
+        assert fails_l.len() == 1u64
+        assert floci_core.json_str_or(fails_l[0u64], "reason", "").contains("failed to pull image img1")
+        assert !floci_core.json_str_or(fails_l[0u64], "arn", "").is_empty()
+        assert gw.platform.with({ p => p.containers.ecs_tasks.is_empty() })
+    }
+}
+
+priv fn gu_assert_slot(name: str, slot: ServiceSlot, kind: ServicePersistenceKind) {
+    match resolve_service_slot(name) {
+        .Some(d) => assert d.slot == slot && d.kind == kind,
+        .None => assert false,
+    }
+}
+
+test "service slot registry resolves every canonical name alias and persistence kind" {
+    gu_assert_slot("iam", .Iam, .Snap)
+    gu_assert_slot("sts", .Iam, .Snap)
+    gu_assert_slot("s3", .S3, .S3)
+    gu_assert_slot("sqs", .Sqs, .Entities)
+    gu_assert_slot("sns", .Sns, .Entities)
+    gu_assert_slot("dynamodb", .Dynamodb, .Entities)
+    gu_assert_slot("dynamodbstreams", .Dynamodb, .Entities)
+    gu_assert_slot("ssm", .Ssm, .Entities)
+    gu_assert_slot("secretsmanager", .Secretsmanager, .Entities)
+    gu_assert_slot("kms", .Kms, .Entities)
+    gu_assert_slot("cloudwatch", .Cloudwatch, .Snap)
+    gu_assert_slot("logs", .Cloudwatch, .Snap)
+    gu_assert_slot("eventbridge", .Eventbridge, .Snap)
+    gu_assert_slot("events", .Eventbridge, .Snap)
+    gu_assert_slot("lambda", .Lambda, .Snap)
+    gu_assert_slot("cognito", .Cognito, .Snap)
+    gu_assert_slot("cognito-idp", .Cognito, .Snap)
+    gu_assert_slot("cognito-identity", .Cognito, .Snap)
+    gu_assert_slot("streaming", .Streaming, .Snap)
+    for alias in ["kinesis", "firehose", "pipes", "scheduler"] { gu_assert_slot(alias, .Streaming, .Snap) }
+    gu_assert_slot("stepfunctions", .Stepfunctions, .Snap)
+    gu_assert_slot("states", .Stepfunctions, .Snap)
+    gu_assert_slot("cloudformation", .Cloudformation, .Snap)
+    gu_assert_slot("apigateway", .Apigateway, .Snap)
+    gu_assert_slot("apigatewayv2", .Apigateway, .Snap)
+    gu_assert_slot("ec2", .Ec2, .Snap)
+    for alias in ["elb", "elasticloadbalancing", "autoscaling"] { gu_assert_slot(alias, .Ec2, .Snap) }
+    gu_assert_slot("edge", .Edge, .Snap)
+    for alias in ["route53", "route53resolver", "cloudfront", "cloudfront-keyvaluestore", "acm", "email", "ses", "sesv2"] { gu_assert_slot(alias, .Edge, .Snap) }
+    gu_assert_slot("platform", .Platform, .Snap)
+    gu_assert_slot("s3tables", .S3Tables, .Snap)
+    gu_assert_slot("rds", .Rds, .Rds)
+    for alias in ["rds-data", "docdb", "neptune"] { gu_assert_slot(alias, .Rds, .Rds) }
+    gu_assert_slot("universal", .Universal, .Snap)
+    gu_assert_slot("mqtt", .Mqtt, .Snap)
+    assert resolve_service_slot("not-a-service") is .None
+    assert SERVICE_SLOT_DESCRIPTORS.len() == 23u64
+    assert SERVICE_SLOT_DESCRIPTORS[0u64].slot == .Iam && SERVICE_SLOT_DESCRIPTORS[22u64].slot == .Mqtt
+}
+
+test "service slot registry persists restores resets and applies service enable filter" {
+    let filter = floci_core.ServiceEnableFilter.from_config(floci_core.EmulatorConfig { enabled_services: ["S3", "dynamodb"], disabled_services: ["DynamoDB"] })
+    assert filter.is_enabled("s3") && filter.is_enabled("S3") && !filter.is_enabled("dynamodb") && !filter.is_enabled("DynamoDB") && !filter.is_enabled("sqs")
+    let def_filter = floci_core.ServiceEnableFilter.from_config(floci_core.EmulatorConfig.default())
+    assert def_filter.is_enabled("s3") && def_filter.is_enabled("anything")
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.storage_mode = .Wal
+        cfg.persistent_path = "/slot-wal"
+        let _ = try std.sys.Fs.make_dir_all("/slot-wal")
+        let .Ok(gw) = (try FlociGateway.open(cfg, TEST_NOW_MS)) else { assert false; return }
+        assert tg_rest(gw, .Put, "/slot-bkt").status == 200u16
+        assert tg_rest(gw, .Put, "/slot-bkt/item.txt", "", "slot-val").status == 200u16
+        let qurl = tg_jstr(tg_j10(gw, "AmazonSQS.CreateQueue", "{\"QueueName\":\"slot-q\"}"), "QueueUrl")
+        assert !qurl.is_empty() && tg_j10(gw, "AmazonSQS.SendMessage", "{\"QueueUrl\":\"$qurl\",\"MessageBody\":\"slot-msg\"}", TEST_NOW_MS).status == 200u16
+        assert tg_j11(gw, "AmazonSSM.PutParameter", "{\"Name\":\"/slot/param\",\"Type\":\"String\",\"Value\":\"slot-param\"}").status == 200u16
+        let key = tg_jstr2(tg_j11(gw, "TrentService.CreateKey", "{}"), "KeyMetadata", "KeyId")
+        assert !key.is_empty()
+        for alias in ["sts", "logs", "events", "kinesis", "states", "ses", "rds-data", "cognito-idp", "elb", "apigatewayv2", "dynamodbstreams"] { gw.persist_service(alias) }
+        gw.persist_all()
+        let _ = try gw.flush_store()
+        gw.close()
+        let .Ok(gw2) = (try FlociGateway.open(cfg, TEST_NOW_MS + 1000i64)) else { assert false; return }
+        defer gw2.close()
+        assert tg_rest(gw2, .Get, "/slot-bkt/item.txt", "", "", "", TEST_NOW_MS + 1000i64).body_str() == "slot-val"
+        let recv = tg_j10(gw2, "AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$qurl\",\"MaxNumberOfMessages\":1}", TEST_NOW_MS + 1000i64)
+        assert recv.status == 200u16 && recv.body_str().contains("slot-msg")
+        let gp = tg_j11(gw2, "AmazonSSM.GetParameter", "{\"Name\":\"/slot/param\"}", TEST_NOW_MS + 1000i64)
+        assert gp.status == 200u16 && gp.body_str().contains("slot-param")
+        assert tg_j11(gw2, "TrentService.DescribeKey", "{\"KeyId\":\"$key\"}", TEST_NOW_MS + 1000i64).status == 200u16
+        assert tg_rest(gw2, .Post, "/_floci/state/reset", "", "", "", TEST_NOW_MS + 2000i64).status == 200u16
+        assert tg_rest(gw2, .Get, "/slot-bkt/item.txt", "", "", "", TEST_NOW_MS + 2000i64).status == 404u16
+        assert tg_j11(gw2, "AmazonSSM.GetParameter", "{\"Name\":\"/slot/param\"}", TEST_NOW_MS + 2000i64).status >= 400u16
+        assert tg_j11(gw2, "TrentService.DescribeKey", "{\"KeyId\":\"$key\"}", TEST_NOW_MS + 2000i64).status >= 400u16
+        assert !gw2.has_sqs_esms() && !gw2.has_pipes()
+    }
+}
+
+test "HTTP bridge parses raw headers from spans with OWS duplicates empty values and Host" {
+    let raw = std.bytes.of_str("X-Mixed-Case:   spaced value  \r\nHost: Example.COM:4566\r\nX-Empty:\r\nX-Empty: \t \r\nX-Dup: one\r\nx-dup: two\r\nfolded continuation\r\n  X-Trim:\tval\t\r\n\r\n")
+    let parsed = parse_raw_headers(raw, std.bytes.Span { off: 0u32, len: raw.len().to_u32() })
+    assert parsed.host == .Some("Example.COM:4566") && parsed.headers.len() == 7u64
+    assert parsed.headers[0u64].name == "X-Mixed-Case" && parsed.headers[0u64].value == "spaced value"
+    assert parsed.headers[1u64].name == "Host" && parsed.headers[1u64].value == "Example.COM:4566"
+    assert parsed.headers[2u64].name == "X-Empty" && parsed.headers[2u64].value.is_empty()
+    assert parsed.headers[3u64].name == "X-Empty" && parsed.headers[3u64].value.is_empty()
+    assert parsed.headers[4u64].name == "X-Dup" && parsed.headers[4u64].value == "one"
+    assert parsed.headers[5u64].name == "x-dup" && parsed.headers[5u64].value == "two"
+    assert parsed.headers[6u64].name == "X-Trim" && parsed.headers[6u64].value == "val"
+    let raw2 = std.bytes.of_str("Host: first\r\nHost: second\r\nX-A: 1\r\n")
+    let p2 = parse_raw_headers(raw2, std.bytes.Span { off: 0u32, len: raw2.len().to_u32() })
+    assert p2.host == .Some("first") && p2.headers.len() == 3u64
+    let raw3 = std.bytes.of_str("Host:\r\nX-B: 2\r\n")
+    let p3 = parse_raw_headers(raw3, std.bytes.Span { off: 0u32, len: raw3.len().to_u32() })
+    assert p3.host == .Some("") && p3.headers.len() == 2u64 && p3.headers[0u64].value.is_empty()
+    let p_empty = parse_raw_headers(raw3, std.bytes.Span { off: raw3.len().to_u32(), len: 0u32 })
+    assert p_empty.host is .None && p_empty.headers.is_empty()
+    let p_oob = parse_raw_headers(raw3, std.bytes.Span { off: 0u32, len: 999u32 })
+    assert p_oob.host is .None && p_oob.headers.is_empty()
+}
+
+test "HTTP bridge response assembly preserves content-type content-length and header semantics" {
+    let headers: Vec<floci_core.Header> = [
+        floci_core.Header { name: "Content-Type", value: "application/json" },
+        floci_core.Header { name: "X-Mixed", value: "a" },
+        floci_core.Header { name: "content-length", value: "999" },
+        floci_core.Header { name: "X-Dup", value: "1" },
+        floci_core.Header { name: "X-Dup", value: "2" },
+        floci_core.Header { name: "X-Bad", value: "line\r\nInjected: y" },
+    ]
+    let http_resp = aws_to_http_response_for_method(floci_core.AwsResponse { status: 201u16, headers, body: std.bytes.of_str("hello") }, false)
+    assert http_resp.status == 201u16 && http_resp.content_type == "application/json"
+    assert http_resp.headers == "X-Mixed: a\r\nX-Dup: 1\r\nX-Dup: 2\r\n"
+    match http_resp.body { .Bytes(v) => assert std.text.from_utf8_lossy(v) == "hello", _ => assert false }
+    let h_head: Vec<floci_core.Header> = [
+        floci_core.Header { name: "CONTENT-LENGTH", value: "42" },
+        floci_core.Header { name: "content-type", value: "text/plain" },
+    ]
+    let hresp = aws_to_http_response_for_method(floci_core.AwsResponse { status: 200u16, headers: h_head, body: [] }, true)
+    assert hresp.body is .SizedEmpty(42u64) && hresp.content_type == "text/plain" && hresp.headers.is_empty()
+    let def = aws_to_http_response_for_method(floci_core.AwsResponse { status: 200u16, headers: [], body: std.bytes.of_str("x") }, false)
+    assert def.content_type == "application/octet-stream"
+    let def_empty_ct: Vec<floci_core.Header> = [floci_core.Header { name: "Content-Type", value: "" }]
+    let def2 = aws_to_http_response_for_method(floci_core.AwsResponse { status: 200u16, headers: def_empty_ct, body: std.bytes.of_str("x") }, false)
+    assert def2.content_type == "application/octet-stream"
+    let eb_h: Vec<floci_core.Header> = [floci_core.Header { name: "content-type", value: "application/json" }]
+    let eb = aws_to_http_response_for_method(floci_core.AwsResponse { status: 204u16, headers: eb_h, body: [] }, false)
+    assert eb.body is .Empty && eb.content_type == "application/json"
+    let heads: Vec<floci_core.Header> = [
+        floci_core.Header { name: "Content-Length", value: "10" },
+        floci_core.Header { name: "content-length", value: "bad" },
+        floci_core.Header { name: "Content-Length", value: "20" },
+    ]
+    let hr = aws_to_http_response_for_method(floci_core.AwsResponse { status: 200u16, headers: heads, body: [] }, true)
+    assert hr.body is .SizedEmpty(20u64)
+}
+
+test "CFN resource descriptor table resolves uniform specs and leaves bespoke resources" {
+    assert CFN_RESOURCE_SPECS.len() == 14u64
+    let .Some(q) = resolve_cfn_resource_spec("AWS::SQS::Queue") else { assert false; return }
+    assert q.wire is .Json && q.service == "sqs" && q.body is .PlainName && q.delete is .ByPhysical && q.extract is .SqsQueue
+    let .Some(t) = resolve_cfn_resource_spec("AWS::SNS::Topic") else { assert false; return }
+    assert t.wire is .Query && t.fallback_logical && t.extract is .SnsTopic
+    let .Some(k) = resolve_cfn_resource_spec("AWS::KMS::Key") else { assert false; return }
+    assert k.delete is .NoOp && k.extract is .KmsKey
+    let .Some(pg) = resolve_cfn_resource_spec("AWS::RDS::DBParameterGroup") else { assert false; return }
+    assert pg.wire is .Rds && pg.body is .RdsParameterGroup
+    assert resolve_cfn_resource_spec("AWS::S3::Bucket") is .None && resolve_cfn_resource_spec("AWS::DynamoDB::Table") is .None
+}
+
+test "CFN descriptor stack provisions and deletes uniform resources" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let .Some(gw) = tg_open_mem_gw() else { assert false; return }
+        defer gw.close()
+        let tpl_json = "{\"Resources\":{\"Param\":{\"Type\":\"AWS::SSM::Parameter\",\"Properties\":{\"Name\":\"/cfn/desc-param\",\"Type\":\"String\",\"Value\":\"hello\"}},\"Queue\":{\"Type\":\"AWS::SQS::Queue\",\"Properties\":{\"QueueName\":\"cfn-desc-q\"}},\"Topic\":{\"Type\":\"AWS::SNS::Topic\",\"Properties\":{\"TopicName\":\"cfn-desc-topic\"}},\"Log\":{\"Type\":\"AWS::Logs::LogGroup\",\"Properties\":{\"LogGroupName\":\"/cfn/desc-log\"}},\"Secret\":{\"Type\":\"AWS::SecretsManager::Secret\",\"Properties\":{\"Name\":\"cfn-desc-secret\",\"SecretString\":\"secret-body\"}},\"Bus\":{\"Type\":\"AWS::Events::EventBus\",\"Properties\":{\"Name\":\"cfn-desc-bus\"}},\"Stream\":{\"Type\":\"AWS::Kinesis::Stream\",\"Properties\":{\"Name\":\"cfn-desc-stream\",\"ShardCount\":1}},\"Repo\":{\"Type\":\"AWS::ECR::Repository\",\"Properties\":{\"RepositoryName\":\"cfn-desc-repo\"}},\"User\":{\"Type\":\"AWS::IAM::User\",\"Properties\":{\"UserName\":\"cfn-desc-user\"}},\"Pg\":{\"Type\":\"AWS::RDS::DBParameterGroup\",\"Properties\":{\"DBParameterGroupName\":\"cfn-desc-pg\",\"Family\":\"postgres16\",\"Description\":\"desc\"}}}}"
+        let tpl = floci_core.percent_encode_uri(tpl_json, true)
+        assert tg_form(gw, "Action=CreateStack&Version=2010-05-15&StackName=desc-stack&TemplateBody=$tpl", "cloudformation").status == 200u16
+        assert tg_form(gw, "Action=DescribeStacks&Version=2010-05-15&StackName=desc-stack", "cloudformation").body_str().contains("<StackStatus>CREATE_COMPLETE</StackStatus>")
+        assert tg_j11(gw, "AmazonSSM.GetParameter", "{\"Name\":\"/cfn/desc-param\"}").body_str().contains("hello")
+        assert tg_j10(gw, "AmazonSQS.GetQueueUrl", "{\"QueueName\":\"cfn-desc-q\"}").status == 200u16
+        assert tg_form(gw, "Action=ListTopics&Version=2010-03-31", "sns").body_str().contains("cfn-desc-topic")
+        assert tg_j11(gw, "secretsmanager.GetSecretValue", "{\"SecretId\":\"cfn-desc-secret\"}").body_str().contains("secret-body")
+        assert tg_form(gw, "Action=DeleteStack&Version=2010-05-15&StackName=desc-stack", "cloudformation").status == 200u16
+        assert tg_j11(gw, "AmazonSSM.GetParameter", "{\"Name\":\"/cfn/desc-param\"}").status >= 400u16
+        assert tg_j10(gw, "AmazonSQS.GetQueueUrl", "{\"QueueName\":\"cfn-desc-q\"}").status == 400u16
+        assert !tg_form(gw, "Action=ListTopics&Version=2010-03-31", "sns").body_str().contains("cfn-desc-topic")
+        assert tg_j11(gw, "secretsmanager.GetSecretValue", "{\"SecretId\":\"cfn-desc-secret\"}").status >= 400u16
+    }
+}
+
+test "CFN descriptor rollback compensates applied uniform resources on later failure" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let .Some(gw) = tg_open_mem_gw() else { assert false; return }
+        defer gw.close()
+        let tpl_json = "{\"Resources\":{\"AQueue\":{\"Type\":\"AWS::SQS::Queue\",\"Properties\":{\"QueueName\":\"cfn-desc-rb-q\"}},\"AParam\":{\"Type\":\"AWS::SSM::Parameter\",\"Properties\":{\"Name\":\"/cfn/desc-rb-p\",\"Type\":\"String\",\"Value\":\"rb\"}},\"ZBadDb\":{\"Type\":\"AWS::RDS::DBInstance\",\"Properties\":{\"DBInstanceIdentifier\":\"cfn-desc-rb-db\",\"DBInstanceClass\":\"db.t3.micro\",\"Engine\":\"postgres\",\"MasterUsername\":\"admin\",\"MasterUserPassword\":\"{{resolve:ssm-secure:/cfn/desc-rb-missing}}\"}}}}"
+        let tpl = floci_core.percent_encode_uri(tpl_json, true)
+        assert tg_form(gw, "Action=CreateStack&Version=2010-05-15&StackName=desc-rb-stack&TemplateBody=$tpl", "cloudformation").status == 200u16
+        assert tg_form(gw, "Action=DescribeStacks&Version=2010-05-15&StackName=desc-rb-stack", "cloudformation").body_str().contains("<StackStatus>ROLLBACK_COMPLETE</StackStatus>")
+        assert tg_j10(gw, "AmazonSQS.GetQueueUrl", "{\"QueueName\":\"cfn-desc-rb-q\"}").status == 400u16
+        assert tg_j11(gw, "AmazonSSM.GetParameter", "{\"Name\":\"/cfn/desc-rb-p\"}").status >= 400u16
+    }
 }
