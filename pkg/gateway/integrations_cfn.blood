@@ -211,7 +211,8 @@ priv fn FlociGateway.cfn_check_rds_err(g: FlociGateway, stack_name: str, resp: f
 priv fn FlociGateway.cfn_handle_prefix_list(
     g: FlociGateway, stack_name: str, act: floci_cloudformation.ProvisionAction, props: std.json.Value,
     is_delete: bool, caller: floci_core.CallerContext,
-) needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Fs } {
+    let created_phys = ""
     if is_delete {
         let _ = g.cfn_call_query("ec2", "DeleteManagedPrefixList", [("PrefixListId", act.physical_id.clone())], caller)
     } else if act.kind is .Update {
@@ -278,9 +279,14 @@ priv fn FlociGateway.cfn_handle_prefix_list(
             cfn_push_tags(mut params, props, "TagSpecification.1.Tag")
         }
         let resp = g.cfn_call_query("ec2", "CreateManagedPrefixList", params, caller)
+        if resp.status >= 400u16 {
+            g.persist_service("ec2")
+            return .Err(if extract_xml_tag_value(resp.body_str(), "Message") is .Some(m) { m } else { "EC2 CreateManagedPrefixList failed" })
+        }
         if resp.status < 300u16 {
             let xml = resp.body_str()
             let pl_id = extract_xml_tag_value(xml, "prefixListId") ?? act.physical_id.clone()
+            created_phys = pl_id.clone()
             g.cfn_record(stack_name, act.logical_id, pl_id.clone(), [
                 ("PrefixListId", pl_id), ("Arn", extract_xml_tag_value(xml, "prefixListArn") ?? ""),
                 ("OwnerId", extract_xml_tag_value(xml, "ownerId") ?? act.account_id.clone()),
@@ -288,202 +294,332 @@ priv fn FlociGateway.cfn_handle_prefix_list(
         }
     }
     g.persist_service("ec2")
+    .Ok(created_phys)
+}
+
+@derive(Eq, Show)
+pub struct CfnAppliedAction { pub action: floci_cloudformation.ProvisionAction, pub physical_id: str }
+@derive(Eq, Show)
+pub struct CfnExecOutcome { pub applied: Vec<CfnAppliedAction>, pub failed: bool, pub error: str }
+
+priv struct CfnActionResult { pub physical_id: str, pub failure: Option<str>, pub rollback_marked: bool }
+
+priv fn cfn_action_error(physical_id: str, msg: str) -> CfnActionResult {
+    CfnActionResult { physical_id: physical_id.clone(), failure: .Some(msg.clone()), rollback_marked: false }
+}
+
+priv fn FlociGateway.apply_cfn_action(
+    g: FlociGateway, stack_name: str, act: floci_cloudformation.ProvisionAction, props: std.json.Value,
+    is_delete: bool, caller: floci_core.CallerContext, now_ms: i64,
+) -> CfnActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    let physical_id = act.physical_id.clone()
+    let rtype = act.resource_type.clone()
+    let part = floci_core.partition_for_region(act.aws_region)
+    match rtype {
+        "AWS::S3::Bucket" => {
+            let bucket = floci_core.json_str(props, "BucketName") ?? act.physical_id.clone()
+            let res = g.s3.with({ mut s => s.handle(make_internal_request(if is_delete { .Delete } else { .Put }, "/$bucket", [], "", caller), .None) })
+            g.persist_service("s3")
+            if !is_delete {
+                if res.response.status >= 400u16 { return cfn_action_error(physical_id, "S3 CreateBucket failed") }
+                physical_id = bucket.clone()
+                g.cfn_record(stack_name, act.logical_id, bucket, [("Arn", "arn:$part:s3:::$bucket"), ("DomainName", "$bucket.s3.amazonaws.com")])
+            }
+        },
+        "AWS::SQS::Queue" => if is_delete {
+            let _ = g.cfn_call_json("sqs", "DeleteQueue", cfn_json_str_obj([("QueueUrl", act.physical_id.clone())]), caller)
+        } else {
+            let qname = floci_core.json_str(props, "QueueName") ?? act.physical_id.clone()
+            let resp = g.cfn_call_json("sqs", "CreateQueue", cfn_json_str_obj([("QueueName", qname.clone())]), caller)
+            if resp.status >= 400u16 { return cfn_action_error(physical_id, "SQS CreateQueue failed") }
+            if resp.status < 300u16 {
+                let qurl = floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "QueueUrl") ?? act.physical_id.clone()
+                physical_id = qurl.clone()
+                g.cfn_record(stack_name, act.logical_id, qurl.clone(), [("Arn", floci_core.build_arn(part, "sqs", act.aws_region, act.account_id, qname)), ("QueueName", qname), ("QueueUrl", qurl)])
+            }
+        },
+        "AWS::SNS::Topic" => if is_delete {
+            let _ = g.cfn_call_query("sns", "DeleteTopic", [("TopicArn", act.physical_id.clone())], caller)
+        } else {
+            let tname = floci_core.json_str(props, "TopicName") ?? act.logical_id.clone()
+            let resp = g.cfn_call_query("sns", "CreateTopic", [("Name", tname.clone())], caller)
+            if resp.status >= 400u16 { return cfn_action_error(physical_id, "SNS CreateTopic failed") }
+            if resp.status < 300u16 {
+                let tarn = extract_xml_tag_value(resp.body_str(), "TopicArn") ?? act.physical_id.clone()
+                physical_id = tarn.clone()
+                g.cfn_record(stack_name, act.logical_id, tarn.clone(), [("TopicArn", tarn), ("TopicName", tname)])
+            }
+        },
+        "AWS::DynamoDB::Table" => {
+            let tname = floci_core.json_str(props, "TableName") ?? act.physical_id.clone()
+            if is_delete {
+                let _ = g.cfn_call_json("dynamodb", "DeleteTable", cfn_json_str_obj([("TableName", tname)]), caller)
+            } else {
+                let tarn = floci_core.build_arn(part, "dynamodb", act.aws_region, act.account_id, "table/$tname")
+                let w = std.json.Writer.new()
+                w.begin_object()
+                if floci_core.json_str(props, "TableName") is .None { w.field_str("TableName", tname) }
+                for pair in floci_core.json_entries(props) { if pair.0 != "ResourcePolicy" { w.key(pair.0); floci_core.write_json_value(mut w, pair.1) } }
+                w.end_object()
+                let resp = g.cfn_call_json("dynamodb", "CreateTable", w.finish(), caller)
+                if resp.status >= 400u16 && resp.status != 400u16 { return cfn_action_error(physical_id, "DynamoDB CreateTable failed") }
+                if floci_core.json_get(props, "ResourcePolicy") is .Some(rp) {
+                    let pol_str: Option<str> = if rp.as_str() is .Some(ps) { .Some(ps) }
+                        else if floci_core.json_get(rp, "PolicyDocument") is .Some(pd) {
+                            if pd.as_str() is .Some(ps) { .Some(ps) } else { let pw = std.json.Writer.new(); floci_core.write_json_value(mut pw, pd); .Some(pw.finish()) }
+                        } else { .None }
+                    if pol_str is .Some(ps) { let _ = g.cfn_call_json("dynamodb", "PutResourcePolicy", cfn_json_str_obj([("ResourceArn", tarn.clone()), ("Policy", ps)]), caller) }
+                } else {
+                    let _ = g.cfn_call_json("dynamodb", "DeleteResourcePolicy", cfn_json_str_obj([("ResourceArn", tarn.clone())]), caller)
+                }
+                if resp.status < 300u16 || resp.status == 400u16 {
+                    physical_id = tname.clone()
+                    g.cfn_record(stack_name, act.logical_id, tname, [("Arn", tarn)])
+                }
+            }
+        },
+        "AWS::SSM::Parameter" => {
+            let pname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            let (op, body) = if is_delete { ("DeleteParameter", cfn_json_str_obj([("Name", pname.clone())])) }
+                else { ("PutParameter", cfn_json_str_obj([("Name", pname.clone()), ("Type", floci_core.json_str(props, "Type") ?? "String"), ("Value", floci_core.json_str(props, "Value") ?? "")], [("Overwrite", true)])) }
+            let resp = g.cfn_call_json("ssm", op, body, caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "SSM PutParameter failed") }
+                physical_id = pname
+            }
+        },
+        "AWS::SecretsManager::Secret" => if is_delete {
+            let _ = g.cfn_call_json("secretsmanager", "DeleteSecret", cfn_json_str_obj([("SecretId", act.physical_id.clone())], [("ForceDeleteWithoutRecovery", true)]), caller)
+        } else {
+            let sec_name = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            let resp = g.cfn_call_json("secretsmanager", "CreateSecret", cfn_json_str_obj([("Name", sec_name.clone()), ("SecretString", floci_core.json_str(props, "SecretString") ?? "{}")]), caller)
+            if resp.status >= 400u16 { return cfn_action_error(physical_id, "SecretsManager CreateSecret failed") }
+            if resp.status < 300u16 {
+                if floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "ARN") is .Some(sarn) {
+                    physical_id = sarn.clone()
+                    g.cfn_record(stack_name, act.logical_id, sarn.clone(), [("Arn", sarn)])
+                }
+            }
+        },
+        "AWS::KMS::Key" if !is_delete => {
+            let resp = g.cfn_call_json("kms", "CreateKey", cfn_json_str_obj([("Description", floci_core.json_str(props, "Description") ?? "")]), caller)
+            if resp.status >= 400u16 { return cfn_action_error(physical_id, "KMS CreateKey failed") }
+            if resp.status < 300u16 {
+                if floci_core.json_get(floci_core.parse_json_or_empty(resp.body), "KeyMetadata") is .Some(km) {
+                    let kid = floci_core.json_str(km, "KeyId") ?? act.physical_id.clone()
+                    physical_id = kid.clone()
+                    g.cfn_record(stack_name, act.logical_id, kid.clone(), [("Arn", floci_core.json_str(km, "Arn") ?? ""), ("KeyId", kid)])
+                }
+            }
+        },
+        "AWS::Logs::LogGroup" => {
+            let lg = floci_core.json_str(props, "LogGroupName") ?? act.physical_id.clone()
+            let resp = g.cfn_call_json("logs", if is_delete { "DeleteLogGroup" } else { "CreateLogGroup" }, cfn_json_str_obj([("logGroupName", lg.clone())]), caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "Logs CreateLogGroup failed") }
+                physical_id = lg
+            }
+        },
+        "AWS::IAM::Role" => {
+            let rname = floci_core.json_str(props, "RoleName") ?? act.physical_id.clone()
+            if is_delete { let _ = g.cfn_call_query("iam", "DeleteRole", [("RoleName", rname)], caller) }
+            else {
+                let doc = match floci_core.json_get(props, "AssumeRolePolicyDocument") {
+                    .Some(v) => if v.as_str() is .Some(s) { s } else { v.encode() },
+                    .None => "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}",
+                }
+                let resp = g.cfn_call_query("iam", "CreateRole", [("RoleName", rname.clone()), ("AssumeRolePolicyDocument", doc)], caller)
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "IAM CreateRole failed") }
+                if resp.status < 300u16 {
+                    physical_id = rname.clone()
+                    if extract_xml_tag_value(resp.body_str(), "Arn") is .Some(rarn) { g.cfn_record(stack_name, act.logical_id, rname, [("Arn", rarn)]) }
+                }
+            }
+        },
+        "AWS::IAM::User" => {
+            let uname = floci_core.json_str(props, "UserName") ?? act.physical_id.clone()
+            let resp = g.cfn_call_query("iam", if is_delete { "DeleteUser" } else { "CreateUser" }, [("UserName", uname.clone())], caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "IAM CreateUser failed") }
+                physical_id = uname
+            }
+        },
+        "AWS::Events::EventBus" => {
+            let bname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            let resp = g.cfn_call_json("events", if is_delete { "DeleteEventBus" } else { "CreateEventBus" }, cfn_json_str_obj([("Name", bname.clone())]), caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "Events CreateEventBus failed") }
+                physical_id = bname
+            }
+        },
+        "AWS::Kinesis::Stream" => {
+            let sname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
+            let (op, body) = if is_delete { ("DeleteStream", cfn_json_str_obj([("StreamName", sname.clone())])) }
+                else { ("CreateStream", "{\"StreamName\":\"$sname\",\"ShardCount\":${floci_core.json_i64(props, "ShardCount") ?? 1i64}}") }
+            let resp = g.cfn_call_json("kinesis", op, body, caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "Kinesis CreateStream failed") }
+                physical_id = sname
+            }
+        },
+        "AWS::ECR::Repository" => {
+            let rname = floci_core.json_str(props, "RepositoryName") ?? act.physical_id.clone()
+            let resp = g.cfn_call_json("ecr", if is_delete { "DeleteRepository" } else { "CreateRepository" }, cfn_json_str_obj([("repositoryName", rname.clone())]), caller)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "ECR CreateRepository failed") }
+                physical_id = rname
+            }
+        },
+        "AWS::CertificateManager::Certificate" => {
+            if is_delete {
+                let _ = g.cfn_call_json("acm", "DeleteCertificate", cfn_json_str_obj([("CertificateArn", act.physical_id.clone())]), caller)
+            } else {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("DomainName", floci_core.json_str(props, "DomainName") ?? "example.com")
+                if floci_core.json_str(props, "ValidationMethod") is .Some(vm) { w.field_str("ValidationMethod", vm) }
+                let sans = floci_core.json_str_list(props, "SubjectAlternativeNames")
+                if !sans.is_empty() { w.key("SubjectAlternativeNames"); floci_core.write_str_list(mut w, sans) }
+                let tags = floci_core.json_list(props, "Tags")
+                if !tags.is_empty() {
+                    w.key("Tags"); w.begin_array()
+                    for tv in tags {
+                        if floci_core.json_str(tv, "Key") is .Some(tk) { w.begin_object(); w.field_str("Key", tk); w.field_str("Value", floci_core.json_str(tv, "Value") ?? ""); w.end_object() }
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+                let resp = g.cfn_call_json("acm", "RequestCertificate", w.finish(), caller)
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, "ACM RequestCertificate failed") }
+                if resp.status < 300u16 {
+                    if floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "CertificateArn") is .Some(carn) {
+                        physical_id = carn.clone()
+                        g.cfn_record(stack_name, act.logical_id, carn.clone(), [("Arn", carn)])
+                    }
+                }
+            }
+        },
+        "AWS::EC2::PrefixList" => {
+            match g.cfn_handle_prefix_list(stack_name, act, props, is_delete, caller) {
+                .Ok(pl_id) => if !pl_id.is_empty() { physical_id = pl_id },
+                .Err(reason) => return cfn_action_error(physical_id, reason),
+            }
+        },
+        "AWS::RDS::DBInstance" => {
+            let db_id = floci_core.json_str(props, "DBInstanceIdentifier") ?? act.physical_id.clone()
+            if is_delete { let _ = g.cfn_call_rds("DeleteDBInstance", [("DBInstanceIdentifier", db_id), ("SkipFinalSnapshot", "true")], caller, now_ms) } else {
+                let params: Vec<(str, str)> = [("DBInstanceIdentifier", db_id.clone()), ("DBInstanceClass", floci_core.json_str(props, "DBInstanceClass") ?? "db.t3.micro"), ("Engine", floci_core.json_str(props, "Engine") ?? "postgres")]
+                if floci_core.json_str(props, "AllocatedStorage") is .Some(s) { params.push(("AllocatedStorage", s)) } else if floci_core.json_i64(props, "AllocatedStorage") is .Some(i) { params.push(("AllocatedStorage", "$i")) }
+                cfn_push_opt_props(mut params, props, ["EngineVersion", "DBName", "MasterUsername", "MasterUserPassword", "DBClusterIdentifier", "DBParameterGroupName", "DBSubnetGroupName", "StorageType"], ["MaxAllocatedStorage", "Port"], ["ManageMasterUserPassword", "EnableIAMDatabaseAuthentication"])
+                let sgs = floci_core.json_str_list(props, "VPCSecurityGroups")
+                for si in 0u64..sgs.len() { params.push(("VpcSecurityGroupIds.member.${si + 1u64}", sgs[si].clone())) }
+                cfn_push_tags(mut params, props, "Tags.Tag")
+                let resp = g.cfn_call_rds("CreateDBInstance", params, caller, now_ms)
+                if g.cfn_check_rds_err(stack_name, resp, "RDS CreateDBInstance failed", now_ms) {
+                    let reason = extract_xml_tag_value(resp.body_str(), "Message") ?? "RDS CreateDBInstance failed"
+                    return CfnActionResult { physical_id, failure: .Some(reason), rollback_marked: !stack_name.is_empty() }
+                }
+                let xml = resp.body_str(); let arn = extract_xml_tag_value(xml, "DBInstanceArn") ?? ""
+                physical_id = db_id.clone()
+                g.cfn_record(stack_name, act.logical_id, db_id, [("Endpoint.Address", extract_xml_tag_value(xml, "Address") ?? ""), ("Endpoint.Port", extract_xml_tag_value(xml, "Port") ?? ""), ("Arn", arn.clone()), ("DBInstanceArn", arn)])
+            }
+        },
+        "AWS::RDS::DBCluster" => {
+            let cid = floci_core.json_str(props, "DBClusterIdentifier") ?? act.physical_id.clone()
+            if is_delete { let _ = g.cfn_call_rds("DeleteDBCluster", [("DBClusterIdentifier", cid), ("SkipFinalSnapshot", "true")], caller, now_ms) } else {
+                let params: Vec<(str, str)> = [("DBClusterIdentifier", cid.clone()), ("Engine", floci_core.json_str(props, "Engine") ?? "aurora-postgresql")]
+                cfn_push_opt_props(mut params, props, ["EngineVersion", "EngineMode", "DatabaseName", "MasterUsername", "MasterUserPassword", "DBClusterParameterGroupName", "DBSubnetGroupName"], ["Port"], ["ManageMasterUserPassword", "EnableIAMDatabaseAuthentication", "EnableHttpEndpoint"])
+                let resp = g.cfn_call_rds("CreateDBCluster", params, caller, now_ms)
+                if g.cfn_check_rds_err(stack_name, resp, "RDS CreateDBCluster failed", now_ms) {
+                    let reason = extract_xml_tag_value(resp.body_str(), "Message") ?? "RDS CreateDBCluster failed"
+                    return CfnActionResult { physical_id, failure: .Some(reason), rollback_marked: !stack_name.is_empty() }
+                }
+                let xml = resp.body_str(); let arn = extract_xml_tag_value(xml, "DBClusterArn") ?? ""
+                physical_id = cid.clone()
+                g.cfn_record(stack_name, act.logical_id, cid, [("Endpoint.Address", extract_xml_tag_value(xml, "Endpoint") ?? ""), ("ReadEndpoint.Address", extract_xml_tag_value(xml, "ReaderEndpoint") ?? ""), ("Endpoint.Port", extract_xml_tag_value(xml, "Port") ?? ""), ("Arn", arn.clone()), ("DBClusterArn", arn)])
+            }
+        },
+        "AWS::RDS::DBSubnetGroup" => {
+            let sg = floci_core.json_str(props, "DBSubnetGroupName") ?? act.physical_id.clone()
+            if is_delete { let _ = g.cfn_call_rds("DeleteDBSubnetGroup", [("DBSubnetGroupName", sg)], caller, now_ms) } else {
+                let p: Vec<(str, str)> = [("DBSubnetGroupName", sg.clone()), ("DBSubnetGroupDescription", floci_core.json_str(props, "DBSubnetGroupDescription") ?? "CFN subnet group")]
+                let subs = floci_core.json_str_list(props, "SubnetIds")
+                for si in 0u64..subs.len() { p.push(("SubnetIds.member.${si + 1u64}", subs[si].clone())) }
+                let resp = g.cfn_call_rds("CreateDBSubnetGroup", p, caller, now_ms)
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, extract_xml_tag_value(resp.body_str(), "Message") ?? "RDS CreateDBSubnetGroup failed") }
+                physical_id = sg
+            }
+        },
+        "AWS::RDS::DBParameterGroup" | "AWS::RDS::DBClusterParameterGroup" => {
+            let is_cl = rtype == "AWS::RDS::DBClusterParameterGroup"
+            let key = if is_cl { "DBClusterParameterGroupName" } else { "DBParameterGroupName" }
+            let pg = floci_core.json_str(props, key) ?? act.physical_id.clone()
+            let action = if is_delete { if is_cl { "DeleteDBClusterParameterGroup" } else { "DeleteDBParameterGroup" } } else { if is_cl { "CreateDBClusterParameterGroup" } else { "CreateDBParameterGroup" } }
+            let params: Vec<(str, str)> = if is_delete { [(key, pg.clone())] } else { [(key, pg.clone()), ("DBParameterGroupFamily", floci_core.json_str(props, "Family") ?? (if is_cl { "aurora-postgresql16" } else { "postgres16" })), ("Description", floci_core.json_str(props, "Description") ?? (if is_cl { "CFN cluster parameter group" } else { "CFN parameter group" }))] }
+            let resp = g.cfn_call_rds(action, params, caller, now_ms)
+            if !is_delete {
+                if resp.status >= 400u16 { return cfn_action_error(physical_id, extract_xml_tag_value(resp.body_str(), "Message") ?? "RDS Create parameter group failed") }
+                physical_id = pg
+            }
+        },
+        _ => (),
+    }
+    CfnActionResult { physical_id, failure: .None, rollback_marked: false }
 }
 
 /// Executes real backing-service provisioning actions emitted by CloudFormation stack operations.
+/// On a fatal create/update failure, cleans up already-created resources in reverse order and
+/// marks the stack rollback-complete; delete-stack actions never trigger compensating creates.
 fn FlociGateway.execute_cfn_actions(
     g: FlociGateway, stack_name: str, actions: Vec<floci_cloudformation.ProvisionAction>, now_ms: i64,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+) -> CfnExecOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    let applied: Vec<CfnAppliedAction> = []
+    let failed_reason: Option<str> = .None
+    let rollback_marked = false
     for act in actions {
-        let caller = make_internal_caller(act.account_id, act.aws_region, g.effective_base_url(), now_ms, g.next_uuid())
         let raw_props = floci_core.parse_json_or_empty(std.bytes.of_str(act.properties_json))
         let (is_delete, rtype) = (act.kind is .Delete, act.resource_type.clone())
-        let props = if is_delete { raw_props } else {
+        let props_res: Result<std.json.Value, str> = if is_delete { .Ok(raw_props) } else {
             let w = std.json.Writer.new()
             match g.write_resolved_cfn_json(rtype, "", raw_props, mut w, act.account_id, act.aws_region) {
-                .Ok(_) => floci_core.parse_json_str(w.finish()) ?? std.json.object().finish(),
-                .Err(reason) => {
-                    if !stack_name.is_empty() { g.cloudformation.with({ mut s => s.mark_stack_rollback(stack_name, reason, now_ms) }) }
-                    return
-                },
+                .Ok(_) => .Ok(floci_core.parse_json_str(w.finish()) ?? std.json.object().finish()),
+                .Err(reason) => .Err(reason),
             }
         }
-        let part = floci_core.partition_for_region(act.aws_region)
-
-        match rtype {
-            "AWS::S3::Bucket" => {
-                let bucket = floci_core.json_str(props, "BucketName") ?? act.physical_id.clone()
-                let _ = g.s3.with({ mut s => s.handle(make_internal_request(if is_delete { .Delete } else { .Put }, "/$bucket", [], "", caller), .None) })
-                g.persist_service("s3")
-                if !is_delete { g.cfn_record(stack_name, act.logical_id, bucket, [("Arn", "arn:$part:s3:::$bucket"), ("DomainName", "$bucket.s3.amazonaws.com")]) }
-            },
-            "AWS::SQS::Queue" => if is_delete {
-                let _ = g.cfn_call_json("sqs", "DeleteQueue", cfn_json_str_obj([("QueueUrl", act.physical_id.clone())]), caller)
-            } else {
-                let qname = floci_core.json_str(props, "QueueName") ?? act.physical_id.clone()
-                let resp = g.cfn_call_json("sqs", "CreateQueue", cfn_json_str_obj([("QueueName", qname.clone())]), caller)
-                if resp.status < 300u16 {
-                    let qurl = floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "QueueUrl") ?? act.physical_id.clone()
-                    g.cfn_record(stack_name, act.logical_id, qurl.clone(), [("Arn", floci_core.build_arn(part, "sqs", act.aws_region, act.account_id, qname)), ("QueueName", qname), ("QueueUrl", qurl)])
-                }
-            },
-            "AWS::SNS::Topic" => if is_delete {
-                let _ = g.cfn_call_query("sns", "DeleteTopic", [("TopicArn", act.physical_id.clone())], caller)
-            } else {
-                let tname = floci_core.json_str(props, "TopicName") ?? act.logical_id.clone()
-                let resp = g.cfn_call_query("sns", "CreateTopic", [("Name", tname.clone())], caller)
-                if resp.status < 300u16 {
-                    let tarn = extract_xml_tag_value(resp.body_str(), "TopicArn") ?? act.physical_id.clone()
-                    g.cfn_record(stack_name, act.logical_id, tarn.clone(), [("TopicArn", tarn), ("TopicName", tname)])
-                }
-            },
-            "AWS::DynamoDB::Table" => {
-                let tname = floci_core.json_str(props, "TableName") ?? act.physical_id.clone()
-                if is_delete {
-                    let _ = g.cfn_call_json("dynamodb", "DeleteTable", cfn_json_str_obj([("TableName", tname)]), caller)
-                } else {
-                    let tarn = floci_core.build_arn(part, "dynamodb", act.aws_region, act.account_id, "table/$tname")
-                    let w = std.json.Writer.new()
-                    w.begin_object()
-                    if floci_core.json_str(props, "TableName") is .None { w.field_str("TableName", tname) }
-                    for pair in floci_core.json_entries(props) { if pair.0 != "ResourcePolicy" { w.key(pair.0); floci_core.write_json_value(mut w, pair.1) } }
-                    w.end_object()
-                    let resp = g.cfn_call_json("dynamodb", "CreateTable", w.finish(), caller)
-                    if floci_core.json_get(props, "ResourcePolicy") is .Some(rp) {
-                        let pol_str: Option<str> = if rp.as_str() is .Some(ps) { .Some(ps) }
-                            else if floci_core.json_get(rp, "PolicyDocument") is .Some(pd) {
-                                if pd.as_str() is .Some(ps) { .Some(ps) } else { let pw = std.json.Writer.new(); floci_core.write_json_value(mut pw, pd); .Some(pw.finish()) }
-                            } else { .None }
-                        if pol_str is .Some(ps) { let _ = g.cfn_call_json("dynamodb", "PutResourcePolicy", cfn_json_str_obj([("ResourceArn", tarn.clone()), ("Policy", ps)]), caller) }
-                    } else {
-                        let _ = g.cfn_call_json("dynamodb", "DeleteResourcePolicy", cfn_json_str_obj([("ResourceArn", tarn.clone())]), caller)
-                    }
-                    if resp.status < 300u16 || resp.status == 400u16 { g.cfn_record(stack_name, act.logical_id, tname, [("Arn", tarn)]) }
-                }
-            },
-            "AWS::SSM::Parameter" => {
-                let pname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
-                let (op, body) = if is_delete { ("DeleteParameter", cfn_json_str_obj([("Name", pname)])) }
-                    else { ("PutParameter", cfn_json_str_obj([("Name", pname), ("Type", floci_core.json_str(props, "Type") ?? "String"), ("Value", floci_core.json_str(props, "Value") ?? "")], [("Overwrite", true)])) }
-                let _ = g.cfn_call_json("ssm", op, body, caller)
-            },
-            "AWS::SecretsManager::Secret" => if is_delete {
-                let _ = g.cfn_call_json("secretsmanager", "DeleteSecret", cfn_json_str_obj([("SecretId", act.physical_id.clone())], [("ForceDeleteWithoutRecovery", true)]), caller)
-            } else {
-                let resp = g.cfn_call_json("secretsmanager", "CreateSecret", cfn_json_str_obj([("Name", floci_core.json_str(props, "Name") ?? act.physical_id.clone()), ("SecretString", floci_core.json_str(props, "SecretString") ?? "{}")]), caller)
-                if resp.status < 300u16 { if floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "ARN") is .Some(sarn) { g.cfn_record(stack_name, act.logical_id, sarn.clone(), [("Arn", sarn)]) } }
-            },
-            "AWS::KMS::Key" if !is_delete => {
-                let resp = g.cfn_call_json("kms", "CreateKey", cfn_json_str_obj([("Description", floci_core.json_str(props, "Description") ?? "")]), caller)
-                if resp.status < 300u16 {
-                    if floci_core.json_get(floci_core.parse_json_or_empty(resp.body), "KeyMetadata") is .Some(km) {
-                        let kid = floci_core.json_str(km, "KeyId") ?? act.physical_id.clone()
-                        g.cfn_record(stack_name, act.logical_id, kid.clone(), [("Arn", floci_core.json_str(km, "Arn") ?? ""), ("KeyId", kid)])
-                    }
-                }
-            },
-            "AWS::Logs::LogGroup" => {
-                let lg = floci_core.json_str(props, "LogGroupName") ?? act.physical_id.clone()
-                let _ = g.cfn_call_json("logs", if is_delete { "DeleteLogGroup" } else { "CreateLogGroup" }, cfn_json_str_obj([("logGroupName", lg)]), caller)
-            },
-            "AWS::IAM::Role" => {
-                let rname = floci_core.json_str(props, "RoleName") ?? act.physical_id.clone()
-                if is_delete { let _ = g.cfn_call_query("iam", "DeleteRole", [("RoleName", rname)], caller) }
-                else {
-                    let doc = match floci_core.json_get(props, "AssumeRolePolicyDocument") {
-                        .Some(v) => if v.as_str() is .Some(s) { s } else { v.encode() },
-                        .None => "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}",
-                    }
-                    let resp = g.cfn_call_query("iam", "CreateRole", [("RoleName", rname.clone()), ("AssumeRolePolicyDocument", doc)], caller)
-                    if resp.status < 300u16 { if extract_xml_tag_value(resp.body_str(), "Arn") is .Some(rarn) { g.cfn_record(stack_name, act.logical_id, rname, [("Arn", rarn)]) } }
-                }
-            },
-            "AWS::IAM::User" => {
-                let uname = floci_core.json_str(props, "UserName") ?? act.physical_id.clone()
-                let _ = g.cfn_call_query("iam", if is_delete { "DeleteUser" } else { "CreateUser" }, [("UserName", uname)], caller)
-            },
-            "AWS::Events::EventBus" => {
-                let bname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
-                let _ = g.cfn_call_json("events", if is_delete { "DeleteEventBus" } else { "CreateEventBus" }, cfn_json_str_obj([("Name", bname)]), caller)
-            },
-            "AWS::Kinesis::Stream" => {
-                let sname = floci_core.json_str(props, "Name") ?? act.physical_id.clone()
-                let (op, body) = if is_delete { ("DeleteStream", cfn_json_str_obj([("StreamName", sname)])) }
-                    else { ("CreateStream", "{\"StreamName\":\"$sname\",\"ShardCount\":${floci_core.json_i64(props, "ShardCount") ?? 1i64}}") }
-                let _ = g.cfn_call_json("kinesis", op, body, caller)
-            },
-            "AWS::ECR::Repository" => {
-                let rname = floci_core.json_str(props, "RepositoryName") ?? act.physical_id.clone()
-                let _ = g.cfn_call_json("ecr", if is_delete { "DeleteRepository" } else { "CreateRepository" }, cfn_json_str_obj([("repositoryName", rname)]), caller)
-            },
-            "AWS::CertificateManager::Certificate" => {
-                if is_delete {
-                    let _ = g.cfn_call_json("acm", "DeleteCertificate", cfn_json_str_obj([("CertificateArn", act.physical_id.clone())]), caller)
-                } else {
-                    let w = std.json.Writer.new()
-                    w.begin_object()
-                    w.field_str("DomainName", floci_core.json_str(props, "DomainName") ?? "example.com")
-                    if floci_core.json_str(props, "ValidationMethod") is .Some(vm) { w.field_str("ValidationMethod", vm) }
-                    let sans = floci_core.json_str_list(props, "SubjectAlternativeNames")
-                    if !sans.is_empty() { w.key("SubjectAlternativeNames"); floci_core.write_str_list(mut w, sans) }
-                    let tags = floci_core.json_list(props, "Tags")
-                    if !tags.is_empty() {
-                        w.key("Tags"); w.begin_array()
-                        for tv in tags {
-                            if floci_core.json_str(tv, "Key") is .Some(tk) { w.begin_object(); w.field_str("Key", tk); w.field_str("Value", floci_core.json_str(tv, "Value") ?? ""); w.end_object() }
-                        }
-                        w.end_array()
-                    }
-                    w.end_object()
-                    let resp = g.cfn_call_json("acm", "RequestCertificate", w.finish(), caller)
-                    if resp.status < 300u16 { if floci_core.json_str(floci_core.parse_json_or_empty(resp.body), "CertificateArn") is .Some(carn) { g.cfn_record(stack_name, act.logical_id, carn.clone(), [("Arn", carn)]) } }
-                }
-            },
-            "AWS::EC2::PrefixList" => g.cfn_handle_prefix_list(stack_name, act, props, is_delete, caller),
-            "AWS::RDS::DBInstance" => {
-                let db_id = floci_core.json_str(props, "DBInstanceIdentifier") ?? act.physical_id.clone()
-                if is_delete { let _ = g.cfn_call_rds("DeleteDBInstance", [("DBInstanceIdentifier", db_id), ("SkipFinalSnapshot", "true")], caller, now_ms) } else {
-                    let params: Vec<(str, str)> = [("DBInstanceIdentifier", db_id.clone()), ("DBInstanceClass", floci_core.json_str(props, "DBInstanceClass") ?? "db.t3.micro"), ("Engine", floci_core.json_str(props, "Engine") ?? "postgres")]
-                    if floci_core.json_str(props, "AllocatedStorage") is .Some(s) { params.push(("AllocatedStorage", s)) } else if floci_core.json_i64(props, "AllocatedStorage") is .Some(i) { params.push(("AllocatedStorage", "$i")) }
-                    cfn_push_opt_props(mut params, props, ["EngineVersion", "DBName", "MasterUsername", "MasterUserPassword", "DBClusterIdentifier", "DBParameterGroupName", "DBSubnetGroupName", "StorageType"], ["MaxAllocatedStorage", "Port"], ["ManageMasterUserPassword", "EnableIAMDatabaseAuthentication"])
-                    let sgs = floci_core.json_str_list(props, "VPCSecurityGroups")
-                    for si in 0u64..sgs.len() { params.push(("VpcSecurityGroupIds.member.${si + 1u64}", sgs[si].clone())) }
-                    cfn_push_tags(mut params, props, "Tags.Tag")
-                    let resp = g.cfn_call_rds("CreateDBInstance", params, caller, now_ms)
-                    if g.cfn_check_rds_err(stack_name, resp, "RDS CreateDBInstance failed", now_ms) { return }
-                    let xml = resp.body_str(); let arn = extract_xml_tag_value(xml, "DBInstanceArn") ?? ""
-                    g.cfn_record(stack_name, act.logical_id, db_id, [("Endpoint.Address", extract_xml_tag_value(xml, "Address") ?? ""), ("Endpoint.Port", extract_xml_tag_value(xml, "Port") ?? ""), ("Arn", arn.clone()), ("DBInstanceArn", arn)])
-                }
-            },
-            "AWS::RDS::DBCluster" => {
-                let cid = floci_core.json_str(props, "DBClusterIdentifier") ?? act.physical_id.clone()
-                if is_delete { let _ = g.cfn_call_rds("DeleteDBCluster", [("DBClusterIdentifier", cid), ("SkipFinalSnapshot", "true")], caller, now_ms) } else {
-                    let params: Vec<(str, str)> = [("DBClusterIdentifier", cid.clone()), ("Engine", floci_core.json_str(props, "Engine") ?? "aurora-postgresql")]
-                    cfn_push_opt_props(mut params, props, ["EngineVersion", "EngineMode", "DatabaseName", "MasterUsername", "MasterUserPassword", "DBClusterParameterGroupName", "DBSubnetGroupName"], ["Port"], ["ManageMasterUserPassword", "EnableIAMDatabaseAuthentication", "EnableHttpEndpoint"])
-                    let resp = g.cfn_call_rds("CreateDBCluster", params, caller, now_ms)
-                    if g.cfn_check_rds_err(stack_name, resp, "RDS CreateDBCluster failed", now_ms) { return }
-                    let xml = resp.body_str(); let arn = extract_xml_tag_value(xml, "DBClusterArn") ?? ""
-                    g.cfn_record(stack_name, act.logical_id, cid, [("Endpoint.Address", extract_xml_tag_value(xml, "Endpoint") ?? ""), ("ReadEndpoint.Address", extract_xml_tag_value(xml, "ReaderEndpoint") ?? ""), ("Endpoint.Port", extract_xml_tag_value(xml, "Port") ?? ""), ("Arn", arn.clone()), ("DBClusterArn", arn)])
-                }
-            },
-            "AWS::RDS::DBSubnetGroup" => {
-                let sg = floci_core.json_str(props, "DBSubnetGroupName") ?? act.physical_id.clone()
-                if is_delete { let _ = g.cfn_call_rds("DeleteDBSubnetGroup", [("DBSubnetGroupName", sg)], caller, now_ms) } else {
-                    let p: Vec<(str, str)> = [("DBSubnetGroupName", sg), ("DBSubnetGroupDescription", floci_core.json_str(props, "DBSubnetGroupDescription") ?? "CFN subnet group")]
-                    let subs = floci_core.json_str_list(props, "SubnetIds")
-                    for si in 0u64..subs.len() { p.push(("SubnetIds.member.${si + 1u64}", subs[si].clone())) }
-                    let _ = g.cfn_call_rds("CreateDBSubnetGroup", p, caller, now_ms)
-                }
-            },
-            "AWS::RDS::DBParameterGroup" | "AWS::RDS::DBClusterParameterGroup" => {
-                let is_cl = rtype == "AWS::RDS::DBClusterParameterGroup"
-                let key = if is_cl { "DBClusterParameterGroupName" } else { "DBParameterGroupName" }
-                let pg = floci_core.json_str(props, key) ?? act.physical_id.clone()
-                let action = if is_delete { if is_cl { "DeleteDBClusterParameterGroup" } else { "DeleteDBParameterGroup" } } else { if is_cl { "CreateDBClusterParameterGroup" } else { "CreateDBParameterGroup" } }
-                let params: Vec<(str, str)> = if is_delete { [(key, pg)] } else { [(key, pg), ("DBParameterGroupFamily", floci_core.json_str(props, "Family") ?? (if is_cl { "aurora-postgresql16" } else { "postgres16" })), ("Description", floci_core.json_str(props, "Description") ?? (if is_cl { "CFN cluster parameter group" } else { "CFN parameter group" }))] }
-                let _ = g.cfn_call_rds(action, params, caller, now_ms)
-            },
-            _ => (),
+        let props = match props_res {
+            .Ok(v) => v,
+            .Err(reason) => { failed_reason = .Some(reason); break },
+        }
+        let caller = make_internal_caller(act.account_id, act.aws_region, g.effective_base_url(), now_ms, g.next_uuid())
+        let outcome = g.apply_cfn_action(stack_name, act, props, is_delete, caller, now_ms)
+        if !is_delete {
+            if outcome.failure is .Some(reason) {
+                failed_reason = .Some(reason)
+                rollback_marked = outcome.rollback_marked
+                break
+            }
+            if act.kind is .Create {
+                applied.push(CfnAppliedAction { action: act.clone(), physical_id: outcome.physical_id.clone() })
+            }
         }
     }
+    if failed_reason is .Some(reason) {
+        let i = applied.len()
+        while i > 0u64 {
+            i -= 1u64
+            let ap = applied[i]
+            let del_act = floci_cloudformation.ProvisionAction {
+                kind: .Delete, resource_type: ap.action.resource_type.clone(), logical_id: ap.action.logical_id.clone(),
+                physical_id: ap.physical_id.clone(), properties_json: ap.action.properties_json.clone(),
+                account_id: ap.action.account_id.clone(), aws_region: ap.action.aws_region.clone(),
+            }
+            let raw_props = std.json.object().finish()
+            let caller = make_internal_caller(del_act.account_id, del_act.aws_region, g.effective_base_url(), now_ms, g.next_uuid())
+            let _ = g.apply_cfn_action(stack_name, del_act, raw_props, true, caller, now_ms)
+        }
+        if !rollback_marked && !stack_name.is_empty() {
+            g.cloudformation.with({ mut s => s.mark_stack_rollback(stack_name, reason, now_ms) })
+        }
+    }
+    CfnExecOutcome { applied, failed: failed_reason is .Some(_), error: failed_reason ?? "" }
 }

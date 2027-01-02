@@ -481,3 +481,71 @@ test "e2e live HTTP server handles arbitrary-depth 20-segment S3 object key and 
         }
     }
 }
+
+priv fn integ_apigw_aws_api(
+    gw: FlociGateway, name: str, resource_method: str, http_method: str, uri: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    let api = tg_rest(gw, .Post, "/restapis", "apigateway", "{\"name\":\"${name}\"}")
+    assert api.status == 201u16
+    let api_id = tg_jstr(api, "id")
+    let root_id = tg_jstr(api, "rootResourceId")
+    let pfx = "/restapis/$api_id/resources/$root_id/methods/$resource_method"
+    assert tg_rest(gw, .Put, pfx, "apigateway", "{\"authorizationType\":\"NONE\"}").status == 201u16
+    assert tg_rest(gw, .Put, "$pfx/responses/200", "apigateway", "{}").status == 201u16
+    let integ = "{\"type\":\"AWS\",\"httpMethod\":\"$http_method\",\"uri\":\"$uri\"}"
+    assert tg_rest(gw, .Put, "$pfx/integration", "apigateway", integ).status == 201u16
+    assert tg_rest(gw, .Post, "/restapis/$api_id/deployments", "apigateway", "{\"stageName\":\"prod\"}").status == 201u16
+    api_id
+}
+
+test "e2e apigateway aws integrations trigger s3 notifications dynamodb streams and sqs pipes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let .Some(gw) = tg_open_mem_gw() else { assert false; return }
+        defer gw.close()
+
+        // S3 notification side effect through API Gateway AWS integration
+        assert tg_rest(gw, .Put, "/apigw-notify-bucket", "s3").status == 200u16
+        let notify_q = tg_jstr(tg_j10(gw, "AmazonSQS.CreateQueue", "{\"QueueName\":\"apigw-s3-notify\"}"), "QueueUrl")
+        assert !notify_q.is_empty()
+        let notif_xml = "<NotificationConfiguration><QueueConfiguration><Id>q</Id><Queue>arn:aws:sqs:us-east-1:000000000000:apigw-s3-notify</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration></NotificationConfiguration>"
+        assert tg_rest(gw, .Put, "/apigw-notify-bucket", "", notif_xml, "notification").status == 200u16
+        let s3_api = integ_apigw_aws_api(gw, "s3-via-apigw", "PUT", "PUT", "arn:aws:apigateway:us-east-1:s3:path/apigw-notify-bucket/note.txt")
+        assert tg_rest(gw, .Put, "/execute-api/$s3_api/prod", "", "notified-body").status == 200u16
+        assert tg_rest(gw, .Get, "/apigw-notify-bucket/note.txt", "s3").status == 200u16
+        let notify_msg = tg_j10(gw, "AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$notify_q\"}").body_str()
+        assert notify_msg.contains("note.txt") && notify_msg.contains("ObjectCreated:Put")
+
+        // DynamoDB stream side effect through API Gateway AWS integration
+        assert tg_j10(gw, "DynamoDB_20120810.CreateTable", "{\"TableName\":\"apigw-cdc-table\",\"KeySchema\":[{\"AttributeName\":\"pk\",\"KeyType\":\"HASH\"}],\"AttributeDefinitions\":[{\"AttributeName\":\"pk\",\"AttributeType\":\"S\"}],\"BillingMode\":\"PAY_PER_REQUEST\"}").status == 200u16
+        assert tg_j11(gw, "Kinesis_20131202.CreateStream", "{\"StreamName\":\"apigw-cdc\",\"ShardCount\":1}").status == 200u16
+        assert tg_j10(gw, "DynamoDB_20120810.EnableKinesisStreamingDestination", "{\"TableName\":\"apigw-cdc-table\",\"StreamArn\":\"arn:aws:kinesis:us-east-1:000000000000:stream/apigw-cdc\"}").status == 200u16
+        let ddb_api = integ_apigw_aws_api(gw, "ddb-via-apigw", "POST", "POST", "arn:aws:apigateway:us-east-1:dynamodb:action/PutItem")
+        assert tg_rest(gw, .Post, "/execute-api/$ddb_api/prod", "", "{\"TableName\":\"apigw-cdc-table\",\"Item\":{\"pk\":{\"S\":\"via-apigw\"}}}").status == 200u16
+        assert tg_j10(gw, "DynamoDB_20120810.GetItem", "{\"TableName\":\"apigw-cdc-table\",\"Key\":{\"pk\":{\"S\":\"via-apigw\"}}}").body_str().contains("via-apigw")
+        let sit = tg_jstr(tg_j11(gw, "Kinesis_20131202.GetShardIterator", "{\"StreamName\":\"apigw-cdc\",\"ShardId\":\"shardId-000000000000\",\"ShardIteratorType\":\"TRIM_HORIZON\"}"), "ShardIterator")
+        let recs = floci_core.json_list(tg_json(tg_j11(gw, "Kinesis_20131202.GetRecords", "{\"ShardIterator\":\"$sit\"}")), "Records")
+        assert recs.len() == 1u64
+
+        // EventBridge Pipes side effect through API Gateway AWS SQS integration
+        let src_q = tg_jstr(tg_j10(gw, "AmazonSQS.CreateQueue", "{\"QueueName\":\"apigw-pipe-src\"}"), "QueueUrl")
+        let dst_q = tg_jstr(tg_j10(gw, "AmazonSQS.CreateQueue", "{\"QueueName\":\"apigw-pipe-dst\"}"), "QueueUrl")
+        assert tg_rest(gw, .Post, "/v1/pipes/apigw-pipe", "pipes", "{\"Source\":\"arn:aws:sqs:us-east-1:000000000000:apigw-pipe-src\",\"Target\":\"arn:aws:sqs:us-east-1:000000000000:apigw-pipe-dst\",\"RoleArn\":\"arn:aws:iam::000000000000:role/p\",\"DesiredState\":\"RUNNING\"}").status == 200u16
+        let sqs_api = integ_apigw_aws_api(gw, "sqs-via-apigw", "POST", "POST", "arn:aws:apigateway:us-east-1:sqs:action/SendMessage")
+        assert tg_rest(gw, .Post, "/execute-api/$sqs_api/prod", "", "{\"QueueUrl\":\"$src_q\",\"MessageBody\":\"pipe-via-apigw\"}").status == 200u16
+        let dst_msg = tg_j10(gw, "AmazonSQS.ReceiveMessage", "{\"QueueUrl\":\"$dst_q\"}").body_str()
+        assert dst_msg.contains("pipe-via-apigw")
+    }
+}
+
+test "e2e cloudformation create failure rolls back earlier created resources and marks rollback" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let .Some(gw) = tg_open_mem_gw() else { assert false; return }
+        defer gw.close()
+        let tpl_json = "{\"Resources\":{\"AQueue\":{\"Type\":\"AWS::SQS::Queue\",\"Properties\":{\"QueueName\":\"cfn-rollback-queue\"}},\"ATopic\":{\"Type\":\"AWS::SNS::Topic\",\"Properties\":{\"TopicName\":\"cfn-rollback-topic\"}},\"ZBadDb\":{\"Type\":\"AWS::RDS::DBInstance\",\"Properties\":{\"DBInstanceIdentifier\":\"cfn-rollback-db\",\"DBInstanceClass\":\"db.t3.micro\",\"Engine\":\"postgres\",\"MasterUsername\":\"admin\",\"MasterUserPassword\":\"{{resolve:ssm-secure:/cfn-rollback-missing}}\"}}}}"
+        let tpl = floci_core.percent_encode_uri(tpl_json, true)
+        assert tg_form(gw, "Action=CreateStack&Version=2010-05-15&StackName=rollback-stack&TemplateBody=$tpl", "cloudformation").status == 200u16
+        assert tg_form(gw, "Action=DescribeStacks&Version=2010-05-15&StackName=rollback-stack", "cloudformation").body_str().contains("<StackStatus>ROLLBACK_COMPLETE</StackStatus>")
+        assert tg_j10(gw, "AmazonSQS.GetQueueUrl", "{\"QueueName\":\"cfn-rollback-queue\"}").status == 400u16
+        assert !tg_form(gw, "Action=ListTopics&Version=2010-03-31", "sns").body_str().contains("cfn-rollback-topic")
+    }
+}
