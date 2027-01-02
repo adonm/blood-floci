@@ -6,6 +6,66 @@ namespace floci_gateway
 @derive(Eq, Show)
 pub enum GatewayError { Storage(str), Tls(str), Server(str) }
 
+/// Declarative registry of persistent gateway state slots. Order here is the restore/persist/reset
+/// order; canonical names double as entity store prefixes and `_snap/<canonical>` keys.
+@derive(Copy, Eq, Show)
+pub enum ServiceSlot {
+    Iam, S3, Sqs, Sns, Dynamodb, Ssm, Secretsmanager, Kms, Cloudwatch, Eventbridge,
+    Lambda, Cognito, Streaming, Stepfunctions, Cloudformation, Apigateway, Ec2, Edge,
+    Platform, S3Tables, Rds, Universal, Mqtt,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServicePersistenceKind { Entities, Snap, S3, Rds }
+
+@derive(Eq, Show)
+pub struct ServiceSlotDesc {
+    pub slot: ServiceSlot,
+    pub canonical: str,
+    pub aliases: str,
+    pub kind: ServicePersistenceKind,
+}
+
+pub const SERVICE_SLOT_DESCRIPTORS: [ServiceSlotDesc; 23] = [
+    ServiceSlotDesc { slot: .Iam, canonical: "iam", aliases: "sts", kind: .Snap },
+    ServiceSlotDesc { slot: .S3, canonical: "s3", aliases: "", kind: .S3 },
+    ServiceSlotDesc { slot: .Sqs, canonical: "sqs", aliases: "", kind: .Entities },
+    ServiceSlotDesc { slot: .Sns, canonical: "sns", aliases: "", kind: .Entities },
+    ServiceSlotDesc { slot: .Dynamodb, canonical: "dynamodb", aliases: "dynamodbstreams", kind: .Entities },
+    ServiceSlotDesc { slot: .Ssm, canonical: "ssm", aliases: "", kind: .Entities },
+    ServiceSlotDesc { slot: .Secretsmanager, canonical: "secretsmanager", aliases: "", kind: .Entities },
+    ServiceSlotDesc { slot: .Kms, canonical: "kms", aliases: "", kind: .Entities },
+    ServiceSlotDesc { slot: .Cloudwatch, canonical: "cloudwatch", aliases: "logs", kind: .Snap },
+    ServiceSlotDesc { slot: .Eventbridge, canonical: "eventbridge", aliases: "events", kind: .Snap },
+    ServiceSlotDesc { slot: .Lambda, canonical: "lambda", aliases: "", kind: .Snap },
+    ServiceSlotDesc { slot: .Cognito, canonical: "cognito", aliases: "cognito-idp cognito-identity", kind: .Snap },
+    ServiceSlotDesc { slot: .Streaming, canonical: "streaming", aliases: "kinesis firehose pipes scheduler", kind: .Snap },
+    ServiceSlotDesc { slot: .Stepfunctions, canonical: "stepfunctions", aliases: "states", kind: .Snap },
+    ServiceSlotDesc { slot: .Cloudformation, canonical: "cloudformation", aliases: "", kind: .Snap },
+    ServiceSlotDesc { slot: .Apigateway, canonical: "apigateway", aliases: "apigatewayv2", kind: .Snap },
+    ServiceSlotDesc { slot: .Ec2, canonical: "ec2", aliases: "elb elasticloadbalancing autoscaling", kind: .Snap },
+    ServiceSlotDesc { slot: .Edge, canonical: "edge", aliases: "route53 route53resolver cloudfront cloudfront-keyvaluestore acm email ses sesv2", kind: .Snap },
+    ServiceSlotDesc { slot: .Platform, canonical: "platform", aliases: "", kind: .Snap },
+    ServiceSlotDesc { slot: .S3Tables, canonical: "s3tables", aliases: "", kind: .Snap },
+    ServiceSlotDesc { slot: .Rds, canonical: "rds", aliases: "rds-data docdb neptune", kind: .Rds },
+    ServiceSlotDesc { slot: .Universal, canonical: "universal", aliases: "", kind: .Snap },
+    ServiceSlotDesc { slot: .Mqtt, canonical: "mqtt", aliases: "", kind: .Snap },
+]
+
+priv fn service_alias_matches(aliases: str, name: str) -> bool {
+    if aliases.is_empty() { return false }
+    for a in aliases.split(" ") { if a == name { return true } }
+    false
+}
+
+/// Resolves a canonical service name or one of its compatibility aliases to its slot descriptor.
+pub fn resolve_service_slot(name: str) -> Option<ServiceSlotDesc> {
+    for d in SERVICE_SLOT_DESCRIPTORS {
+        if d.canonical == name || service_alias_matches(d.aliases, name) { return .Some(d.clone()) }
+    }
+    .None
+}
+
 pub linear struct RuntimeTempDir { pub path: str, pub created: bool }
 
 priv fn RuntimeTempDir.prepare(cfg: floci_core.EmulatorConfig, instance_id: str) -> RuntimeTempDir needs { std.sys.Fs } {
@@ -23,10 +83,32 @@ pub fn RuntimeTempDir.close(move d: RuntimeTempDir) needs { std.sys.Fs } {
     if created && !path.is_empty() { let _ = try std.sys.Fs.remove_tree(path) }
 }
 
+/// Precomputed, low-churn gateway settings derived from `EmulatorConfig`.
+priv struct GatewaySettings {
+    pub filter: floci_core.ServiceEnableFilter,
+    pub base_url: str,
+    pub default_region: str,
+    pub default_account_id: str,
+    pub iam_enforcement_enabled: bool,
+    pub port: u16,
+}
+
+priv fn build_gateway_settings(cfg: floci_core.EmulatorConfig) -> GatewaySettings {
+    GatewaySettings {
+        filter: floci_core.ServiceEnableFilter.from_config(cfg),
+        base_url: cfg.effective_base_url(),
+        default_region: cfg.default_region.clone(),
+        default_account_id: cfg.default_account_id.clone(),
+        iam_enforcement_enabled: cfg.iam_enforcement_enabled,
+        port: cfg.port,
+    }
+}
+
 pub struct FlociGateway {
     pub hash_key: std.crypto.SipKey,
     pub runtime_dir: std.sync.Mutex<RuntimeTempDir>,
     pub cfg: std.sync.Mutex<floci_core.EmulatorConfig>,
+    priv settings: std.sync.Mutex<GatewaySettings>,
     pub ca: std.sync.Mutex<FlociCaBundle>,
     priv is_persistent: bool,
     priv store: std.sync.Mutex<floci_storage.StateStore>,
@@ -58,15 +140,41 @@ pub struct FlociGateway {
     pub containers: std.sync.Mutex<ContainerBackendManager>,
     pub metrics: GatewayMetrics,
     priv rng: std.sync.Mutex<floci_core.Rng64>,
+    priv sqs_esm_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv pipe_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub fn FlociGateway.ca_bundle(g: FlociGateway) -> FlociCaBundle { g.ca.with({ c => c.clone() }) }
 pub fn FlociGateway.config(g: FlociGateway) -> floci_core.EmulatorConfig { g.cfg.with({ c => c.clone() }) }
-pub fn FlociGateway.set_port(g: FlociGateway, port: u16) { g.cfg.with({ mut c => c.port = port }) }
+pub fn FlociGateway.set_port(g: FlociGateway, port: u16) {
+    let base = g.cfg.with({ mut c => c.port = port; c.effective_base_url() })
+    g.settings.with({ mut s => s.port = port; s.base_url = base })
+}
+pub fn FlociGateway.set_base_url(g: FlociGateway, base_url: str) {
+    let base = g.cfg.with({ mut c => c.base_url = base_url.clone(); c.effective_base_url() })
+    g.settings.with({ mut s => s.base_url = base })
+}
+pub fn FlociGateway.set_iam_enforcement_enabled(g: FlociGateway, enabled: bool) {
+    g.cfg.with({ mut c => c.iam_enforcement_enabled = enabled })
+    g.settings.with({ mut s => s.iam_enforcement_enabled = enabled })
+}
 pub fn FlociGateway.flush_store(g: FlociGateway) needs { std.sys.Fs } fails { floci_storage.StorageError } { g.store.with({ mut st => st.flush()? }) }
-fn FlociGateway.effective_base_url(g: FlociGateway) -> str { g.cfg.with({ c => c.effective_base_url() }) }
+fn FlociGateway.effective_base_url(g: FlociGateway) -> str { g.settings.with({ s => s.base_url.clone() }) }
+fn FlociGateway.is_service_enabled(g: FlociGateway, service: str) -> bool { g.settings.with({ s => s.filter.is_enabled(service) }) }
+fn FlociGateway.iam_enforcement_enabled(g: FlociGateway) -> bool { g.settings.with({ s => s.iam_enforcement_enabled }) }
 fn FlociGateway.next_uuid(g: FlociGateway) -> str { g.rng.with({ mut r => r.next_uuid() }) }
 fn FlociGateway.store_is_persistent(g: FlociGateway) -> bool { g.is_persistent }
+fn FlociGateway.has_sqs_esms(g: FlociGateway) -> bool { std.sync.Shared.with(g.sqs_esm_flag, { a => a.load(.SeqCst) }) }
+fn FlociGateway.has_pipes(g: FlociGateway) -> bool { std.sync.Shared.with(g.pipe_flag, { a => a.load(.SeqCst) }) }
+fn FlociGateway.refresh_lambda_esm_flag(g: FlociGateway) {
+    let v = g.lambda.with({ s => s.has_enabled_sqs_esm() })
+    std.sync.Shared.with(g.sqs_esm_flag, { a => a.store(v, .SeqCst) })
+}
+fn FlociGateway.refresh_pipe_flag(g: FlociGateway) {
+    let v = g.streaming.with({ s => s.has_running_pipes() })
+    std.sync.Shared.with(g.pipe_flag, { a => a.store(v, .SeqCst) })
+}
+fn FlociGateway.refresh_pump_flags(g: FlociGateway) { g.refresh_lambda_esm_flag(); g.refresh_pipe_flag() }
 
 fn FlociGateway.load_snap(g: FlociGateway, key: str) -> Option<str> needs { std.sys.Fs } {
     g.store.with({ mut st => match try st.get_str(key) { .Ok(opt) => opt, .Err(_) => .None } })
@@ -146,9 +254,11 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
         instance_id: instance_id.clone(), runtime_dir: rt_dir_path.clone(), warm_pool_enabled: cfg.lambda_warm_pool,
     })
     let is_persistent = store.is_persistent()
+    let gw_settings = build_gateway_settings(cfg)
     let gw = FlociGateway {
         hash_key: root_sip_key, runtime_dir: std.sync.Mutex.new(move runtime_dir),
-        cfg: std.sync.Mutex.new(cfg.clone()), ca: std.sync.Mutex.new(ca), is_persistent, store: std.sync.Mutex.new(move store),
+        cfg: std.sync.Mutex.new(cfg.clone()), settings: std.sync.Mutex.new(gw_settings),
+        ca: std.sync.Mutex.new(ca), is_persistent, store: std.sync.Mutex.new(move store),
         iam: std.sync.Mutex.new(floci_iam.IamState.new(101u64)),
         s3: std.sync.Mutex.new(floci_s3.S3State.new_with_key(102u64, floci_core.derive_sip_key(root_sip_key, 102u64))),
         sqs: std.sync.Mutex.new(floci_sqs.SqsState.new_with_key(103u64, floci_core.derive_sip_key(root_sip_key, 103u64))),
@@ -181,6 +291,8 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
         })),
         containers: std.sync.Mutex.new(ContainerBackendManager.new(instance_id, ca_host_path, rt_dir_path)),
         metrics: move gw_metrics, rng: std.sync.Mutex.new(rng),
+        sqs_esm_flag: std.sync.Shared.new_atomic<bool>(false),
+        pipe_flag: std.sync.Shared.new_atomic<bool>(false),
     }
     if gw.store_is_persistent() { gw.restore_all() }
     let init_cfg = gw.config()
@@ -192,9 +304,10 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
 pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     if g.store_is_persistent() { g.persist_all(); let _ = try g.flush_store() }
     let FlociGateway {
-        hash_key: _, runtime_dir, cfg, ca, is_persistent: _, store, iam, s3, sqs, sns, dynamodb, ssm, secretsmanager, kms,
+        hash_key: _, runtime_dir, cfg, settings, ca, is_persistent: _, store, iam, s3, sqs, sns, dynamodb, ssm, secretsmanager, kms,
         cloudwatch, eventbridge, lambda, cognito, streaming, stepfunctions, cloudformation, apigateway,
         ec2, edge, platform, s3tables, rds, universal, mqtt_bridge, rds_bridge, ws_hub, containers, metrics, rng,
+        sqs_esm_flag, pipe_flag,
     } = move g
     metrics.close()
     let (rt_dir, cfg_val, store_val, lambda_val, containers_val) = (
@@ -210,6 +323,9 @@ pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs, std.sys.Net,
     let _ = std.sync.Mutex.into_inner(move apigateway); let _ = std.sync.Mutex.into_inner(move ec2); let _ = std.sync.Mutex.into_inner(move edge)
     let _ = std.sync.Mutex.into_inner(move platform); let _ = std.sync.Mutex.into_inner(move s3tables); let _ = std.sync.Mutex.into_inner(move rds)
     let _ = std.sync.Mutex.into_inner(move universal); let _ = std.sync.Mutex.into_inner(move rng)
+    let _ = std.sync.Mutex.into_inner(move settings)
+    std.sync.Shared.release_atomic(move sqs_esm_flag)
+    std.sync.Shared.release_atomic(move pipe_flag)
     let ca_path = containers_val.ca_host_path.clone()
     lambda_val.close()
     containers_val.close(cfg_val)
@@ -229,90 +345,122 @@ priv fn FlociGateway.restore_entities_or_snap(g: FlociGateway, svc: str) -> Rest
     if !ents.is_empty() { .Entities(ents) } else if g.load_snap("_snap/$svc") is .Some(d) { .Snap(d) } else { .Empty }
 }
 
-fn FlociGateway.restore_all(g: FlociGateway) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } {
-    if g.load_snap("_snap/iam") is .Some(d) { g.iam.with({ mut s => s.import_json(d) }) }
-    g.restore_s3()
-    match g.restore_entities_or_snap("sqs") { .Entities(e) => g.sqs.with({ mut s => s.import_entities(e) }), .Snap(d) => g.sqs.with({ mut s => s.import_json(d) }), .Empty => () }
-    match g.restore_entities_or_snap("sns") { .Entities(e) => g.sns.with({ mut s => s.import_entities(e) }), .Snap(d) => g.sns.with({ mut s => s.import_json(d) }), .Empty => () }
-    match g.restore_entities_or_snap("dynamodb") { .Entities(e) => g.dynamodb.with({ mut s => s.import_entities(e) }), .Snap(d) => g.dynamodb.with({ mut s => s.import_json(d) }), .Empty => () }
-    match g.restore_entities_or_snap("ssm") { .Entities(e) => g.ssm.with({ mut s => s.import_entities(e) }), .Snap(d) => g.ssm.with({ mut s => s.import_json(d) }), .Empty => () }
-    match g.restore_entities_or_snap("secretsmanager") { .Entities(e) => g.secretsmanager.with({ mut s => s.import_entities(e) }), .Snap(d) => g.secretsmanager.with({ mut s => s.import_json(d) }), .Empty => () }
-    match g.restore_entities_or_snap("kms") { .Entities(e) => g.kms.with({ mut s => s.import_entities(e) }), .Snap(d) => g.kms.with({ mut s => s.import_json(d) }), .Empty => () }
-    if g.load_snap("_snap/cloudwatch") is .Some(d) { g.cloudwatch.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/eventbridge") is .Some(d) { g.eventbridge.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/lambda") is .Some(d) { g.lambda.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/cognito") is .Some(d) { g.cognito.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/streaming") is .Some(d) { g.streaming.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/stepfunctions") is .Some(d) { g.stepfunctions.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/cloudformation") is .Some(d) { g.cloudformation.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/apigateway") is .Some(d) { g.apigateway.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/ec2") is .Some(d) { g.ec2.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/edge") is .Some(d) { g.edge.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/platform") is .Some(d) { g.platform.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/s3tables") is .Some(d) { g.s3tables.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/rds") is .Some(d) {
-        if floci_rds.RdsState.load_json(d) is .Ok(loaded_rds) {
-            let snap_rds = loaded_rds.clone()
-            g.rds.with({ mut s => s = loaded_rds })
-            std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b => b.rt.clear(); snap_rds.sync_runtime(mut b.rt) })
-        }
+priv fn FlociGateway.restore_service_slot(g: FlociGateway, slot: ServiceSlot) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } {
+    match slot {
+        .Iam => if g.load_snap("_snap/iam") is .Some(d) { g.iam.with({ mut s => s.import_json(d) }) },
+        .S3 => g.restore_s3(),
+        .Sqs => match g.restore_entities_or_snap("sqs") { .Entities(e) => g.sqs.with({ mut s => s.import_entities(e) }), .Snap(d) => g.sqs.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Sns => match g.restore_entities_or_snap("sns") { .Entities(e) => g.sns.with({ mut s => s.import_entities(e) }), .Snap(d) => g.sns.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Dynamodb => match g.restore_entities_or_snap("dynamodb") { .Entities(e) => g.dynamodb.with({ mut s => s.import_entities(e) }), .Snap(d) => g.dynamodb.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Ssm => match g.restore_entities_or_snap("ssm") { .Entities(e) => g.ssm.with({ mut s => s.import_entities(e) }), .Snap(d) => g.ssm.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Secretsmanager => match g.restore_entities_or_snap("secretsmanager") { .Entities(e) => g.secretsmanager.with({ mut s => s.import_entities(e) }), .Snap(d) => g.secretsmanager.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Kms => match g.restore_entities_or_snap("kms") { .Entities(e) => g.kms.with({ mut s => s.import_entities(e) }), .Snap(d) => g.kms.with({ mut s => s.import_json(d) }), .Empty => () },
+        .Cloudwatch => if g.load_snap("_snap/cloudwatch") is .Some(d) { g.cloudwatch.with({ mut s => s.import_json(d) }) },
+        .Eventbridge => if g.load_snap("_snap/eventbridge") is .Some(d) { g.eventbridge.with({ mut s => s.import_json(d) }) },
+        .Lambda => if g.load_snap("_snap/lambda") is .Some(d) { g.lambda.with({ mut s => s.import_json(d) }) },
+        .Cognito => if g.load_snap("_snap/cognito") is .Some(d) { g.cognito.with({ mut s => s.import_json(d) }) },
+        .Streaming => if g.load_snap("_snap/streaming") is .Some(d) { g.streaming.with({ mut s => s.import_json(d) }) },
+        .Stepfunctions => if g.load_snap("_snap/stepfunctions") is .Some(d) { g.stepfunctions.with({ mut s => s.import_json(d) }) },
+        .Cloudformation => if g.load_snap("_snap/cloudformation") is .Some(d) { g.cloudformation.with({ mut s => s.import_json(d) }) },
+        .Apigateway => if g.load_snap("_snap/apigateway") is .Some(d) { g.apigateway.with({ mut s => s.import_json(d) }) },
+        .Ec2 => if g.load_snap("_snap/ec2") is .Some(d) { g.ec2.with({ mut s => s.import_json(d) }) },
+        .Edge => if g.load_snap("_snap/edge") is .Some(d) { g.edge.with({ mut s => s.import_json(d) }) },
+        .Platform => if g.load_snap("_snap/platform") is .Some(d) { g.platform.with({ mut s => s.import_json(d) }) },
+        .S3Tables => if g.load_snap("_snap/s3tables") is .Some(d) { g.s3tables.with({ mut s => s.import_json(d) }) },
+        .Rds => if g.load_snap("_snap/rds") is .Some(d) {
+            if floci_rds.RdsState.load_json(d) is .Ok(loaded_rds) {
+                let snap_rds = loaded_rds.clone()
+                g.rds.with({ mut s => s = loaded_rds })
+                std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b => b.rt.clear(); snap_rds.sync_runtime(mut b.rt) })
+            }
+        },
+        .Universal => if g.load_snap("_snap/universal") is .Some(d) { g.universal.with({ mut s => s.import_json(d) }) },
+        .Mqtt => if g.load_snap("_snap/mqtt") is .Some(d) { std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b => b.import_json(d) }) },
     }
-    if g.load_snap("_snap/universal") is .Some(d) { g.universal.with({ mut s => s.import_json(d) }) }
-    if g.load_snap("_snap/mqtt") is .Some(d) { std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b => b.import_json(d) }) }
+}
+
+fn FlociGateway.restore_all(g: FlociGateway) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Unix } {
+    for d in SERVICE_SLOT_DESCRIPTORS { g.restore_service_slot(d.slot) }
+    g.refresh_pump_flags()
+}
+
+fn FlociGateway.persist_service_slot(g: FlociGateway, slot: ServiceSlot) needs { std.sys.Fs } {
+    match slot {
+        .Iam => g.put_snap("_snap/iam", g.iam.with({ s => s.export_json() })),
+        .S3 => g.persist_s3_entities(),
+        .Sqs => g.sync_service_entities("sqs", g.sqs.with({ s => s.export_entities() })),
+        .Sns => g.sync_service_entities("sns", g.sns.with({ s => s.export_entities() })),
+        .Dynamodb => g.sync_service_entities("dynamodb", g.dynamodb.with({ s => s.export_entities() })),
+        .Ssm => g.sync_service_entities("ssm", g.ssm.with({ s => s.export_entities() })),
+        .Secretsmanager => g.sync_service_entities("secretsmanager", g.secretsmanager.with({ s => s.export_entities() })),
+        .Kms => g.sync_service_entities("kms", g.kms.with({ s => s.export_entities() })),
+        .Cloudwatch => g.put_snap("_snap/cloudwatch", g.cloudwatch.with({ s => s.export_json() })),
+        .Eventbridge => g.put_snap("_snap/eventbridge", g.eventbridge.with({ s => s.export_json() })),
+        .Lambda => g.put_snap("_snap/lambda", g.lambda.with({ s => s.export_json() })),
+        .Cognito => g.put_snap("_snap/cognito", g.cognito.with({ s => s.export_json() })),
+        .Streaming => g.put_snap("_snap/streaming", g.streaming.with({ s => s.export_json() })),
+        .Stepfunctions => g.put_snap("_snap/stepfunctions", g.stepfunctions.with({ s => s.export_json() })),
+        .Cloudformation => g.put_snap("_snap/cloudformation", g.cloudformation.with({ s => s.export_json() })),
+        .Apigateway => g.put_snap("_snap/apigateway", g.apigateway.with({ s => s.export_json() })),
+        .Ec2 => g.put_snap("_snap/ec2", g.ec2.with({ s => s.export_json() })),
+        .Edge => g.put_snap("_snap/edge", g.edge.with({ s => s.export_json() })),
+        .Platform => g.put_snap("_snap/platform", g.platform.with({ s => s.export_json() })),
+        .S3Tables => g.put_snap("_snap/s3tables", g.s3tables.with({ s => s.export_json() })),
+        .Rds => g.put_snap("_snap/rds", g.rds.with({ s => s.save_json() })),
+        .Universal => g.put_snap("_snap/universal", g.universal.with({ s => s.export_json() })),
+        .Mqtt => g.put_snap("_snap/mqtt", std.sync.Shared.with_mutex<MqttGatewayBridge, str>(g.mqtt_bridge, { b => b.export_json() })),
+    }
 }
 
 pub fn FlociGateway.persist_all(g: FlociGateway) needs { std.sys.Fs } {
     if !g.store_is_persistent() { return }
-    for svc in ["iam", "s3", "sqs", "sns", "dynamodb", "ssm", "secretsmanager", "kms", "cloudwatch", "events", "lambda", "cognito", "streaming", "states", "cloudformation", "apigateway", "ec2", "edge", "platform", "s3tables", "rds", "universal"] {
-        g.persist_service(svc)
-    }
-    g.put_snap("_snap/mqtt", std.sync.Shared.with_mutex<MqttGatewayBridge, str>(g.mqtt_bridge, { b => b.export_json() }))
+    for d in SERVICE_SLOT_DESCRIPTORS { g.persist_service_slot(d.slot) }
 }
 
 fn FlociGateway.persist_service(g: FlociGateway, service: str) needs { std.sys.Fs } {
     if !g.store_is_persistent() { return }
-    match service {
-        "iam" | "sts" => g.put_snap("_snap/iam", g.iam.with({ s => s.export_json() })),
-        "s3" => g.persist_s3_entities(),
-        "sqs" => g.sync_service_entities("sqs", g.sqs.with({ s => s.export_entities() })),
-        "sns" => g.sync_service_entities("sns", g.sns.with({ s => s.export_entities() })),
-        "dynamodb" | "dynamodbstreams" => g.sync_service_entities("dynamodb", g.dynamodb.with({ s => s.export_entities() })),
-        "ssm" => g.sync_service_entities("ssm", g.ssm.with({ s => s.export_entities() })),
-        "secretsmanager" => g.sync_service_entities("secretsmanager", g.secretsmanager.with({ s => s.export_entities() })),
-        "kms" => g.sync_service_entities("kms", g.kms.with({ s => s.export_entities() })),
-        "cloudwatch" | "logs" => g.put_snap("_snap/cloudwatch", g.cloudwatch.with({ s => s.export_json() })),
-        "events" => g.put_snap("_snap/eventbridge", g.eventbridge.with({ s => s.export_json() })),
-        "lambda" => g.put_snap("_snap/lambda", g.lambda.with({ s => s.export_json() })),
-        "cognito" | "cognito-idp" | "cognito-identity" => g.put_snap("_snap/cognito", g.cognito.with({ s => s.export_json() })),
-        "streaming" | "kinesis" | "firehose" | "pipes" | "scheduler" => g.put_snap("_snap/streaming", g.streaming.with({ s => s.export_json() })),
-        "states" | "stepfunctions" => g.put_snap("_snap/stepfunctions", g.stepfunctions.with({ s => s.export_json() })),
-        "cloudformation" => g.put_snap("_snap/cloudformation", g.cloudformation.with({ s => s.export_json() })),
-        "apigateway" | "apigatewayv2" => g.put_snap("_snap/apigateway", g.apigateway.with({ s => s.export_json() })),
-        "ec2" | "elb" | "elasticloadbalancing" | "autoscaling" => g.put_snap("_snap/ec2", g.ec2.with({ s => s.export_json() })),
-        "edge" | "route53" | "route53resolver" | "cloudfront" | "cloudfront-keyvaluestore" | "acm" | "email" | "ses" | "sesv2" => g.put_snap("_snap/edge", g.edge.with({ s => s.export_json() })),
-        "platform" => g.put_snap("_snap/platform", g.platform.with({ s => s.export_json() })),
-        "s3tables" => g.put_snap("_snap/s3tables", g.s3tables.with({ s => s.export_json() })),
-        "rds" | "rds-data" | "docdb" | "neptune" => g.put_snap("_snap/rds", g.rds.with({ s => s.save_json() })),
-        "universal" => g.put_snap("_snap/universal", g.universal.with({ s => s.export_json() })),
-        _ => (),
+    let .Some(d) = resolve_service_slot(service) else { return }
+    g.persist_service_slot(d.slot)
+}
+
+priv fn FlociGateway.reset_service_slot(g: FlociGateway, slot: ServiceSlot) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    match slot {
+        .Iam => g.iam.with({ mut s => s.clear() }),
+        .S3 => g.s3.with({ mut s => s.clear() }),
+        .Sqs => g.sqs.with({ mut s => s.clear() }),
+        .Sns => g.sns.with({ mut s => s.clear() }),
+        .Dynamodb => g.dynamodb.with({ mut s => s.clear() }),
+        .Ssm => g.ssm.with({ mut s => s.clear() }),
+        .Secretsmanager => g.secretsmanager.with({ mut s => s.clear() }),
+        .Kms => g.kms.with({ mut s => s.clear() }),
+        .Cloudwatch => g.cloudwatch.with({ mut s => s.clear() }),
+        .Eventbridge => g.eventbridge.with({ mut s => s.clear() }),
+        .Lambda => g.lambda.with({ mut s => s.shutdown_containers(); s.clear() }),
+        .Cognito => g.cognito.with({ mut s => s.clear() }),
+        .Streaming => g.streaming.with({ mut s => s.clear() }),
+        .Stepfunctions => g.stepfunctions.with({ mut s => s.clear() }),
+        .Cloudformation => g.cloudformation.with({ mut s => s.clear() }),
+        .Apigateway => g.apigateway.with({ mut s => s.clear() }),
+        .Ec2 => g.ec2.with({ mut s => s.clear() }),
+        .Edge => g.edge.with({ mut s => s.clear() }),
+        .Platform => g.platform.with({ mut s => s.clear() }),
+        .S3Tables => g.s3tables.with({ mut s => s.clear() }),
+        .Rds => g.rds.with({ mut s => s = floci_rds.RdsState.new(122u64) }),
+        .Universal => g.universal.with({ mut s => s.clear() }),
+        .Mqtt => std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b => b.clear() }),
     }
 }
 
 pub fn FlociGateway.reset_state(g: FlociGateway) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let cfg_snap = g.config()
-    g.iam.with({ mut s => s.clear() }); g.s3.with({ mut s => s.clear() }); g.sqs.with({ mut s => s.clear() })
-    g.sns.with({ mut s => s.clear() }); g.dynamodb.with({ mut s => s.clear() }); g.ssm.with({ mut s => s.clear() })
-    g.secretsmanager.with({ mut s => s.clear() }); g.kms.with({ mut s => s.clear() }); g.cloudwatch.with({ mut s => s.clear() })
-    g.eventbridge.with({ mut s => s.clear() }); g.lambda.with({ mut s => s.shutdown_containers(); s.clear() })
-    g.containers.with({ mut c => c.shutdown_all(cfg_snap) })
-    g.cognito.with({ mut s => s.clear() }); g.streaming.with({ mut s => s.clear() }); g.stepfunctions.with({ mut s => s.clear() })
-    g.cloudformation.with({ mut s => s.clear() }); g.apigateway.with({ mut s => s.clear() }); g.ec2.with({ mut s => s.clear() })
-    g.edge.with({ mut s => s.clear() }); g.platform.with({ mut s => s.clear() }); g.s3tables.with({ mut s => s.clear() })
-    g.rds.with({ mut s => s = floci_rds.RdsState.new(122u64) }); g.universal.with({ mut s => s.clear() })
-    std.sync.Shared.with_mutex<MqttGatewayBridge, ()>(g.mqtt_bridge, { mut b => b.clear() })
+    for d in SERVICE_SLOT_DESCRIPTORS {
+        g.reset_service_slot(d.slot)
+        if d.slot is .Lambda { g.containers.with({ mut c => c.shutdown_all(cfg_snap) }) }
+    }
     std.sync.Shared.with_mutex<WsHub, ()>(g.ws_hub, { mut h => h.clear() })
     std.sync.Shared.with_mutex<PgRuntimeBridge, ()>(g.rds_bridge, { mut b => b.rt.clear() })
     g.sync_rds_iam_creds()
+    g.refresh_pump_flags()
     g.store.with({ mut st => let _ = try st.clear_all() })
 }
 
@@ -344,23 +492,23 @@ priv fn format_protocol_error(claim: floci_core.ProtocolClaim, err: floci_core.A
     }
 }
 
-fn FlociGateway.resolve_request_caller(g: FlociGateway, req: floci_core.AwsRequest, cfg_snap: floci_core.EmulatorConfig, now_ms: i64) -> floci_core.CallerContext {
+fn FlociGateway.resolve_request_caller(g: FlociGateway, req: floci_core.AwsRequest, now_ms: i64) -> floci_core.CallerContext {
     let sig = floci_core.extract_sigv4(req)
+    let (default_region, default_account_id, base) = g.settings.with({ s => (s.default_region.clone(), s.default_account_id.clone(), s.base_url.clone()) })
     let akid = match sig { .Some(i) => if !i.access_key_id.is_empty() { i.access_key_id.clone() } else { "test" }, .None => req.caller.access_key_id.clone() }
     let eff_region = match sig {
-        .Some(i) => if !i.aws_region.is_empty() { i.aws_region.clone() } else { cfg_snap.default_region.clone() },
-        .None => if !req.caller.aws_region.is_empty() { req.caller.aws_region.clone() } else { cfg_snap.default_region.clone() },
+        .Some(i) => if !i.aws_region.is_empty() { i.aws_region.clone() } else { default_region.clone() },
+        .None => if !req.caller.aws_region.is_empty() { req.caller.aws_region.clone() } else { default_region.clone() },
     }
     let sig_svc = match sig { .Some(i) => i.service.clone(), .None => req.caller.signing_service.clone() }
     let token_opt: Option<str> = if req.header("x-amz-security-token") is .Some(t) { .Some(t) }
         else if !req.raw_query.is_empty() {
             if req.query_params().get("X-Amz-Security-Token") is .Some(t) { .Some(t) } else { req.caller.session_token.clone() }
         } else { req.caller.session_token.clone() }
-    let caller = g.iam.with({ s => s.resolve_caller(akid, token_opt, cfg_snap.default_account_id, eff_region) })
+    let caller = g.iam.with({ s => s.resolve_caller(akid, token_opt, default_account_id, eff_region) })
     caller.now_epoch_ms = now_ms
     caller.request_id = g.next_uuid()
     caller.signing_service = sig_svc
-    let base = cfg_snap.effective_base_url()
     caller.base_url = match req.header("x-floci-proto") {
         .Some("https") => if base.starts_with("http://") { "https://${base[7u64..base.len()]}" } else { base },
         .Some("http") => if base.starts_with("https://") { "http://${base[8u64..base.len()]}" } else { base },
@@ -519,6 +667,7 @@ priv fn build_sqs_lambda_event_json(msgs: Vec<floci_sqs.SqsPolledMessage>) -> st
 }
 
 pub fn FlociGateway.pump_sqs_esms(g: FlociGateway, now_ms: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    if !g.has_sqs_esms() { return }
     for esm in g.lambda.with({ mut s => s.list_enabled_esms() }) {
         if !esm.event_source_arn.contains(":sqs:") { continue }
         let msgs = g.sqs.with({ mut s => s.poll_by_arn(esm.event_source_arn, if esm.batch_size > 0i64 { esm.batch_size.to_u64() } else { 10u64 }, now_ms) })
@@ -590,8 +739,10 @@ priv fn is_platform_service(svc: str) -> bool {
 }
 
 fn FlociGateway.dispatch_universal_or_unsupported(g: FlociGateway, claim: floci_core.ProtocolClaim, req: floci_core.AwsRequest) -> floci_core.AwsResponse needs { std.sys.Fs } {
-    if g.universal.with({ mut s => s.supports_service(claim.service) }) {
-        let r = g.universal.with({ mut s => s.handle(claim.service, claim.operation, claim.protocol, req) })
+    let handled: Option<floci_core.AwsResponse> = g.universal.with({ mut s =>
+        if s.supports_service(claim.service) { .Some(s.handle(claim.service, claim.operation, claim.protocol, req)) } else { .None }
+    })
+    if handled is .Some(r) {
         g.persist_service("universal")
         return r
     }

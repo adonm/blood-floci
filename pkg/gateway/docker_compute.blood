@@ -178,20 +178,23 @@ priv fn ecs_task_dto(task: floci_platform.EcsTask, ctrs_opt: Option<Vec<EcsConta
     }
 }
 
-pub fn ContainerBackendManager.start_ecs_tasks_for_response(
-    mut m: ContainerBackendManager, cfg: floci_core.EmulatorConfig,
-    mut platform: floci_platform.PlatformState, move resp: floci_core.AwsResponse, req_id: str,
-) -> floci_core.AwsResponse needs { std.sys.Net, std.sys.Unix } {
-    let .Some(client) = (match m.resolve_for_mode(cfg, cfg.effective_ecs_backend()) {
-        .Ok(v) => v, .Err(msg) => return floci_core.AwsError.new("ServerException", msg, 500u16).to_json_response("application/x-amz-json-1.1", req_id),
-    }) else { return resp }
-    let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
-    let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
-    if items.len() == 0u64 { return resp }
-    let (reach, base_url) = (m.host_reachability(cfg, client), cfg.effective_base_url())
-    let enriched: Vec<EcsTaskDto> = []
-    let failures: Vec<EcsFailureDto> = []
+priv struct EcsRunPlan {
+    pub task_key: str,
+    pub task: floci_platform.EcsTask,
+    pub td_defs_json: Option<str>,
+}
 
+priv struct EcsRunResult {
+    pub task_key: str,
+    pub task: floci_platform.EcsTask,
+    pub enriched: Option<EcsTaskDto>,
+    pub failure: Option<EcsFailureDto>,
+    pub slot_containers: Option<Vec<EcsContainerInstance>>,
+    pub container_ids: Vec<str>,
+}
+
+priv fn ecs_build_run_plans(platform: floci_platform.PlatformState, items: Vec<std.json.Value>) -> Vec<EcsRunPlan> {
+    let plans: Vec<EcsRunPlan> = []
     for i in 0u64..items.len() {
         let task_arn = floci_core.json_str_or(items[i], "taskArn", "")
         let found_task: Option<(str, floci_platform.EcsTask)> = .None
@@ -199,15 +202,32 @@ pub fn ContainerBackendManager.start_ecs_tasks_for_response(
         let .Some((tkey, task)) = found_task else { continue }
         let found_td: Option<floci_platform.EcsTaskDefinition> = .None
         for pair in platform.containers.ecs_task_defs.entries() { if pair.1.arn == task.task_definition_arn { found_td = .Some(pair.1.clone()); break } }
-        let .Some(td) = found_td else { enriched.push(ecs_task_dto(task, .None)); continue }
+        let td_json: Option<str> = match found_td { .Some(td) => .Some(td.container_definitions_json.clone()), .None => .None }
+        plans.push(EcsRunPlan { task_key: tkey, task: task.clone(), td_defs_json: td_json })
+    }
+    plans
+}
+
+priv fn ecs_execute_run_plans(
+    client: docker.DockerClient, reach: docker.ContainerHostReachability, base_url: str, instance_id: str, plans: Vec<EcsRunPlan>,
+) -> Vec<EcsRunResult> needs { std.sys.Net, std.sys.Unix } {
+    let results: Vec<EcsRunResult> = []
+    for plan in plans {
+        let .Some(defs_json) = plan.td_defs_json else {
+            results.push(EcsRunResult {
+                task_key: plan.task_key.clone(), task: plan.task.clone(), enriched: .Some(ecs_task_dto(plan.task, .None)),
+                failure: .None, slot_containers: .None, container_ids: [],
+            })
+            continue
+        }
         let (instances, cids): (Vec<EcsContainerInstance>, Vec<str>) = ([], [])
         let failure_reason = ""
-        for cdef in parse_ecs_container_defs(td.container_definitions_json) {
+        for cdef in parse_ecs_container_defs(defs_json) {
             let resolved_img = match try client.ensure_image(cdef.image) {
                 .Ok(img) => img,
                 .Err(e) => { failure_reason = "failed to pull image ${cdef.image}: $e"; break },
             }
-            let spec = build_ecs_container_spec(cdef, resolved_img, reach, base_url, task.aws_region, m.instance_id, task.cluster_name, task.task_id)
+            let spec = build_ecs_container_spec(cdef, resolved_img, reach, base_url, plan.task.aws_region, instance_id, plan.task.cluster_name, plan.task.task_id)
             let cid = match try client.create_container(spec) {
                 .Ok(c) => c,
                 .Err(e) => { failure_reason = "failed to create container ${cdef.name}: $e"; break },
@@ -221,74 +241,237 @@ pub fn ContainerBackendManager.start_ecs_tasks_for_response(
             instances.push(EcsContainerInstance {
                 name: cdef.name.clone(), container_id: cid, image: resolved_img, host_ports: hports,
                 log_group: cdef.awslogs_group.clone(),
-                log_stream: if !cdef.awslogs_group.is_empty() { "${cdef.awslogs_prefix}/${cdef.name}/${task.task_id}" } else { "" },
+                log_stream: if !cdef.awslogs_group.is_empty() { "${cdef.awslogs_prefix}/${cdef.name}/${plan.task.task_id}" } else { "" },
                 last_log_unix_secs: 0i64, last_status: "RUNNING", exit_code: .None,
             })
         }
         if !failure_reason.is_empty() {
             for cid in cids { stop_and_remove_quiet(client, cid) }
-            let _ = platform.containers.ecs_tasks.remove(tkey.clone())
-            failures.push(EcsFailureDto { arn: task.arn.clone(), reason: failure_reason.clone() })
+            results.push(EcsRunResult {
+                task_key: plan.task_key.clone(), task: plan.task.clone(), enriched: .None,
+                failure: .Some(EcsFailureDto { arn: plan.task.arn.clone(), reason: failure_reason.clone() }),
+                slot_containers: .None, container_ids: [],
+            })
             continue
         }
-        enriched.push(ecs_task_dto(task, .Some(instances.clone())))
-        m.ecs_tasks.push_linear(ManagedSlot {
-            key: tkey, container_ids: cids, work_dir: "",
-            meta: EcsTaskMeta { cluster_name: task.cluster_name.clone(), task_id: task.task_id.clone(), task_arn: task.arn.clone(), account_id: task.account_id.clone(), aws_region: task.aws_region.clone(), containers: instances },
+        results.push(EcsRunResult {
+            task_key: plan.task_key.clone(), task: plan.task.clone(),
+            enriched: .Some(ecs_task_dto(plan.task, .Some(instances.clone()))),
+            failure: .None, slot_containers: .Some(instances.clone()), container_ids: cids,
         })
     }
+    results
+}
+
+priv fn ecs_apply_run_results(
+    mut m: ContainerBackendManager, mut platform: floci_platform.PlatformState, results: Vec<EcsRunResult>,
+) -> (Vec<EcsTaskDto>, Vec<EcsFailureDto>) {
+    let enriched: Vec<EcsTaskDto> = []
+    let failures: Vec<EcsFailureDto> = []
+    for r in results {
+        if r.failure is .Some(f) {
+            failures.push(f.clone())
+            let _ = platform.containers.ecs_tasks.remove(r.task_key.clone())
+        }
+        if r.enriched is .Some(d) { enriched.push(d.clone()) }
+        if r.slot_containers is .Some(ctrs) {
+            m.ecs_tasks.push_linear(ManagedSlot {
+                key: r.task_key.clone(), container_ids: r.container_ids.clone(), work_dir: "",
+                meta: EcsTaskMeta {
+                    cluster_name: r.task.cluster_name.clone(), task_id: r.task.task_id.clone(), task_arn: r.task.arn.clone(),
+                    account_id: r.task.account_id.clone(), aws_region: r.task.aws_region.clone(), containers: ctrs.clone(),
+                },
+            })
+        }
+    }
+    (enriched, failures)
+}
+
+/// Starts ECS task containers for a `RunTask`/`StartTask` response. Kept as a single-lock utility
+/// for direct state tests; gateway dispatch uses [[FlociGateway.apply_ecs_run_task_hook]] so Docker
+/// I/O runs without service locks held.
+pub fn ContainerBackendManager.start_ecs_tasks_for_response(
+    mut m: ContainerBackendManager, cfg: floci_core.EmulatorConfig,
+    mut platform: floci_platform.PlatformState, move resp: floci_core.AwsResponse, req_id: str,
+) -> floci_core.AwsResponse needs { std.sys.Net, std.sys.Unix } {
+    let .Some(client) = (match m.resolve_for_mode(cfg, cfg.effective_ecs_backend()) {
+        .Ok(v) => v, .Err(msg) => return floci_core.AwsError.new("ServerException", msg, 500u16).to_json_response("application/x-amz-json-1.1", req_id),
+    }) else { return resp }
+    let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
+    let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
+    if items.len() == 0u64 { return resp }
+    let (reach, base_url, instance_id) = (m.host_reachability(cfg, client), cfg.effective_base_url(), m.instance_id.clone())
+    let item_vec: Vec<std.json.Value> = []
+    for i in 0u64..items.len() { item_vec.push(items[i].clone()) }
+    let plans = ecs_build_run_plans(platform, item_vec)
+    let results = ecs_execute_run_plans(client, reach, base_url, instance_id, plans)
+    let (enriched, failures) = ecs_apply_run_results(mut m, mut platform, results)
     floci_core.ok_amz11(EcsTasksRespDto { tasks: enriched, failures }, req_id)
 }
 
-pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
-    mut m: ContainerBackendManager, cfg: floci_core.EmulatorConfig,
-    mut platform: floci_platform.PlatformState, mut cw: floci_cloudwatch.CloudWatchState,
-    move resp: floci_core.AwsResponse, req_id: str, now_ms: i64,
-) -> floci_core.AwsResponse needs { std.sys.Net, std.sys.Unix } {
-    if m.ecs_tasks.is_empty_linear() { return resp }
-    let .Some(client) = m.resolve_client(cfg) else { return resp }
+/// Gateway RunTask/StartTask hook: snapshots platform task plans under brief locks, performs all
+/// Docker pull/create/start/inspect I/O with no state locks held, then re-acquires
+/// containers -> platform to apply slot/cleanup updates.
+pub fn FlociGateway.apply_ecs_run_task_hook(
+    g: FlociGateway, cfg: floci_core.EmulatorConfig, move resp: floci_core.AwsResponse, req_id: str,
+) -> floci_core.AwsResponse needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
+    let (client_opt, err_msg, reach_opt, instance_id): (Option<docker.DockerClient>, str, Option<docker.ContainerHostReachability>, str) = g.containers.with({ mut c =>
+        match c.resolve_for_mode(cfg, cfg.effective_ecs_backend()) {
+            .Err(msg) => (.None, msg.clone(), .None, ""),
+            .Ok(.None) => (.None, "", .None, ""),
+            .Ok(.Some(client)) => (.Some(client.clone()), "", .Some(c.host_reachability(cfg, client)), c.instance_id.clone()),
+        }
+    })
+    if !err_msg.is_empty() {
+        return floci_core.AwsError.new("ServerException", err_msg, 500u16).to_json_response("application/x-amz-json-1.1", req_id)
+    }
+    let .Some(client) = client_opt else { return resp }
+    let .Some(reach) = reach_opt else { return resp }
+    let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
+    let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
+    if items.len() == 0u64 { return resp }
+    let item_vec: Vec<std.json.Value> = []
+    for i in 0u64..items.len() { item_vec.push(items[i].clone()) }
+    let plans = g.platform.with({ p => ecs_build_run_plans(p, item_vec) })
+    let results = ecs_execute_run_plans(client, reach, cfg.effective_base_url(), instance_id, plans)
+    let (enriched, failures) = g.containers.with({ mut c => g.platform.with({ mut p => ecs_apply_run_results(mut c, mut p, results) }) })
+    floci_core.ok_amz11(EcsTasksRespDto { tasks: enriched, failures }, req_id)
+}
+
+priv struct EcsDescribeSlot {
+    pub account_id: str, pub aws_region: str, pub containers: Vec<EcsContainerInstance>,
+}
+
+priv enum EcsDescribeSnap {
+    Original,
+    Task { task: floci_platform.EcsTask, key: str, slot: Option<EcsDescribeSlot> },
+}
+
+priv enum EcsDescribeOutput {
+    Original(std.json.Value),
+    Task { task: floci_platform.EcsTask, ctrs_opt: Option<Vec<EcsContainerInstance>> },
+}
+
+priv struct EcsSlotUpdate { pub key: str, pub containers: Vec<EcsContainerInstance> }
+priv struct EcsLogBatch {
+    pub account_id: str, pub aws_region: str, pub log_group: str, pub log_stream: str,
+    pub out_s: str, pub err_s: str, pub now_ms: i64,
+}
+
+/// Gateway DescribeTasks hook: snapshots platform/container state under locks, performs Docker
+/// inspect/log I/O with NO state locks held, then re-acquires containers -> platform -> cloudwatch
+/// to apply container metadata, stopped status, and log ingestion.
+pub fn FlociGateway.apply_ecs_describe_tasks_hook(
+    g: FlociGateway, cfg: floci_core.EmulatorConfig, move resp: floci_core.AwsResponse, req_id: str, now_ms: i64,
+) -> floci_core.AwsResponse needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
+    let (has_slots, client_opt): (bool, Option<docker.DockerClient>) = g.containers.with({ mut c =>
+        if c.ecs_tasks.is_empty_linear() { (false, .None) } else { (true, c.resolve_client(cfg)) }
+    })
+    if !has_slots { return resp }
+    let .Some(client) = client_opt else { return resp }
     let .Some(root) = floci_core.parse_json(resp.body) else { return resp }
     let .Some(.List { items }) = floci_core.json_get(root, "tasks") else { return resp }
     let failures_val = floci_core.json_get(root, "failures")
-
+    let task_arns: Vec<str> = []
+    for i in 0u64..items.len() { task_arns.push(floci_core.json_str_or(items[i], "taskArn", "")) }
+    let snaps: Vec<EcsDescribeSnap> = g.containers.with({ c =>
+        g.platform.with({ p =>
+            let out: Vec<EcsDescribeSnap> = []
+            for arn in task_arns {
+                let found_key = ""
+                let found_task: Option<floci_platform.EcsTask> = .None
+                for pair in p.containers.ecs_tasks.entries() { if pair.1.arn == arn { found_key = pair.0.clone(); found_task = .Some(pair.1.clone()); break } }
+                if found_key.is_empty() || found_task is .None { out.push(EcsDescribeSnap.Original); continue }
+                let .Some(task) = found_task else { out.push(EcsDescribeSnap.Original); continue }
+                let slot_opt: Option<EcsDescribeSlot> = if slot_find(c.ecs_tasks, found_key) is .Some(tidx) {
+                    .Some(EcsDescribeSlot {
+                        account_id: c.ecs_tasks[tidx].meta.account_id.clone(),
+                        aws_region: c.ecs_tasks[tidx].meta.aws_region.clone(),
+                        containers: c.ecs_tasks[tidx].meta.containers.clone(),
+                    })
+                } else { .None }
+                out.push(EcsDescribeSnap.Task { task, key: found_key, slot: slot_opt })
+            }
+            out
+        })
+    })
+    let now_secs = now_ms / 1000i64
+    let outputs: Vec<EcsDescribeOutput> = []
+    let slot_updates: Vec<EcsSlotUpdate> = []
+    let stop_updates: Vec<str> = []
+    let log_batches: Vec<EcsLogBatch> = []
+    for i in 0u64..snaps.len() {
+        match snaps[i] {
+            .Original => outputs.push(EcsDescribeOutput.Original(items[i].clone())),
+            .Task { task, key, slot } => {
+                let task_out = task.clone()
+                let ctrs_opt: Option<Vec<EcsContainerInstance>> = match slot {
+                    .None => .None,
+                    .Some(sl) => {
+                        let any_running = false
+                        let updated: Vec<EcsContainerInstance> = []
+                        for c in sl.containers {
+                            let nc = c.clone()
+                            if (try client.inspect_container(nc.container_id)) is .Ok(info) {
+                                if info.running { any_running = true; nc.last_status = "RUNNING" }
+                                else { nc.last_status = "STOPPED"; nc.exit_code = .Some(info.exit_code) }
+                            }
+                            if !nc.log_group.is_empty() {
+                                if (try client.container_logs_since(nc.container_id, nc.last_log_unix_secs)) is .Ok((os, es)) {
+                                    log_batches.push(EcsLogBatch {
+                                        account_id: sl.account_id.clone(), aws_region: sl.aws_region.clone(),
+                                        log_group: nc.log_group.clone(), log_stream: nc.log_stream.clone(),
+                                        out_s: os, err_s: es, now_ms: now_ms,
+                                    })
+                                    nc.last_log_unix_secs = now_secs
+                                }
+                            }
+                            updated.push(nc)
+                        }
+                        slot_updates.push(EcsSlotUpdate { key: key.clone(), containers: updated.clone() })
+                        if !any_running && !updated.is_empty() {
+                            task_out.last_status = "STOPPED"
+                            if task_out.stopped_reason.is_empty() { task_out.stopped_reason = "Essential container in task exited" }
+                            stop_updates.push(key.clone())
+                        }
+                        .Some(updated)
+                    }
+                }
+                outputs.push(EcsDescribeOutput.Task { task: task_out, ctrs_opt })
+            }
+        }
+    }
+    g.containers.with({ mut c =>
+        g.platform.with({ mut p =>
+            g.cloudwatch.with({ mut cw =>
+                for u in slot_updates {
+                    if slot_find(c.ecs_tasks, u.key) is .Some(tidx) { c.ecs_tasks[tidx].meta.containers = u.containers.clone() }
+                }
+                for key in stop_updates {
+                    if p.containers.ecs_tasks.lookup_str(key) is .Some(task) {
+                        let nt = task.clone()
+                        nt.last_status = "STOPPED"
+                        if nt.stopped_reason.is_empty() { nt.stopped_reason = "Essential container in task exited" }
+                        let _ = p.containers.ecs_tasks.put(key.clone(), nt)
+                    }
+                }
+                for lb in log_batches {
+                    ingest_container_logs_to_cw(mut cw, lb.account_id, lb.aws_region, lb.log_group, lb.log_stream, lb.out_s, lb.err_s, lb.now_ms)
+                }
+            })
+        })
+    })
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("tasks")
     w.begin_array()
-    let now_secs = now_ms / 1000i64
-    for i in 0u64..items.len() {
-        let task_arn = floci_core.json_str_or(items[i], "taskArn", "")
-        let found_key = ""
-        for pair in platform.containers.ecs_tasks.entries() { if pair.1.arn == task_arn { found_key = pair.0.clone(); break } }
-        if found_key.is_empty() { floci_core.write_json_value(mut w, items[i]); continue }
-        let .Some(task) = platform.containers.ecs_tasks.lookup_str(found_key) else { continue }
-        let ctrs_opt: Option<Vec<EcsContainerInstance>> = if slot_find(m.ecs_tasks, found_key) is .Some(tidx) {
-            let any_running = false
-            let updated: Vec<EcsContainerInstance> = []
-            let (acct_id, reg_id) = (m.ecs_tasks[tidx].meta.account_id.clone(), m.ecs_tasks[tidx].meta.aws_region.clone())
-            for c in m.ecs_tasks[tidx].meta.containers {
-                let nc = c.clone()
-                if (try client.inspect_container(nc.container_id)) is .Ok(info) {
-                    if info.running { any_running = true; nc.last_status = "RUNNING" }
-                    else { nc.last_status = "STOPPED"; nc.exit_code = .Some(info.exit_code) }
-                }
-                if !nc.log_group.is_empty() {
-                    if (try client.container_logs_since(nc.container_id, nc.last_log_unix_secs)) is .Ok((os, es)) {
-                        ingest_container_logs_to_cw(mut cw, acct_id, reg_id, nc.log_group, nc.log_stream, os, es, now_ms)
-                        nc.last_log_unix_secs = now_secs
-                    }
-                }
-                updated.push(nc)
+    for out in outputs {
+        match out {
+            .Original(v) => floci_core.write_json_value(mut w, v),
+            .Task { task, ctrs_opt } => {
+                if floci_core.parse_json_str(floci_core.json_encode_str(ecs_task_dto(task, ctrs_opt))) is .Some(jv) { floci_core.write_json_value(mut w, jv) }
             }
-            m.ecs_tasks[tidx].meta.containers = updated.clone()
-            if !any_running && !updated.is_empty() {
-                task.last_status = "STOPPED"
-                if task.stopped_reason.is_empty() { task.stopped_reason = "Essential container in task exited" }
-                let _ = platform.containers.ecs_tasks.put(found_key.clone(), task.clone())
-            }
-            .Some(updated)
-        } else { .None }
-        if floci_core.parse_json_str(floci_core.json_encode_str(ecs_task_dto(task, ctrs_opt))) is .Some(jv) { floci_core.write_json_value(mut w, jv) }
+        }
     }
     w.end_array()
     w.key("failures")
@@ -297,12 +480,21 @@ pub fn ContainerBackendManager.enrich_ecs_describe_tasks(
     floci_core.AwsResponse.json_amz11(200u16, w.finish()).with_request_id(req_id)
 }
 
-pub fn ContainerBackendManager.stop_ecs_task_by_arn(
-    mut m: ContainerBackendManager, cfg: floci_core.EmulatorConfig, task_arn: str,
+/// Gateway StopTask hook: detaches the task slot and resolves the client briefly under the
+/// containers lock, then stops/removes the containers with no state lock held.
+pub fn FlociGateway.apply_ecs_stop_task_hook(
+    g: FlociGateway, cfg: floci_core.EmulatorConfig, task_arn: str,
 ) needs { std.sys.Net, std.sys.Unix } {
-    let key = ""
-    for i in 0u64..m.ecs_tasks.len_linear() { if m.ecs_tasks[i].meta.task_arn == task_arn { key = m.ecs_tasks[i].key.clone(); break } }
-    if !key.is_empty() { if slot_take(mut m.ecs_tasks, key) is .Some(slot) { slot.close_containers(m.resolve_client(cfg)) } }
+    let key = g.containers.with({ c =>
+        let found = ""
+        for i in 0u64..c.ecs_tasks.len_linear() { if c.ecs_tasks[i].meta.task_arn == task_arn { found = c.ecs_tasks[i].key.clone(); break } }
+        found
+    })
+    if key.is_empty() { return }
+    let client_opt = g.containers.with({ mut m => m.resolve_client(cfg) })
+    if g.containers.with({ mut m => slot_take(mut m.ecs_tasks, key) }) is .Some(slot) {
+        slot.close_containers(client_opt)
+    }
 }
 
 // ---------------------------------------------------------------------------

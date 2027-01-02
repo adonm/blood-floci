@@ -5,44 +5,98 @@ fn map_http_method(m: http.Method) -> floci_core.AwsMethod {
     match m { .Head => .Head, .Post => .Post, .Put => .Put, .Delete => .Delete, .Patch => .Patch, .Options => .Options, _ => .Get }
 }
 
-fn parse_raw_headers(rx: [u8], span: std.bytes.Span) -> Vec<floci_core.Header> {
+priv struct ParsedRawHeaders {
+    pub headers: Vec<floci_core.Header>,
+    pub host: Option<str>,
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn trim_byte_range(rx: [u8], from: u64, to: u64) -> (u64, u64) {
+    let s = from
+    while s < to && is_ws_byte(rx[s]) { s += 1u64 }
+    let e = to
+    while e > s && is_ws_byte(rx[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+/// Parses HTTP/1.1 header lines straight from the receive byte slice using spans (no whole-block
+/// copy or UTF-8 re-encode). Returns parsed headers and the first `Host` value when present.
+priv fn parse_raw_headers(rx: [u8], span: std.bytes.Span) -> ParsedRawHeaders {
     let out: Vec<floci_core.Header> = []
+    let host: Option<str> = .None
     let (start, end) = (span.off.to_u64(), span.off.to_u64() + span.len.to_u64())
-    if start >= rx.len() || end > rx.len() || start >= end { return out }
-    provide { std.mem.Arena } {
-        let scratch = std.slice.new<u8>(end - start, 0u8)
-        for i in 0u64..(end - start) { scratch[i] = rx[start + i] }
-        if (try std.text.from_utf8_slice(scratch)) is .Ok(text) {
-            for line in text.lines() {
-                let t = line.trim()
-                if t.is_empty() { continue }
-                let .Ok(c) = try t.find(":") else { continue }
-                let name = t[0..c].trim()
-                if !name.is_empty() { out.push(floci_core.Header { name, value: t[(c + 1u64)..t.len()].trim() }) }
+    if start >= rx.len() || end > rx.len() || start >= end { return ParsedRawHeaders { headers: out, host } }
+    if !std.bytes.is_valid_utf8_range(rx, start, end) { return ParsedRawHeaders { headers: out, host } }
+    let pos = start
+    while pos < end {
+        let line_end = pos
+        while line_end < end && rx[line_end] != 10u8 { line_end += 1u64 }
+        let (ls, le) = trim_byte_range(rx, pos, line_end)
+        if ls < le {
+            let colon = ls
+            while colon < le && rx[colon] != 58u8 { colon += 1u64 }
+            if colon < le {
+                let (ns, ne) = trim_byte_range(rx, ls, colon)
+                if ns < ne {
+                    let (vs, ve) = trim_byte_range(rx, colon + 1u64, le)
+                    let name = std.text.from_utf8_slice(rx[ns..ne]) catch { std.Malformed { .. } => { pos = if line_end < end { line_end + 1u64 } else { end }; continue } }
+                    let value = std.text.from_utf8_slice(rx[vs..ve]) catch { std.Malformed { .. } => { pos = if line_end < end { line_end + 1u64 } else { end }; continue } }
+                    if host is .None && std.bytes.eq_ignore_ascii_case(rx, ns, ne, "host") { host = .Some(value.clone()) }
+                    out.push(floci_core.Header { name, value })
+                }
             }
         }
+        pos = if line_end < end { line_end + 1u64 } else { end }
     }
-    out
+    ParsedRawHeaders { headers: out, host }
+}
+
+priv fn valid_http_header_pair(name: str, value: str) -> bool {
+    name.len() > 0u64
+        && http.token_end(name, 0u64, name.len()) == name.len()
+        && http.field_value_end(value, 0u64, value.len()) == value.len()
+}
+
+priv fn classify_aws_header(name: str) -> u8 {
+    if name.len() == 14u64 {
+        if floci_core.eq_ascii_ci(name, "content-length") { return 1u8 }
+    } else if name.len() == 12u64 {
+        if floci_core.eq_ascii_ci(name, "content-type") { return 2u8 }
+    }
+    0u8
 }
 
 pub fn aws_to_http_response_for_method(move resp: floci_core.AwsResponse, is_head: bool) -> http.Response {
     let floci_core.AwsResponse { status, headers, body } = move resp
-    let head_cl: Option<u64> = if is_head && body.is_empty() {
-        let found: Option<u64> = .None
-        for h in headers {
-            if floci_core.eq_ascii_ci(h.name, "content-length") {
-                let p: Option<u64> = try std.num.parse_u64(h.value.trim())
-                if p is .Some(n) { found = .Some(n) }
-            }
-        }
-        found
-    } else { .None }
-    let out = if head_cl is .Some(n) { let r = http.Response.empty(status); r.body = http.Body.SizedEmpty(n); r }
-        else if body.is_empty() { http.Response.empty(status) }
-        else { http.Response.bytes(status, move body) }
+    let head_cl: Option<u64> = .None
+    let out = http.Response.empty(status)
+    if headers.len() > 0u64 { out.headers = std.text.with_capacity(headers.len() * 40u64) }
+    let want_cl = is_head && body.is_empty()
     for h in headers {
-        if floci_core.eq_ascii_ci(h.name, "content-type") { out = out.with_content_type(h.value) }
-        else if !floci_core.eq_ascii_ci(h.name, "content-length") { out = out.with_added_header(h.name, h.value) }
+        match classify_aws_header(h.name) {
+            1u8 => if want_cl {
+                let p: Option<u64> = try std.num.parse_u64(h.value.trim())
+                if p is .Some(n) { head_cl = .Some(n) }
+            },
+            2u8 => out = out.with_content_type(h.value),
+            _ => {
+                if valid_http_header_pair(h.name, h.value) {
+                    out.headers.push(h.name)
+                    out.headers.push(": ")
+                    out.headers.push(h.value)
+                    out.headers.push("\r\n")
+                }
+            },
+        }
+    }
+    if head_cl is .Some(n) { out.body = http.Body.SizedEmpty(n) }
+    else if body.is_empty() { }
+    else {
+        out.body = http.Body.Bytes(move body)
+        if out.content_type.is_empty() { out.content_type = "application/octet-stream" }
     }
     out
 }
