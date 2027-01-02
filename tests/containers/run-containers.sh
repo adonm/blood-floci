@@ -33,7 +33,7 @@ fi
 
 echo "==> Using container runtime: ${RUNTIME:-unknown} (socket: ${SOCKET})"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp/opencode}/floci-containers-e2e.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/floci-containers-e2e.XXXXXX")"
 FLOCI_PID=""
 cleanup() {
   local rc=$?

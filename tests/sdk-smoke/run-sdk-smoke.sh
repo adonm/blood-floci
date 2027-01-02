@@ -12,7 +12,7 @@ if [[ ! -x "${BIN}" ]]; then
   exit 1
 fi
 
-LOG_FILE="$(mktemp "${TMPDIR:-/tmp/opencode}/floci-sdk-smoke.XXXXXX.log")"
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/floci-sdk-smoke.XXXXXX.log")"
 FLOCI_PID=""
 cleanup() {
   local rc=$?

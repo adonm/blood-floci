@@ -12,7 +12,7 @@ if [[ ! -x "${BIN}" ]]; then
   exit 1
 fi
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp/opencode}/floci-cdk-e2e.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/floci-cdk-e2e.XXXXXX")"
 FLOCI_PID=""
 cleanup() {
   local rc=$?
