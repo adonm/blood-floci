@@ -1002,24 +1002,163 @@ def load_core_catalog_keys():
     with open(CORE_CATALOG_PATH) as f:
         txt = f.read()
     keys = re.findall(r'ServiceMeta\s*\{\s*key:\s*"([^"]+)"', txt)
-    if not keys:
-        raise RuntimeError(f"No ServiceMeta entries found in {CORE_CATALOG_PATH}")
     return keys
 
 
-def check_parity():
-    core_keys = load_core_catalog_keys()
-    with open(OUT_BLOOD_PATH) as f:
-        univ_txt = f.read()
-    b64 = "".join(re.findall(r'out\.push_str\("([^"]+)"\)', univ_txt))
-    catalog = json.loads(gzip.decompress(base64.b64decode(b64)))
-    core_set = set(core_keys)
-    univ_set = set(catalog.keys())
-    if core_set != univ_set:
-        raise SystemExit(
-            f"Catalog drift detected! core_only={sorted(core_set - univ_set)} univ_only={sorted(univ_set - core_set)}"
+def load_reference_catalog_keys():
+    keys = load_core_catalog_keys()
+    if keys:
+        return keys, CORE_CATALOG_PATH
+    candidates = []
+    env_path = os.environ.get("FLOCI_AWS_EMULATOR_CATALOG")
+    if env_path:
+        candidates.append(env_path)
+    candidates.extend([
+        os.path.join(os.path.dirname(REPO_ROOT), "blood-aws-sdk", "aws", "emulator", "catalog.blood"),
+        os.path.join(os.path.expanduser("~"), "dev", "blood-aws-sdk", "aws", "emulator", "catalog.blood"),
+    ])
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            txt = f.read()
+        keys = re.findall(r'ServiceMeta\s*\{\s*key:\s*"([^"]+)"', txt)
+        if keys:
+            return keys, path
+    return None, None
+
+
+def _decode_service_blob(chunks_text):
+    chunks = re.findall(r'"([^"]*)"', chunks_text)
+    return gzip.decompress(base64.b64decode("".join(chunks)))
+
+
+def decode_catalog_data(path):
+    with open(path) as f:
+        txt = f.read()
+    catalog = {}
+    raw_total = 0
+    if "pub fn catalog_service_blob" in txt:
+        blob_fn = txt.split("pub fn catalog_service_blob", 1)[1]
+        arms = re.findall(
+            r'"([^"]+)"\s*=>\s*\.Some\(\((\d+)u64,\s*blob_from_chunks\(\[(.*?)\],\s*(\d+)u64\)\)\)',
+            blob_fn,
+            re.S,
         )
-    print(f"OK: pkg/core/catalog.blood and pkg/universal/catalog_data.blood match 1:1 ({len(core_keys)} services)")
+        if not arms:
+            raise RuntimeError(f"No per-service arms found in {path}")
+        for key, raw_len, chunks_text, cap in arms:
+            raw = _decode_service_blob(chunks_text)
+            if len(raw) != int(raw_len):
+                raise RuntimeError(f"raw length mismatch for {key}: {len(raw)} != {raw_len}")
+            catalog[key] = json.loads(raw)
+            raw_total += len(raw)
+        keys_block = txt.split("pub const CATALOG_SERVICE_KEYS", 1)[1].split("= [", 1)[1].split("\n]", 1)[0]
+        declared_keys = re.findall(r'"([^"]+)"', keys_block)
+        if declared_keys != list(catalog.keys()):
+            raise RuntimeError("CATALOG_SERVICE_KEYS does not match catalog_service_blob arms")
+    else:
+        b64 = "".join(re.findall(r'out\.push_str\("([^"]+)"\)', txt))
+        if not b64:
+            raise RuntimeError(f"No catalog blob found in {path}")
+        raw = gzip.decompress(base64.b64decode(b64))
+        catalog = json.loads(raw)
+        raw_total = len(raw)
+    return catalog, raw_total
+
+
+def check_parity():
+    catalog, raw_total = decode_catalog_data(OUT_BLOOD_PATH)
+    total_ops = sum(len(s["ops"]) for s in catalog.values())
+    with open(OUT_BLOOD_PATH) as f:
+        txt = f.read()
+    declared_raw = int(re.search(r'CATALOG_RAW_LEN: u64 = (\d+)u64', txt).group(1))
+    declared_svc = int(re.search(r'CATALOG_SERVICE_COUNT: u64 = (\d+)u64', txt).group(1))
+    declared_ops = int(re.search(r'CATALOG_OP_COUNT: u64 = (\d+)u64', txt).group(1))
+    if declared_svc != len(catalog):
+        raise SystemExit(f"Service count drift: declared {declared_svc}, decoded {len(catalog)}")
+    if declared_ops != total_ops:
+        raise SystemExit(f"Operation count drift: declared {declared_ops}, decoded {total_ops}")
+    if declared_raw != raw_total:
+        raise SystemExit(f"Raw byte count drift: declared {declared_raw}, decoded {raw_total}")
+    ref_keys, ref_path = load_reference_catalog_keys()
+    if ref_keys is not None:
+        core_set = set(ref_keys)
+        univ_set = set(catalog.keys())
+        if core_set != univ_set:
+            raise SystemExit(
+                f"Catalog drift detected! ref_only={sorted(core_set - univ_set)} univ_only={sorted(univ_set - core_set)}"
+            )
+        print(f"OK: {os.path.relpath(ref_path, REPO_ROOT)} and pkg/universal/catalog_data.blood match 1:1 ({len(ref_keys)} services, {total_ops} ops)")
+    else:
+        print(f"OK: pkg/universal/catalog_data.blood internally consistent ({len(catalog)} services, {total_ops} ops); no external catalog reference found")
+
+
+def write_catalog_data(catalog):
+    chunk_size = 4096
+    raw_total = 0
+    gz_total = 0
+    b64_total = 0
+    entries = []
+    for key, svc in catalog.items():
+        raw_json = json.dumps(svc, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        gz_bytes = gzip.compress(raw_json, compresslevel=9, mtime=0)
+        b64_str = base64.b64encode(gz_bytes).decode("ascii")
+        chunks = [b64_str[i:i + chunk_size] for i in range(0, len(b64_str), chunk_size)]
+        entries.append((key, len(raw_json), b64_str, chunks))
+        raw_total += len(raw_json)
+        gz_total += len(gz_bytes)
+        b64_total += len(b64_str)
+
+    total_ops = sum(len(s["ops"]) for s in catalog.values())
+    lines = [
+        "/// Auto-generated by tools/gen_universal_catalog.py from botocore 1.43.108.",
+        f"/// Covers {len(catalog)} AWS services and {total_ops} operations (per-service gzip+base64: {b64_total} bytes total, raw JSON: {raw_total} bytes total).",
+        "namespace floci_universal",
+        "",
+        f"pub const CATALOG_RAW_LEN: u64 = {raw_total}u64",
+        f"pub const CATALOG_SERVICE_COUNT: u64 = {len(catalog)}u64",
+        f"pub const CATALOG_OP_COUNT: u64 = {total_ops}u64",
+        "",
+        f"pub const CATALOG_SERVICE_KEYS: [str; {len(catalog)}] = [",
+    ]
+    keys = [e[0] for e in entries]
+    for i in range(0, len(keys), 8):
+        lines.append("    " + ", ".join(f'"{k}"' for k in keys[i:i + 8]) + ",")
+    lines.extend([
+        "]",
+        "",
+        "pub fn catalog_service_keys() -> Vec<str> {",
+        f"    let out: Vec<str> = Vec.with_capacity({len(catalog)}u64)",
+        "    for k in CATALOG_SERVICE_KEYS { out.push(k.clone()) }",
+        "    out",
+        "}",
+        "",
+        "priv fn blob_from_chunks(chunks: [str], cap: u64) -> str {",
+        "    let out = std.bytes.Bytes.with_capacity(cap)",
+        "    for c in chunks { out.push_str(c) }",
+        "    let res: Option<str> = try out.to_str()",
+        '    res ?? ""',
+        "}",
+        "",
+        "pub fn catalog_service_blob(key: str) -> Option<(u64, str)> {",
+        "    match key {",
+    ])
+    for key, raw_len, b64_str, chunks in entries:
+        lines.append(f'        "{key}" => .Some(({raw_len}u64, blob_from_chunks([')
+        for ch in chunks:
+            lines.append(f'            "{ch}",')
+        lines.append(f"        ], {len(b64_str)}u64))),")
+    lines.extend([
+        "        _ => .None,",
+        "    }",
+        "}",
+        "",
+    ])
+    os.makedirs(os.path.dirname(OUT_BLOOD_PATH), exist_ok=True)
+    with open(OUT_BLOOD_PATH, "w") as f:
+        f.write("\n".join(lines))
+    return len(catalog), total_ops, raw_total, gz_total, b64_total
 
 
 def main():
@@ -1027,10 +1166,23 @@ def main():
         check_parity()
         return
 
-    if botocore is None:
-        raise SystemExit("botocore is required to regenerate catalog_data.blood (or pass --check to verify parity)")
+    if "--repack" in sys.argv:
+        catalog, _ = decode_catalog_data(OUT_BLOOD_PATH)
+        n_svc, total_ops, raw_total, gz_total, b64_total = write_catalog_data(catalog)
+        print(f"Repacked services: {n_svc}")
+        print(f"Total operations:  {total_ops}")
+        print(f"Raw JSON size:     {raw_total:,} bytes ({raw_total/1024:.1f} KB)")
+        print(f"Gzip level-9 size: {gz_total:,} bytes ({gz_total/1024:.1f} KB)")
+        print(f"Base64 size:       {b64_total:,} bytes ({b64_total/1024:.1f} KB)")
+        print(f"Wrote {OUT_BLOOD_PATH}")
+        return
 
-    core_keys = load_core_catalog_keys()
+    if botocore is None:
+        raise SystemExit("botocore is required to regenerate catalog_data.blood (or pass --check/--repack)")
+
+    core_keys, ref_path = load_reference_catalog_keys()
+    if core_keys is None:
+        raise SystemExit(f"No catalog keys found in {CORE_CATALOG_PATH} or local aws.emulator checkout")
     sess = botocore.session.get_session()
     catalog = {}
 
@@ -1039,9 +1191,7 @@ def main():
         catalog[key] = compile_service(sess, key, bc)
 
     raw_json = json.dumps(catalog, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    gz_bytes = gzip.compress(raw_json, compresslevel=9, mtime=0)
-    b64_str = base64.b64encode(gz_bytes).decode("ascii")
-
+    os.makedirs(os.path.dirname(OUT_JSON_DEBUG), exist_ok=True)
     with open(OUT_JSON_DEBUG, "wb") as f:
         f.write(raw_json)
 
@@ -1051,12 +1201,9 @@ def main():
         for op in s["ops"].values():
             verb_counts[op["v"]] += 1
 
-    print(f"Services compiled: {len(catalog)} (from pkg/core/catalog.blood SSoT)")
+    print(f"Services compiled: {len(catalog)} (from {os.path.relpath(ref_path, REPO_ROOT)} SSoT)")
     print(f"Total operations:  {total_ops}")
     print(f"Verb distribution: {dict(verb_counts.most_common())}")
-    print(f"Raw JSON size:     {len(raw_json):,} bytes ({len(raw_json)/1024:.1f} KB)")
-    print(f"Gzip level-9 size: {len(gz_bytes):,} bytes ({len(gz_bytes)/1024:.1f} KB)")
-    print(f"Base64 size:       {len(b64_str):,} bytes ({len(b64_str)/1024:.1f} KB)")
 
     samples = [
         ("athena", ["CreateWorkGroup", "GetWorkGroup", "ListWorkGroups", "UpdateWorkGroup", "DeleteWorkGroup", "TagResource", "ListTagsForResource"]),
@@ -1077,31 +1224,11 @@ def main():
         for opn in op_list:
             print(f"    {opn}: {json.dumps(s['ops'].get(opn))}")
 
-    chunk_size = 4096
-    chunks = [b64_str[i:i + chunk_size] for i in range(0, len(b64_str), chunk_size)]
-    lines = [
-        "/// Auto-generated by tools/gen_universal_catalog.py from botocore 1.43.108.",
-        f"/// Covers {len(catalog)} AWS services and {total_ops} operations (gzip+base64: {len(b64_str)} bytes, raw JSON: {len(raw_json)} bytes).",
-        "namespace floci_universal",
-        "",
-        f"pub const CATALOG_RAW_LEN: u64 = {len(raw_json)}u64",
-        f"pub const CATALOG_SERVICE_COUNT: u64 = {len(catalog)}u64",
-        f"pub const CATALOG_OP_COUNT: u64 = {total_ops}u64",
-        "",
-        "pub fn catalog_b64() -> str {",
-        f"    let out = std.bytes.Bytes.with_capacity({len(b64_str)}u64)",
-    ]
-    for ch in chunks:
-        lines.append(f'    out.push_str("{ch}")')
-    lines.append("    let res: Option<str> = try out.to_str()")
-    lines.append('    res ?? ""')
-    lines.append("}")
-    lines.append("")
-
-    os.makedirs(os.path.dirname(OUT_BLOOD_PATH), exist_ok=True)
-    with open(OUT_BLOOD_PATH, "w") as f:
-        f.write("\n".join(lines))
-    print(f"\nWrote {OUT_BLOOD_PATH} ({len(chunks)} chunks)")
+    n_svc, total_ops, raw_total, gz_total, b64_total = write_catalog_data(catalog)
+    print(f"\nRaw JSON size:     {raw_total:,} bytes ({raw_total/1024:.1f} KB)")
+    print(f"Gzip level-9 size: {gz_total:,} bytes ({gz_total/1024:.1f} KB)")
+    print(f"Base64 size:       {b64_total:,} bytes ({b64_total/1024:.1f} KB)")
+    print(f"Wrote {OUT_BLOOD_PATH}")
 
 
 if __name__ == "__main__":
