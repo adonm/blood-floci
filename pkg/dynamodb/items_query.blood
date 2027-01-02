@@ -35,7 +35,7 @@ priv fn resolve_query_access_path(table: TableData, body: std.json.Value) -> Acc
 }
 
 priv fn finalize_paged_read(
-    table: TableData, path: AccessPath, mut candidates: Vec<std.SecureMap<str, AttrValue>>,
+    table: TableData, path: AccessPath, move candidates: Vec<std.SecureMap<str, AttrValue>>,
     req: floci_core.AwsRequest, body: std.json.Value, legacy_filter_field: str,
     names: std.SecureMap<str, str>, values: std.SecureMap<str, AttrValue>, forward: bool, is_query: bool,
 ) -> floci_core.AwsResponse fails { floci_core.AwsError } {
@@ -73,30 +73,35 @@ priv fn finalize_paged_read(
         .None => .None,
     }
     candidates.sort_by({ a, b => cmp_access_path_items(a, b, path, table_path, forward) })
-    let idx: u64 = 0u64
+    let start_idx: u64 = 0u64
     if start_key_opt is .Some(esk) {
-        while idx < candidates.len() && !(cmp_access_path_items(candidates[idx], esk, path, table_path, forward) is .Greater) { idx += 1u64 }
+        while start_idx < candidates.len() && !(cmp_access_path_items(candidates[start_idx], esk, path, table_path, forward) is .Greater) { start_idx += 1u64 }
     }
+    let total_len = candidates.len()
     let rcc = floci_core.json_str_or(body, "ReturnConsumedCapacity", "NONE")
     let need_bytes = !legacy_2011 && rcc != "NONE"
     let has_proj = (proj_expr is .Some(pe) && !pe.trim().is_empty()) || !attrs_to_get.is_empty()
     let lsi_table_fetch = path.is_lsi && ((floci_core.json_str(body, "Select") is .Some(sv) && sv == "ALL_ATTRIBUTES") || proj_root is .Some(_) || !attrs_to_get.is_empty())
-    let out_items: Vec<std.SecureMap<str, AttrValue>> = []
+    let lek_schema: Option<Vec<KeySchemaElem>> = if path.index_name is .Some(_) { .Some(path.key_schema.clone()) } else { .None }
+    let out_items: Vec<std.SecureMap<str, AttrValue>> = Vec.with_capacity(total_len)
     let scanned_count: u64 = 0u64
     let scanned_bytes: u64 = 0u64
     let table_fetch_bytes: u64 = 0u64
-    let last_eval_idx: Option<u64> = .None
-    while idx < candidates.len() {
+    let lek: Option<std.SecureMap<str, AttrValue>> = .None
+    let idx: u64 = 0u64
+    for cand in move candidates {
+        let cur_idx = idx; idx += 1u64
+        if cur_idx < start_idx { continue }
         if limit_opt is .Some(lim) && scanned_count >= lim { break }
-        let cur_idx = idx; idx += 1u64; scanned_count += 1u64
-        last_eval_idx = .Some(cur_idx)
-        let cand = candidates[cur_idx]
+        scanned_count += 1u64
+        let will_stop = idx < total_len && (limit_opt is .Some(lim) && scanned_count >= lim)
+        if will_stop { lek = .Some(extract_eval_key(table, lek_schema, cand)) }
         if path.projection_opt is .None {
             if need_bytes { scanned_bytes += billed_item_size(table, cand) }
-            if !eval_read_filter(body, legacy_filter_field, filter_ast, cand, values)? { continue }
-            if !has_proj { out_items.push(cand.clone()) }
+            if !eval_read_filter(body, legacy_filter_field, filter_ast, cand, values)? { if will_stop { break }; continue }
+            if !has_proj { out_items.push(move cand) }
             else {
-                let proj = match project_item(cand, proj_expr, attrs_to_get, names) { .Ok(p) => p, .Err(e) => fail val_err("Invalid ProjectionExpression: $e") }
+                let proj = match project_with_root(cand, proj_root, attrs_to_get) { .Ok(p) => p, .Err(e) => fail val_err("Invalid ProjectionExpression: $e") }
                 out_items.push(move proj)
             }
         } else {
@@ -106,25 +111,28 @@ priv fn finalize_paged_read(
                 if lsi_table_fetch { table_fetch_bytes += billed_item_size(table, cand) }
             }
             let visible = if lsi_table_fetch { cand } else { idx_view }
-            if !eval_read_filter(body, legacy_filter_field, filter_ast, visible, values)? { continue }
-            let proj = match project_item(visible, proj_expr, attrs_to_get, names) { .Ok(p) => p, .Err(e) => fail val_err("Invalid ProjectionExpression: $e") }
-            out_items.push(move proj)
+            if !eval_read_filter(body, legacy_filter_field, filter_ast, visible, values)? { if will_stop { break }; continue }
+            if !has_proj { out_items.push(move visible) }
+            else {
+                let proj = match project_with_root(visible, proj_root, attrs_to_get) { .Ok(p) => p, .Err(e) => fail val_err("Invalid ProjectionExpression: $e") }
+                out_items.push(move proj)
+            }
         }
+        if will_stop { break }
     }
     let w = std.json.Writer.new()
     w.begin_object()
     if select_mode != "COUNT" { w.key("Items"); w.begin_array(); for it in out_items { write_item(mut w, it) }; w.end_array() }
     w.field_u64("Count", out_items.len())
     if legacy_2011 { w.field_f64("ConsumedCapacityUnits", 1.0) } else { w.field_u64("ScannedCount", scanned_count) }
-    if idx < candidates.len() && last_eval_idx is .Some(lei_idx) {
-        let lek = extract_eval_key(table, if path.index_name is .Some(_) { .Some(path.key_schema.clone()) } else { .None }, candidates[lei_idx])
+    if lek is .Some(lek_key) {
         w.key("LastEvaluatedKey")
         if legacy_2011 {
             w.begin_object()
-            if lek.get_view_str(table_pk) is .Some(hv) { w.key("HashKeyElement"); write_attr(mut w, hv) }
-            if table_sk is .Some(sk_name) && lek.get_view_str(sk_name) is .Some(sv) { w.key("RangeKeyElement"); write_attr(mut w, sv) }
+            if lek_key.get_view_str(table_pk) is .Some(hv) { w.key("HashKeyElement"); write_attr(mut w, hv) }
+            if table_sk is .Some(sk_name) && lek_key.get_view_str(sk_name) is .Some(sv) { w.key("RangeKeyElement"); write_attr(mut w, sv) }
             w.end_object()
-        } else { write_item(mut w, lek) }
+        } else { write_item(mut w, lek_key) }
     }
     if !legacy_2011 && rcc != "NONE" {
         let consistent = floci_core.json_bool(body, "ConsistentRead") ?? false
@@ -143,8 +151,9 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
         ["AttributesToGet", "QueryFilter", "ConditionalOperator", "KeyConditions"]
     } else { ["AttributesToGet", "QueryFilter", "ConditionalOperator"] }
     unwrap_val(validate_mixed_params(body, non_expr, ["ProjectionExpression", "FilterExpression", "KeyConditionExpression"]))?
-    let (mk, tname) = unwrap_aws(resolve_table_map_key(floci_core.json_str_or(body, "TableName", ""), req.caller))?
-    let .Some(table) = s.tables.get_view_str(mk) else { fail table_not_found_err(tname) }
+    let tref = unwrap_aws(parse_table_ref(floci_core.json_str_or(body, "TableName", ""), req.caller))?
+    let mk = tref.map_key()
+    let .Some(table) = s.tables.get_view_str(mk) else { fail table_not_found_err(tref.name) }
     let path = resolve_query_access_path(table, body)?
     let active_pk = path.hash_keys[0u64].clone()
     let active_sk: Option<str> = if path.range_keys.is_empty() { .None } else { .Some(path.range_keys[0u64].clone()) }
@@ -183,7 +192,7 @@ priv fn handle_query(s: DynamoDbState, req: floci_core.AwsRequest, body: std.jso
             } else { false }
         if key_ok { candidates.push(it.clone()) }
     }
-    finalize_paged_read(table, path, mut candidates, req, body, "QueryFilter", names, values, floci_core.json_bool(body, "ScanIndexForward") ?? true, true)?
+    finalize_paged_read(table, path, move candidates, req, body, "QueryFilter", names, values, floci_core.json_bool(body, "ScanIndexForward") ?? true, true)?
 }
 
 priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json.Value) -> floci_core.AwsResponse fails { floci_core.AwsError } {
@@ -206,8 +215,9 @@ priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json
         if seg >= ts { fail val_err("The Segment parameter is zero-based and must be less than parameter TotalSegments") }
         total_segments = ts.to_u64(); segment = seg.to_u64()
     }
-    let (mk, tname) = unwrap_aws(resolve_table_map_key(floci_core.json_str_or(body, "TableName", ""), req.caller))?
-    let .Some(table) = s.tables.get_view_str(mk) else { fail table_not_found_err(tname) }
+    let tref = unwrap_aws(parse_table_ref(floci_core.json_str_or(body, "TableName", ""), req.caller))?
+    let mk = tref.map_key()
+    let .Some(table) = s.tables.get_view_str(mk) else { fail table_not_found_err(tref.name) }
     let path = resolve_query_access_path(table, body)?
     let names = parse_expr_attr_names(body)
     let values = unwrap_val(parse_expr_attr_values(body))?
@@ -219,5 +229,5 @@ priv fn handle_scan(s: DynamoDbState, req: floci_core.AwsRequest, body: std.json
         if path.index_name is .Some(_) && !access_path_contains_item(table, path, vs[i]) { continue }
         candidates.push(vs[i].clone())
     }
-    finalize_paged_read(table, path, mut candidates, req, body, "ScanFilter", names, values, true, false)?
+    finalize_paged_read(table, path, move candidates, req, body, "ScanFilter", names, values, true, false)?
 }
