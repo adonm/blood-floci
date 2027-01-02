@@ -5,6 +5,12 @@ namespace floci_sqs
     floci_core.AwsError.bad_request("AWS.SimpleQueueService.NonExistentQueue", "The specified queue does not exist.")
 }
 @cold priv fn err_invalid_param(msg: str) -> floci_core.AwsError { floci_core.AwsError.bad_request("InvalidParameterValue", msg) }
+@cold priv fn err_invalid_attr(name: str) -> floci_core.AwsError { floci_core.AwsError.bad_request("InvalidAttributeValue", "Invalid value for the parameter $name.") }
+@cold priv fn err_standard_dedup_id(did: str, in_batch: bool) -> floci_core.AwsError {
+    let reason = "The request include parameter that is not valid for this queue type"
+    let msg = if in_batch { reason.clone() } else { "Value $did for parameter MessageDeduplicationId is invalid. Reason: $reason." }
+    floci_core.AwsError.bad_request("InvalidParameterValue", msg)
+}
 @cold priv fn err_missing_param(name: str) -> floci_core.AwsError {
     floci_core.AwsError.bad_request("MissingParameter", "The request must contain the parameter $name.")
 }
@@ -39,8 +45,8 @@ priv fn validate_queue_attributes(attrs: std.SecureMap<str, str>, is_fifo: bool)
     ]
     for b in bounds {
         if attrs.get_cloned_str(b.0) is .Some(raw) {
-            let v = std.num.parse_u64(raw.trim()) catch { _ => fail err_invalid_param("Invalid value for the parameter ${b.0}.") }
-            if v < b.1 || v > b.2 { fail err_invalid_param("Invalid value for the parameter ${b.0}.") }
+            let v = std.num.parse_u64(raw.trim()) catch { _ => fail err_invalid_attr(b.0) }
+            if v < b.1 || v > b.2 { fail err_invalid_attr(b.0) }
         }
     }
     if attrs.get_cloned_str("ContentBasedDeduplication") is .Some(v) {
@@ -342,7 +348,7 @@ priv fn enqueue_into_queue(
     mut s: SqsState, key: str, body: str, delay_seconds: Option<i64>,
     message_group_id: Option<str>, message_deduplication_id: Option<str>,
     message_attributes: std.SecureMap<str, SqsMessageAttribute>,
-    aws_trace_header: Option<str>, sender_id: str, now_ms: i64,
+    aws_trace_header: Option<str>, sender_id: str, now_ms: i64, in_batch: bool = false,
 ) -> SqsSendResult fails { floci_core.AwsError } {
     if !s.queues.contains_str(key) { fail err_non_existent_queue() }
     validate_message_attributes(message_attributes)?
@@ -396,7 +402,7 @@ priv fn enqueue_into_queue(
             if message_group_id is .Some(gid) { if !gid.is_empty() { eff_group = .Some(gid.clone()) } }
             if message_deduplication_id is .Some(did) {
                 if !did.is_empty() {
-                    out = .Some(.Err(err_invalid_param("The request include parameter that is not valid for this queue type")))
+                    out = .Some(.Err(err_standard_dedup_id(did, in_batch)))
                     return
                 }
             }
@@ -470,13 +476,26 @@ pub fn SqsState.send_message_batch(
     if total_bytes > MAX_ALLOWED_MESSAGE_SIZE {
         fail floci_core.AwsError.bad_request("AWS.SimpleQueueService.BatchRequestTooLong", "Batch requests cannot be longer than $MAX_ALLOWED_MESSAGE_SIZE bytes. You have sent $total_bytes bytes.")
     }
+    let .Some(qv) = s.queues.get_view_str(key) else { fail err_non_existent_queue() }
+    if qv.is_fifo {
+        let cbd = if qv.attributes.inner.get_view_str("ContentBasedDeduplication") is .Some(v) { floci_core.ascii_lower(v.trim()) == "true" } else { false }
+        for i in 0..entries.len() {
+            let gid_ok = if entries[i].message_group_id is .Some(g) { !g.is_empty() } else { false }
+            if !gid_ok { fail err_invalid_param("The request must contain the parameter MessageGroupId.") }
+            if entries[i].message_deduplication_id is .Some(did) {
+                if did.is_empty() { fail err_invalid_param("Invalid MessageDeduplicationId.") }
+            } else if !cbd {
+                fail err_invalid_param("The queue should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")
+            }
+        }
+    }
     let (successful, failed): (Vec<SqsSendBatchSuccess>, Vec<SqsBatchError>) = ([], [])
     for e in entries {
         let b = match e.body {
             .Some(v) if !v.is_empty() => v,
             _ => { failed.push(batch_err(e.id, err_missing_param("MessageBody"))); continue },
         }
-        let res = enqueue_into_queue(mut s, key, b, e.delay_seconds, e.message_group_id, e.message_deduplication_id, e.message_attributes, e.aws_trace_header, caller.account_id, caller.now_epoch_ms) catch {
+        let res = enqueue_into_queue(mut s, key, b, e.delay_seconds, e.message_group_id, e.message_deduplication_id, e.message_attributes, e.aws_trace_header, caller.account_id, caller.now_epoch_ms, true) catch {
             err => { failed.push(batch_err(e.id, err)); continue }
         }
         successful.push(SqsSendBatchSuccess { id: e.id.clone(), message_id: res.message_id, md5_of_body: res.md5_of_body, md5_of_message_attributes: res.md5_of_message_attributes, sequence_number: res.sequence_number })
@@ -754,6 +773,40 @@ pub fn SqsState.list_dead_letter_source_queues(
     }
     sources.sort_by({ a, b => a.cmp(b) })
     paginate_urls(sources, max_results, next_token)?
+}
+
+/// Starts a DLQ redrive task for `source_arn` and returns its `TaskHandle`.
+pub fn SqsState.start_message_move_task(
+    mut s: SqsState, source_arn: str, destination_arn: Option<str>, max_rate: Option<i64>, caller: floci_core.CallerContext,
+) -> str fails { floci_core.AwsError } {
+    if source_arn.is_empty() { fail err_invalid_param("SourceArn is required.") }
+    if queue_key_from_arn(s, source_arn) is .None { fail err_invalid_param("SourceArn is invalid.") }
+    if destination_arn is .Some(dst) { if queue_key_from_arn(s, dst) is .None { fail err_invalid_param("DestinationArn is invalid.") } }
+    let handle = "task-${s.rng.next_hex(16u64)}"
+    s.move_tasks.push(SqsMoveTask {
+        task_handle: handle.clone(), source_arn: source_arn.clone(), destination_arn: destination_arn.clone(), max_number_of_messages_per_second: max_rate,
+        status: "COMPLETED", approximate_number_of_messages_moved: 0u64, approximate_number_of_messages_to_move: 0u64,
+        started_timestamp_ms: caller.now_epoch_ms, failure_reason: .None,
+    })
+    handle
+}
+
+/// Lists recent message move tasks for `source_arn`, newest first.
+pub fn SqsState.list_message_move_tasks(
+    s: SqsState, source_arn: str, max_results: Option<u64>,
+) -> Vec<SqsMoveTask> fails { floci_core.AwsError } {
+    if source_arn.is_empty() { fail err_invalid_param("SourceArn is required.") }
+    let matched: Vec<SqsMoveTask> = []
+    let i: u64 = s.move_tasks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.move_tasks[i].source_arn == source_arn { matched.push(s.move_tasks[i].clone()) }
+    }
+    let limit = max_results ?? 1u64
+    if matched.len() <= limit { return matched }
+    let out: Vec<SqsMoveTask> = []
+    for i in 0..limit { out.push(matched[i].clone()) }
+    out
 }
 
 // ============================================================================
