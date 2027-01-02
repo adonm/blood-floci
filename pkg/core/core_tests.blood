@@ -225,3 +225,91 @@ test "xml find_text and all_text decode entities cdata and handle namespaces and
     assert items.len() == 2u64 && items[0u64].text == "a&b" && items[1u64].text == "<raw>"
 }
 
+priv fn sigv4_test_creds(akid: str = "AKIDTEST", secret: str = "SECRETTEST") -> SigV4Credentials {
+    SigV4Credentials { access_key_id: akid.clone(), secret_access_key: secret.clone() }
+}
+
+priv fn sigv4_test_signed(req: AwsRequest, akid: str, secret: str, svc: str = "s3", reg: str = "us-east-1", amz_date: str = "20261230T120000Z", token: str = "") -> AwsRequest {
+    let creds = aws.emulator.Credentials { access_key_id: akid.clone(), secret_access_key: secret.clone(), session_token: token.clone() }
+    let signed = aws.emulator.sign_v4(aws.emulator.SigV4Request {
+        method: req.method.as_str(), service: svc.clone(), aws_region: reg.clone(), host: req.host.clone(),
+        path: req.path.clone(), query: req.raw_query.clone(), payload: .Some(.Hashed(req.body.clone())), amz_date: amz_date.clone(),
+        extra_headers: [],
+    }, creds)
+    let out = if req.header("Host") is .Some(_) { req.clone() } else { req.clone().with_header("Host", signed.host) }
+    let out = out.with_header("X-Amz-Date", signed.x_amz_date)
+        .with_header("X-Amz-Content-Sha256", signed.x_amz_content_sha256).with_header("Authorization", signed.authorization)
+    if !token.is_empty() { out.with_header("X-Amz-Security-Token", token) } else { out }
+}
+
+test "sigv4 verification header presign expiry payload mismatch unsigned and edge paths" {
+    let creds = sigv4_test_creds()
+    let now = 1_767_052_800i64
+    let unsigned = AwsRequest.new(.Get, "/bucket/key.txt")
+    let uv = verify_sigv4_request_at(unsigned, creds, now)
+    assert !uv.ok && uv.mode == "none"
+    let get_req = unsigned.with_header("Host", "localhost:4566")
+    let signed_get = sigv4_test_signed(get_req, "AKIDTEST", "SECRETTEST")
+    let hv = verify_sigv4_request_at(signed_get, creds, now)
+    assert hv.ok && hv.mode == "header" && hv.access_key_id == "AKIDTEST" && hv.service == "s3" && !hv.expired && !hv.bad_payload_hash
+    let token_creds = SigV4Credentials { access_key_id: "ASIA123", secret_access_key: "SECRETT", session_token: "TOK123" }
+    let signed_tok = sigv4_test_signed(get_req, "ASIA123", "SECRETT", "s3", "us-east-1", "20261230T120000Z", "TOK123")
+    assert verify_sigv4_request_at(signed_tok, token_creds, now).ok
+    // Encoded S3 key signed using real-SDK single-encoded canonical URI (fallback path normalization).
+    let enc_path = "/bucket/a%20b.txt"
+    let ph = sha256_hex(b"")
+    let canon_enc = "GET\n$enc_path\n\nhost:localhost:4566\nx-amz-content-sha256:$ph\nx-amz-date:20261230T120000Z\n\nhost;x-amz-content-sha256;x-amz-date\n$ph"
+    let sts_enc = "AWS4-HMAC-SHA256\n20261230T120000Z\n20261230/us-east-1/s3/aws4_request\n${sha256_hex(std.bytes.of_str(canon_enc))}"
+    let sig_enc = compute_sigv4_signature("SECRETTEST", "20261230", "us-east-1", "s3", sts_enc)
+    let enc_req = AwsRequest.new(.Get, enc_path).with_header("Host", "localhost:4566").with_header("X-Amz-Date", "20261230T120000Z")
+        .with_header("X-Amz-Content-Sha256", ph)
+        .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=AKIDTEST/20261230/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=$sig_enc")
+    assert verify_sigv4_request_at(enc_req, creds, now).ok
+    // Presigned URL with empty query value (?uploads=) and expiry enforcement.
+    let pre_opt: Option<aws.emulator.PresignedUrl> = try aws.emulator.presign_v4(aws.emulator.PresignV4Request {
+        method: "GET", service: "s3", aws_region: "us-east-1", host: "localhost:4566",
+        path: "/bucket/key.txt", query: "uploads=", amz_date: "20261230T120000Z", expires_secs: 60,
+    }, aws.emulator.Credentials { access_key_id: "AKIDTEST", secret_access_key: "SECRETTEST" })
+    let .Some(pre) = pre_opt else { assert false; return }
+    let .Some(signed_secs) = parse_sigv4_timestamp_secs("20261230T120000Z") else { assert false; return }
+    let pre_req = AwsRequest.new(.Get, "/bucket/key.txt").with_header("Host", "localhost:4566").with_query(pre.query)
+    let valid = verify_sigv4_request_at(pre_req, creds, signed_secs + 30i64)
+    assert valid.ok && valid.mode == "presigned"
+    let expired = verify_sigv4_request_at(pre_req, creds, signed_secs + 120i64)
+    assert !expired.ok && expired.expired && expired.reason == "Request has expired"
+    // Payload mismatch: signature remains valid because header hash is signed, body changed.
+    let orig_put = AwsRequest.new(.Put, "/bucket/obj.bin").with_header("Host", "localhost:4566").with_body_str("original")
+    let signed_put = sigv4_test_signed(orig_put, "AKIDTEST", "SECRETTEST")
+    let tampered = signed_put.with_body_str("tampered")
+    let bad = verify_sigv4_request_at(tampered, creds, now)
+    assert !bad.ok && bad.bad_payload_hash && bad.reason == "The provided 'x-amz-content-sha256' header does not match what was computed."
+    // UNSIGNED-PAYLOAD header bypasses body hash comparison.
+    let unsigned_payload = aws.emulator.sign_v4(aws.emulator.SigV4Request {
+        method: "PUT", service: "s3", aws_region: "us-east-1", host: "localhost:4566",
+        path: "/bucket/up.bin", payload: .Some(.Unsigned), amz_date: "20261230T120000Z", extra_headers: [],
+    }, aws.emulator.Credentials { access_key_id: "AKIDTEST", secret_access_key: "SECRETTEST" })
+    let up_req = AwsRequest.new(.Put, "/bucket/up.bin").with_header("Host", "localhost:4566").with_body_str("whatever")
+        .with_header("X-Amz-Date", unsigned_payload.x_amz_date).with_header("X-Amz-Content-Sha256", unsigned_payload.x_amz_content_sha256)
+        .with_header("Authorization", unsigned_payload.authorization)
+    assert verify_sigv4_request_at(up_req, creds, now).ok
+    // Timestamp parsing
+    assert parse_sigv4_timestamp_secs("20251230T000000Z") == .Some(now)
+    assert parse_sigv4_timestamp_secs("19700101T000000Z") == .Some(0i64)
+    assert parse_sigv4_timestamp_secs("bad") is .None && parse_sigv4_timestamp_secs("20261301T000000Z") is .None
+}
+
+test "sigv4 emul request copies body only when content hash header absent and verifies body-only canonical" {
+    let body_req = AwsRequest.new(.Post, "/service").with_header("Content-Type", "application/json").with_body_str("{\"a\":1}")
+    let em = to_emul_req_for_sigv4(body_req)
+    assert em.body.len() == 7u64
+    let hash_req = body_req.clone().with_header("x-amz-content-sha256", sha256_hex(body_req.body))
+    assert to_emul_req_for_sigv4(hash_req).body.is_empty()
+    let ph = sha256_hex(body_req.body)
+    let canon = "POST\n/service\n\nhost:localhost:4566\nx-amz-date:20261230T120000Z\n\nhost;x-amz-date\n$ph"
+    let sts = "AWS4-HMAC-SHA256\n20261230T120000Z\n20261230/us-east-1/s3/aws4_request\n${sha256_hex(std.bytes.of_str(canon))}"
+    let sig = compute_sigv4_signature("SECRETTEST", "20261230", "us-east-1", "s3", sts)
+    let req = body_req.with_header("Host", "localhost:4566").with_header("X-Amz-Date", "20261230T120000Z")
+        .with_header("Authorization", "AWS4-HMAC-SHA256 Credential=AKIDTEST/20261230/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=$sig")
+    let v = verify_sigv4_request_at(req, sigv4_test_creds(), 1_767_052_800i64)
+    assert v.ok && v.mode == "header"
+}

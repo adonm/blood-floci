@@ -27,18 +27,7 @@ priv fn mutate_bucket(mut s: S3State, name: str, status: u16, req_id: str, f: (m
 }
 
 priv fn handle_list_buckets(s: S3State, req: floci_core.AwsRequest) -> S3DispatchResult {
-    let acct = req.caller.account_id; let qp = req.query_params()
-    let prefix = qp.get("prefix"); let region_filter = qp.get("bucket-region")
-    let names = s.buckets.keys(); names.sort()
-    let entries: Vec<BucketEntryXml> = []
-    for name in names {
-        let .Some(b) = s.buckets.get_view_str(name) else { continue }
-        if b.account_id != acct || b.name.ends_with("--table-s3") { continue }
-        if prefix is .Some(pfx) { if !b.name.starts_with(pfx) { continue } }
-        if region_filter is .Some(rf) { if b.aws_region != rf { continue } }
-        entries.push(BucketEntryXml { name: b.name.clone(), creation_date: floci_core.format_iso8601_millis(b.created_ms), bucket_region: b.aws_region.clone() })
-    }
-    dispatch_resp(s3_xml_dto("ListAllMyBucketsResult", ListAllMyBucketsResultXml { owner: s3_owner(acct), buckets: entries, prefix }, req.caller.request_id))
+    render_list_buckets_response(s.list_bucket_summaries(req.caller.account_id), req)
 }
 
 priv fn handle_create_bucket(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
@@ -63,6 +52,11 @@ priv fn handle_create_bucket(mut s: S3State, bucket_name: str, req: floci_core.A
         fail floci_core.AwsError.conflict("BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it.")
     }
     let b = new_bucket_data(bucket_name, req.caller.account_id, target_region, loc_constraint, req.caller.now_epoch_ms, s.hash_key)
+    if req.header("x-amz-acl") is .Some(canned) {
+        let c = canned.trim()
+        if floci_core.eq_ascii_ci(c, "public-read") { b.xml_cfgs.acl_xml = .Some(public_acl_xml(b.account_id, false)) }
+        else if floci_core.eq_ascii_ci(c, "public-read-write") { b.xml_cfgs.acl_xml = .Some(public_acl_xml(b.account_id, true)) }
+    }
     let _ = s.buckets.put(bucket_name.clone(), move b)
     dispatch_resp(s3_empty(200u16, req.caller.request_id).with_header("Location", "/$bucket_name"))
 }
@@ -168,10 +162,15 @@ priv fn handle_get_bucket_acl(s: S3State, bucket_name: str, req: floci_core.AwsR
 
 priv fn handle_put_bucket_acl(mut s: S3State, bucket_name: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
     let raw_opt: Option<str> = if !req.body.is_empty() { .Some(req.body_str()) } else { .None }
-    let has_canned = req.header("x-amz-acl") is .Some(_)
+    let canned_opt = req.header("x-amz-acl")
     mutate_bucket(mut s, bucket_name, 200u16, req.caller.request_id) { mut b =>
         if raw_opt is .Some(raw) { b.xml_cfgs.acl_xml = .Some(raw.clone()) }
-        else if has_canned { b.xml_cfgs.acl_xml = .Some(default_acl_xml(b.account_id)) }
+        else if canned_opt is .Some(canned_raw) {
+            let canned = canned_raw.trim()
+            if floci_core.eq_ascii_ci(canned, "public-read") { b.xml_cfgs.acl_xml = .Some(public_acl_xml(b.account_id, false)) }
+            else if floci_core.eq_ascii_ci(canned, "public-read-write") { b.xml_cfgs.acl_xml = .Some(public_acl_xml(b.account_id, true)) }
+            else { b.xml_cfgs.acl_xml = .Some(default_acl_xml(b.account_id)) }
+        }
     }?
 }
 
@@ -203,4 +202,117 @@ priv fn handle_put_bucket_xml_subresource(mut s: S3State, bucket_name: str, slot
 
 priv fn handle_delete_bucket_xml_subresource(mut s: S3State, bucket_name: str, slot: BucketXmlSlot, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
     mutate_bucket(mut s, bucket_name, 204u16, req.caller.request_id) { mut b => set_bucket_xml_slot(mut b.xml_cfgs, slot, .None) }?
+}
+
+/// Internal S3 API used by gateway startup seeding: turns on versioning for an existing bucket.
+pub fn S3State.enable_bucket_versioning_internal(mut s: S3State, bucket: str) {
+    let .Some(b) = s.buckets.remove(bucket.clone()) else { return }
+    b.versioning_status = "Enabled"
+    let _ = s.buckets.put(bucket.clone(), move b)
+}
+
+priv fn public_read_write_policy(bucket: str) -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":[\"arn:aws:s3:::$bucket\",\"arn:aws:s3:::$bucket/*\"]}]}"
+}
+
+/// Internal S3 API used by gateway startup seeding: marks a bucket public-read-write via policy + ACL.
+pub fn S3State.set_bucket_public_internal(mut s: S3State, bucket: str) {
+    let .Some(b) = s.buckets.remove(bucket.clone()) else { return }
+    let acct = b.account_id.clone()
+    b.policy = .Some(public_read_write_policy(bucket))
+    b.xml_cfgs.acl_xml = .Some(public_acl_xml(acct, true))
+    let _ = s.buckets.put(bucket.clone(), move b)
+}
+
+priv fn json_strings_or_single(parent: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = floci_core.json_get(parent, key) else { return out }
+    if v.as_str() is .Some(s) { out.push(s); return out }
+    for item in floci_core.json_array_items(v) { if item.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+priv fn policy_principal_is_public(principal: std.json.Value) -> bool {
+    if principal.as_str() is .Some(s) { return s.trim() == "*" }
+    let .Some(aws) = floci_core.json_get(principal, "AWS") else { return false }
+    if aws.as_str() is .Some(s) { return s.trim() == "*" }
+    for item in floci_core.json_array_items(aws) { if item.as_str() is .Some(s) && s.trim() == "*" { return true } }
+    false
+}
+
+priv fn policy_actions_allow(actions: Vec<str>, is_write: bool) -> bool {
+    let wanted: Vec<str> = if is_write {
+        ["s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:CreateMultipartUpload"]
+    } else {
+        ["s3:GetObject", "s3:HeadObject", "s3:ListBucket", "s3:GetObjectVersion"]
+    }
+    for act in actions {
+        for want in wanted {
+            if floci_core.wildcard_match(act.trim(), want, true) { return true }
+        }
+    }
+    false
+}
+
+priv fn bucket_policy_allows_public(policy_str: str, is_write: bool) -> bool {
+    let .Some(doc) = floci_core.parse_json_str(policy_str) else { return false }
+    for st in floci_core.extract_policy_statements(doc) {
+        if floci_core.json_str(st, "Effect") is .Some(eff) { if !floci_core.eq_ascii_ci(eff.trim(), "Allow") { continue } } else { continue }
+        let .Some(prin) = floci_core.json_get(st, "Principal") else { continue }
+        if !policy_principal_is_public(prin) { continue }
+        let actions = json_strings_or_single(st, "Action")
+        if policy_actions_allow(actions, is_write) { return true }
+    }
+    false
+}
+
+priv fn bucket_acl_allows_public(acl_opt: Option<str>, is_write: bool) -> bool {
+    let .Some(xml) = acl_opt else { return false }
+    if !xml.contains(ALL_USERS_URI) { return false }
+    let .Some(root) = floci_core.parse_xml(std.bytes.of_str(xml)) else { return false }
+    let .Some(acl) = root.child("AccessControlList") else { return false }
+    for grant in acl.children_named("Grant") {
+        let .Some(grantee) = grant.child("Grantee") else { continue }
+        if grantee.child_text("URI") != .Some(ALL_USERS_URI.clone()) { continue }
+        let permission = grant.child_text("Permission") ?? ""
+        if permission == "FULL_CONTROL" { return true }
+        if is_write && permission == "WRITE" { return true }
+        if !is_write && permission == "READ" { return true }
+    }
+    false
+}
+
+/// Reports whether a bucket is publicly accessible for reads or writes via policy or canned ACL.
+pub fn S3State.is_bucket_public_for_method(s: S3State, bucket: str, is_write: bool) -> bool {
+    let .Some(b) = s.buckets.get_view_str(bucket) else { return false }
+    if b.policy is .Some(pol) { if bucket_policy_allows_public(pol, is_write) { return true } }
+    bucket_acl_allows_public(b.xml_cfgs.acl_xml, is_write)
+}
+
+/// Returns bucket metadata summaries for ListBuckets / gateway shard merging.
+pub fn S3State.list_bucket_summaries(s: S3State, account_id: str) -> Vec<BucketSummary> {
+    let out: Vec<BucketSummary> = []
+    let names = s.buckets.keys(); names.sort()
+    for name in names {
+        let .Some(b) = s.buckets.get_view_str(name) else { continue }
+        if b.account_id != account_id || b.name.ends_with("--table-s3") { continue }
+        out.push(BucketSummary { name: b.name.clone(), created_ms: b.created_ms, aws_region: b.aws_region.clone() })
+    }
+    out
+}
+
+/// Renders the ListAllMyBucketsResult XML response from merged bucket summaries.
+pub fn render_list_buckets_response(buckets: [BucketSummary], req: floci_core.AwsRequest) -> S3DispatchResult {
+    let acct = req.caller.account_id
+    let qp = req.query_params()
+    let prefix = qp.get("prefix"); let region_filter = qp.get("bucket-region")
+    let entries: Vec<BucketEntryXml> = []
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if prefix is .Some(pfx) { if !b.name.starts_with(pfx) { continue } }
+        if region_filter is .Some(rf) { if b.aws_region != rf { continue } }
+        entries.push(BucketEntryXml { name: b.name.clone(), creation_date: floci_core.format_iso8601_millis(b.created_ms), bucket_region: b.aws_region.clone() })
+    }
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    dispatch_resp(s3_xml_dto("ListAllMyBucketsResult", ListAllMyBucketsResultXml { owner: s3_owner(acct), buckets: entries, prefix }, req.caller.request_id))
 }

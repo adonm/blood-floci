@@ -1,0 +1,94 @@
+/// Strict SigV4 verification, credential lookup, unsigned-access policy, and auth error helpers.
+namespace floci_gateway
+
+priv fn auth_error(claim: floci_core.ProtocolClaim, req: floci_core.AwsRequest, status: u16, code: str, message: str) -> floci_core.AwsResponse {
+    let resp = format_protocol_error(claim, floci_core.AwsError.new(code, message, status), req)
+    if req.method is .Head { resp.body = []; resp } else { resp }
+}
+
+priv fn is_write_http_method(m: floci_core.AwsMethod) -> bool {
+    (m is .Put) || (m is .Post) || (m is .Delete) || (m is .Patch)
+}
+
+priv fn is_public_unsigned_endpoint(claim: floci_core.ProtocolClaim, req: floci_core.AwsRequest) -> bool {
+    if claim.service == "ecr-registry" || claim.service == "opensearch-proxy" { return true }
+    if claim.service == "sts" && (claim.operation == "AssumeRoleWithWebIdentity" || claim.operation == "AssumeRoleWithSAML") { return true }
+    if claim.service == "cognito-idp" {
+        if req.path.contains("/.well-known/") || req.path == "/oauth2/token" || req.path.ends_with("/oauth2/token") { return true }
+        match claim.operation {
+            "InitiateAuth" | "RespondToAuthChallenge" | "SignUp" | "ConfirmSignUp" | "ForgotPassword"
+            | "ConfirmForgotPassword" | "ResendConfirmationCode" | "GetUser" | "ChangePassword"
+            | "GlobalSignOut" | "DeleteUser" | "UpdateUserAttributes" | "DeleteUserAttributes"
+            | "GetUserAttributeVerificationCode" | "VerifyUserAttribute" | "AssociateSoftwareToken"
+            | "VerifySoftwareToken" => return true,
+            _ => (),
+        }
+    }
+    if claim.service == "cognito-identity" {
+        if claim.operation == "GetId" || claim.operation == "GetOpenIdToken" || claim.operation == "GetCredentialsForIdentity" { return true }
+    }
+    if claim.service == "apigateway" || claim.service == "apigatewayv2" {
+        if floci_core.extract_execute_api_host_id(req.host) is .Some(_) { return true }
+        if req.path.starts_with("/execute-api/") { return true }
+        let segs = floci_core.raw_path_segments(req.path)
+        if segs.len() >= 4u64 && segs[0] == "restapis" && segs[3] == "_user_request_" { return true }
+    }
+    false
+}
+
+pub fn FlociGateway.verify_sigv4_gate(
+    g: FlociGateway, claim: floci_core.ProtocolClaim, req: floci_core.AwsRequest, now_ms: i64,
+) -> Option<floci_core.AwsResponse> {
+    let qp = if req.raw_query.is_empty() { floci_core.QueryParams.empty() } else { req.query_params() }
+    let has_auth = req.header("Authorization") is .Some(_)
+    let has_presign = qp.has("X-Amz-Signature") || qp.has("X-Amz-Credential") || qp.has("X-Amz-Algorithm")
+    if !has_auth && !has_presign {
+        if claim.service == "s3" {
+            let allowed = match floci_s3.resolve_request_bucket(req, claim.s3_vhost_bucket) {
+                .Some(bucket) => !bucket.is_empty() && (g.is_configured_public_bucket(bucket) || g.s3.is_bucket_public_for_method(bucket, is_write_http_method(req.method))),
+                .None => false,
+            }
+            if allowed { return .None }
+            g.stats.inc_auth_failure()
+            return .Some(auth_error(claim, req, 403u16, "AccessDenied", "Access Denied"))
+        }
+        if is_public_unsigned_endpoint(claim, req) { return .None }
+        g.stats.inc_auth_failure()
+        return .Some(auth_error(claim, req, 403u16, "MissingAuthenticationTokenException", "Missing Authentication Token"))
+    }
+    let .Some(info) = floci_core.extract_sigv4(req) else {
+        g.stats.inc_auth_failure()
+        return .Some(auth_error(claim, req, 400u16, "AuthorizationHeaderMalformed", "The authorization header is malformed; the authorization header is invalid or not supported."))
+    }
+    let creds_opt: Option<floci_core.SigV4Credentials> = g.find_static_access_key(info.access_key_id)
+    if creds_opt is .None { creds_opt = g.iam.with({ s => s.lookup_sigv4_credentials(info.access_key_id) }) }
+    let .Some(creds) = creds_opt else {
+        g.stats.inc_auth_failure()
+        if claim.service == "s3" {
+            return .Some(auth_error(claim, req, 403u16, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records."))
+        }
+        return .Some(auth_error(claim, req, 403u16, "InvalidClientTokenId", "The security token included in the request is invalid."))
+    }
+    if !creds.session_token.is_empty() {
+        let supplied = match req.header("x-amz-security-token") {
+            .Some(tok) => tok,
+            .None => qp.get("X-Amz-Security-Token") ?? "",
+        }
+        if supplied != creds.session_token {
+            g.stats.inc_auth_failure()
+            return .Some(auth_error(claim, req, 403u16, "InvalidToken", "The security token included in the request is invalid."))
+        }
+    }
+    let ver = floci_core.verify_sigv4_request_at(req, creds, now_ms / 1000i64)
+    if !ver.ok {
+        g.stats.inc_auth_failure()
+        if ver.expired {
+            return .Some(auth_error(claim, req, 403u16, "AccessDenied", "Request has expired"))
+        }
+        if ver.bad_payload_hash {
+            return .Some(auth_error(claim, req, 400u16, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed."))
+        }
+        return .Some(auth_error(claim, req, 403u16, "SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method."))
+    }
+    .None
+}

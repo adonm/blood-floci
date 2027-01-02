@@ -1,0 +1,419 @@
+/// 16-way per-bucket sharded S3 store with lock-free LRU object-read caching.
+namespace floci_gateway
+
+pub const S3_SHARD_COUNT: u64 = 16u64
+priv const S3_READ_CACHE_MAX_ENTRIES: u64 = 64u64
+priv const S3_READ_CACHE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@overflow(wrap)
+pub fn s3_fnv1a(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 0x0000_0100_0000_01B3u64 }
+    h
+}
+
+pub fn s3_shard_index(bucket: str) -> u64 { s3_fnv1a(bucket) % S3_SHARD_COUNT }
+
+priv fn same_version(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+struct S3ReadCacheEntry {
+    pub bucket: str, pub key: str, pub version_id: Option<str>,
+    pub view: std.sync.Shared<floci_s3.S3ObjectReadView>,
+    pub bytes: u64, pub stamp: u64,
+}
+
+struct S3ShardReadCache {
+    pub entries: Vec<S3ReadCacheEntry>,
+    pub total_bytes: u64,
+    pub next_stamp: u64,
+}
+
+priv fn S3ShardReadCache.new() -> S3ShardReadCache {
+    S3ShardReadCache { entries: Vec.new_linear<S3ReadCacheEntry>(), total_bytes: 0u64, next_stamp: 0u64 }
+}
+
+priv fn S3ShardReadCache.lookup(mut c: S3ShardReadCache, bucket: str, key: str, version_id: Option<str>) -> Option<std.sync.Shared<floci_s3.S3ObjectReadView>> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].bucket == bucket && c.entries[i].key == key && same_version(c.entries[i].version_id, version_id) {
+            c.next_stamp += 1u64
+            c.entries[i].stamp = c.next_stamp
+            return .Some(std.sync.Shared.share(c.entries[i].view))
+        }
+    }
+    .None
+}
+
+priv fn S3ShardReadCache.evict_oldest(mut c: S3ShardReadCache) {
+    if c.entries.is_empty() { return }
+    let oldest: u64 = 0u64
+    for i in 1..c.entries.len() { if c.entries[i].stamp < c.entries[oldest].stamp { oldest = i } }
+    let removed = c.entries.remove(oldest) catch { std.NotFound { .. } => return }
+    c.total_bytes -= removed.bytes
+    let S3ReadCacheEntry { bucket: _, key: _, version_id: _, view, bytes: _, stamp: _ } = move removed
+    std.sync.Shared.release(move view)
+}
+
+priv fn S3ShardReadCache.insert(
+    mut c: S3ShardReadCache, bucket: str, key: str, version_id: Option<str>,
+    move view: std.sync.Shared<floci_s3.S3ObjectReadView>, bytes: u64,
+) -> bool {
+    if bytes > S3_READ_CACHE_MAX_BYTES { std.sync.Shared.release(move view); return false }
+    for i in 0..c.entries.len() {
+        if c.entries[i].bucket == bucket && c.entries[i].key == key && same_version(c.entries[i].version_id, version_id) {
+            let old = c.entries.remove(i) catch { std.NotFound { .. } => break }
+            c.total_bytes -= old.bytes
+            let S3ReadCacheEntry { bucket: _, key: _, version_id: _, view: old_view, bytes: _, stamp: _ } = move old
+            std.sync.Shared.release(move old_view)
+            break
+        }
+    }
+    while !c.entries.is_empty() && (c.entries.len() >= S3_READ_CACHE_MAX_ENTRIES || c.total_bytes + bytes > S3_READ_CACHE_MAX_BYTES) {
+        c.evict_oldest()
+    }
+    c.next_stamp += 1u64
+    let stamp = c.next_stamp
+    c.entries.push_linear(S3ReadCacheEntry { bucket: bucket.clone(), key: key.clone(), version_id: version_id.clone(), view, bytes, stamp })
+    c.total_bytes += bytes
+    true
+}
+
+priv fn S3ShardReadCache.invalidate_bucket(mut c: S3ShardReadCache, bucket: str) {
+    if c.entries.is_empty() { return }
+    let old = move c.entries
+    let kept = Vec.new_linear<S3ReadCacheEntry>()
+    let removed_bytes = 0u64
+    old.drain_with { move e =>
+        let S3ReadCacheEntry { bucket: eb, key: ek, version_id: ev, view, bytes: by, stamp: st } = move e
+        if eb == bucket {
+            removed_bytes += by
+            std.sync.Shared.release(move view)
+        } else {
+            kept.push_linear(S3ReadCacheEntry { bucket: eb, key: ek, version_id: ev, view, bytes: by, stamp: st })
+        }
+    }
+    c.entries = move kept
+    c.total_bytes -= removed_bytes
+}
+
+priv fn S3ShardReadCache.clear(mut c: S3ShardReadCache) {
+    if c.entries.is_empty() { c.total_bytes = 0u64; return }
+    let old = std.mem.replace(mut c.entries, Vec.new_linear<S3ReadCacheEntry>())
+    old.drain_with { move e =>
+        let S3ReadCacheEntry { bucket: _, key: _, version_id: _, view, bytes: _, stamp: _ } = move e
+        std.sync.Shared.release(move view)
+    }
+    c.total_bytes = 0u64
+}
+
+priv fn S3ShardReadCache.close(move c: S3ShardReadCache) {
+    let S3ShardReadCache { entries, total_bytes: _, next_stamp: _ } = move c
+    entries.drain_with { move e =>
+        let S3ReadCacheEntry { bucket: _, key: _, version_id: _, view, bytes: _, stamp: _ } = move e
+        std.sync.Shared.release(move view)
+    }
+}
+
+struct S3Shard {
+    pub state: std.sync.Mutex<floci_s3.S3State>,
+    pub read_cache: std.sync.Mutex<S3ShardReadCache>,
+}
+
+priv fn S3Shard.close(move shard: S3Shard) {
+    let state = std.sync.Mutex.into_inner(move shard.state)
+    let cache = std.sync.Mutex.into_inner(move shard.read_cache)
+    let _ = state
+    S3ShardReadCache.close(move cache)
+}
+
+/// 16-way per-bucket sharded S3 store with bounded Shared read cache per shard.
+pub struct S3ShardedStore {
+    shards: Vec<S3Shard>,
+}
+
+pub fn S3ShardedStore.new_with_key(root_key: std.crypto.SipKey, base_seed: u64) -> S3ShardedStore {
+    let shards: Vec<S3Shard> = Vec.new_linear<S3Shard>()
+    for i in 0..S3_SHARD_COUNT {
+        let seed = base_seed + i
+        let key = floci_core.derive_sip_key(root_key, seed)
+        let state = floci_s3.S3State.new_with_key(seed, key)
+        shards.push_linear(S3Shard {
+            state: std.sync.Mutex.new(move state),
+            read_cache: std.sync.Mutex.new(S3ShardReadCache.new()),
+        })
+    }
+    S3ShardedStore { shards }
+}
+
+pub fn S3ShardedStore.close(move s: S3ShardedStore) {
+    let S3ShardedStore { shards } = move s
+    shards.drain_with { move shard => S3Shard.close(move shard) }
+}
+
+priv fn S3ShardedStore.invalidate_bucket(s: S3ShardedStore, idx: u64, bucket: str) {
+    s.shards[idx].read_cache.with({ mut c => c.invalidate_bucket(bucket) })
+}
+
+pub fn S3ShardedStore.bucket_exists(s: S3ShardedStore, account_id: str, bucket: str) -> bool {
+    if bucket.is_empty() { return false }
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ st => st.bucket_exists(account_id, bucket) })
+}
+
+pub fn S3ShardedStore.get_object_bytes_internal(s: S3ShardedStore, account_id: str, bucket: str, key: str) -> Option<Vec<u8>> {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ st => st.get_object_bytes_internal(account_id, bucket, key) })
+}
+
+pub fn S3ShardedStore.get_bucket_policy_internal(s: S3ShardedStore, account_id: str, bucket: str) -> Option<str> {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ st => st.get_bucket_policy_internal(account_id, bucket) })
+}
+
+pub fn S3ShardedStore.list_objects_prefix_internal(s: S3ShardedStore, account_id: str, bucket: str, prefix: str) -> Vec<(str, Vec<u8>)> {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ st => st.list_objects_prefix_internal(account_id, bucket, prefix) })
+}
+
+pub fn S3ShardedStore.put_object_internal(
+    s: S3ShardedStore, account_id: str, bucket: str, key: str, content_type: str,
+    data: Vec<u8>, now_ms: i64, precomputed_etag: Option<str> = .None,
+) -> bool {
+    let idx = s3_shard_index(bucket)
+    s.invalidate_bucket(idx, bucket)
+    let ok = s.shards[idx].state.with({ mut st =>
+        st.put_object_internal(account_id, bucket, key, content_type, floci_core.bytes_clone(data), now_ms, precomputed_etag)
+    })
+    s.invalidate_bucket(idx, bucket)
+    ok
+}
+
+pub fn S3ShardedStore.delete_object_internal(s: S3ShardedStore, account_id: str, bucket: str, key: str) {
+    let idx = s3_shard_index(bucket)
+    s.invalidate_bucket(idx, bucket)
+    s.shards[idx].state.with({ mut st => st.delete_object_internal(account_id, bucket, key) })
+    s.invalidate_bucket(idx, bucket)
+}
+
+pub fn S3ShardedStore.create_warehouse_bucket_internal(s: S3ShardedStore, account_id: str, aws_region: str, bucket: str, now_ms: i64) {
+    let idx = s3_shard_index(bucket)
+    s.invalidate_bucket(idx, bucket)
+    s.shards[idx].state.with({ mut st => st.create_warehouse_bucket_internal(account_id, aws_region, bucket, now_ms) })
+    s.invalidate_bucket(idx, bucket)
+}
+
+pub fn S3ShardedStore.delete_warehouse_bucket_internal(s: S3ShardedStore, account_id: str, bucket: str) {
+    let idx = s3_shard_index(bucket)
+    s.invalidate_bucket(idx, bucket)
+    s.shards[idx].state.with({ mut st => st.delete_warehouse_bucket_internal(account_id, bucket) })
+    s.invalidate_bucket(idx, bucket)
+}
+
+pub fn S3ShardedStore.enable_bucket_versioning_internal(s: S3ShardedStore, bucket: str) {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ mut st => st.enable_bucket_versioning_internal(bucket) })
+}
+
+pub fn S3ShardedStore.set_bucket_public_internal(s: S3ShardedStore, bucket: str) {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ mut st => st.set_bucket_public_internal(bucket) })
+}
+
+pub fn S3ShardedStore.is_bucket_public_for_method(s: S3ShardedStore, bucket: str, is_write: bool) -> bool {
+    let idx = s3_shard_index(bucket)
+    s.shards[idx].state.with({ st => st.is_bucket_public_for_method(bucket, is_write) })
+}
+
+pub fn S3ShardedStore.list_bucket_summaries(s: S3ShardedStore, account_id: str) -> Vec<floci_s3.BucketSummary> {
+    let out: Vec<floci_s3.BucketSummary> = []
+    for idx in 0..S3_SHARD_COUNT {
+        let bs = s.shards[idx].state.with({ st => st.list_bucket_summaries(account_id) })
+        for i in 0..bs.len() { out.push(bs[i].clone()) }
+    }
+    out
+}
+
+priv fn S3ShardedStore.handle_plain_read(s: S3ShardedStore, req: floci_core.AwsRequest, pk: floci_s3.PlainObjectReadKey, stats: GatewayStats) -> floci_s3.S3DispatchResult {
+    let idx = s3_shard_index(pk.bucket)
+    let cached = s.shards[idx].read_cache.with({ mut c => c.lookup(pk.bucket, pk.key, pk.version_id) })
+    match move cached {
+        .Some(hit) => {
+            stats.inc_s3_cache_hit()
+            let qp = if req.raw_query.is_empty() { floci_core.QueryParams.empty() } else { req.query_params() }
+            let res = std.sync.Shared.with(hit, { v => floci_s3.render_object_read_view(v, pk.is_head, qp, req) })
+            std.sync.Shared.release(move hit)
+            return res
+        },
+        .None => (),
+    }
+    stats.inc_s3_cache_miss()
+    let lookup = s.shards[idx].state.with({ st => st.lookup_object_read_view(pk.bucket, pk.key, pk.version_id, req.caller.request_id, pk.is_head) })
+    match lookup {
+        .Response(res) => res,
+        .Hit(view) => {
+            let entry_bytes = view.data.len()
+            let shared = std.sync.Shared.new(view)
+            let _ = s.shards[idx].read_cache.with({ mut c => c.insert(pk.bucket, pk.key, pk.version_id, std.sync.Shared.share(shared), entry_bytes) })
+            let qp = if req.raw_query.is_empty() { floci_core.QueryParams.empty() } else { req.query_params() }
+            let res = std.sync.Shared.with(shared, { v => floci_s3.render_object_read_view(v, pk.is_head, qp, req) })
+            std.sync.Shared.release(shared)
+            res
+        },
+    }
+}
+
+priv fn S3ShardedStore.copy_object(s: S3ShardedStore, req: floci_core.AwsRequest, dst_bucket: str, dst_key: str, src_bucket: str) -> floci_s3.S3DispatchResult {
+    let src_idx = s3_shard_index(src_bucket)
+    let dst_idx = s3_shard_index(dst_bucket)
+    let resource = "/$dst_bucket/$dst_key"
+    let raw_src = req.header("x-amz-copy-source") ?? ""
+    let extracted = s.shards[src_idx].state.with({ st => st.extract_copy_source_internal(raw_src) })
+    match extracted {
+        .Err(e) => floci_s3.S3DispatchResult { response: floci_s3.s3_error_response(e, resource, req.caller.request_id, false), events: [] },
+        .Ok(src) => {
+            s.invalidate_bucket(dst_idx, dst_bucket)
+            let applied = s.shards[dst_idx].state.with({ mut st => st.apply_copy_object_internal(dst_bucket, dst_key, src, req) })
+            s.invalidate_bucket(dst_idx, dst_bucket)
+            match applied {
+                .Ok(res) => res,
+                .Err(e) => floci_s3.S3DispatchResult { response: floci_s3.s3_error_response(e, resource, req.caller.request_id, false), events: [] },
+            }
+        },
+    }
+}
+
+pub fn S3ShardedStore.handle(
+    s: S3ShardedStore, req: floci_core.AwsRequest, vhost_bucket: Option<str>, stats: GatewayStats,
+) -> floci_s3.S3DispatchResult {
+    let route_bucket = floci_s3.resolve_request_bucket(req, vhost_bucket)
+    if (req.method is .Get) && route_bucket is .None {
+        return floci_s3.render_list_buckets_response(s.list_bucket_summaries(req.caller.account_id), req)
+    }
+    if req.method is .Put && req.header("x-amz-copy-source") is .Some(_) {
+        if route_bucket is .Some(dst_bucket) {
+            if floci_s3.resolve_request_key(req, vhost_bucket) is .Some(dst_key) {
+                if floci_s3.parse_copy_source_bucket(req) is .Some(src_bucket) {
+                    return s.copy_object(req, dst_bucket, dst_key, src_bucket)
+                }
+            }
+        }
+    }
+    if floci_s3.classify_plain_object_read(req, vhost_bucket) is .Some(pk) {
+        return s.handle_plain_read(req, pk, stats)
+    }
+    let bucket = route_bucket ?? ""
+    let idx = if bucket.is_empty() { 0u64 } else { s3_shard_index(bucket) }
+    let mutating = (req.method is .Put) || (req.method is .Post) || (req.method is .Delete) || (req.method is .Patch)
+    if mutating && !bucket.is_empty() { s.invalidate_bucket(idx, bucket) }
+    let res = s.shards[idx].state.with({ mut st => st.handle(req, vhost_bucket) })
+    if mutating && !bucket.is_empty() { s.invalidate_bucket(idx, bucket) }
+    res
+}
+
+pub fn S3ShardedStore.export_entities(s: S3ShardedStore) -> (Vec<floci_core.EntityRecord>, Vec<floci_core.BlobPayload>, Vec<str>) {
+    let records: Vec<floci_core.EntityRecord> = []
+    let blobs: Vec<floci_core.BlobPayload> = []
+    let seen: Map<str, bool> = Map.new()
+    let active: Map<str, bool> = Map.new()
+    let meta_kept = false
+    for idx in 0..S3_SHARD_COUNT {
+        let (recs, shard_blobs, shard_active) = s.shards[idx].state.with({ st => st.export_entities() })
+        for i in 0..recs.len() {
+            let r = recs[i].clone()
+            if r.key.ends_with("/_meta") {
+                if meta_kept { continue }
+                meta_kept = true
+            }
+            records.push(r)
+        }
+        for i in 0..shard_blobs.len() {
+            let bp = shard_blobs[i].clone()
+            if !seen.contains_str(bp.hash) { let _ = seen.put(bp.hash.clone(), true); blobs.push(bp) }
+        }
+        for i in 0..shard_active.len() { let _ = active.put(shard_active[i].clone(), true) }
+    }
+    let active_out = active.keys(); active_out.sort()
+    (records, blobs, active_out)
+}
+
+priv fn entity_record_bucket(key: str) -> Option<str> {
+    for marker in ["/bucket/", "/obj/", "/upload/"] {
+        let pos = key.find(marker) catch { std.NotFound { .. } => key.len() }
+        if pos < key.len() {
+            let start = pos + marker.len()
+            let rest = key[start..key.len()]
+            let end = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+            if end > 0u64 { return .Some(rest[0..end].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn S3ShardedStore.import_entities(s: S3ShardedStore, records: [floci_core.EntityRecord], blobs: Map<str, Vec<u8>>) {
+    let grouped: Vec<Vec<floci_core.EntityRecord>> = []
+    for _ in 0..S3_SHARD_COUNT { grouped.push([]) }
+    for i in 0..records.len() {
+        let rec = records[i]
+        let idx = if rec.key.ends_with("/_meta") { 0u64 } else {
+            match entity_record_bucket(rec.key) { .Some(b) => s3_shard_index(b), .None => 0u64 }
+        }
+        grouped[idx].push(rec.clone())
+    }
+    for idx in 0..S3_SHARD_COUNT {
+        s.shards[idx].read_cache.with({ mut c => c.clear() })
+        let group = grouped[idx].clone()
+        s.shards[idx].state.with({ mut st => st.import_entities(group, blobs) })
+    }
+}
+
+@derive(std.Json)
+priv struct ShardedS3Json { pub shards: Vec<str> }
+
+pub fn S3ShardedStore.export_json(s: S3ShardedStore) -> str {
+    let shards: Vec<str> = []
+    for idx in 0..S3_SHARD_COUNT { shards.push(s.shards[idx].state.with({ st => st.export_json() })) }
+    floci_core.json_encode_str(ShardedS3Json { shards })
+}
+
+pub fn S3ShardedStore.import_json(s: S3ShardedStore, data: str) {
+    if floci_core.json_decode_str<ShardedS3Json>(data) is .Some(snap) {
+        if snap.shards.len() == S3_SHARD_COUNT {
+            for idx in 0..S3_SHARD_COUNT {
+                let shard_data = snap.shards[idx].clone()
+                s.shards[idx].read_cache.with({ mut c => c.clear() })
+                s.shards[idx].state.with({ mut st => st.import_json(shard_data) })
+            }
+            return
+        }
+    }
+    let tmp = floci_s3.S3State.new(102u64)
+    tmp.import_json(data)
+    let (recs, blob_list, _) = tmp.export_entities()
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    for i in 0..blob_list.len() { let _ = blobs.put(blob_list[i].hash.clone(), blob_list[i].data.clone()) }
+    s.import_entities(recs, blobs)
+}
+
+pub fn S3ShardedStore.clear(s: S3ShardedStore) {
+    for idx in 0..S3_SHARD_COUNT {
+        s.shards[idx].read_cache.with({ mut c => c.clear() })
+        s.shards[idx].state.with({ mut st => st.clear() })
+    }
+}
+
+pub fn S3ShardedStore.read_cache_entry_count(s: S3ShardedStore) -> u64 {
+    let total = 0u64
+    for idx in 0..S3_SHARD_COUNT { total += s.shards[idx].read_cache.with({ c => c.entries.len() }) }
+    total
+}
+
+pub fn S3ShardedStore.read_cache_total_bytes(s: S3ShardedStore) -> u64 {
+    let total = 0u64
+    for idx in 0..S3_SHARD_COUNT { total += s.shards[idx].read_cache.with({ c => c.total_bytes }) }
+    total
+}

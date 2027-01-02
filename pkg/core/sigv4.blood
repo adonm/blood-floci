@@ -7,6 +7,25 @@ pub struct SigV4Info {
     pub aws_region: str, pub service: str, pub signed_headers: Vec<str>, pub signature: str,
 }
 
+@derive(Eq, Show)
+pub struct SigV4Credentials {
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub session_token: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SigV4Verification {
+    pub ok: bool,
+    pub mode: str,
+    pub reason: str,
+    pub access_key_id: str,
+    pub aws_region: str,
+    pub service: str,
+    pub expired: bool = false,
+    pub bad_payload_hash: bool = false,
+}
+
 priv fn from_emul_sigv4(opt: Option<aws.emulator.SigV4Info>) -> Option<SigV4Info> {
     let .Some(s) = opt else { return .None }
     .Some(SigV4Info {
@@ -34,3 +53,116 @@ pub fn md5_hex(data: [u8]) -> str ensures { r => r.len() == 32u64 } { aws.emulat
 pub fn md5_base64(data: [u8]) -> str { aws.emulator.md5_base64(data) }
 pub fn crc32_u32(data: [u8]) -> u32 { aws.emulator.crc32_u32(data) }
 pub fn crc32_base64(data: [u8]) -> str { aws.emulator.crc32_base64(data) }
+
+/// Converts a gateway request into an `aws.emulator.AwsRequest` preserving the raw body whenever
+/// `x-amz-content-sha256` is absent so SigV4 header verification hashes the real payload.
+pub fn to_emul_req_for_sigv4(req: AwsRequest) -> aws.emulator.AwsRequest {
+    let hdrs: Vec<aws.emulator.Header> = []
+    for h in req.headers { hdrs.push(aws.emulator.Header { name: h.name.clone(), value: h.value.clone() }) }
+    let out = aws.emulator.AwsRequest.new(to_emul_method(req.method), req.path)
+    out.raw_query = req.raw_query.clone()
+    out.headers = hdrs
+    out.host = req.host.clone()
+    out.body = if req.header("x-amz-content-sha256") is .None { bytes_clone(req.body) } else { [] }
+    out
+}
+
+priv fn digits2(s: str, at: u64) -> Option<i64> {
+    let a = s.byte(at); let b = s.byte(at + 1u64)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some((a - '0').to_i64() * 10i64 + (b - '0').to_i64())
+}
+
+priv fn digits4(s: str, at: u64) -> Option<i64> {
+    let hi = digits2(s, at)?; let lo = digits2(s, at + 2u64)?
+    .Some(hi * 100i64 + lo)
+}
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2i64 { y - 1i64 } else { y }
+    let era = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe = yy - era * 400i64
+    let doy = (153i64 * (if m > 2i64 { m - 3i64 } else { m + 9i64 }) + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Parses an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`) into Unix epoch seconds.
+pub fn parse_sigv4_timestamp_secs(ts: str) -> Option<i64> {
+    if ts.len() != 16u64 || ts.byte(8u64) != 'T' || ts.byte(15u64) != 'Z' { return .None }
+    for i in 0u64..15u64 {
+        if i == 8u64 { continue }
+        let c = ts.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let year = digits4(ts, 0u64)?
+    let month = digits2(ts, 4u64)?
+    let day = digits2(ts, 6u64)?
+    let hour = digits2(ts, 9u64)?
+    let minute = digits2(ts, 11u64)?
+    let second = digits2(ts, 13u64)?
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 || hour > 23i64 || minute > 59i64 || second > 60i64 { return .None }
+    .Some(days_from_civil(year, month, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + second)
+}
+
+priv fn verification_from_emul(ver: aws.emulator.Verification, creds: SigV4Credentials) -> SigV4Verification {
+    let akid = if !ver.access_key_id.is_empty() { ver.access_key_id.clone() } else { creds.access_key_id.clone() }
+    SigV4Verification {
+        ok: ver.ok, mode: ver.mode.clone(), reason: ver.reason.clone(),
+        access_key_id: akid, aws_region: ver.aws_region.clone(), service: ver.service.clone(),
+    }
+}
+
+/// Verifies a SigV4 request (header or presigned) with policy checks for presigned expiry and
+/// `x-amz-content-sha256` payload integrity.
+pub fn verify_sigv4_request_at(req: AwsRequest, creds: SigV4Credentials, now_epoch_secs: i64) -> SigV4Verification {
+    let emul_creds = aws.emulator.Credentials {
+        access_key_id: creds.access_key_id.clone(),
+        secret_access_key: creds.secret_access_key.clone(),
+        session_token: creds.session_token.clone(),
+    }
+    let ver = aws.emulator.verify_request(to_emul_req_for_sigv4(req), emul_creds)
+    if !ver.ok && req.path.contains("%") && ver.mode != "none" {
+        let emul_req = to_emul_req_for_sigv4(req)
+        emul_req.path = percent_decode_str(emul_req.path)
+        let retry = aws.emulator.verify_request(emul_req, aws.emulator.Credentials {
+            access_key_id: creds.access_key_id.clone(),
+            secret_access_key: creds.secret_access_key.clone(),
+            session_token: creds.session_token.clone(),
+        })
+        if retry.ok { ver = retry }
+    }
+    let out = verification_from_emul(ver, creds)
+    if out.mode == "presigned" && now_epoch_secs > 0i64 {
+        let qp = req.query_params()
+        let date_opt = qp.get("X-Amz-Date")
+        let exp_opt = qp.get("X-Amz-Expires")
+        if date_opt is .Some(ds) && exp_opt is .Some(es) {
+            if parse_sigv4_timestamp_secs(ds) is .Some(signed_secs) {
+                if parse_u64_opt(es.trim()) is .Some(exp) {
+                    if signed_secs + exp.to_i64() < now_epoch_secs {
+                        return SigV4Verification {
+                            ok: false, mode: out.mode, reason: "Request has expired",
+                            access_key_id: out.access_key_id, aws_region: out.aws_region, service: out.service,
+                            expired: true,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.mode == "header" {
+        if req.header("x-amz-content-sha256") is .Some(hdr_hash) {
+            if hdr_hash.len() == 64u64 && !eq_ascii_ci(hdr_hash, "UNSIGNED-PAYLOAD") && !starts_with_ascii_ci(hdr_hash, "STREAMING-") {
+                if !eq_ascii_ci(sha256_hex(req.body), hdr_hash) {
+                    return SigV4Verification {
+                        ok: false, mode: out.mode, reason: "The provided 'x-amz-content-sha256' header does not match what was computed.",
+                        access_key_id: out.access_key_id, aws_region: out.aws_region, service: out.service,
+                        bad_payload_hash: true,
+                    }
+                }
+            }
+        }
+    }
+    out
+}

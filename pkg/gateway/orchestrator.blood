@@ -91,6 +91,16 @@ struct GatewaySettings {
     pub default_account_id: str,
     pub iam_enforcement_enabled: bool,
     pub port: u16,
+    pub sigv4_verify: bool,
+    pub static_access_keys: Vec<floci_core.SigV4Credentials>,
+    pub s3_public_buckets: Vec<str>,
+    pub s3_seed_buckets: Vec<str>,
+    pub s3_versioned_buckets: Vec<str>,
+    pub s3_seed_dirs: Vec<(str, str)>,
+    pub http_static_dir: str,
+    pub http_static_prefix: str,
+    pub ttfb_ms: u64,
+    pub bandwidth_bytes_per_sec: u64,
 }
 
 priv fn build_gateway_settings(cfg: floci_core.EmulatorConfig) -> GatewaySettings {
@@ -101,6 +111,16 @@ priv fn build_gateway_settings(cfg: floci_core.EmulatorConfig) -> GatewaySetting
         default_account_id: cfg.default_account_id.clone(),
         iam_enforcement_enabled: cfg.iam_enforcement_enabled,
         port: cfg.port,
+        sigv4_verify: cfg.sigv4_verify,
+        static_access_keys: cfg.static_access_keys.clone(),
+        s3_public_buckets: cfg.s3_public_buckets.clone(),
+        s3_seed_buckets: cfg.s3_seed_buckets.clone(),
+        s3_versioned_buckets: cfg.s3_versioned_buckets.clone(),
+        s3_seed_dirs: cfg.s3_seed_dirs.clone(),
+        http_static_dir: cfg.http_static_dir.clone(),
+        http_static_prefix: cfg.http_static_prefix.clone(),
+        ttfb_ms: cfg.ttfb_ms,
+        bandwidth_bytes_per_sec: cfg.bandwidth_bytes_per_sec,
     }
 }
 
@@ -113,7 +133,7 @@ pub struct FlociGateway {
     priv is_persistent: bool,
     priv store: std.sync.Mutex<floci_storage.StateStore>,
     pub iam: std.sync.Mutex<floci_iam.IamState>,
-    pub s3: std.sync.Mutex<floci_s3.S3State>,
+    pub s3: S3ShardedStore,
     pub sqs: std.sync.Mutex<floci_sqs.SqsState>,
     pub sns: std.sync.Mutex<floci_sns.SnsState>,
     pub dynamodb: std.sync.Mutex<floci_dynamodb.DynamoDbState>,
@@ -139,6 +159,7 @@ pub struct FlociGateway {
     pub ws_hub: std.sync.Shared<std.sync.Mutex<WsHub>>,
     pub containers: std.sync.Mutex<ContainerBackendManager>,
     pub metrics: GatewayMetrics,
+    pub stats: GatewayStats,
     priv rng: std.sync.Mutex<floci_core.Rng64>,
     priv sqs_esm_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     priv pipe_flag: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -154,6 +175,21 @@ pub fn FlociGateway.flush_store(g: FlociGateway) needs { std.sys.Fs } fails { fl
 fn FlociGateway.effective_base_url(g: FlociGateway) -> str { g.settings.with({ s => s.base_url.clone() }) }
 fn FlociGateway.is_service_enabled(g: FlociGateway, service: str) -> bool { g.settings.with({ s => s.filter.is_enabled(service) }) }
 fn FlociGateway.iam_enforcement_enabled(g: FlociGateway) -> bool { g.settings.with({ s => s.iam_enforcement_enabled }) }
+fn FlociGateway.sigv4_verify_enabled(g: FlociGateway) -> bool { g.settings.with({ s => s.sigv4_verify }) }
+fn FlociGateway.traffic_shape(g: FlociGateway) -> (u64, u64) { g.settings.with({ s => (s.ttfb_ms, s.bandwidth_bytes_per_sec) }) }
+fn FlociGateway.find_static_access_key(g: FlociGateway, akid: str) -> Option<floci_core.SigV4Credentials> {
+    g.settings.with({ s =>
+        for c in s.static_access_keys { if c.access_key_id == akid { return .Some(c.clone()) } }
+        if s.static_access_keys.is_empty() {
+            if akid == "test" || akid == "000000000000" { return .Some(floci_core.SigV4Credentials { access_key_id: akid.clone(), secret_access_key: "test" }) }
+        }
+        .None
+    })
+}
+fn FlociGateway.is_configured_public_bucket(g: FlociGateway, bucket: str) -> bool {
+    g.settings.with({ s => s.s3_public_buckets.contains(bucket) })
+}
+fn FlociGateway.static_http_config(g: FlociGateway) -> (str, str) { g.settings.with({ s => (s.http_static_dir.clone(), s.http_static_prefix.clone()) }) }
 fn FlociGateway.next_uuid(g: FlociGateway) -> str { g.rng.with({ mut r => r.next_uuid() }) }
 fn FlociGateway.store_is_persistent(g: FlociGateway) -> bool { g.is_persistent }
 fn FlociGateway.has_sqs_esms(g: FlociGateway) -> bool { std.sync.Shared.with(g.sqs_esm_flag, { a => a.load(.SeqCst) }) }
@@ -193,7 +229,7 @@ fn FlociGateway.sync_service_entities(g: FlociGateway, service: str, records: Ve
 }
 
 fn FlociGateway.persist_s3_entities(g: FlociGateway) needs { std.sys.Fs } {
-    let (records, blobs, active_hashes) = g.s3.with({ s => s.export_entities() })
+    let (records, blobs, active_hashes) = g.s3.export_entities()
     g.store.with({ mut st =>
         for b in blobs { let _ = try st.put_blob(b.hash, b.data) }
         let _ = try st.sync_entities("s3/", records)
@@ -210,8 +246,8 @@ fn FlociGateway.restore_s3(g: FlociGateway) needs { std.sys.Fs } {
             for h in hashes { if st.get_blob(h) is .Some(bytes) { let _ = m.put(h.clone(), move bytes) } }
             m
         })
-        g.s3.with({ mut s => s.import_entities(recs, blobs) })
-    } else if g.load_snap("_snap/s3") is .Some(d) { g.s3.with({ mut s => s.import_json(d) }) }
+        g.s3.import_entities(recs, blobs)
+    } else if g.load_snap("_snap/s3") is .Some(d) { g.s3.import_json(d) }
 }
 
 priv fn load_or_generate_ca(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociCaBundle needs { std.sys.Fs } fails { GatewayError } {
@@ -252,7 +288,7 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
         cfg: std.sync.Mutex.new(cfg.clone()), settings: std.sync.Mutex.new(gw_settings),
         ca: std.sync.Mutex.new(ca), is_persistent, store: std.sync.Mutex.new(move store),
         iam: std.sync.Mutex.new(floci_iam.IamState.new(101u64)),
-        s3: std.sync.Mutex.new(floci_s3.S3State.new_with_key(102u64, floci_core.derive_sip_key(root_sip_key, 102u64))),
+        s3: S3ShardedStore.new_with_key(root_sip_key, 102u64),
         sqs: std.sync.Mutex.new(floci_sqs.SqsState.new_with_key(103u64, floci_core.derive_sip_key(root_sip_key, 103u64))),
         sns: std.sync.Mutex.new(floci_sns.SnsState.new_with_key(104u64, floci_core.derive_sip_key(root_sip_key, 104u64))),
         dynamodb: std.sync.Mutex.new(floci_dynamodb.DynamoDbState.new_with_key(105u64, floci_core.derive_sip_key(root_sip_key, 105u64))),
@@ -282,7 +318,7 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
             neptune_image: cfg.neptune_image.clone(), instance_id: instance_id.clone(),
         })),
         containers: std.sync.Mutex.new(ContainerBackendManager.new(instance_id, ca_host_path, rt_dir_path)),
-        metrics: move gw_metrics, rng: std.sync.Mutex.new(rng),
+        metrics: move gw_metrics, stats: GatewayStats.new(), rng: std.sync.Mutex.new(rng),
         sqs_esm_flag: std.sync.Shared.new_atomic<bool>(false),
         pipe_flag: std.sync.Shared.new_atomic<bool>(false),
     }
@@ -290,6 +326,7 @@ pub fn FlociGateway.open(cfg: floci_core.EmulatorConfig, now_ms: i64) -> FlociGa
     let init_cfg = gw.config()
     let _ = gw.containers.with({ mut c => c.reconcile_on_startup(init_cfg) })
     gw.sync_rds_iam_creds()
+    gw.seed_s3_startup(init_cfg, now_ms)
     gw
 }
 
@@ -298,16 +335,18 @@ pub fn FlociGateway.close(move g: FlociGateway) needs { std.sys.Fs, std.sys.Net,
     let FlociGateway {
         hash_key: _, runtime_dir, cfg, settings, ca, is_persistent: _, store, iam, s3, sqs, sns, dynamodb, ssm, secretsmanager, kms,
         cloudwatch, eventbridge, lambda, cognito, streaming, stepfunctions, cloudformation, apigateway,
-        ec2, edge, platform, s3tables, rds, universal, mqtt_bridge, rds_bridge, ws_hub, containers, metrics, rng,
+        ec2, edge, platform, s3tables, rds, universal, mqtt_bridge, rds_bridge, ws_hub, containers, metrics, stats, rng,
         sqs_esm_flag, pipe_flag,
     } = move g
     metrics.close()
+    stats.close()
+    s3.close()
     let (rt_dir, cfg_val, store_val, lambda_val, containers_val) = (
         std.sync.Mutex.into_inner(move runtime_dir), std.sync.Mutex.into_inner(move cfg),
         std.sync.Mutex.into_inner(move store), std.sync.Mutex.into_inner(move lambda),
         std.sync.Mutex.into_inner(move containers),
     )
-    let _ = std.sync.Mutex.into_inner(move ca); let _ = std.sync.Mutex.into_inner(move iam); let _ = std.sync.Mutex.into_inner(move s3)
+    let _ = std.sync.Mutex.into_inner(move ca); let _ = std.sync.Mutex.into_inner(move iam)
     let _ = std.sync.Mutex.into_inner(move sqs); let _ = std.sync.Mutex.into_inner(move sns); let _ = std.sync.Mutex.into_inner(move dynamodb)
     let _ = std.sync.Mutex.into_inner(move ssm); let _ = std.sync.Mutex.into_inner(move secretsmanager); let _ = std.sync.Mutex.into_inner(move kms)
     let _ = std.sync.Mutex.into_inner(move cloudwatch); let _ = std.sync.Mutex.into_inner(move eventbridge); let _ = std.sync.Mutex.into_inner(move cognito)
@@ -418,7 +457,7 @@ fn FlociGateway.persist_service(g: FlociGateway, service: str) needs { std.sys.F
 priv fn FlociGateway.reset_service_slot(g: FlociGateway, slot: ServiceSlot) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     match slot {
         .Iam => g.iam.with({ mut s => s.clear() }),
-        .S3 => g.s3.with({ mut s => s.clear() }),
+        .S3 => g.s3.clear(),
         .Sqs => g.sqs.with({ mut s => s.clear() }),
         .Sns => g.sns.with({ mut s => s.clear() }),
         .Dynamodb => g.dynamodb.with({ mut s => s.clear() }),

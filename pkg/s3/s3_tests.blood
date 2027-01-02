@@ -463,3 +463,75 @@ test "s3 legacy snapshot with is_latest fields derives latest from version order
     assert lv.contains("<VersionId>$v1</VersionId><IsLatest>false</IsLatest>")
 }
 
+test "read view lookup render, render range/head, and invalid bucket object errors" {
+    let s = s3_state(55u64, ["view-bucket"])
+    let _ = s3_ok(mut s, req(.Put, "/view-bucket/data.bin", "", "0123456789"))
+    let lookup = s.lookup_object_read_view("view-bucket", "data.bin", .None, "req-1", false)
+    let .Hit(view) = lookup else { assert false; return }
+    assert view.bucket == "view-bucket" && view.key == "data.bin" && view.data.len() == 10u64 && view.checksum_sha256.len() > 0u64
+    let got = render_object_read_view(view, false, floci_core.QueryParams.empty(), req(.Get, "/view-bucket/data.bin"))
+    assert got.response.status == 200u16 && got.response.body_str() == "0123456789"
+    let ranged = render_object_read_view(view, false, floci_core.QueryParams.empty(), req(.Get, "/view-bucket/data.bin").with_header("Range", "bytes=2-5"))
+    assert ranged.response.status == 206u16 && ranged.response.body_str() == "2345" && ranged.response.header("Content-Range") == .Some("bytes 2-5/10")
+    let headed = render_object_read_view(view, true, floci_core.QueryParams.empty(), req(.Head, "/view-bucket/data.bin"))
+    assert headed.response.status == 200u16 && headed.response.body.is_empty() && headed.response.header("Content-Length") == .Some("10")
+    match s.lookup_object_read_view("view-bucket", "missing.bin", .None, "req-2", false) {
+        .Response(res) => assert res.response.status == 404u16 && res.response.body_str().contains("<Code>NoSuchKey</Code>"),
+        .Hit(_) => assert false,
+    }
+    for m in [floci_core.AwsMethod.Get, floci_core.AwsMethod.Head, floci_core.AwsMethod.Put] {
+        let r = s.handle(req(m, "/test%20bucket/x.txt"), .None).response
+        assert r.status == 400u16
+        if m is .Head { assert r.body.is_empty() } else { std.r#test.assert_contains("invalid bucket", r.body_str(), "<Code>InvalidBucketName</Code>") }
+    }
+}
+
+test "public bucket policy broad actions and canned ACL checks" {
+    let s = s3_state(56u64, ["pub-policy", "pub-acl", "pub-rw"])
+    let _ = s3_ok(mut s, req(.Put, "/pub-policy", "policy", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"*"}]}"#), 204u16)
+    assert s.is_bucket_public_for_method("pub-policy", false) && !s.is_bucket_public_for_method("pub-policy", true)
+    let _ = s3_ok(mut s, req(.Delete, "/pub-policy", "policy"), 204u16)
+    let _ = s3_ok(mut s, req(.Put, "/pub-policy", "policy", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:PutObject"],"Resource":"*"}]}"#), 204u16)
+    assert s.is_bucket_public_for_method("pub-policy", true) && !s.is_bucket_public_for_method("pub-policy", false)
+    let _ = s3_ok(mut s, req(.Put, "/pub-acl", "acl").with_header("x-amz-acl", "public-read"))
+    assert s.is_bucket_public_for_method("pub-acl", false) && !s.is_bucket_public_for_method("pub-acl", true)
+    let _ = s3_ok(mut s, req(.Put, "/pub-rw", "acl").with_header("x-amz-acl", "public-read-write"))
+    assert s.is_bucket_public_for_method("pub-rw", false) && s.is_bucket_public_for_method("pub-rw", true)
+    let _ = s3_ok(mut s, req(.Put, "/pub-create").with_header("x-amz-acl", "public-read-write"))
+    assert s.is_bucket_public_for_method("pub-create", true)
+    let _ = s3_ok(mut s, req(.Put, "/pub-create", "acl").with_header("x-amz-acl", "private"))
+    assert !s.is_bucket_public_for_method("pub-create", false)
+    s.set_bucket_public_internal("pub-acl")
+    assert s.is_bucket_public_for_method("pub-acl", false) && s.is_bucket_public_for_method("pub-acl", true)
+    assert s.get_bucket_policy_internal(T_ACCT, "pub-acl") is .Some(_)
+}
+
+test "cross shard copy helpers internal versioning and merged bucket summaries" {
+    let src_s = s3_state(57u64, ["src-x"])
+    let dst_s = s3_state(58u64, ["dst-x"])
+    let _ = s3_ok(mut src_s, req(.Put, "/src-x/orig.bin", "", "copy-payload").with_header("Content-Type", "text/plain").with_header("x-amz-meta-origin", "src"))
+    let copy_req = req(.Put, "/dst-x/copied.bin").with_header("x-amz-copy-source", "/src-x/orig.bin")
+    assert parse_copy_source_bucket(copy_req) == .Some("src-x")
+    let src = match src_s.extract_copy_source_internal("/src-x/orig.bin") { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let applied = match dst_s.apply_copy_object_internal("dst-x", "copied.bin", src, copy_req) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert applied.response.status == 200u16 && applied.response.body_str().contains("<CopyObjectResult")
+    let got = s3_ok(mut dst_s, req(.Get, "/dst-x/copied.bin"))
+    assert got.body_str() == "copy-payload" && got.header("x-amz-meta-origin") == .Some("src")
+    let vs = S3State.new(59u64)
+    let _ = s3_ok(mut vs, req(.Put, "/ver-internal"))
+    vs.enable_bucket_versioning_internal("ver-internal")
+    let v1 = s3_ok(mut vs, req(.Put, "/ver-internal/a.txt", "", "one")).header("x-amz-version-id") ?? ""
+    let v2 = s3_ok(mut vs, req(.Put, "/ver-internal/a.txt", "", "two")).header("x-amz-version-id") ?? ""
+    assert !v1.is_empty() && !v2.is_empty() && v1 != v2
+    let summaries = src_s.list_bucket_summaries(T_ACCT)
+    assert summaries.len() == 1u64 && summaries[0u64].name == "src-x"
+    assert src_s.list_bucket_summaries("111122223333").is_empty()
+    let merged: Vec<floci_s3.BucketSummary> = []
+    for b in src_s.list_bucket_summaries(T_ACCT) { merged.push(b.clone()) }
+    for b in dst_s.list_bucket_summaries(T_ACCT) { merged.push(b.clone()) }
+    let rendered = render_list_buckets_response(merged, req(.Get, "/"))
+    let body = rendered.response.body_str()
+    std.r#test.assert_contains("list src", body, "<Name>src-x</Name>")
+    std.r#test.assert_contains("list dst", body, "<Name>dst-x</Name>")
+}
+

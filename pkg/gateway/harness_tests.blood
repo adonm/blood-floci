@@ -1,0 +1,347 @@
+/// Strict SigV4, S3 sharded concurrency/cache, stats/traffic shaping, static HTTP, and startup seeding tests.
+namespace floci_gateway
+
+priv const HV_AMZ_DATE: str = "20261230T120000Z"
+priv const HV_DATE_STAMP: str = "20261230"
+
+priv fn hv_req(method: floci_core.AwsMethod, path: str, body: str = "", query: str = "") -> floci_core.AwsRequest {
+    let r = floci_core.AwsRequest.new(method, path)
+    if !query.is_empty() { r = r.with_query(query) }
+    if !body.is_empty() { r = r.with_body_str(body) }
+    r
+}
+
+priv fn hv_sign(move req: floci_core.AwsRequest, akid: str, secret: str, svc: str = "s3", reg: str = "us-east-1", token: str = "", amz_date: str = HV_AMZ_DATE) -> floci_core.AwsRequest {
+    let host = req.header("Host") ?? req.host.clone()
+    let ph = floci_core.sha256_hex(req.body)
+    let token_line = if token.is_empty() { "" } else { "x-amz-security-token:$token\n" }
+    let signed_headers = if token.is_empty() { "host;x-amz-content-sha256;x-amz-date" } else { "host;x-amz-content-sha256;x-amz-date;x-amz-security-token" }
+    let canon = "${req.method.as_str()}\n${req.path}\n${req.raw_query}\nhost:$host\nx-amz-content-sha256:$ph\nx-amz-date:$amz_date\n$token_line\n$signed_headers\n$ph"
+    let sts = "AWS4-HMAC-SHA256\n$amz_date\n${HV_DATE_STAMP}/$reg/$svc/aws4_request\n${floci_core.sha256_hex(std.bytes.of_str(canon))}"
+    let sig = floci_core.compute_sigv4_signature(secret, HV_DATE_STAMP, reg, svc, sts)
+    let auth = "AWS4-HMAC-SHA256 Credential=$akid/$HV_DATE_STAMP/$reg/$svc/aws4_request, SignedHeaders=$signed_headers, Signature=$sig"
+    let out = if req.header("Host") is .Some(_) { req } else { req.with_header("Host", host) }
+    let out = out.with_header("X-Amz-Date", amz_date).with_header("X-Amz-Content-Sha256", ph).with_header("Authorization", auth)
+    if token.is_empty() { out } else { out.with_header("X-Amz-Security-Token", token) }
+}
+
+priv fn hv_presign_get(path: str, query: str, akid: str, secret: str, expires: u64, amz_date: str = HV_AMZ_DATE) -> floci_core.AwsRequest {
+    let host = "localhost:4566"
+    let cred = floci_core.percent_encode_uri("$akid/$HV_DATE_STAMP/us-east-1/s3/aws4_request", true)
+    let base_q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=$cred&X-Amz-Date=$amz_date&X-Amz-Expires=$expires&X-Amz-SignedHeaders=host"
+    let canon_q = if query.is_empty() { base_q } else { "$base_q&$query" }
+    let canon = "GET\n$path\n$canon_q\nhost:$host\n\nhost\nUNSIGNED-PAYLOAD"
+    let sts = "AWS4-HMAC-SHA256\n$amz_date\n$HV_DATE_STAMP/us-east-1/s3/aws4_request\n${floci_core.sha256_hex(std.bytes.of_str(canon))}"
+    let sig = floci_core.compute_sigv4_signature(secret, HV_DATE_STAMP, "us-east-1", "s3", sts)
+    floci_core.AwsRequest.new(.Get, path).with_header("Host", host).with_query("$canon_q&X-Amz-Signature=$sig")
+}
+
+priv fn hv_stat_u64(json_str: str, key: str) -> u64 {
+    let root = floci_core.parse_json_or_empty(std.bytes.of_str(json_str))
+    floci_core.json_u64(root, key) ?? 0u64
+}
+
+priv fn hv_cli_config(args: Vec<str>, env: Map<str, str>) -> floci_core.EmulatorConfig {
+    match parse_cli_config(args, env) {
+        .Run { config } => config,
+        _ => { assert false; floci_core.EmulatorConfig.default() },
+    }
+}
+
+test "strict sigv4 harness: static keys, IAM/STS, errors, presign expiry, public vs private, payload hash" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.sigv4_verify = true
+        cfg.static_access_keys = [floci_core.SigV4Credentials { access_key_id: "AKID", secret_access_key: "SECRET" }]
+        cfg.s3_public_buckets = ["pub-cfg"]
+        let gw = FlociGateway.open(cfg, TEST_NOW_MS) catch { _ => { assert false; return } }
+        defer gw.close()
+        let signed_put = gw.handle_aws_request(hv_sign(hv_req(.Put, "/strict-bkt"), "AKID", "SECRET"), TEST_NOW_MS)
+        assert signed_put.status == 200u16
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/strict-bkt/hello.txt", "hello-strict"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        let ok_get = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "AKID", "SECRET"), TEST_NOW_MS)
+        assert ok_get.status == 200u16 && ok_get.body_str() == "hello-strict"
+        // Wrong AKID / secret / malformed Authorization header.
+        let bad_akid = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "NOPE", "SECRET"), TEST_NOW_MS)
+        assert bad_akid.status == 403u16 && bad_akid.body_str().contains("<Code>InvalidAccessKeyId</Code>")
+        let bad_sig = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "AKID", "WRONG"), TEST_NOW_MS)
+        assert bad_sig.status == 403u16 && bad_sig.body_str().contains("<Code>SignatureDoesNotMatch</Code>")
+        let malformed = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/strict-bkt/hello.txt").with_header("Authorization", "AWS4-HMAC-SHA256 garbage"), TEST_NOW_MS)
+        assert malformed.status == 400u16 && malformed.body_str().contains("<Code>AuthorizationHeaderMalformed</Code>")
+        // Encoded S3 key signed with single-encoded canonical path.
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/strict-bkt/a%20b.txt", "space-key"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/a%20b.txt"), "AKID", "SECRET"), TEST_NOW_MS).body_str() == "space-key"
+        // Payload hash mismatch on a signed request.
+        let tampered = hv_sign(hv_req(.Put, "/strict-bkt/tamper.txt", "original"), "AKID", "SECRET").with_body_str("tampered")
+        let bad_hash = gw.handle_aws_request(tampered, TEST_NOW_MS)
+        assert bad_hash.status == 400u16 && bad_hash.body_str().contains("XAmzContentSHA256Mismatch")
+        // Unsigned private request denied; OPTIONS CORS preflight skipped.
+        let cors_xml = "<CORSConfiguration><CORSRule><AllowedOrigin>https://web.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>"
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/strict-bkt", cors_xml, "cors="), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        let pre = gw.handle_aws_request(floci_core.AwsRequest.new(.Options, "/strict-bkt/hello.txt").with_header("Origin", "https://web.example.com").with_header("Access-Control-Request-Method", "GET"), TEST_NOW_MS)
+        assert pre.status == 200u16 && pre.header("access-control-allow-origin") == .Some("https://web.example.com")
+        let uns = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/strict-bkt/hello.txt"), TEST_NOW_MS)
+        assert uns.status == 403u16 && uns.body_str().contains("<Code>AccessDenied</Code>")
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/strict-bkt/deny.txt").with_body_str("x"), TEST_NOW_MS).status == 403u16
+        // Config-public bucket allows unsigned reads/writes; public-read policy only allows GET.
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/pub-cfg/open.txt", "public-open"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        let pub_get = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/pub-cfg/open.txt"), TEST_NOW_MS)
+        assert pub_get.status == 200u16 && pub_get.body_str() == "public-open"
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/pub-cfg/w.txt").with_body_str("public-write"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/policy-bkt"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/policy-bkt/read.txt", "policy-read"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"*"}]}"#
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/policy-bkt", policy, "policy="), "AKID", "SECRET"), TEST_NOW_MS).status == 204u16
+        let pol_get = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/policy-bkt/read.txt"), TEST_NOW_MS)
+        assert pol_get.status == 200u16 && pol_get.body_str() == "policy-read"
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/policy-bkt/write.txt").with_body_str("no"), TEST_NOW_MS).status == 403u16
+        // Canned public-read-write ACL allows unsigned write and read.
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/acl-bkt"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(hv_sign(hv_req(.Put, "/acl-bkt", "", "acl=").with_header("x-amz-acl", "public-read-write"), "AKID", "SECRET"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/acl-bkt/x.txt").with_body_str("acl-write"), TEST_NOW_MS).status == 200u16
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/acl-bkt/x.txt"), TEST_NOW_MS).body_str() == "acl-write"
+        // IAM active/inactive access keys and STS session token enforcement.
+        gw.iam.with({ mut s =>
+            let _ = s.access_keys.put("IAMAK", floci_iam.AccessKey { access_key_id: "IAMAK", secret_access_key: "IAMSECRET", status: "Active" })
+            let _ = s.access_keys.put("OFFAK", floci_iam.AccessKey { access_key_id: "OFFAK", secret_access_key: "OFFSECRET", status: "Inactive" })
+            let _ = s.sessions_by_token.put("TOK-XYZ", floci_iam.StsSession { access_key_id: "ASIATEST", secret_access_key: "ASIASECRET", session_token: "TOK-XYZ", principal_arn: "arn:aws:iam::000000000000:role/r" })
+        })
+        assert gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "IAMAK", "IAMSECRET"), TEST_NOW_MS).status == 200u16
+        let off = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "OFFAK", "OFFSECRET"), TEST_NOW_MS)
+        assert off.status == 403u16 && off.body_str().contains("<Code>InvalidAccessKeyId</Code>")
+        assert gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "ASIATEST", "ASIASECRET", "s3", "us-east-1", "TOK-XYZ"), TEST_NOW_MS).status == 200u16
+        let no_tok = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "ASIATEST", "ASIASECRET"), TEST_NOW_MS)
+        assert no_tok.status == 403u16 && no_tok.body_str().contains("<Code>InvalidToken</Code>")
+        let wrong_tok = gw.handle_aws_request(hv_sign(hv_req(.Get, "/strict-bkt/hello.txt"), "ASIATEST", "ASIASECRET", "s3", "us-east-1", "OTHER-TOK"), TEST_NOW_MS)
+        assert wrong_tok.status == 403u16 && wrong_tok.body_str().contains("<Code>InvalidToken</Code>")
+        // Presigned GET valid and expired.
+        let signed_secs = floci_core.parse_sigv4_timestamp_secs(HV_AMZ_DATE) ?? 0i64
+        let pre_req = hv_presign_get("/strict-bkt/hello.txt", "", "AKID", "SECRET", 60u64)
+        let valid = gw.handle_aws_request(pre_req.clone(), (signed_secs + 30i64) * 1000i64)
+        assert valid.status == 200u16 && valid.body_str() == "hello-strict"
+        let expired = gw.handle_aws_request(pre_req, (signed_secs + 120i64) * 1000i64)
+        assert expired.status == 403u16 && expired.body_str().contains("Request has expired")
+        // Non-S3 unsigned calls fail with MissingAuthenticationTokenException; control plane is exempt.
+        let un_lambda = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/2015-03-31/functions"), TEST_NOW_MS)
+        assert un_lambda.status == 403u16 && un_lambda.body_str().contains("Missing Authentication Token")
+        assert gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/health"), TEST_NOW_MS).status == 200u16
+        let ship = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/_floci/stats"), TEST_NOW_MS)
+        assert hv_stat_u64(ship.body_str(), "auth_failures") >= 6u64
+    }
+}
+
+test "s3 sharded concurrency harness: parallel readers, cache hits/invalidation, cross-shard copy, merged ListBuckets" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live, std.tasks.PoolTasks } {
+        let .Some(gw) = tg_open_mem_gw() else { assert false; return }
+        let b1 = "shard-one-bkt"
+        let b2 = ""
+        for i in 0u64..64u64 { let cand = "shard-dst-$i"; if s3_shard_index(cand) != s3_shard_index(b1) { b2 = cand; break } }
+        assert !b2.is_empty() && s3_shard_index(b1) != s3_shard_index(b2)
+        assert tg_rest(gw, .Put, "/$b1").status == 200u16
+        assert tg_rest(gw, .Put, "/$b2").status == 200u16
+        assert tg_rest(gw, .Put, "/$b1/src/obj.bin", "", "cross-shard-data").status == 200u16
+        let cp = gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/$b2/copied.bin").with_header("x-amz-copy-source", "/$b1/src/obj.bin"), TEST_NOW_MS)
+        assert cp.status == 200u16 && cp.body_str().contains("<CopyObjectResult")
+        let cg = tg_rest(gw, .Get, "/$b2/copied.bin")
+        assert cg.status == 200u16 && cg.body_str() == "cross-shard-data"
+        let cp2 = gw.handle_aws_request(floci_core.AwsRequest.new(.Put, "/$b1/copy2.bin").with_header("x-amz-copy-source", "/$b1/src/obj.bin"), TEST_NOW_MS)
+        assert cp2.status == 200u16 && tg_rest(gw, .Get, "/$b1/copy2.bin").body_str() == "cross-shard-data"
+        assert tg_rest(gw, .Delete, "/$b1/src/obj.bin").status == 204u16
+        assert tg_rest(gw, .Get, "/$b2/copied.bin").body_str() == "cross-shard-data"
+        let list = tg_rest(gw, .Get, "/")
+        assert list.status == 200u16 && list.body_str().contains("<Name>$b1</Name>") && list.body_str().contains("<Name>$b2</Name>")
+        // Cache hits, misses and invalidation across reads/writes/deletes.
+        assert tg_rest(gw, .Put, "/$b1/cache.txt", "", "cache-v1").status == 200u16
+        assert tg_rest(gw, .Post, "/_floci/stats/reset").status == 200u16
+        assert tg_rest(gw, .Get, "/$b1/cache.txt").body_str() == "cache-v1"
+        assert tg_rest(gw, .Get, "/$b1/cache.txt").body_str() == "cache-v1"
+        assert tg_rest(gw, .Head, "/$b1/cache.txt").status == 200u16
+        let s1 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(s1, "s3_read_cache_misses") == 1u64 && hv_stat_u64(s1, "s3_read_cache_hits") == 2u64
+        assert tg_rest(gw, .Put, "/$b1/cache.txt", "", "cache-v2").status == 200u16
+        assert tg_rest(gw, .Get, "/$b1/cache.txt").body_str() == "cache-v2"
+        let s2 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(s2, "s3_read_cache_misses") == 2u64 && hv_stat_u64(s2, "s3_read_cache_hits") == 2u64
+        assert tg_rest(gw, .Delete, "/$b1/cache.txt").status == 204u16
+        assert tg_rest(gw, .Get, "/$b1/cache.txt").status == 404u16
+        // Cache entry cap per shard.
+        assert tg_rest(gw, .Put, "/cache-bound-bkt").status == 200u16
+        for i in 0u64..70u64 { assert tg_rest(gw, .Put, "/cache-bound-bkt/k-$i", "", "v$i").status == 200u16 }
+        for i in 0u64..70u64 { assert tg_rest(gw, .Get, "/cache-bound-bkt/k-$i").body_str() == "v$i" }
+        assert gw.s3.read_cache_entry_count() <= 64u64
+        assert gw.s3.read_cache_entry_count() > 0u64
+        assert gw.s3.read_cache_total_bytes() > 0u64
+        let fresh_store = S3ShardedStore.new_with_key(floci_core.sip_key_from_seed(7u64), 7u64)
+        assert fresh_store.read_cache_entry_count() == 0u64
+        fresh_store.close()
+        // Concurrent parallel readers with cache warmed.
+        assert tg_rest(gw, .Put, "/$b1/conc.txt", "", "parallel-s3-body").status == 200u16
+        assert tg_rest(gw, .Post, "/_floci/stats/reset").status == 200u16
+        assert tg_rest(gw, .Get, "/$b1/conc.txt").body_str() == "parallel-s3-body"
+        let gw_s = std.sync.Shared.new<FlociGateway>(move gw)
+        defer std.sync.Shared.release_with<FlociGateway>(move gw_s, { move inner => inner.close() })
+        let total = 0u64
+        scope {
+            let workers: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..8u64 {
+                workers.push_linear(fork {
+                    let s = std.sync.Shared.share(gw_s)
+                    defer std.sync.Shared.release_with<FlociGateway>(move s, { move inner => inner.close() })
+                    let ok = 0u64
+                    for _ in 0u64..20u64 {
+                        let r = std.sync.Shared.with<FlociGateway, floci_core.AwsResponse>(s, { g => tg_rest(g, .Get, "/shard-one-bkt/conc.txt", "", "", "", TEST_NOW_MS) })
+                        if r.status == 200u16 && r.body_str() == "parallel-s3-body" { ok += 1u64 }
+                    }
+                    ok
+                })
+            }
+            workers.drain_with { move t => total += t.join_ok() }
+        }
+        assert total == 160u64
+        let stats_json = std.sync.Shared.with<FlociGateway, str>(gw_s, { g => g.stats.to_json() })
+        assert hv_stat_u64(stats_json, "s3_read_cache_hits") >= 160u64
+    }
+}
+
+test "stats counters reset and traffic shaping wait accounting" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.ttfb_ms = 5u64
+        cfg.bandwidth_bytes_per_sec = 1000u64
+        let gw = FlociGateway.open(cfg, TEST_NOW_MS) catch { _ => { assert false; return } }
+        defer gw.close()
+        assert tg_rest(gw, .Put, "/traffic-bkt").status == 200u16
+        let payload = ""
+        for _ in 0u64..100u64 { payload.push("x") }
+        assert tg_rest(gw, .Put, "/traffic-bkt/obj.txt", "", payload).status == 200u16
+        assert tg_rest(gw, .Post, "/_floci/stats/reset").status == 200u16
+        let g0 = tg_rest(gw, .Get, "/traffic-bkt/obj.txt")
+        assert g0.status == 200u16 && g0.body.len() == 100u64
+        let st1 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st1, "requests") == 1u64 && hv_stat_u64(st1, "get_requests") == 1u64
+        assert hv_stat_u64(st1, "bytes_sent") == 100u64 && hv_stat_u64(st1, "bytes_received") == 0u64
+        assert hv_stat_u64(st1, "total_wait_ms") == 105u64
+        let h = tg_rest(gw, .Head, "/traffic-bkt/obj.txt")
+        assert h.status == 200u16
+        let st2 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st2, "requests") == 2u64 && hv_stat_u64(st2, "head_requests") == 1u64 && hv_stat_u64(st2, "total_wait_ms") == 110u64
+        let rg = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/traffic-bkt/obj.txt").with_header("Range", "bytes=0-9"), TEST_NOW_MS)
+        assert rg.status == 206u16 && rg.body.len() == 10u64
+        let st3 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st3, "range_get_requests") == 1u64 && hv_stat_u64(st3, "get_requests") == 2u64
+        assert hv_stat_u64(st3, "total_wait_ms") == 125u64 && hv_stat_u64(st3, "bytes_sent") == 110u64
+        assert tg_rest(gw, .Get, "/_floci/health").status == 200u16
+        let st4 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st4, "requests") == 3u64
+        let rr = tg_rest(gw, .Post, "/_floci/stats/reset")
+        assert rr.status == 200u16 && rr.body_str() == "{\"status\":\"OK\"}"
+        let st5 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st5, "requests") == 0u64 && hv_stat_u64(st5, "bytes_sent") == 0u64 && hv_stat_u64(st5, "total_wait_ms") == 0u64
+        assert tg_rest(gw, .Delete, "/_floci/stats/reset").status == 200u16
+        assert tg_rest(gw, .Put, "/traffic-bkt/put.txt", "", "12345678901234567890").status == 200u16
+        let st6 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st6, "put_requests") == 1u64 && hv_stat_u64(st6, "bytes_received") == 20u64
+        assert tg_rest(gw, .Post, "/_floci/state/reset").status == 200u16
+        let st7 = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st7, "requests") == 0u64 && hv_stat_u64(st7, "bytes_received") == 0u64
+    }
+}
+
+test "static http mount serves GET HEAD range suffix 416 and blocks traversal even with sigv4 verify" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let _ = try std.sys.Fs.make_dir_all("/static/nested")
+        let _ = try std.sys.Fs.write("/static/hello.txt", std.bytes.of_str("hello static world"))
+        let _ = try std.sys.Fs.write("/static/nested/a.json", std.bytes.of_str("{\"ok\":true}"))
+        let _ = try std.sys.Fs.write("/secret.txt", std.bytes.of_str("secret"))
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.sigv4_verify = true
+        cfg.http_static_dir = "/static"
+        cfg.http_static_prefix = "/http-dir"
+        let gw = FlociGateway.open(cfg, TEST_NOW_MS) catch { _ => { assert false; return } }
+        defer gw.close()
+        assert tg_rest(gw, .Post, "/_floci/stats/reset").status == 200u16
+        let g = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/http-dir/hello.txt"), TEST_NOW_MS)
+        assert g.status == 200u16 && g.body_str() == "hello static world"
+        assert g.header("Content-Type") == .Some("text/plain; charset=utf-8") && g.header("Accept-Ranges") == .Some("bytes")
+        assert g.header("Content-Length") == .Some("18") && g.header("ETag") is .Some(_)
+        let h = gw.handle_aws_request(floci_core.AwsRequest.new(.Head, "/http-dir/hello.txt"), TEST_NOW_MS)
+        assert h.status == 200u16 && h.body.is_empty() && h.header("Content-Length") == .Some("18")
+        let r = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/http-dir/hello.txt").with_header("Range", "bytes=0-4"), TEST_NOW_MS)
+        assert r.status == 206u16 && r.body_str() == "hello" && r.header("Content-Range") == .Some("bytes 0-4/18")
+        let suf = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/http-dir/hello.txt").with_header("Range", "bytes=-5"), TEST_NOW_MS)
+        assert suf.status == 206u16 && suf.body_str() == "world" && suf.header("Content-Range") == .Some("bytes 13-17/18")
+        let bad = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/http-dir/hello.txt").with_header("Range", "bytes=99-"), TEST_NOW_MS)
+        assert bad.status == 416u16 && bad.header("Content-Range") == .Some("bytes */18")
+        let nested = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, "/http-dir/nested/a.json"), TEST_NOW_MS)
+        assert nested.status == 200u16 && nested.body_str() == "{\"ok\":true}" && nested.header("Content-Type") == .Some("application/json")
+        for p in ["/http-dir/../secret.txt", "/http-dir/%2e%2e/secret.txt", "/http-dir/a%5Cb", "/http-dir/bad%00.txt"] {
+            let tr = gw.handle_aws_request(floci_core.AwsRequest.new(.Get, p), TEST_NOW_MS)
+            assert tr.status == 404u16 && !tr.body_str().contains("secret")
+        }
+        let st = tg_rest(gw, .Get, "/_floci/stats").body_str()
+        assert hv_stat_u64(st, "requests") == 10u64 && hv_stat_u64(st, "head_requests") == 1u64
+        assert hv_stat_u64(st, "range_get_requests") == 3u64 && hv_stat_u64(st, "bytes_sent") == 39u64
+        assert hv_stat_u64(st, "auth_failures") == 0u64
+    }
+}
+
+test "startup seeding buckets versioned public dirs and new CLI/env flags" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Unix.Live } {
+        let _ = try std.sys.Fs.make_dir_all("/seed-dir/nested")
+        let _ = try std.sys.Fs.write("/seed-dir/top.txt", std.bytes.of_str("top-content"))
+        let _ = try std.sys.Fs.write("/seed-dir/nested/deep.txt", std.bytes.of_str("deep-content"))
+        let cfg = floci_core.EmulatorConfig.default()
+        cfg.s3_seed_buckets = ["seed-bkt"]
+        cfg.s3_versioned_buckets = ["ver-bkt"]
+        cfg.s3_public_buckets = ["pub-bkt"]
+        cfg.s3_seed_dirs = [("upload-bkt", "/seed-dir"), ("pub-bkt", "/seed-dir")]
+        let gw = FlociGateway.open(cfg, TEST_NOW_MS) catch { _ => { assert false; return } }
+        defer gw.close()
+        assert gw.s3.bucket_exists("000000000000", "seed-bkt") && gw.s3.bucket_exists("000000000000", "ver-bkt")
+        assert gw.s3.bucket_exists("000000000000", "pub-bkt") && gw.s3.bucket_exists("000000000000", "upload-bkt")
+        assert gw.s3.is_bucket_public_for_method("pub-bkt", false) && gw.s3.is_bucket_public_for_method("pub-bkt", true)
+        let v1 = tg_rest(gw, .Put, "/ver-bkt/v.txt", "", "one")
+        let v2 = tg_rest(gw, .Put, "/ver-bkt/v.txt", "", "two")
+        let id1 = v1.header("x-amz-version-id") ?? ""
+        let id2 = v2.header("x-amz-version-id") ?? ""
+        assert !id1.is_empty() && !id2.is_empty() && id1 != id2
+        assert tg_rest(gw, .Get, "/upload-bkt/top.txt").body_str() == "top-content"
+        assert tg_rest(gw, .Get, "/upload-bkt/nested/deep.txt").body_str() == "deep-content"
+        assert tg_rest(gw, .Get, "/pub-bkt/top.txt").body_str() == "top-content"
+        // CLI and env parsing for new flags.
+        let cli = hv_cli_config([
+            "--sigv4-verify", "--access-key", "AK1:SEC1", "--access-key", "AK2:SEC2",
+            "--s3-bucket", "b1", "--s3-bucket", "b2", "--s3-versioned-bucket", "vb",
+            "--s3-public-bucket", "pb", "--s3-seed-dir", "b1=/tmp/seed",
+            "--http-dir", "/tmp/www", "--http-dir-prefix", "/files", "--ttfb-ms", "25", "--bandwidth-mbps", "2",
+        ], Map.new())
+        assert cli.sigv4_verify && cli.static_access_keys.len() == 2u64 && cli.static_access_keys[1u64].access_key_id == "AK2"
+        assert cli.s3_seed_buckets == ["b1", "b2"] && cli.s3_versioned_buckets == ["vb"] && cli.s3_public_buckets == ["pb"]
+        assert cli.s3_seed_dirs.len() == 1u64 && cli.s3_seed_dirs[0u64].0 == "b1" && cli.s3_seed_dirs[0u64].1 == "/tmp/seed"
+        assert cli.http_static_dir == "/tmp/www" && cli.http_static_prefix == "/files" && cli.ttfb_ms == 25u64
+        assert cli.bandwidth_bytes_per_sec == 2u64 * 1048576u64
+        let env = Map.new()
+        let _ = env.put("FLOCI_SIGV4_VERIFY", "true")
+        let _ = env.put("FLOCI_ACCESS_KEYS", "E1:S1,E2:S2")
+        let _ = env.put("FLOCI_S3_BUCKETS", "eb1,eb2")
+        let _ = env.put("FLOCI_S3_VERSIONED_BUCKETS", "evb")
+        let _ = env.put("FLOCI_S3_PUBLIC_BUCKETS", "epb")
+        let _ = env.put("FLOCI_S3_SEED_DIRS", "eb1=/x,eb2=/y")
+        let _ = env.put("FLOCI_HTTP_DIR", "/env/www")
+        let _ = env.put("FLOCI_HTTP_DIR_PREFIX", "/envfiles")
+        let _ = env.put("FLOCI_TTFB_MS", "12")
+        let _ = env.put("FLOCI_BANDWIDTH_MBPS", "3")
+        let ec = hv_cli_config([], env)
+        assert ec.sigv4_verify && ec.static_access_keys.len() == 2u64 && ec.s3_seed_buckets == ["eb1", "eb2"]
+        assert ec.s3_versioned_buckets == ["evb"] && ec.s3_public_buckets == ["epb"] && ec.s3_seed_dirs.len() == 2u64
+        assert ec.http_static_dir == "/env/www" && ec.http_static_prefix == "/envfiles" && ec.ttfb_ms == 12u64
+        assert ec.bandwidth_bytes_per_sec == 3u64 * 1048576u64
+        let override = hv_cli_config(["--s3-bucket", "cli-b", "--access-key", "CLI:SEC"], env)
+        assert override.s3_seed_buckets == ["cli-b"] && override.static_access_keys.len() == 1u64 && override.static_access_keys[0u64].access_key_id == "CLI"
+        assert parse_cli_config(["--access-key", "badspec"], Map.new()) is .Error
+        let help = help_text()
+        for needle in ["--sigv4-verify", "--access-key", "--s3-bucket", "--s3-seed-dir", "--http-dir", "--ttfb-ms", "--bandwidth-mbps"] {
+            std.r#test.assert_contains("help", help, needle)
+        }
+    }
+}
