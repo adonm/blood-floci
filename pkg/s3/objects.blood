@@ -156,6 +156,7 @@ priv fn load_copy_source(s: S3State, copy_source_raw: str) -> CopiedSource fails
 }
 
 priv fn handle_put_object(mut s: S3State, bucket_name: str, key: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    if req.header("x-amz-tagging") is .Some(raw) { validate_tagging_header(raw)? }
     let chunked_opt = decode_chunked_body_opt(req)?
     let digests = match chunked_opt { .Some(b) => validate_upload_digests(b, req)?, .None => validate_upload_digests(req.body, req)? }
     let hash_key = s.hash_key
@@ -191,6 +192,8 @@ priv fn handle_put_object(mut s: S3State, bucket_name: str, key: str, req: floci
 }
 
 priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_source_raw: str, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
+    let replace_tags = floci_core.eq_ascii_ci((req.header("x-amz-tagging-directive") ?? "COPY").trim(), "REPLACE")
+    if replace_tags { if req.header("x-amz-tagging") is .Some(raw) { validate_tagging_header(raw)? } }
     let src = load_copy_source(s, copy_source_raw)?
     if req.header("x-amz-copy-source-if-match") is .Some(cs_im) { if !etag_header_matches(cs_im, src.etag) { fail err_precond("Copy source condition failed.") } }
     if req.header("x-amz-copy-source-if-none-match") is .Some(cs_inm) { if etag_header_matches(cs_inm, src.etag) { fail err_precond("Copy source condition failed.") } }
@@ -200,7 +203,7 @@ priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_s
     let replace_meta = floci_core.eq_ascii_ci((req.header("x-amz-metadata-directive") ?? "COPY").trim(), "REPLACE")
     let final_hdrs = if replace_meta { ObjectHttpHeaders { content_type: req.header("content-type") ?? "application/octet-stream", content_encoding: req.header("content-encoding"), cache_control: req.header("cache-control"), content_disposition: req.header("content-disposition") } } else { src.hdrs }
     let final_meta = if replace_meta { extract_user_metadata(req, s.hash_key) } else { src.metadata }
-    let final_tags = if floci_core.eq_ascii_ci((req.header("x-amz-tagging-directive") ?? "COPY").trim(), "REPLACE") {
+    let final_tags = if replace_tags {
         match req.header("x-amz-tagging") { .Some(raw) => parse_tagging_header(raw, s.hash_key), .None => std.SecureMap.with_key(s.hash_key) }
     } else { src.tags }
     let size = src.data.len()
@@ -212,6 +215,32 @@ priv fn handle_copy_object(mut s: S3State, dst_bucket: str, dst_key: str, copy_s
         checksum_crc32: stored.crc32_b64, checksum_sha256: stored.sha256_b64, checksum_type: "FULL_OBJECT",
     }, req.caller.request_id)
     dispatch_with_events(with_opt_hdr(with_opt_hdr(move resp, "x-amz-version-id", stored.version_id), "x-amz-copy-source-version-id", src.actual_vid), move events)
+}
+
+priv struct S3PartSelection { pub status: u16 = 200u16, pub offset: u64 = 0u64, pub len: u64 = 0u64, pub content_range: Option<str> = .None, pub parts_count: Option<str> = .None }
+
+priv fn resolve_part_selection(parts: [ObjectPartInfo], total_len: u64, pn_raw: str, has_range: bool) -> S3PartSelection fails { floci_core.AwsError } {
+    if has_range { fail floci_core.AwsError.bad_request("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
+    let .Some(part_num) = floci_core.parse_u64_opt(pn_raw.trim()) else {
+        fail floci_core.AwsError.bad_request("InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive")
+    }
+    if part_num < 1u64 { fail floci_core.AwsError.bad_request("InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive") }
+    if parts.is_empty() {
+        if part_num != 1u64 { fail floci_core.AwsError.new("InvalidPartNumber", "The requested partnumber is not satisfiable", 416u16) }
+        return S3PartSelection { status: 200u16, offset: 0u64, len: total_len }
+    }
+    let found_idx: Option<u64> = .None; let offset: u64 = 0u64
+    for i in 0..parts.len() {
+        if parts[i].part_number == part_num { found_idx = .Some(i); break }
+        offset += parts[i].size
+    }
+    let .Some(pidx) = found_idx else { fail floci_core.AwsError.new("InvalidPartNumber", "The requested partnumber is not satisfiable", 416u16) }
+    let plen = parts[pidx].size
+    S3PartSelection {
+        status: if plen > 0u64 { 206u16 } else { 200u16 }, offset, len: plen,
+        content_range: if plen > 0u64 { .Some("bytes $offset-${offset + plen - 1u64}/$total_len") } else { .None },
+        parts_count: .Some("${parts.len()}"),
+    }
 }
 
 priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_head: bool, qp: floci_core.QueryParams, req: floci_core.AwsRequest) -> S3DispatchResult fails { floci_core.AwsError } {
@@ -235,7 +264,13 @@ priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_hea
         }
     }
     let total_len = obj.data.len(); let status: u16 = 200u16; let content_range: Option<str> = .None; let out_len = total_len; let body_out: Vec<u8> = []
-    if has_hdrs && req.header("range") is .Some(range_hdr) {
+    let parts_count_hdr: Option<str> = .None
+    let part_num_raw: Option<str> = if has_qp { qp.get("partNumber") } else { .None }
+    if part_num_raw is .Some(pn_raw) {
+        let sel = resolve_part_selection(obj.parts, total_len, pn_raw, has_hdrs && req.header("range") is .Some(_))?
+        status = sel.status; out_len = sel.len; content_range = sel.content_range; parts_count_hdr = sel.parts_count
+        if !is_head { body_out = floci_core.bytes_slice_to_vec(obj.data, sel.offset, sel.offset + sel.len) }
+    } else if has_hdrs && req.header("range") is .Some(range_hdr) {
         match resolve_byte_range(range_hdr, total_len) {
             .NotSatisfiable => {
                 let e = floci_core.AwsError.new("InvalidRange", "The requested range is not satisfiable", 416u16)
@@ -246,6 +281,14 @@ priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_hea
         }
     } else if !is_head { body_out = floci_core.bytes_clone(obj.data) }
 
+    let resp = build_object_response(obj, status, out_len, content_range, parts_count_hdr, has_hdrs, has_qp, qp, req, req_id, move body_out)
+    dispatch_resp(move resp)
+}
+
+priv fn build_object_response(
+    obj: ObjectVersion, status: u16, out_len: u64, content_range: Option<str>, parts_count_hdr: Option<str>,
+    has_hdrs: bool, has_qp: bool, qp: floci_core.QueryParams, req: floci_core.AwsRequest, req_id: str, move body_out: Vec<u8>,
+) -> floci_core.AwsResponse {
     let ct = if has_qp { qp.get("response-content-type") ?? obj.hdrs.content_type.clone() } else { obj.hdrs.content_type.clone() }
     let headers: Vec<floci_core.Header> = Vec.with_capacity(8u64)
     if !ct.is_empty() { headers.push(floci_core.Header { name: "Content-Type", value: ct }) }
@@ -267,6 +310,7 @@ priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_hea
         }
     }
     resp = with_opt_hdr(move resp, "Content-Range", content_range)
+    resp = with_opt_hdr(move resp, "x-amz-mp-parts-count", parts_count_hdr)
     resp = with_opt_hdr(move resp, "Content-Encoding", if has_qp { match qp.get("response-content-encoding") { .Some(v) => .Some(v), .None => obj.hdrs.content_encoding.clone() } } else { obj.hdrs.content_encoding.clone() })
     resp = with_opt_hdr(move resp, "Cache-Control", if has_qp { match qp.get("response-cache-control") { .Some(v) => .Some(v), .None => obj.hdrs.cache_control.clone() } } else { obj.hdrs.cache_control.clone() })
     resp = with_opt_hdr(move resp, "Content-Disposition", if has_qp { match qp.get("response-content-disposition") { .Some(v) => .Some(v), .None => obj.hdrs.content_disposition.clone() } } else { obj.hdrs.content_disposition.clone() })
@@ -275,7 +319,7 @@ priv fn handle_get_or_head_object(s: S3State, bucket_name: str, key: str, is_hea
     if !obj.metadata.is_empty() {
         for pair in floci_core.secure_to_sorted_entries<str>(obj.metadata) { resp = resp.with_header("x-amz-meta-${pair.0}", pair.1) }
     }
-    dispatch_resp(move resp)
+    resp
 }
 
 priv fn strip_composite_suffix(val: str) -> str {

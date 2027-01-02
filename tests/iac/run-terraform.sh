@@ -21,8 +21,8 @@ else
   exit 1
 fi
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp/opencode}/floci-tf-e2e.XXXXXX")"
-export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-/tmp/opencode/tf-plugin-cache}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/floci-tf-e2e.XXXXXX")"
+export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${TMPDIR:-/tmp}/tf-plugin-cache}"
 mkdir -p "${TF_PLUGIN_CACHE_DIR}"
 
 FLOCI_PID=""
