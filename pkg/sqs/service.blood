@@ -30,7 +30,7 @@ priv fn validate_queue_name(name: str, fifo_requested: bool) fails { floci_core.
     if !is_valid_id(stem, 80u64) { fail err_invalid_param(bad) }
 }
 
-priv fn validate_queue_attributes(attrs: std.SecureMap<str, str>, is_fifo: bool) fails { floci_core.AwsError } {
+priv fn validate_queue_attributes(attrs: std.SecureMap<str, str>, is_fifo: bool) -> Option<SqsRedrivePolicy> fails { floci_core.AwsError } {
     let bounds: Vec<(str, u64, u64)> = [
         ("VisibilityTimeout", 0u64, MAX_VISIBILITY_TIMEOUT_SECS),
         ("MaximumMessageSize", MIN_MAX_MESSAGE_SIZE, MAX_ALLOWED_MESSAGE_SIZE),
@@ -48,12 +48,18 @@ priv fn validate_queue_attributes(attrs: std.SecureMap<str, str>, is_fifo: bool)
         if !is_fifo && low == "true" { fail err_invalid_param("ContentBasedDeduplication is only valid for FIFO queues.") }
         if low != "true" && low != "false" { fail err_invalid_param("Invalid value for the parameter ContentBasedDeduplication.") }
     }
+    let parsed_redrive: Option<SqsRedrivePolicy> = .None
     if attrs.get_cloned_str("RedrivePolicy") is .Some(rp) {
-        if !rp.trim().is_empty() && parse_redrive_policy(rp) is .None { fail err_invalid_param("Invalid value for the parameter RedrivePolicy.") }
+        let trimmed = rp.trim()
+        if !trimmed.is_empty() {
+            let .Some(p) = parse_redrive_policy(trimmed) else { fail err_invalid_param("Invalid value for the parameter RedrivePolicy.") }
+            parsed_redrive = .Some(p)
+        }
     }
     if attrs.get_cloned_str("Policy") is .Some(pol) {
         if !pol.trim().is_empty() && floci_core.parse_json_str(pol) is .None { fail err_invalid_param("Invalid value for the parameter Policy.") }
     }
+    parsed_redrive
 }
 
 priv fn is_read_only_queue_attr(name: str) -> bool {
@@ -66,17 +72,13 @@ priv fn queue_effective_u64(q: SqsQueue, key: str, default_val: u64) -> u64 {
     if q.attributes.inner.get_view_str(key) is .Some(v) { floci_core.parse_u64_opt(v) ?? default_val } else { default_val }
 }
 
+priv fn format_redrive_policy(rp: SqsRedrivePolicy) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_str("deadLetterTargetArn", rp.dead_letter_target_arn); w.field_u64("maxReceiveCount", rp.max_receive_count); w.end_object()
+    w.finish()
+}
+
 priv fn normalize_queue_attr(k: str, v: str) -> str {
-    if k == "RedrivePolicy" {
-        let trimmed = v.trim()
-        if trimmed.is_empty() { return "" }
-        if parse_redrive_policy(trimmed) is .Some(rp) {
-            let w = std.json.Writer.new()
-            w.begin_object(); w.field_str("deadLetterTargetArn", rp.dead_letter_target_arn); w.field_u64("maxReceiveCount", rp.max_receive_count); w.end_object()
-            return w.finish()
-        }
-        return trimmed
-    }
     if k == "ContentBasedDeduplication" || k == "FifoQueue" { floci_core.ascii_lower(v.trim()) } else { v.clone() }
 }
 
@@ -121,11 +123,24 @@ priv fn sweep_expired_messages(mut q: SqsQueue, now_ms: i64) {
 }
 
 priv fn resolve_queue_key(s: SqsState, queue_url: str, aws_region: str, fallback_account: str) -> Option<str> {
-    if parse_queue_url_parts(queue_url) is .Some((acct, qname)) {
-        let k = sqs_queue_key(aws_region, acct, qname)
-        if s.queues.contains_str(k) { return .Some(k) }
-        let k_fb = sqs_queue_key(aws_region, fallback_account, qname)
-        if s.queues.contains_str(k_fb) { return .Some(k_fb) }
+    if parse_queue_url_spans(queue_url) is .Some((a_start, a_end, q_start, q_end)) {
+        let acct_raw = queue_url[a_start..a_end]
+        let name_raw = queue_url[q_start..q_end]
+        if !acct_raw.contains("%") && !name_raw.contains("%") {
+            let k = sqs_queue_key(aws_region, acct_raw, name_raw)
+            if s.queues.contains_str(k) { return .Some(k) }
+            if fallback_account != acct_raw {
+                let k_fb = sqs_queue_key(aws_region, fallback_account, name_raw)
+                if s.queues.contains_str(k_fb) { return .Some(k_fb) }
+            }
+        } else if parse_queue_url_parts(queue_url) is .Some((acct, qname)) {
+            let k = sqs_queue_key(aws_region, acct, qname)
+            if s.queues.contains_str(k) { return .Some(k) }
+            if fallback_account != acct {
+                let k_fb = sqs_queue_key(aws_region, fallback_account, qname)
+                if s.queues.contains_str(k_fb) { return .Some(k_fb) }
+            }
+        }
     }
     for pair in floci_core.secure_map_entries(s.queues) { if pair.1.url == queue_url { return .Some(pair.0.clone()) } }
     .None
@@ -180,11 +195,17 @@ pub fn SqsState.create_queue(
 ) -> SqsQueue fails { floci_core.AwsError } {
     let fifo_requested = floci_core.ascii_lower((attributes.get_cloned_str("FifoQueue") ?? "").trim()) == "true"
     validate_queue_name(queue_name, fifo_requested)?
-    validate_queue_attributes(attributes, fifo_requested)?
+    let redrive = validate_queue_attributes(attributes, fifo_requested)?
     let key = sqs_queue_key(caller.aws_region, caller.account_id, queue_name)
     if s.queues.get_cloned_str(key) is .Some(existing) {
         for pair in floci_core.secure_map_entries(attributes) {
             if is_read_only_queue_attr(pair.0) { continue }
+            if pair.0 == "RedrivePolicy" {
+                if existing.redrive_policy != redrive {
+                    fail floci_core.AwsError.bad_request("QueueAlreadyExists", "A queue already exists with the same name but different attributes.")
+                }
+                continue
+            }
             if normalize_queue_attr(pair.0, existing.attributes.inner.get_cloned_str(pair.0) ?? "") != normalize_queue_attr(pair.0, pair.1) {
                 fail floci_core.AwsError.bad_request("QueueAlreadyExists", "A queue already exists with the same name but different attributes.")
             }
@@ -193,7 +214,7 @@ pub fn SqsState.create_queue(
     }
     let stored_attrs: std.SecureMap<str, str> = floci_core.secure_map_default()
     for pair in floci_core.secure_map_entries(attributes) {
-        if !is_read_only_queue_attr(pair.0) { let _ = stored_attrs.put(pair.0.clone(), normalize_queue_attr(pair.0, pair.1)) }
+        if !is_read_only_queue_attr(pair.0) && pair.0 != "RedrivePolicy" { let _ = stored_attrs.put(pair.0.clone(), normalize_queue_attr(pair.0, pair.1)) }
     }
     apply_default_queue_attrs(mut stored_attrs, fifo_requested)
     let stored_tags: std.SecureMap<str, str> = floci_core.secure_map_default()
@@ -202,11 +223,11 @@ pub fn SqsState.create_queue(
         key: key.clone(), name: queue_name.clone(),
         url: build_queue_url(caller.base_url, caller.account_id, queue_name),
         arn: floci_core.build_arn(caller.partition, "sqs", caller.aws_region, caller.account_id, queue_name),
-        aws_region: caller.aws_region.clone(), account_id: caller.account_id.clone(), is_fifo: fifo_requested,
+        aws_region: caller.aws_region.clone(), account_id: caller.account_id.clone(),
         created_ms: caller.now_epoch_ms, last_modified_ms: caller.now_epoch_ms, next_sequence: 1u64,
         attributes: floci_core.JsonSecureMap.from_map(move stored_attrs),
         tags: floci_core.JsonSecureMap.from_map(move stored_tags),
-        messages: [], dedup_cache: floci_core.JsonSecureMap.empty(),
+        messages: [], dedup_cache: floci_core.JsonSecureMap.empty(), redrive_policy: redrive,
     }
     let _ = s.queues.put(key, q.clone())
     q
@@ -268,7 +289,8 @@ pub fn SqsState.get_queue_attributes(
     }
     let all: std.SecureMap<str, str> = floci_core.secure_map_default()
     for pair in floci_core.secure_map_entries(q.attributes.inner) { let _ = all.put(pair.0.clone(), pair.1.clone()) }
-    apply_default_queue_attrs(mut all, q.is_fifo)
+    if q.redrive_policy is .Some(rp) { let _ = all.put("RedrivePolicy", format_redrive_policy(rp)) }
+    apply_default_queue_attrs(mut all, q.is_fifo())
     let derived: Vec<(str, str)> = [
         ("QueueArn", q.arn.clone()), ("CreatedTimestamp", "${q.created_ms / 1000i64}"),
         ("LastModifiedTimestamp", "${q.last_modified_ms / 1000i64}"), ("ApproximateNumberOfMessages", "$visible"),
@@ -287,10 +309,11 @@ pub fn SqsState.set_queue_attributes(
     mut s: SqsState, queue_url: str, attributes: std.SecureMap<str, str>, caller: floci_core.CallerContext,
 ) fails { floci_core.AwsError } {
     let (key, q) = require_queue(s, queue_url, caller)?
-    validate_queue_attributes(attributes, q.is_fifo)?
+    let new_redrive = validate_queue_attributes(attributes, q.is_fifo())?
+    if attributes.contains_str("RedrivePolicy") { q.redrive_policy = new_redrive }
     for pair in floci_core.secure_map_entries(attributes) {
-        if is_read_only_queue_attr(pair.0) || pair.0 == "FifoQueue" { continue }
-        if (pair.0 == "RedrivePolicy" || pair.0 == "Policy") && pair.1.trim().is_empty() { let _ = q.attributes.inner.remove(pair.0) }
+        if is_read_only_queue_attr(pair.0) || pair.0 == "FifoQueue" || pair.0 == "RedrivePolicy" { continue }
+        if pair.0 == "Policy" && pair.1.trim().is_empty() { let _ = q.attributes.inner.remove(pair.0) }
         else { let _ = q.attributes.inner.put(pair.0.clone(), normalize_queue_attr(pair.0, pair.1)) }
     }
     q.last_modified_ms = caller.now_epoch_ms
@@ -339,9 +362,9 @@ priv fn compute_message_bytes(body: str, attrs: std.SecureMap<str, SqsMessageAtt
 }
 
 priv fn enqueue_into_queue(
-    mut s: SqsState, key: str, body: str, delay_seconds: Option<i64>,
+    mut s: SqsState, key: str, move body: str, delay_seconds: Option<i64>,
     message_group_id: Option<str>, message_deduplication_id: Option<str>,
-    message_attributes: std.SecureMap<str, SqsMessageAttribute>,
+    move message_attributes: std.SecureMap<str, SqsMessageAttribute>,
     aws_trace_header: Option<str>, sender_id: str, now_ms: i64,
 ) -> SqsSendResult fails { floci_core.AwsError } {
     if !s.queues.contains_str(key) { fail err_non_existent_queue() }
@@ -349,7 +372,11 @@ priv fn enqueue_into_queue(
     let msg_bytes = compute_message_bytes(body, message_attributes)
     let rng = floci_core.Rng64 { state: s.rng.state }
     let out: Option<Result<SqsSendResult, floci_core.AwsError>> = .None
+    let body_slot: Option<str> = .Some(body)
+    let attrs_slot: Option<std.SecureMap<str, SqsMessageAttribute>> = .Some(message_attributes)
     let ok = floci_core.secure_map_modify_str(mut s.queues, key, { mut q =>
+        let msg_body = std.mem.take(mut body_slot) ?? ""
+        let msg_attrs = std.mem.take(mut attrs_slot) ?? floci_core.secure_map_default()
         sweep_expired_messages(mut q, now_ms)
         let max_size = queue_effective_u64(q, "MaximumMessageSize", DEFAULT_MAX_MESSAGE_SIZE)
         if msg_bytes > max_size {
@@ -357,7 +384,7 @@ priv fn enqueue_into_queue(
             return
         }
         let eff_delay_secs: u64 = if delay_seconds is .Some(ds) {
-            if q.is_fifo && ds != 0i64 {
+            if q.is_fifo() && ds != 0i64 {
                 out = .Some(.Err(err_invalid_param("Value $ds for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type.")))
                 return
             }
@@ -368,9 +395,9 @@ priv fn enqueue_into_queue(
             ds.to_u64()
         } else { queue_effective_u64(q, "DelaySeconds", 0u64) }
 
-        let (md5_body, md5_attrs) = (floci_core.md5_hex(std.bytes.of_str(body)), compute_message_attributes_md5(message_attributes))
+        let (md5_body, md5_attrs) = (floci_core.md5_hex(std.bytes.of_str(msg_body)), compute_message_attributes_md5(msg_attrs))
         let (eff_group, eff_dedup, seq_num): (Option<str>, Option<str>, u64) = (.None, .None, 0u64)
-        if q.is_fifo {
+        if q.is_fifo() {
             let .Some(gid) = message_group_id else { out = .Some(.Err(err_missing_param("MessageGroupId"))); return }
             if gid.is_empty() || gid.len() > 128u64 { out = .Some(.Err(err_invalid_param("Invalid MessageGroupId."))); return }
             eff_group = .Some(gid.clone())
@@ -379,7 +406,7 @@ priv fn enqueue_into_queue(
                 if did.is_empty() || did.len() > 128u64 { out = .Some(.Err(err_invalid_param("Invalid MessageDeduplicationId."))); return }
                 did.clone()
             } else if cbd_enabled {
-                content_dedup_hash(body)
+                content_dedup_hash(msg_body)
             } else {
                 out = .Some(.Err(err_invalid_param("The queue should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly")))
                 return
@@ -403,14 +430,14 @@ priv fn enqueue_into_queue(
         }
 
         let message_id = rng.next_uuid()
-        if q.is_fifo {
+        if q.is_fifo() {
             if eff_dedup is .Some(did) {
                 let _ = q.dedup_cache.inner.put(did.clone(), SqsDedupEntry { message_id: message_id.clone(), sequence_number: seq_num, expires_at_ms: now_ms + DEDUP_WINDOW_MS })
             }
         }
         q.messages.push(SqsMessage {
-            message_id: message_id.clone(), body: body.clone(), md5_of_body: md5_body.clone(), md5_of_message_attributes: md5_attrs.clone(),
-            message_attributes: floci_core.JsonSecureMap.from_map(message_attributes.clone()),
+            message_id: message_id.clone(), body: msg_body, md5_of_body: md5_body.clone(), md5_of_message_attributes: md5_attrs.clone(),
+            message_attributes: floci_core.JsonSecureMap.from_map(msg_attrs),
             sent_timestamp_ms: now_ms, retention_start_ms: now_ms, first_receive_timestamp_ms: .None,
             visible_at_ms: now_ms + eff_delay_secs.to_i64() * 1000i64, receive_count: 0u64, receive_count_on_arrival: 0u64,
             receipt_handle: .None, sender_id: sender_id.clone(), message_group_id: eff_group, message_deduplication_id: eff_dedup,
@@ -429,15 +456,15 @@ priv fn enqueue_into_queue(
 
 /// Sends a single message to a queue.
 pub fn SqsState.send_message(
-    mut s: SqsState, queue_url: str, body: Option<str>, delay_seconds: Option<i64>,
+    mut s: SqsState, queue_url: str, move body: Option<str>, delay_seconds: Option<i64>,
     message_group_id: Option<str>, message_deduplication_id: Option<str>,
-    message_attributes: std.SecureMap<str, SqsMessageAttribute>,
+    move message_attributes: std.SecureMap<str, SqsMessageAttribute>,
     aws_trace_header: Option<str>, caller: floci_core.CallerContext,
 ) -> SqsSendResult fails { floci_core.AwsError } {
     let key = require_queue_key(s, queue_url, caller)?
     let .Some(b) = body else { fail err_missing_param("MessageBody") }
     if b.is_empty() { fail err_missing_param("MessageBody") }
-    enqueue_into_queue(mut s, key, b, delay_seconds, message_group_id, message_deduplication_id, message_attributes, aws_trace_header, caller.account_id, caller.now_epoch_ms)?
+    enqueue_into_queue(mut s, key, move b, delay_seconds, message_group_id, message_deduplication_id, move message_attributes, aws_trace_header, caller.account_id, caller.now_epoch_ms)?
 }
 
 priv fn validate_batch_ids(ids: Vec<str>, entry_label: str) fails { floci_core.AwsError } {
@@ -461,7 +488,7 @@ priv fn batch_err(id: str, err: floci_core.AwsError) -> SqsBatchError {
 
 /// Sends up to 10 messages in a batch.
 pub fn SqsState.send_message_batch(
-    mut s: SqsState, queue_url: str, entries: Vec<SqsSendBatchEntry>, caller: floci_core.CallerContext,
+    mut s: SqsState, queue_url: str, move entries: Vec<SqsSendBatchEntry>, caller: floci_core.CallerContext,
 ) -> SqsSendBatchResult fails { floci_core.AwsError } {
     let key = require_queue_key(s, queue_url, caller)?
     let (ids, total_bytes): (Vec<str>, u64) = ([], 0u64)
@@ -471,12 +498,12 @@ pub fn SqsState.send_message_batch(
         fail floci_core.AwsError.bad_request("AWS.SimpleQueueService.BatchRequestTooLong", "Batch requests cannot be longer than $MAX_ALLOWED_MESSAGE_SIZE bytes. You have sent $total_bytes bytes.")
     }
     let (successful, failed): (Vec<SqsSendBatchSuccess>, Vec<SqsBatchError>) = ([], [])
-    for e in entries {
+    for e in move entries {
         let b = match e.body {
             .Some(v) if !v.is_empty() => v,
             _ => { failed.push(batch_err(e.id, err_missing_param("MessageBody"))); continue },
         }
-        let res = enqueue_into_queue(mut s, key, b, e.delay_seconds, e.message_group_id, e.message_deduplication_id, e.message_attributes, e.aws_trace_header, caller.account_id, caller.now_epoch_ms) catch {
+        let res = enqueue_into_queue(mut s, key, move b, e.delay_seconds, e.message_group_id, e.message_deduplication_id, move e.message_attributes, e.aws_trace_header, caller.account_id, caller.now_epoch_ms) catch {
             err => { failed.push(batch_err(e.id, err)); continue }
         }
         successful.push(SqsSendBatchSuccess { id: e.id.clone(), message_id: res.message_id, md5_of_body: res.md5_of_body, md5_of_message_attributes: res.md5_of_message_attributes, sequence_number: res.sequence_number })
@@ -493,7 +520,7 @@ priv fn move_messages_to_dlq(mut s: SqsState, dlq_arn: str, source_queue_arn: st
             moved.receipt_handle = .None; moved.visible_at_ms = now_ms
             moved.dead_letter_queue_source_arn = .Some(source_queue_arn.clone())
             moved.receive_count_on_arrival = moved.receive_count
-            if dlq.is_fifo {
+            if dlq.is_fifo() {
                 moved.retention_start_ms = now_ms
                 if moved.sequence_number == 0u64 { moved.sequence_number = dlq.next_sequence; dlq.next_sequence += 1u64 }
             }
@@ -509,7 +536,7 @@ priv fn receive_from_queue_key(
     if visibility_timeout_opt is .Some(vt) {
         if vt < 0i64 || vt.to_u64() > MAX_VISIBILITY_TIMEOUT_SECS { fail err_invalid_param("Value $vt for parameter VisibilityTimeout is invalid.") }
     }
-    let redrive: Option<SqsRedrivePolicy> = if q_view.attributes.inner.get_view_str("RedrivePolicy") is .Some(raw) { parse_redrive_policy(raw) } else { .None }
+    let redrive = q_view.redrive_policy.clone()
     let has_dlq = if redrive is .Some(rp) { queue_key_from_arn(s, rp.dead_letter_target_arn) is .Some(_) } else { false }
     let rng = floci_core.Rng64 { state: s.rng.state }
     let (claimed, dlq_candidates): (Vec<SqsMessage>, Vec<SqsMessage>) = ([], [])
@@ -518,7 +545,7 @@ priv fn receive_from_queue_key(
         sweep_expired_messages(mut q, now_ms)
         let eff_vt: u64 = if visibility_timeout_opt is .Some(vt) { vt.to_u64() } else { queue_effective_u64(q, "VisibilityTimeout", DEFAULT_VISIBILITY_TIMEOUT_SECS) }
         let in_flight: std.SecureMap<str, bool> = floci_core.secure_map_default()
-        if q.is_fifo {
+        if q.is_fifo() {
             for m in q.messages {
                 if m.visible_at_ms > now_ms && m.receipt_handle is .Some(_) {
                     if m.message_group_id is .Some(gid) { let _ = in_flight.put(gid.clone(), true) }
@@ -529,7 +556,7 @@ priv fn receive_from_queue_key(
         while i < q.messages.len() {
             if claimed.len() >= max_messages { break }
             if q.messages[i].visible_at_ms > now_ms { i += 1u64; continue }
-            if q.is_fifo {
+            if q.is_fifo() {
                 if q.messages[i].message_group_id is .Some(gid) {
                     if in_flight.contains_str(gid) { i += 1u64; continue }
                 }
@@ -748,9 +775,7 @@ pub fn SqsState.list_dead_letter_source_queues(
     for pair in floci_core.secure_map_entries(s.queues) {
         let q = pair.1
         if q.aws_region != caller.aws_region || q.account_id != caller.account_id { continue }
-        if q.attributes.inner.get_cloned_str("RedrivePolicy") is .Some(raw) {
-            if parse_redrive_policy(raw) is .Some(rp) { if rp.dead_letter_target_arn == dlq.arn { sources.push(q.url.clone()) } }
-        }
+        if q.redrive_policy is .Some(rp) { if rp.dead_letter_target_arn == dlq.arn { sources.push(q.url.clone()) } }
     }
     sources.sort_by({ a, b => a.cmp(b) })
     paginate_urls(sources, max_results, next_token)?
@@ -772,9 +797,9 @@ pub fn SqsState.enqueue_by_arn(
             let _ = typed_attrs.put(pair.0.clone(), SqsMessageAttribute { data_type: "String", string_value: .Some(pair.1.clone()), binary_value: .None })
         }
     }
-    let gid: Option<str> = if q.is_fifo { .Some(msg_attrs.get_cloned_str("MessageGroupId") ?? "default") } else { .None }
-    let did: Option<str> = if q.is_fifo { .Some(msg_attrs.get_cloned_str("MessageDeduplicationId") ?? s.rng.next_uuid()) } else { .None }
-    let res = enqueue_into_queue(mut s, key, body, .None, gid, did, typed_attrs, .None, q.account_id, now_ms) catch { floci_core.AwsError { .. } => return .None }
+    let gid: Option<str> = if q.is_fifo() { .Some(msg_attrs.get_cloned_str("MessageGroupId") ?? "default") } else { .None }
+    let did: Option<str> = if q.is_fifo() { .Some(msg_attrs.get_cloned_str("MessageDeduplicationId") ?? s.rng.next_uuid()) } else { .None }
+    let res = enqueue_into_queue(mut s, key, body.clone(), .None, gid, did, move typed_attrs, .None, q.account_id, now_ms) catch { floci_core.AwsError { .. } => return .None }
     .Some(res.message_id)
 }
 

@@ -59,16 +59,20 @@ pub struct SqsMessage {
 pub struct SqsQueue {
     pub key: str = "", pub name: str = "", pub url: str = "", pub arn: str = "",
     pub aws_region: str = "us-east-1", pub account_id: str = "000000000000",
-    pub is_fifo: bool = false, pub created_ms: i64 = 0i64, pub last_modified_ms: i64 = 0i64, pub next_sequence: u64 = 1u64,
+    pub created_ms: i64 = 0i64, pub last_modified_ms: i64 = 0i64, pub next_sequence: u64 = 1u64,
     pub attributes: floci_core.JsonSecureMap<str> = floci_core.JsonSecureMap.empty(),
     pub tags: floci_core.JsonSecureMap<str> = floci_core.JsonSecureMap.empty(),
     pub messages: Vec<SqsMessage> = [],
     pub dedup_cache: floci_core.JsonSecureMap<SqsDedupEntry> = floci_core.JsonSecureMap.empty(),
+    @std.Json(omit_empty: true) pub redrive_policy: Option<SqsRedrivePolicy> = .None,
 }
 
+/// FIFO-ness is derived solely from the validated queue name suffix.
+pub fn SqsQueue.is_fifo(q: SqsQueue) -> bool { q.name.ends_with(".fifo") }
+
 /// Parsed `RedrivePolicy` JSON structure.
-@derive(Eq, Show)
-pub struct SqsRedrivePolicy { pub dead_letter_target_arn: str, pub max_receive_count: u64 }
+@derive(Eq, Show, std.Json, std.Draw)
+pub struct SqsRedrivePolicy { pub dead_letter_target_arn: str = "", pub max_receive_count: u64 = 0u64 }
 
 /// Outcome of a single `SendMessage` call.
 @derive(Eq, Show)
@@ -146,15 +150,43 @@ pub fn build_queue_url(base_url: str, account_id: str, queue_name: str) -> str
     "${if base.is_empty() { "http://localhost:4566" } else { base }}/$account_id/$queue_name"
 }
 
-/// Extracts `(account_id, queue_name)` from a queue URL or path like `http://host:4566/000000000000/my-q`.
-pub fn parse_queue_url_parts(queue_url: str) -> Option<(str, str)> {
-    let trimmed = floci_core.trim_trailing_slashes(queue_url.trim())
-    if trimmed.is_empty() { return .None }
-    let non_empty = floci_core.split_path_segments(trimmed)
-    if non_empty.len() < 2u64 { return .None }
-    let (acct, qname) = (non_empty[non_empty.len() - 2u64].clone(), non_empty[non_empty.len() - 1u64].clone())
-    if qname.is_empty() || acct.is_empty() { .None } else { .Some((acct, qname)) }
+/// Allocation-free backward byte scan finding the byte spans of the last two path segments
+/// as `(account_start, account_end, name_start, name_end)`.
+priv fn parse_queue_url_spans(queue_url: str) -> Option<(u64, u64, u64, u64)> {
+    let n = queue_url.len()
+    let start = 0u64
+    while start < n && is_url_ws(queue_url.byte(start)) { start += 1u64 }
+    let end = n
+    while end > start && is_url_ws(queue_url.byte(end - 1u64)) { end -= 1u64 }
+    if start >= end { return .None }
+    let qmark = floci_core.find_byte_from(queue_url, '?', start)
+    if qmark < end { end = qmark }
+    while end > start && queue_url.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end <= start { return .None }
+    let cursor = end
+    while cursor > start && queue_url.byte(cursor - 1u64) != '/' { cursor -= 1u64 }
+    let (q_start, q_end) = (cursor, end)
+    if q_start >= q_end { return .None }
+    while cursor > start && queue_url.byte(cursor - 1u64) == '/' { cursor -= 1u64 }
+    if cursor <= start { return .None }
+    let a_end = cursor
+    while cursor > start && queue_url.byte(cursor - 1u64) != '/' { cursor -= 1u64 }
+    let a_start = cursor
+    if a_start >= a_end { return .None }
+    .Some((a_start, a_end, q_start, q_end))
 }
+
+/// Extracts `(account_id, queue_name)` from a queue URL or path like `http://host:4566/000000000000/my-q`
+/// using an allocation-free backward byte scan over the last two path segments.
+pub fn parse_queue_url_parts(queue_url: str) -> Option<(str, str)> {
+    let .Some((a_start, a_end, q_start, q_end)) = parse_queue_url_spans(queue_url) else { return .None }
+    let acct = queue_url[a_start..a_end].clone()
+    let name = queue_url[q_start..q_end].clone()
+    if !acct.contains("%") && !name.contains("%") { return .Some((acct, name)) }
+    .Some((floci_core.percent_decode_str(acct), floci_core.percent_decode_str(name)))
+}
+
+priv fn is_url_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
 /// Computes the exact AWS SQS binary `MD5OfMessageAttributes` hex digest (`.None` when empty).
 pub fn compute_message_attributes_md5(attrs: std.SecureMap<str, SqsMessageAttribute>) -> Option<str> {
@@ -234,7 +266,20 @@ priv fn insert_queue_snap(mut s: SqsState, raw: SqsQueue) {
     if q.name.is_empty() { return }
     if q.aws_region.is_empty() { q.aws_region = "us-east-1" }
     if q.account_id.is_empty() { q.account_id = "000000000000" }
-    if q.key.is_empty() { q.key = sqs_queue_key(q.aws_region, q.account_id, q.name) }
+    q.key = sqs_queue_key(q.aws_region, q.account_id, q.name)
+    let part = floci_core.partition_for_region(q.aws_region)
+    q.arn = floci_core.build_arn(part, "sqs", q.aws_region, q.account_id, q.name)
+    let url_ok = match parse_queue_url_parts(q.url) {
+        .Some((ua, uq)) => ua == q.account_id && uq == q.name,
+        .None => false,
+    }
+    if !url_ok { q.url = build_queue_url("http://localhost:4566", q.account_id, q.name) }
+    if q.redrive_policy is .None {
+        if q.attributes.inner.get_view_str("RedrivePolicy") is .Some(raw_rp) {
+            q.redrive_policy = parse_redrive_policy(raw_rp)
+        }
+    }
+    let _ = q.attributes.inner.remove("RedrivePolicy")
     for i in 0..q.messages.len() {
         if q.messages[i].md5_of_body.is_empty() { q.messages[i].md5_of_body = floci_core.md5_hex(std.bytes.of_str(q.messages[i].body)) }
     }
