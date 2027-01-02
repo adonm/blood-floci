@@ -2,6 +2,30 @@
 
 All notable changes to `blood-floci` are documented in this file.
 
+## [v0.5.2] - 2027-01-02
+
+### Fixed
+- **Correctness & Fault Atomicity (`pkg/rds`, `pkg/gateway`, `pkg/cloudformation`, `pkg/cloudwatch`, `pkg/stepfunctions`)**:
+  - Fixed swapped error code/message arguments in RDS error envelopes, made RDS restore/PITR/read-replica atomic when snapshot restore fails, propagated Docker credential/logical-replication sync errors without mutating live state, and eliminated live role password mutation in the RDS IAM proxy.
+  - Fixed ECS `RunTask`/`StartTask` container launch failure handling to report structured `failures`, clean up failed platform tasks, and avoid silently reporting missing containers.
+  - Routed API Gateway AWS service integrations through shared gateway dispatch so cross-service side effects and persistence run consistently.
+  - Added CloudFormation action rollback/compensation on failure in `execute_cfn_actions` to prevent leaked partial resources.
+  - Propagated `CallerContext.partition` accurately in CloudWatch Logs ingestion and made Step Functions `asl_string_matches` zero-allocation (`@budget(max_heap_allocs: 0)`).
+- **AWS SDK & Compatibility Parity (`pkg/s3`, `pkg/sqs`, `pkg/iam`, `pkg/edge`, `pkg/apigateway`, `pkg/gateway`)**:
+  - Added S3 `partNumber` byte-range selection with `x-amz-mp-parts-count` and strict `x-amz-tagging` header validation.
+  - Added SQS `StartMessageMoveTask` / `ListMessageMoveTasks`, strict FIFO batch parameter validation, and AWS-aligned `InvalidAttributeValue` / standard-queue `MessageDeduplicationId` errors.
+  - Added IAM SAML identity provider CRUD (`CreateSAMLProvider`, `GetSAMLProvider`, `DeleteSAMLProvider`, `ListSAMLProviders`), STS `GetSessionToken` 3600s default duration, and SAML XML XPath transform rejection.
+  - Aligned `/_aws/ses` and `/_floci/ses/messages` inspection with oldest-first ordering, `id`/`email` filters, and `DELETE` (`200`) semantics; accepted string `IdentitySource` and PascalCase fields in API Gateway v2 `CreateAuthorizer`.
+
+### Performance
+- **Universal Catalog & Routing (`pkg/universal`, `pkg/core`)**: Split embedded botocore catalog blobs by service (removing ~24 MiB eager RSS floor; **16.2 MiB** idle RSS, **4.87 ms** cold start), eliminated per-request `ServiceSpec`/`OpSpec` deep clones via index/borrow lookups, precomputed REST templates, moved owned headers, and added streaming CBOR / reduced-copy XML paths.
+- **Hot-Path Allocations (`pkg/iam`, `pkg/dynamodb`, `pkg/s3`, `pkg/sqs`, `pkg/cloudwatch`, `pkg/storage`)**: Added parsed IAM policy document caching (`bench_iam_evaluate_cached_allow` **399 ns** vs 638 ns uncached) and zero-allocation escaped glob/condition matching; pre-parsed DynamoDB `ProjectionExpression` once per Query/Scan; removed O(n) prefix clones and redundant sorts in S3 listing plus zero-alloc bucket validation; moved SQS send bodies/attributes with zero-alloc queue URL parsing and pre-parsed `RedrivePolicy`; precomputed CloudWatch `ListMetrics` sort keys; added owned puts and per-service entity hash tracking in `pkg/storage`.
+- **Gateway Fast Paths & Lock Hygiene (`pkg/gateway`)**: Precomputed `GatewaySettings` / `ServiceEnableFilter` with atomic SQS ESM and Pipe pump flags, moved ECS Docker I/O outside state locks, and switched raw HTTP header parsing to span slicing (`bench_gateway_aws_to_http_response` **55.7 ns**).
+- **Tightened `@budget` Contracts**: Ratcheted allocation budgets across IAM, S3, SQS, SNS, EventBridge, RDS, Step Functions, and Universal; expanded workspace verification from **504 → 549 tests** (404 pure VM/guard + 145 native, ASan/TSan clean).
+
+### Changed
+- **API Design, Encapsulation & SSOT**: Eliminated dual-source state drift across IAM policy default version, S3 `ObjectVersion.is_latest` and typed CORS rules, SQS `RedrivePolicy` / `is_fifo()`, DynamoDB `TableRef`, and `Option<RdsBackendMode>`; added declarative `ServiceSlot` lifecycle/persistence/reset registry, backend config and 14-type CloudFormation resource descriptor tables, unified CloudFormation plan evaluation/classification/commit pipeline, encapsulated container hooks, service-owned accessors, typed S3/SQS/IAM internal seams, and decomposed gateway dispatch routers.
+- **Simplification & Code Quality**: Deleted dead RDS/core/MQTT passthrough wrappers, consolidated empty REST responses (`ok_rest_empty`), platform/edge DTO wrappers, IAM policy statement helpers, and XML tag extraction, split IoT Core handlers, and maintained **0 `blood lint` warnings/errors** and **0.0% Bandage duplication**.
 ## [v0.5.1] - 2027-01-01
 
 ### Performance
