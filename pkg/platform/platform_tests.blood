@@ -398,3 +398,60 @@ test "platform helpers and mqtt wildcard budget" {
     assert budgeted_mqtt_topic_match("devices/+/telemetry/#", "devices/s1/telemetry/a/b")
     assert !budgeted_mqtt_topic_match("#", "$$aws/events/presence/connected/c1")
 }
+
+test "gateway container hook platform helpers rebind and sync" {
+    let st = PlatformState.new(46u64)
+    let creq = floci_core.test_req_query("Action=CreateCacheCluster&CacheClusterId=hook-redis&Engine=redis&Port=6379")
+    let cresp = st.handle("elasticache", "CreateCacheCluster", creq).response
+    assert cresp.status == 200u16 && cresp.body_str().contains("<Address>hook-redis.local.us-east-1.cache.amazonaws.com</Address>")
+    let .Some(target) = st.ecache_container_target("000000000000", "us-east-1", false, "hook-redis") else { assert false; return }
+    assert target.slot_key == "000000000000::us-east-1::hook-redis" && target.resource_id == "hook-redis" && target.engine == "redis"
+    let .Some(c_reb) = st.ecache_rebind_endpoint("000000000000", "us-east-1", false, "hook-redis", "127.0.0.1", 7001u16, "CreateCacheCluster", creq.caller.request_id) else { assert false; return }
+    let c_body = c_reb.body_str()
+    assert c_reb.status == 200u16 && c_reb.header("content-type") == .Some("text/xml")
+    assert c_body.contains("<Address>127.0.0.1</Address>") && c_body.contains("<Port>7001</Port>")
+    assert !c_body.contains("hook-redis.local.us-east-1.cache.amazonaws.com") && !c_body.contains("<Port>6379</Port>")
+
+    let rreq = floci_core.test_req_query("Action=CreateReplicationGroup&ReplicationGroupId=hook-rg&ReplicationGroupDescription=ha&Port=6379")
+    let _ = st.handle("elasticache", "CreateReplicationGroup", rreq).response
+    let .Some(rg_target) = st.ecache_container_target("000000000000", "us-east-1", true, "hook-rg") else { assert false; return }
+    assert rg_target.slot_key == "rg::000000000000::us-east-1::hook-rg" && rg_target.engine == "redis"
+    let .Some(rg_reb) = st.ecache_rebind_endpoint("000000000000", "us-east-1", true, "hook-rg", "127.0.0.2", 7002u16, "CreateReplicationGroup", rreq.caller.request_id) else { assert false; return }
+    let rg_body = rg_reb.body_str()
+    assert rg_body.contains("<Address>127.0.0.2</Address>") && rg_body.contains("<Port>7002</Port>")
+    assert !rg_body.contains("hook-rg.local.us-east-1.cache.amazonaws.com") && !rg_body.contains("hook-rg-ro.local.us-east-1.cache.amazonaws.com")
+
+    let _ = st.handle("elasticache", "CreateCacheCluster", floci_core.test_req_query("Action=CreateCacheCluster&CacheClusterId=hook-rb&Engine=redis")).response
+    assert st.ecache_container_target("000000000000", "us-east-1", false, "hook-rb") is .Some(_)
+    st.ecache_remove_created("000000000000", "us-east-1", false, "hook-rb")
+    assert st.ecache_container_target("000000000000", "us-east-1", false, "hook-rb") is .None
+    assert st.ecache_rebind_endpoint("000000000000", "us-east-1", false, "missing", "127.0.0.1", 1u16, "CreateCacheCluster", "r") is .None
+    assert ecache_container_slot_key("000000000000", "us-east-1", true, "x") == "rg::000000000000::us-east-1::x"
+
+    let ereq = floci_core.test_req_amz11("", "{\"repositoryName\":\"hook/repo\"}")
+    let eresp = st.handle("ecr", "CreateRepository", ereq).response
+    assert eresp.status == 200u16 && eresp.body_str().contains("localhost:4566/hook/repo")
+    let .Some(ecr_reb) = st.ecr_rebind_repository_uri("000000000000", "us-east-1", "hook/repo", "localhost:5999/hook/repo", "hook-req") else { assert false; return }
+    let ecr_body = ecr_reb.body_str()
+    assert ecr_body.contains("\"repositoryUri\":\"localhost:5999/hook/repo\"") && !ecr_body.contains("localhost:4566/hook/repo")
+    assert ecr_reb.header("content-type") == .Some("application/x-amz-json-1.1")
+    let .Some(synced) = st.ecr_sync_registry_tags_and_list_images(ereq, "hook/repo", ["v1", "v2"]) else { assert false; return }
+    let sync_body = synced.body_str()
+    assert sync_body.contains("\"imageDigest\":\"sha256:registry-v1\"") && sync_body.contains("\"imageTag\":\"v2\"")
+    let .Some(repo) = st.containers.ecr_repos.lookup_str("000000000000::us-east-1::hook/repo") else { assert false; return }
+    assert repo.uri == "localhost:5999/hook/repo" && repo.images.len() == 2u64
+    assert st.ecr_sync_registry_tags_and_list_images(ereq, "missing/repo", ["v1"]) is .None
+}
+
+test "platform tagged resources and iot shadow snapshot accessors" {
+    let st = PlatformState.new(47u64)
+    let tags: Map<str, str> = Map.new()
+    let _ = tags.put("env", "prod")
+    let _ = st.catalog.glue_tags.put("arn:aws:glue:us-east-1:000000000000:table/db/t", tags.clone())
+    let _ = st.appconfig.resource_tags.put("arn:aws:appconfig:us-east-1:000000000000:application/a", tags)
+    let out = st.tagged_resources()
+    assert out.len() == 2u64 && out[0u64].0 == "arn:aws:glue:us-east-1:000000000000:table/db/t" && out[1u64].0 == "arn:aws:appconfig:us-east-1:000000000000:application/a"
+    let _ = st.iot_s3.iot_shadows.put("k1", IotShadow { account_id: "000000000000", aws_region: "us-east-1", thing_name: "t1", shadow_name: "", desired_json: "{}", reported_json: "{}", version: 1i64, timestamp: 0i64 })
+    let snap = st.iot_shadow_snapshot()
+    assert snap.len() == 1u64 && snap.contains_str("k1")
+}
